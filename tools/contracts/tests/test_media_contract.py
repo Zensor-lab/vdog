@@ -12,6 +12,7 @@ import copy
 import json
 import re
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,7 @@ from tools.contracts.jpeg import decode_size, sof_dimensions
 from tools.contracts.media_validate import (
     FRAME_DEDICATED_RULES,
     MANIFEST_DEDICATED_RULES,
+    _validate_manifest_precedence,
     validate_media_fixture,
 )
 from tools.contracts.openapi_check import load_media_schemas
@@ -85,31 +87,28 @@ def _read(fixture_id: str, name: str) -> bytes:
     return (FIXTURES / fixture_id / name).read_bytes()
 
 
-def _winning_record(entry: dict) -> str:
+def _winning_record(entry: dict, schemas: dict, root: Path = FIXTURES) -> str:
     """The document §6 actually judges this directory against.
 
     A finalized clip is judged against its manifest. An active directory is judged
-    against the manifest ONLY when that manifest verifies as the finalized clip —
-    both final names present and each declared hash matching the bytes beside it;
+    against the manifest ONLY when that manifest VERIFIES as the finalized clip;
     otherwise recovery judges it against ``active.json``. Corpus assertions must
-    read the WINNING side: reading the stale half of a precedence vector certifies
-    nothing (PR #10 round 2 asked for exactly this discrimination, and the divergent
-    precedence fixture is what makes it visible).
+    read the WINNING side, or they certify nothing (PR #10 round 2 asked for the
+    discrimination; round 3 caught this helper re-deriving it too narrowly).
+
+    So the answer is not computed here: it asks the validator's own precedence
+    probe, which returns ``None`` exactly when the manifest earns precedence. A
+    hash-only re-derivation would crown a manifest whose digests match but which
+    the validator refuses for any other reason — a profile out of bounds is the
+    reproduced case — while the directory itself falls back onto ``active.json``.
     """
-    files = set(entry["files"])
     if entry["kind"] != "active":
         return MANIFEST_NAME
-    if MANIFEST_NAME not in files or not all(base in files for base in CLIP_FILE_NAMES):
+    committed = [str(name) for name in entry["files"]]
+    if MANIFEST_NAME not in committed:
         return ACTIVE_NAME
-    try:
-        document = json.loads(_read(entry["id"], MANIFEST_NAME))
-    except json.JSONDecodeError:
-        return ACTIVE_NAME
-    for base in CLIP_FILE_NAMES:
-        declared = document.get("files", {}).get(base, {}).get("sha256")
-        if declared != hashlib.sha256(_read(entry["id"], base)).hexdigest():
-            return ACTIVE_NAME
-    return MANIFEST_NAME
+    probe = _validate_manifest_precedence(root / entry["id"], entry, committed, schemas)
+    return ACTIVE_NAME if probe is not None else MANIFEST_NAME
 
 
 def _index_bytes(entry: dict) -> bytes:
@@ -226,7 +225,9 @@ def test_gap_fixture_exercises_a_large_timestamp_jump(index: list[dict]) -> None
     assert max(later - earlier for earlier, later in zip(stamps, stamps[1:])) >= 1_000_000
 
 
-def test_every_valid_frame_is_a_real_jpeg_matching_the_profile(index: list[dict]) -> None:
+def test_every_valid_frame_is_a_real_jpeg_matching_the_profile(
+    index: list[dict], schemas: dict
+) -> None:
     """AC-02: SOI/EOI, a real Pillow decode, and SOF dimensions that match the manifest."""
     for entry in media_entries(index, "valid"):
         payload = _payload_bytes(entry)
@@ -234,7 +235,7 @@ def test_every_valid_frame_is_a_real_jpeg_matching_the_profile(index: list[dict]
         # profile: the manifest when it verifies as the finalized clip (even
         # beside a stale active.json that disagrees), the active record when
         # recovery is what carries the directory.
-        record = _winning_record(entry)
+        record = _winning_record(entry, schemas)
         document = json.loads(_read(entry["id"], record).decode("utf-8"))
         width = document["profile"]["width"]
         height = document["profile"]["height"]
@@ -580,7 +581,7 @@ def test_recovery_vectors_are_judged_by_the_record_that_wins(
     """
     entry = next(item for item in index if item["id"] == vector_id)
     assert entry["kind"] == "active" and entry["expected"] == "valid"
-    assert _winning_record(entry) == winner, vector_id
+    assert _winning_record(entry, schemas) == winner, vector_id
     assert validate_media_fixture(FIXTURES, entry, schemas) == []
     document = json.loads(_read(entry["id"], winner).decode("utf-8"))
     width = document["profile"]["width"]
@@ -593,6 +594,47 @@ def test_recovery_vectors_are_judged_by_the_record_that_wins(
     if vector_id.endswith("-divergent"):
         stale = json.loads(_read(entry["id"], ACTIVE_NAME).decode("utf-8"))
         assert (stale["profile"]["width"], stale["profile"]["height"]) != (width, height)
+
+
+def test_a_hash_matching_but_profile_invalid_manifest_wins_nothing(
+    tmp_path, schemas
+) -> None:
+    """The helper follows the validator, not the digests (PR #10 round 3 repro).
+
+    A manifest whose per-file hashes still match the committed bytes but whose
+    profile is out of bounds does NOT verify as the finalized clip: the validator
+    falls back onto the active path rather than accepting it. A test helper that
+    re-derived "verifies" from the hashes alone would still crown it — and then
+    measure every frame against a 1601x1601 profile the bytes were never recorded
+    under. This case pins that the winner is decided by the validator's own probe.
+    """
+    source = FIXTURES / "media" / "valid" / "active-manifest-precedence"
+    files = {path.name: path.read_bytes() for path in sorted(source.iterdir())}
+    document = json.loads(files[MANIFEST_NAME])
+    document["profile"] = {**document["profile"], "width": 1601, "height": 1601}
+    files[MANIFEST_NAME] = json.dumps(document, separators=(",", ":")).encode("utf-8") + b"\n"
+    entry = synthetic_media_entry(tmp_path, "active-hash-true-profile-false", files, kind="active")
+
+    # The digests really do match — that is what makes the hash-only shortcut wrong.
+    for base in CLIP_FILE_NAMES:
+        assert document["files"][base]["sha256"] == hashlib.sha256(files[base]).hexdigest()
+
+    found = validate_media_fixture(tmp_path, entry, schemas)
+    codes = {violation.code for violation in found}
+    assert E.DIMENSIONS_EXCEEDED in codes, [violation.render() for violation in found]
+    assert E.ACTIVE_WITH_MANIFEST in codes  # the manifest is reported, not obeyed
+    assert found, "the validator accepted a manifest it must fall back from"
+
+    # The helper must land where the validator landed: the active record judges
+    # this directory, and its profile is what the committed frames satisfy.
+    assert _winning_record(entry, schemas, tmp_path) == ACTIVE_NAME
+    active = json.loads(files[ACTIVE_NAME])
+    width, height = active["profile"]["width"], active["profile"]["height"]
+    assert (width, height) == (64, 64) and (document["profile"]["width"],) == (1601,)
+    index_lines = [line for line in files[INDEX_NAME].split(b"\n") if line]
+    first = json.loads(index_lines[0])
+    frame = files[PAYLOAD_NAME][first["offset"] : first["offset"] + first["size"]]
+    assert decode_size(frame) == (width, height)
 
 
 def _damage_precedence_not_json(files: dict[str, bytes]) -> None:
