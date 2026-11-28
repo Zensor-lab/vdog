@@ -1,0 +1,276 @@
+/*
+ * vdog ESP-IDF camera adapter — implementation (package 1.3, plan A3).
+ *
+ * Configuration assembly + lifecycle plumbing ONLY; every decision (JPEG
+ * bounds, queue, timestamp ties, counters, sensor acceptance, pin claim
+ * gate) is made by the portable core over the vdog_capture_driver_t
+ * vtable implemented here. Part A wires NO call site: this file compiles
+ * and links, and nothing in the boot path calls it (see header banner).
+ */
+#include <stddef.h>
+#include <string.h>
+
+#include "esp_camera.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+
+#include "vdog_camera_idf.h"
+
+/* Two-buffer PSRAM starting point: exactly what the portable core
+ * documents as the driver pool contract. */
+#define CAMERA_DRIVER_FB_COUNT ((size_t)VDOG_CAPTURE_POOL_SIZE)
+
+/* Baseline JPEG quality for the qualified profiles (lower = better;
+ * documented starting point, tuned only in the gated device session). */
+#define CAMERA_JPEG_QUALITY 12
+
+static camera_config_t assemble_config(const vdog_capture_pin_map_t *map,
+                                       vdog_sensor_profile_t profile)
+{
+    camera_config_t cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    /* Reviewed PROVISIONAL map (already claim-gated by the caller).
+     * PWDN/RESET are -1 on this module — verified by the pin-map check. */
+    cfg.pin_pwdn = map->pwdn;
+    cfg.pin_reset = map->reset;
+    cfg.pin_xclk = map->xclk;
+    cfg.pin_sccb_sda = map->sccb_sda;
+    cfg.pin_sccb_scl = map->sccb_scl;
+    cfg.pin_d7 = map->y9;   /* Y9 = D7 ... Y2 = D0 (pin-map.csv order) */
+    cfg.pin_d6 = map->y8;
+    cfg.pin_d5 = map->y7;
+    cfg.pin_d4 = map->y6;
+    cfg.pin_d3 = map->y5;
+    cfg.pin_d2 = map->y4;
+    cfg.pin_d1 = map->y3;
+    cfg.pin_d0 = map->y2;
+    cfg.pin_vsync = map->vsync;
+    cfg.pin_href = map->href;
+    cfg.pin_pclk = map->pclk;
+
+    cfg.xclk_freq_hz = VDOG_CAMERA_XCLK_HZ;
+    cfg.ledc_timer = LEDC_TIMER_0;
+    cfg.ledc_channel = LEDC_CHANNEL_0;
+    cfg.pixel_format = PIXFORMAT_JPEG;   /* media-v1 payload class only   */
+    cfg.frame_size = (profile == VDOG_SENSOR_PROFILE_SVGA) ? FRAMESIZE_SVGA
+                                                           : FRAMESIZE_VGA;
+    cfg.jpeg_quality = CAMERA_JPEG_QUALITY;
+    cfg.fb_count = CAMERA_DRIVER_FB_COUNT;      /* two-buffer start point  */
+    cfg.fb_location = CAMERA_FB_IN_PSRAM;       /* 8 MB octal PSRAM        */
+    cfg.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+    return cfg;
+}
+
+/* ---- portable vtable over the pinned frame source --------------------- */
+
+static int cam_start(void *ctx)
+{
+    (void)ctx; /* the frame source starts with init; no separate action   */
+    return VDOG_OK;
+}
+
+static int cam_stop(void *ctx)
+{
+    (void)ctx; /* teardown is vdog_camera_shutdown's single deinit call    */
+    return VDOG_OK;
+}
+
+static int cam_acquire(void *ctx, vdog_capture_frame_t *out)
+{
+    vdog_camera_handle_t *h = (vdog_camera_handle_t *)ctx;
+    camera_fb_t *fb;
+    uint64_t t_us;
+
+    fb = esp_camera_fb_get();
+    if (fb == NULL) {
+        return VDOG_ERR_CAMERA_STATE; /* pool exhaustion / not ready      */
+    }
+    t_us = (uint64_t)fb->timestamp.tv_sec * 1000000ull +
+           (uint64_t)fb->timestamp.tv_usec;
+    if (t_us == 0ull) {
+        /* Driver left the acquisition timestamp unset: honest receive-
+         * time fallback, counted — never presented as a driver stamp. */
+        t_us = (uint64_t)esp_timer_get_time();
+        h->ts_fallback_count++;
+    }
+    out->data = fb->buf;
+    out->len = fb->len;
+    out->t_us = t_us;
+    out->token = fb;
+    return VDOG_OK;
+}
+
+static void cam_release(void *ctx, const vdog_capture_frame_t *frame)
+{
+    (void)ctx;
+    if (frame != NULL && frame->token != NULL) {
+        esp_camera_fb_return((camera_fb_t *)frame->token);
+    }
+}
+
+static const vdog_capture_driver_t g_capture_driver = {
+    cam_start, cam_stop, cam_acquire, cam_release,
+};
+
+/* ---- lifecycle --------------------------------------------------------- */
+
+int vdog_camera_init(vdog_camera_handle_t *h,
+                     const vdog_sensor_config_t *config,
+                     const vdog_capture_pin_map_t *map,
+                     uint8_t queue_capacity)
+{
+    camera_config_t cam_cfg;
+    const char *why = NULL;
+    esp_err_t err = ESP_FAIL;
+    uint8_t attempt;
+    int r;
+
+    if (h == NULL || config == NULL || map == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    r = vdog_sensor_check_config(config);
+    if (r != VDOG_OK) {
+        return r;
+    }
+    /* The claim gate runs BEFORE the frame source could touch any pin:
+     * reviewed map only, roles exact, GPIO21/SD/straps/USB/mic excluded. */
+    r = vdog_capture_check_pin_map(map, &why);
+    if (r != VDOG_OK) {
+        return r;
+    }
+    r = vdog_capture_init(&h->cap, &g_capture_driver, h, config,
+                          queue_capacity);
+    if (r != VDOG_OK) {
+        return r;
+    }
+    memset(&h->probed, 0, sizeof(h->probed));
+    h->config = *config;
+    h->map = *map;
+    h->driver_ready = 0u;
+    h->probed_ok = 0u;
+    h->init_attempts = 0u;
+    h->ts_fallback_count = 0u;
+
+    cam_cfg = assemble_config(map, config->profile);
+    for (attempt = 1u; attempt <= VDOG_CAMERA_INIT_RETRY_MAX; ++attempt) {
+        h->init_attempts = attempt;
+        err = esp_camera_init(&cam_cfg);
+        if (err == ESP_OK) {
+            h->driver_ready = 1u;
+            return VDOG_OK;
+        }
+    }
+    /* Retries exhausted: clean failure, no partial state. */
+    memset(h, 0, sizeof(*h));
+    return VDOG_ERR_CAMERA_INIT;
+}
+
+int vdog_camera_probe_identity(vdog_camera_handle_t *h,
+                               vdog_sensor_id_t *out,
+                               int *compare_out)
+{
+    const sensor_t *sensor;
+    vdog_sensor_id_t expected;
+    int verdict;
+
+    if (h == NULL || !h->driver_ready) {
+        return VDOG_ERR_CAMERA_STATE;
+    }
+    sensor = esp_camera_sensor_get();
+    if (sensor == NULL) {
+        return VDOG_ERR_SENSOR_PROBE; /* probe failure: specific status    */
+    }
+    vdog_sensor_id_from_probe(sensor->id.PID, &h->probed);
+    h->probed_ok = 1u;
+    if (out != NULL) {
+        *out = h->probed;
+    }
+    verdict = vdog_sensor_accept_probe(&h->probed);
+    /* CONFIGURED expectation vs MEASURED probe — kept separate; a
+     * CONFIGURED tag could never satisfy the acceptance above. */
+    vdog_sensor_id_from_config(h->config.expected_kind, &expected);
+    if (compare_out != NULL) {
+        *compare_out = vdog_sensor_compare(&h->probed, &expected);
+    }
+    return verdict;
+}
+
+int vdog_camera_start(vdog_camera_handle_t *h)
+{
+    if (h == NULL || !h->driver_ready) {
+        return VDOG_ERR_CAMERA_STATE;
+    }
+    return vdog_capture_start(&h->cap);
+}
+
+int vdog_camera_step(vdog_camera_handle_t *h)
+{
+    if (h == NULL || !h->driver_ready) {
+        return VDOG_ERR_CAMERA_STATE;
+    }
+    return vdog_capture_step(&h->cap);
+}
+
+int vdog_camera_pop(vdog_camera_handle_t *h, vdog_capture_frame_t *out)
+{
+    if (h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return vdog_capture_pop(&h->cap, out);
+}
+
+int vdog_camera_release(vdog_camera_handle_t *h,
+                        const vdog_capture_frame_t *frame)
+{
+    if (h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return vdog_capture_release(&h->cap, frame);
+}
+
+int vdog_camera_shutdown(vdog_camera_handle_t *h)
+{
+    int r;
+
+    if (h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    r = vdog_capture_shutdown(&h->cap);   /* drains every queued buffer   */
+    if (h->driver_ready) {
+        (void)esp_camera_deinit();        /* exactly once                   */
+        h->driver_ready = 0u;
+    }
+    h->probed_ok = 0u;
+    return r;
+}
+
+int vdog_camera_metrics(const vdog_camera_handle_t *h,
+                        vdog_capture_metrics_t *out)
+{
+    if (h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return vdog_capture_metrics(&h->cap, out);
+}
+
+void vdog_camera_heap_facts(const vdog_camera_handle_t *h,
+                            uint32_t *psram_free, uint32_t *psram_free_min,
+                            uint32_t *int_free, uint32_t *int_free_min)
+{
+    (void)h; /* pure queries; kept on the handle for API symmetry          */
+    if (psram_free != NULL) {
+        *psram_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    }
+    if (psram_free_min != NULL) {
+        *psram_free_min =
+            (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+    }
+    if (int_free != NULL) {
+        *int_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    }
+    if (int_free_min != NULL) {
+        *int_free_min =
+            (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    }
+}

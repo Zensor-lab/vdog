@@ -228,15 +228,30 @@ void test_null_sdk_fails_closed(void) {
     TEST_ASSERT_EQUAL_INT(0, g_state_calls);
 }
 
-int main(void) {
-    UNITY_BEGIN();
-    RUN_TEST(test_healthy_selected_pending_image_confirms_exactly_once);
-    RUN_TEST(test_fallback_boot_never_certifies_the_failed_slot);
-    RUN_TEST(test_already_valid_first_boot_confirms_nothing);
-    RUN_TEST(test_unreadable_otadata_fails_closed);
-    RUN_TEST(test_missing_running_partition_fails_closed_through_the_sdk_check);
-    RUN_TEST(test_failing_health_verdicts_reach_zero_confirmation);
-    RUN_TEST(test_mark_valid_failure_is_reported_not_swallowed);
+#define ALL_OTA_CONFIRM_TESTS()                                              \
+    RUN_TEST(test_healthy_selected_pending_image_confirms_exactly_once);     \
+    RUN_TEST(test_fallback_boot_never_certifies_the_failed_slot);            \
+    RUN_TEST(test_already_valid_first_boot_confirms_nothing);                \
+    RUN_TEST(test_unreadable_otadata_fails_closed);                          \
+    RUN_TEST(test_missing_running_partition_fails_closed_through_the_sdk_check); \
+    RUN_TEST(test_failing_health_verdicts_reach_zero_confirmation);          \
+    RUN_TEST(test_mark_valid_failure_is_reported_not_swallowed);             \
     RUN_TEST(test_null_sdk_fails_closed);
+
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+/* Embedded build-only contract (compile/link qualification, never run in
+ * package 1.2). */
+void app_main(void)
+{
+    UNITY_BEGIN();
+    ALL_OTA_CONFIRM_TESTS()
+    UNITY_END();
+}
+#else
+int main(void)
+{
+    UNITY_BEGIN();
+    ALL_OTA_CONFIRM_TESTS()
     return UNITY_END();
 }
+#endif

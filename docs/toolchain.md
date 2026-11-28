@@ -687,3 +687,45 @@ follow-up (the plan's 0.9-pending guard excludes it from this PR). Both
 collision states remain preserved at `tmp/opencode/1.2-collision-20261128/`
 for byte comparison. Ruling communicated in-thread (msg_416a06b416e2) and to
 the other session with a freeze request (msg_903c3a320897).
+
+### What package 1.3 added (Part A desk work, 2026-11-28)
+
+- **No toolchain movement.** Platform `platformio/espressif32` 8.0.0,
+  framework 4.60100.0 (IDF v6.1.0), toolchain 15.2.0+20251204 and the
+  component manager are unchanged; `espressif/esp32-camera` stays pinned at
+  **2.1.9** with transitive `esp_jpeg` **1.3.2** in `firmware/dependencies.lock`
+  (unchanged after a full `pio run` — `git diff --exit-code` clean; no
+  `idf_component.yml`, `sdkconfig.defaults` or `platformio.ini` edits). The
+  local `vdog-core` library was bumped **1.2.0 → 1.3.0** with the new headers
+  so the version-keyed native lib cache picks them up (known 1.2 trap).
+- **New portable core**: `core/vdog_sensor.{h,c}` (sensor identity model,
+  PID classification, configured-profile comparison) and
+  `core/vdog_capture.{h,c}` (driver-vtable capture: acquire/validate/enqueue/
+  pop/release ownership, media-v1 hard bounds 1..2,097,152 B and
+  1..1,600 px, marker-level JPEG structure validation against the exact
+  ITU-T T.81 SOF set, timestamp-tie drops, measured FPS/memory/drop counters,
+  reviewed camera pin-map claim gate). The core-purity gate now scans
+  **15 portable-core files** (was 11), still zero forbidden tokens.
+- **New ESP-IDF component** `firmware/components/vdog_camera` (added to
+  `firmware/src/CMakeLists.txt` REQUIRES): the only place allowed to touch
+  `esp_camera.h`/`sensor.h`; adapter compiles clean against the pinned
+  driver but nothing calls it — link-only proof: the final ELF contains no
+  `vdog_capture_*`, `vdog_sensor_*` or adapter symbols; the only camera-adjacent
+  symbols (`esp_camera_deinit`, `vdog_camera_deinit_ref`) are the pre-existing
+  `main.c` reference, and `main.c` is byte-identical to `main`.
+- **Build sizes with the camera linked**: RAM 19,212 B / 327,680 (5.9%),
+  Flash 217,673 B / 3,145,728 (6.9%), esptool image 218,096 B; zero
+  `warning:` lines in the board build.
+- **Host suites**: 8 environments-tests, **118 cases** (was 80) —
+  `test_vdog_sensor` 12 cases, `test_vdog_capture` 26 cases (validator
+  battery incl. every strict prefix of a canonical stream, queue-full vs
+  pool-exhaustion as distinct conditions, timestamp ties, measured FPS
+  proven from timestamps, measured memory reconciled against the fake
+  allocator, pin-map negative/role-swap battery). All 8 embedded test builds
+  compile/link `[SKIPPED]` warning-free; the `test_vdog_ota_confirm` runner
+  gained the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard so its
+  embedded link no longer fails (behavior-neutral for the native harness).
+- **Host battery (this Mac)**: `pio test -e native` 118/118; purity + board
+  gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
+  `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
+  operations were performed.
