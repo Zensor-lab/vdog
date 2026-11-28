@@ -165,22 +165,213 @@ def validate_media_fixture(
 
     ``root`` is the fixtures directory, ``entry`` is its ``fixtures.json`` record and
     ``schemas`` holds the parsed ``contracts/media-v1`` documents.
+
+    media-format.md §6 decides which record and which two file names a directory is
+    judged against. A directory with ``active.json`` and no valid completion manifest
+    is an interrupted segment: the cutover of section 5 step 4 renames payload and
+    index independently, so each of the two files may sit under its final *or* its
+    ``.part`` name — but never under both, because then the clip is quarantined as
+    ambiguous rather than guessed at. A ``manifest.json`` beside ``active.json`` is
+    not refused on sight either: :func:`_validate_manifest_precedence` tests whether
+    it is the valid completion record it claims, a valid one takes precedence over
+    the stale active metadata, and one that cannot verify falls the directory back
+    onto the active path — the segment is still walked and judged under its resolved
+    names, with the unverifiable manifest's own diagnostics reported beside every
+    finding that kept it from verifying (recovery eligibility is explicit, never
+    terminated early). ``kind == "active"`` always requires ``active.json``: a
+    directory holding only a finalized clip is a ``valid/`` fixture, not a recovery
+    state.
+    """
+    entry_id = str(entry["id"])
+    fixture_dir = root / entry_id
+    if not fixture_dir.is_dir():
+        return [Violation(E.FIXTURE_FILE_MISSING, entry_id, "fixture directory absent")]
+    committed = [str(name) for name in entry.get("files", [])]
+    missing = [
+        Violation(E.FIXTURE_FILE_MISSING, f"{entry_id}/{name}")
+        for name in committed
+        if not (fixture_dir / name).is_file()
+    ]
+    if missing:
+        return missing
+
+    active_state = entry["kind"] == "active"
+    if active_state:
+        if ACTIVE_NAME not in committed:
+            return [
+                Violation(
+                    E.ACTIVE_JSON_INVALID,
+                    f"{entry_id}/{ACTIVE_NAME}",
+                    "kind=active requires the active record: section 6 recovery "
+                    "judges active metadata, and a directory holding only a "
+                    "finalized clip is a completed fixture, not an active one",
+                )
+            ]
+        manifest_diags: list[Violation] = []
+        if MANIFEST_NAME in committed:
+            manifest_diags = _validate_manifest_precedence(
+                fixture_dir, entry, committed, schemas
+            )
+            if manifest_diags is None:
+                # The verified manifest takes precedence; the stale active
+                # record and any stale .part copies travel unjudged, because
+                # verification is exactly what licenses their removal.
+                return []
+        payload_name, index_name, quarantine = _resolve_part_names(entry_id, committed)
+        if quarantine:
+            # Ambiguity is terminal for the walk: section 6 quarantines rather
+            # than selects, so nothing may pick a name and keep judging bytes —
+            # but the unverifiable manifest's own diagnostics still travel with
+            # the quarantine findings.
+            return manifest_diags + quarantine
+        findings = manifest_diags + _validate_segment(
+            fixture_dir,
+            entry,
+            committed,
+            schemas,
+            payload_name=payload_name,
+            index_name=index_name,
+            record_name=ACTIVE_NAME,
+            active_state=True,
+        )
+        if findings == manifest_diags:
+            # The segment itself walked clean under its resolved names — any
+            # real defect, at any depth, would ride in ``findings`` beside the
+            # manifest's own. The manifest is therefore the only thing "wrong"
+            # with this directory, and recovery is not held hostage to a
+            # completion record that never verified: its diagnostics become
+            # reportable rather than blocking, and the clip passes.
+            return []
+        return findings
+    return _validate_segment(
+        fixture_dir,
+        entry,
+        committed,
+        schemas,
+        payload_name=CLIP_FILE_NAMES[0],
+        index_name=CLIP_FILE_NAMES[1],
+        record_name=MANIFEST_NAME,
+        active_state=False,
+    )
+
+
+def _resolve_part_names(
+    entry_id: str, committed: Sequence[str]
+) -> tuple[str, str, list[Violation]]:
+    """The name each segment file is judged under in an interrupted directory (§6).
+
+    Either name of one artifact is a legal in-progress state — the cutover renames the
+    payload and the index as two separate operations, so power can fail between them —
+    but one artifact under both names at once tells the recovery no truth about which
+    file its bytes are, and one artifact under neither name is no file at all. Both are
+    terminal findings, returned as the third element so the caller quarantines the
+    clip instead of selecting a name and judging whichever pair it guessed at.
+    """
+    resolved: list[str] = []
+    quarantine: list[Violation] = []
+    for base in CLIP_FILE_NAMES:
+        part = base + PART_SUFFIX
+        if base in committed and part in committed:
+            quarantine.append(
+                Violation(
+                    E.CLIP_FILE_UNEXPECTED,
+                    f"{entry_id}/{part}",
+                    f"{base} is present under its final name and its {part} name alike; "
+                    f"section 6 quarantines the clip as ambiguous rather than selecting one",
+                )
+            )
+            resolved.append(part)
+        elif part in committed:
+            resolved.append(part)
+        elif base in committed:
+            resolved.append(base)
+        else:
+            quarantine.append(
+                Violation(
+                    E.FIXTURE_FILE_MISSING,
+                    f"{entry_id}/{part}",
+                    f"neither {base} nor {part} is part of the committed file set",
+                )
+            )
+            resolved.append(part)
+    return resolved[0], resolved[1], quarantine
+
+
+def _validate_manifest_precedence(
+    fixture_dir: Path,
+    entry: Mapping[str, Any],
+    committed: Sequence[str],
+    schemas: Mapping[str, Mapping[str, Any]],
+) -> list[Violation] | None:
+    """Test the manifest as the completed record §6 lets outrank stale active metadata.
+
+    Returns ``None`` when the manifest VERIFIES as the finalized clip (its final
+    file names, its hashes, the whole index walk): the caller then accepts the
+    directory outright and the stale ``active.json`` and stale ``.part`` copies
+    travel unjudged, because verification is exactly what licenses their removal.
+
+    Returns the manifest's diagnostics otherwise — ``ACTIVE_WITH_MANIFEST``
+    beside every finding that kept it from verifying (missing final names, a
+    torn document, a hash that is not the bytes it claims). The caller does NOT
+    terminate: the directory falls back onto the active path and the segment is
+    still walked under each artifact's independently resolved name, so recovery
+    eligibility stays explicit instead of being cut short by the manifest.
+    """
+    entry_id = str(entry["id"])
+    absent = [name for name in CLIP_FILE_NAMES if name not in committed]
+    if absent:
+        return [
+            Violation(
+                E.ACTIVE_WITH_MANIFEST,
+                f"{entry_id}/{MANIFEST_NAME}",
+                f"names {', '.join(absent)} under its final name, which the directory does "
+                "not hold; an interrupted segment may not publish a completion record "
+                "whose files cannot be verified",
+            )
+        ]
+    verdict = _validate_segment(
+        fixture_dir,
+        entry,
+        committed,
+        schemas,
+        payload_name=CLIP_FILE_NAMES[0],
+        index_name=CLIP_FILE_NAMES[1],
+        record_name=MANIFEST_NAME,
+        active_state=False,
+    )
+    if not verdict:
+        return None
+    return [
+        Violation(
+            E.ACTIVE_WITH_MANIFEST,
+            f"{entry_id}/{MANIFEST_NAME}",
+            "does not verify against this directory, so it cannot take precedence over "
+            "the stale active metadata beside it; the segment below is judged on the "
+            "active path",
+        )
+    ] + verdict
+
+
+def _validate_segment(
+    fixture_dir: Path,
+    entry: Mapping[str, Any],
+    committed: list[str],
+    schemas: Mapping[str, Mapping[str, Any]],
+    *,
+    payload_name: str,
+    index_name: str,
+    record_name: str,
+    active_state: bool,
+) -> list[Violation]:
+    """Judge the one record and the two file names this directory resolved to.
+
+    The body is the maximal-validated-prefix walk of section 6 plus the record rules of
+    sections 2, 4 and 5. Which findings an ``ACTIVE_*`` code names and which a
+    ``MANIFEST_*`` code names is decided by ``active_state`` alone, which the caller
+    derived from the directory's shape — the two names resolved and the records present
+    — rather than from the index's ``kind`` on its own.
     """
     violations: list[Violation] = []
-    fixture_dir = root / str(entry["id"])
-    committed = [str(name) for name in entry.get("files", [])]
-    active_state = entry["kind"] == "active"
-    payload_name = CLIP_FILE_NAMES[0] + (PART_SUFFIX if active_state else "")
-    index_name = CLIP_FILE_NAMES[1] + (PART_SUFFIX if active_state else "")
-    record_name = ACTIVE_NAME if active_state else MANIFEST_NAME
-
-    if not fixture_dir.is_dir():
-        return [Violation(E.FIXTURE_FILE_MISSING, str(entry["id"]), "fixture directory absent")]
-    for name in committed:
-        if not (fixture_dir / name).is_file():
-            violations.append(Violation(E.FIXTURE_FILE_MISSING, f"{entry['id']}/{name}"))
-    if violations:
-        return violations
     for path in sorted(fixture_dir.iterdir()):
         if path.is_file() and path.name not in committed:
             violations.append(
@@ -198,14 +389,6 @@ def validate_media_fixture(
                 E.ACTIVE_JSON_INVALID if active_state else E.MANIFEST_MISSING,
                 f"{entry['id']}/{record_name}",
                 "the required record is not part of the committed file set",
-            )
-        ]
-    if active_state and MANIFEST_NAME in committed:
-        return [
-            Violation(
-                E.ACTIVE_WITH_MANIFEST,
-                f"{entry['id']}/{MANIFEST_NAME}",
-                "an interrupted segment publishes active.json and no completion manifest",
             )
         ]
 

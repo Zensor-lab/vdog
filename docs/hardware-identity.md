@@ -46,8 +46,69 @@ identity: chip=esp32s3 rev=<major>.<minor> mem=8MB-flash/8MB-psram[opi-configure
 (0x5e6f → `5e:6f`), OUI masked; the board tag is omitted until
 section 1 records a unit label.)
 
+### 2.1 OTA self-test check-in (Item #17 P1-4; firmware behaviour record)
+
+With `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` (on in the proto environment)
+every boot ends with exactly ONE OTA line from `firmware/src/main.c`:
+
+```text
+ota=confirmed (board+memory health gate passed)
+ota=not-confirmed (board_ok=<yes|no> memory_ok=<yes|no> running_is_selected=<yes|no> pending_verify=<yes|no>) — rollback NOT cancelled, pending record left as-is
+OTA confirmation failed: <esp_err name>        (SDK call itself errored)
+```
+
+The decision is the pure host-tested rule `vdog_ota_should_confirm()`
+(`firmware/core/vdog_recovery.c`, pinned by `test_vdog_recovery`): the
+check-in happens ONLY when ALL FOUR verdicts hold — board-identity and
+memory-baseline health, the running partition equal to the selected boot
+partition, and the RUNNING image's own record pending-verify. The plumbing
+around the rule is `src/vdog_ota_confirm.h`, a header-only adapter the boot
+path calls through injected function pointers, so the host suite
+`test_vdog_ota_confirm` drives the very lines the target runs: it pins that
+the state lookup is asked about the RUNNING partition — the pinned SDK
+answers `ESP_ERR_INVALID_ARG` for a NULL partition, so a NULL would make the
+check-in unreachable — and that mark-valid is called exactly once for a
+healthy, selected, pending image and zero times for every failing verdict.
+The slot verdicts matter because the pinned ESP-IDF 6.1 `app_update` check-in marks
+the GLOBALLY ACTIVE select record, not the image that booted: after a
+fallback (selected slot failed to LOAD, previous slot running) a healthy
+boot would otherwise certify the failed slot. An unconfirmed boot leaves
+any pending record exactly as it was. Host evidence only; the live
+transcript below is PENDING.
+
+Bench-interpretation notes (source-verified against the pinned IDF 6.1.0
+`bootloader_utility.c`/`esp_ota_ops.c` and esptool 5.4.0; not yet observed
+on the device):
+
+1. **A freshly flashed app0 can already be VALID.** The bootloader
+   initializes erased OTA data BEFORE starting the app: with the
+   factory-less table (app0/app1 = `ota_0`/`ota_1`) and otadata in its
+   erased (all-0xFF) state it logs "No factory image, trying OTA 0" and
+   `set_actual_ota_seq()` writes `ota_seq=1`, `IMG_VALID` + CRC into the
+   otadata[0] sector when app0 loads. The on-device valid sequence record
+   therefore originates from the **bootloader at first app0 boot** whenever
+   otadata is left erased (flashing erases only the sectors the written
+   images touch, so any route that does not write otadata gets this
+   initialization); the release installer additionally ships the
+   byte-identical initializer (`images/ota_data_initial.bin`) in its
+   four-image flash route, written through esptool's erase-before-write
+   path. Expect `pending_verify=no` on that first boot — it is normal, not
+   a gate failure.
+2. **Flashing erases the sectors it touches.** esptool 5.4.0 erases exactly
+   the region each written image covers (rounded to flash erase blocks)
+   before programming — "Flash will be erased from … to …" — and a full
+   chip erase happens only with the opt-in `--erase-all`; otadata content
+   survives unless an image explicitly includes it (`loader.py` /
+   `cmds.py`, source-verified).
+3. **Rollback needs a bootable fallback.** Cancellation-or-rollback only
+   protects the device while another loadable slot exists; on a
+   single-image flash (no second slot filled) a failed image has nothing to
+   roll back to, so treat `pending_verify=yes` on first contact with
+   caution.
+
 | Row | Value | Tag | Status |
 | --- | --- | --- | --- |
+| `ota=` line (verbatim) | `PENDING` | health-gated check-in; `yes/no` verdicts verbatim | PENDING |
 | `mem:` line (verbatim) | `PENDING` | MEASURED + CONFIGURED per field | PENDING |
 | `identity:` line (verbatim) | `PENDING` | chip info read-only; MAC tail only | PENDING |
 | Boot-mode drill transcript | `PENDING` | per-line `boot:0x..` word + `vdog_recovery_classify` result; each line recorded verbatim | PENDING |

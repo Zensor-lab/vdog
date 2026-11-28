@@ -37,6 +37,7 @@ from .bounds import (
     MANIFEST_NAME,
     MAX_ACTIVE_BYTES,
     MAX_MANIFEST_BYTES,
+    PART_SUFFIX,
     UINT53_MAX,
 )
 from .fixture_spec import (
@@ -725,12 +726,124 @@ def _mutate_active_with_manifest(
     )
 
 
+def _mutate_active_rename_final(name: str) -> FileMutation:
+    """Rename one active file to its final name: the independent cutover of §6.
+
+    The active build ships both segment files under ``.part``; renaming one key is
+    exactly what section 5 step 4 does to that file before power fails between the two
+    renames — and because no byte of the file changes, every active-state rule still
+    judges those bytes under the name they now carry.
+    """
+
+    def mutate(_fixture: MediaFixture, _built: BuiltClip, files: dict[str, bytes]) -> dict[str, bytes]:
+        files[name] = files.pop(name + PART_SUFFIX)
+        return files
+
+    return mutate
+
+
+def _mutate_active_ambiguous(name: str) -> FileMutation:
+    """Ship one active file under both names at once: the §6 double-name ambiguity.
+
+    The two names carry identical bytes, so the defect is not any file's content but
+    the claim on recovery that it pick which file is real — the very choice section 6
+    forbids ("quarantine the clip as ambiguous rather than selecting one").
+    """
+
+    def mutate(_fixture: MediaFixture, _built: BuiltClip, files: dict[str, bytes]) -> dict[str, bytes]:
+        files[name] = files[name + PART_SUFFIX]
+        return files
+
+    return mutate
+
+
+def _mutate_active_manifest_precedence(
+    fixture: MediaFixture,
+    built: BuiltClip,
+    files: dict[str, bytes],
+    *,
+    stale_metadata_disagrees: bool = False,
+) -> dict[str, bytes]:
+    """Take an active segment through cutover, then fail the cleanup after it.
+
+    Both files gain their final names — the ``.part`` copies stay behind as the stale
+    pre-rename residue an interrupted cleanup really leaves — and the completed
+    manifest is published over those bytes. Verification against exactly these bytes
+    is what earns the manifest its precedence over the stale active record.
+
+    With ``stale_metadata_disagrees`` the never-removed ``active.json`` instead
+    describes a DIFFERENT segment (a 48x48 profile over this clip's 64x64 one): a
+    stale record from an earlier interrupted capture the cleanup never reached. The
+    manifest must win the judgment on its own verified words — if anything still
+    consults the stale record's profile, this vector says so.
+    """
+    for base in CLIP_FILE_NAMES:
+        files[base] = files[base + PART_SUFFIX]
+    document = manifest_document(fixture.plan, built.payload, built.index)
+    files[MANIFEST_NAME] = dump_json(document)
+    if stale_metadata_disagrees:
+        record = json.loads(files[ACTIVE_NAME])
+        record["profile"] = {**record["profile"], "width": 48, "height": 48}
+        files[ACTIVE_NAME] = dump_json(record)
+    return files
+
+
+def _mutate_active_manifest_precedence_divergent(
+    fixture: MediaFixture, built: BuiltClip, files: dict[str, bytes]
+) -> dict[str, bytes]:
+    """Precedence over a stale active record whose profile is not this clip's."""
+    return _mutate_active_manifest_precedence(
+        fixture, built, files, stale_metadata_disagrees=True
+    )
+
+
+def _mutate_active_with_invalid_manifest(
+    _fixture: MediaFixture, _built: BuiltClip, files: dict[str, bytes]
+) -> dict[str, bytes]:
+    """A torn manifest beside active.json with BOTH names of each artifact present.
+
+    The manifest never published intact, so it cannot verify as the finalized clip;
+    and with each artifact under two names at once, the fallback has no unambiguous
+    segment to walk either. Neither precedence nor recovery can certify the
+    directory: section 6 quarantines it, the manifest's own defects travelling
+    beside the ambiguity instead of being suppressed the way a recoverable one is.
+    """
+    for base in CLIP_FILE_NAMES:
+        files[base] = files[base + PART_SUFFIX]
+    return _replace(files, MANIFEST_NAME, b'{"clip_id": "6f\n')
+
+
+def _mutate_active_torn_manifest_recovers(
+    _fixture: MediaFixture, _built: BuiltClip, files: dict[str, bytes]
+) -> dict[str, bytes]:
+    """The §5 step-4 crash after the first rename but during the manifest write.
+
+    The payload already carries its final name, the index is still ``.part``, and
+    the manifest.json being published next died half-formed. Exactly one file per
+    artifact: recovery has an unambiguous segment to walk under active.json, so a
+    record that was never published intact may not hold the clip hostage — its
+    defects are reported only if the active path itself also fails.
+    """
+    base = CLIP_FILE_NAMES[0]
+    files[base] = files[base + PART_SUFFIX]
+    del files[base + PART_SUFFIX]
+    return _replace(files, MANIFEST_NAME, b'{"clip_id": "6f\n')
+
+
 FILE_MUTATIONS: Final[Mapping[str, FileMutation]] = {
     "manifest_not_json": _mutate_manifest_not_json,
     "manifest_absent": _mutate_manifest_absent,
     "active_not_json": _mutate_active_not_json,
     "active_too_large": _mutate_active_too_large,
     "active_with_manifest": _mutate_active_with_manifest,
+    "active_payload_renamed_final": _mutate_active_rename_final(CLIP_FILE_NAMES[0]),
+    "active_index_renamed_final": _mutate_active_rename_final(CLIP_FILE_NAMES[1]),
+    "active_ambiguous_payload": _mutate_active_ambiguous(CLIP_FILE_NAMES[0]),
+    "active_ambiguous_index": _mutate_active_ambiguous(CLIP_FILE_NAMES[1]),
+    "active_manifest_precedence": _mutate_active_manifest_precedence,
+    "active_manifest_precedence_divergent": _mutate_active_manifest_precedence_divergent,
+    "active_with_invalid_manifest": _mutate_active_with_invalid_manifest,
+    "active_torn_manifest_recovers": _mutate_active_torn_manifest_recovers,
     "duration_too_long_decimal": _raw_manifest_number("duration_us", "120000001.0"),
     "duration_too_long_exponent": _raw_manifest_number("duration_us", "1.20000001e8"),
     "dimensions_oversized_decimal": _raw_manifest_number("width", "1601.0"),

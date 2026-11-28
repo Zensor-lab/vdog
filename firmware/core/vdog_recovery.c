@@ -434,3 +434,19 @@ int vdog_identity_format(const vdog_identity_t *id, char *buf, size_t cap)
     }
     return VDOG_OK;
 }
+
+/* ---- OTA self-test confirmation gate (Item #17, P1-4) --------------------
+ * Pure rule, host-tested: all four collected verdicts must hold. Health
+ * alone is not enough — the SDK check-in marks whichever otadata record is
+ * globally active, so without the two slot verdicts a healthy fallback boot
+ * could certify the slot whose image never loaded. Anything else (including
+ * a NULL gate) fails closed and leaves the rollback decision with the
+ * bootloader's rollback path. */
+bool vdog_ota_should_confirm(const vdog_ota_confirm_gate_t *gate)
+{
+    if (gate == NULL) {
+        return false;
+    }
+    return gate->board_ok && gate->memory_ok && gate->running_is_selected &&
+           gate->running_pending_verify;
+}
