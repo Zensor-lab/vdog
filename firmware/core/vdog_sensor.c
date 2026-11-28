@@ -100,6 +100,10 @@ int vdog_sensor_accept_probe(const vdog_sensor_id_t *probe)
     if (probe->kind == VDOG_SENSOR_KIND_NONE || probe->probed == 0u) {
         return VDOG_ERR_SENSOR_PROBE; /* never probed / probe failed        */
     }
+    if (probe->source != (uint8_t)VDOG_SENSOR_SOURCE_MEASURED) {
+        return VDOG_ERR_SENSOR_SOURCE; /* probed flag set, but the tag says */
+    }                                  /* CONFIGURED — never satisfies      */
+                                       /* an acceptance claim (TE/reviewer) */
     /* A struct whose kind disagrees with its pid is treated as UNKNOWN:
      * the classification derives from the probe value, never trusted from
      * the caller. */

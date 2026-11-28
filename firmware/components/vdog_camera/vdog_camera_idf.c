@@ -155,14 +155,24 @@ int vdog_camera_init(vdog_camera_handle_t *h,
     cam_cfg = assemble_config(map, config->profile);
     for (attempt = 1u; attempt <= VDOG_CAMERA_INIT_RETRY_MAX; ++attempt) {
         h->init_attempts = attempt;
+        /* Deinit before every attempt (NULL-guarded in the pinned 2.1.9
+         * driver): a failed esp_camera_init cleans itself up today, but
+         * this keeps the retry safe against driver-internal residue on
+         * any version. No backoff in Part A — the adapter is never called
+         * from the boot path; Part B may add a fixed inter-attempt delay. */
+        (void)esp_camera_deinit();
         err = esp_camera_init(&cam_cfg);
         if (err == ESP_OK) {
             h->driver_ready = 1u;
             return VDOG_OK;
         }
     }
-    /* Retries exhausted: clean failure, no partial state. */
-    memset(h, 0, sizeof(*h));
+    /* Retries exhausted: last-ditch deinit, then a clean failure that
+     * keeps cap usable — shutdown-after-failed-init drains nothing (never
+     * started) and is an idempotent VDOG_OK, not a lost driver pointer. */
+    (void)esp_camera_deinit();
+    h->driver_ready = 0u;
+    h->probed_ok = 0u;
     return VDOG_ERR_CAMERA_INIT;
 }
 

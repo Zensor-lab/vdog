@@ -716,8 +716,8 @@ the other session with a freeze request (msg_903c3a320897).
 - **Build sizes with the camera linked**: RAM 19,212 B / 327,680 (5.9%),
   Flash 217,673 B / 3,145,728 (6.9%), esptool image 218,096 B; zero
   `warning:` lines in the board build.
-- **Host suites**: 8 environments-tests, **118 cases** (was 80) —
-  `test_vdog_sensor` 12 cases, `test_vdog_capture` 26 cases (validator
+- **Host suites**: 8 environments-tests, **122 cases** (was 80) —
+  `test_vdog_sensor` 13 cases, `test_vdog_capture` 29 cases (validator
   battery incl. every strict prefix of a canonical stream, queue-full vs
   pool-exhaustion as distinct conditions, timestamp ties, measured FPS
   proven from timestamps, measured memory reconciled against the fake
@@ -725,7 +725,22 @@ the other session with a freeze request (msg_903c3a320897).
   compile/link `[SKIPPED]` warning-free; the `test_vdog_ota_confirm` runner
   gained the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard so its
   embedded link no longer fails (behavior-neutral for the native harness).
-- **Host battery (this Mac)**: `pio test -e native` 118/118; purity + board
+- **Review rounds folded into this package (pre-push)**: the ESP32 firmware
+  reviewer returned REQUEST CHANGES at `a8b33ae` — the MAJOR `len==1`
+  validator over-read (parser now refuses any frame shorter than 2 bytes
+  before touching `data[1]`; the prefix sweep runs against exact-size heap
+  copies) and the release-identity gap (consumer tokens now tracked:
+  double/forged releases refused without touching the driver; pop bounded
+  at 8 outstanding) plus `accept_probe` evidence-tag enforcement, adapter
+  retry `esp_camera_deinit()` + usable-after-failed-init shutdown,
+  init propagating the specific sensor verdict, and the dead OVERSIZE
+  invalid-counter arm. The independent test engineer returned VERIFIED
+  WITH FINDINGS: pool exhaustion now reaches the fake's real
+  exhaustion branch (counter-proven), FIFO queue order asserted, peak
+  counters asserted exactly, the validator covers COM/DRI/lying-DHT-length
+  and the SOF candidate set beyond `0xC0` (`0xC2` accepted; `0xC4/C8/CC`
+  never credited), and every negative pin-map case asserts the `why`.
+- **Host battery (this Mac)**: `pio test -e native` 122/122; purity + board
   gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
   operations were performed.

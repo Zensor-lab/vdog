@@ -6,12 +6,15 @@
 #include "vdog_capture.h"
 #include "vdog_sensor.h"
 
+static uint8_t sm_payload[512];
+static const vdog_capture_frame_t *sm_released_frame;
+
 static int sm_start(void *ctx) { (void)ctx; return 0; }
 static int sm_stop(void *ctx) { (void)ctx; return 0; }
 
 static int sm_acquire(void *ctx, vdog_capture_frame_t *out)
 {
-    static uint8_t payload[512];
+    uint8_t *const payload = sm_payload;
     size_t i = 0u;
     (void)ctx;
     payload[i++] = 0xFFu; payload[i++] = 0xD8u;             /* SOI         */
@@ -36,14 +39,14 @@ static int sm_acquire(void *ctx, vdog_capture_frame_t *out)
     out->data = payload;
     out->len = i;
     out->t_us = 42ull;
-    out->token = 0;
+    out->token = (void *)0xA5A5A5A5u;
     return 0;
 }
 
 static void sm_release(void *ctx, const vdog_capture_frame_t *frame)
 {
     (void)ctx;
-    (void)frame;
+    sm_released_frame = frame;   /* TE NIT-4: verify forwarding below       */
 }
 
 extern "C" int vdog_capture_cpp_smoke(void)
@@ -78,6 +81,12 @@ extern "C" int vdog_capture_cpp_smoke(void)
     }
     if (vdog_capture_release(&cap, &got) != VDOG_OK) {
         return 15;
+    }
+    if (sm_released_frame == 0 ||
+        sm_released_frame->data != sm_payload ||
+        sm_released_frame->token != (void *)0xA5A5A5A5u ||
+        sm_released_frame->len == 0u) {
+        return 20;   /* release never forwarded the popped frame            */
     }
     if (vdog_capture_shutdown(&cap) != VDOG_OK) {
         return 16;

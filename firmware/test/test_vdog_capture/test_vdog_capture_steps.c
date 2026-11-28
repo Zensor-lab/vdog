@@ -65,8 +65,19 @@ void test_step_svga_profile(void)
     fake_feed(g_buf, len, 6ull);
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    {   /* TE MAJOR-2: FIFO — the older frame (t_us 5) leaves first        */
+        vdog_capture_frame_t got;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got));
+        ASSERT_U64(5ull, got.t_us);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got));
+        ASSERT_U64(6ull, got.t_us);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got));
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_EMPTY,
+                              vdog_capture_pop(&g_cap, &got));
+    }
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
-    assert_zero_leak();                         /* shutdown drained both    */
+    assert_zero_leak();                         /* consumer released both   */
 }
 
 void test_step_oversize_dropped_with_counter(void)
@@ -117,6 +128,10 @@ void test_step_queue_full_distinct_from_exhaustion(void)
     init_default(2u);
     fake_feed(g_buf, len, 1ull);
     fake_feed(g_buf, len, 2ull);
+    /* TE MAJOR-1: keep a payload pending so the failing acquire reaches
+     * the POOL scan (-2 exhaustion branch) instead of stopping at
+     * injection starvation (-1). */
+    fake_feed(g_buf, len, 3ull);
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got));  /* held */
@@ -125,6 +140,7 @@ void test_step_queue_full_distinct_from_exhaustion(void)
                           vdog_capture_step(&g_cap));
     m = snap();
     ASSERT_U64(1u, m.acquire_failures);
+    TEST_ASSERT_EQUAL_UINT(1u, g_fake.pool_exhausted); /* genuine pool branch */
     ASSERT_U64(0u, m.dropped_queue_full); /* NOT queue-full   */
     ASSERT_U64(0u, m.frames_dropped);
     ASSERT_U64(2u, m.frames_accepted);
@@ -345,8 +361,12 @@ void test_measured_memory_counters(void)
     m = snap();
     ASSERT_U64(4u, m.buffers_total);   /* every acquire seen  */
     ASSERT_U64(expected_bytes, m.bytes_total);
-    TEST_ASSERT(m.buffers_peak >= 1u);
-    TEST_ASSERT(m.bytes_peak >= (uint64_t)len_valid);
+    /* TE MAJOR-3: exact peaks — the widest live window is valid+oversize
+     * (two buffers); the invalid and tie windows are strictly narrower. */
+    TEST_ASSERT_EQUAL_UINT32(2u, m.buffers_peak);
+    ASSERT_U64((uint64_t)len_valid
+                   + ((uint64_t)VDOG_CAPTURE_MAX_FRAME_BYTES + 1u),
+               m.bytes_peak);
     ASSERT_U64(1u, m.frames_accepted);
     TEST_ASSERT_EQUAL_UINT32(1u, m.buffers_live);   /* one queued frame    */
     /* every counter agrees with the fake allocator's independent facts */

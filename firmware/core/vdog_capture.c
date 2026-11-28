@@ -89,6 +89,9 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
         want_h == 0u || want_h > (uint16_t)VDOG_SENSOR_DIM_MAX) {
         return VDOG_JPEG_BAD_PROFILE;
     }
+    if (len < 2u) {
+        return VDOG_JPEG_NO_SOI;    /* one byte can never hold an FFD8 pair */
+    }
     if (!(data[0] == 0xFFu && data[1] == M_SOI)) {
         return VDOG_JPEG_NO_SOI;
     }
@@ -266,9 +269,11 @@ static void recount_fps(vdog_capture_t *c)
 static void count_invalid(vdog_capture_t *c, vdog_jpeg_verdict_t v)
 {
     c->m.frames_invalid++;
+    /* OVERSIZE never reaches here: step() counts it as a DROP
+     * (dropped_oversize), never an invalid frame. The default arm catches
+     * only BAD_PROFILE, which init already excluded. */
     switch (v) {
     case VDOG_JPEG_ZERO_LEN:      c->m.invalid_zero_len++;      break;
-    case VDOG_JPEG_OVERSIZE:      c->m.dropped_oversize++;      break;
     case VDOG_JPEG_NO_SOI:        c->m.invalid_no_soi++;        break;
     case VDOG_JPEG_NO_EOI:        c->m.invalid_no_eoi++;        break;
     case VDOG_JPEG_TRUNCATED:     c->m.invalid_truncated++;     break;
@@ -287,14 +292,16 @@ int vdog_capture_init(vdog_capture_t *c,
                       uint8_t queue_capacity)
 {
     uint16_t w = 0u, h = 0u;
+    int r;
 
     if (c == NULL || driver == NULL || config == NULL ||
         driver->start == NULL || driver->stop == NULL ||
         driver->acquire == NULL || driver->release == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (vdog_sensor_check_config(config) != VDOG_OK) {
-        return VDOG_ERR_INVALID_ARG;
+    r = vdog_sensor_check_config(config);
+    if (r != VDOG_OK) {
+        return r;                     /* keep the specific sensor verdict   */
     }
     if (vdog_sensor_profile_dims(config->profile, &w, &h) != VDOG_OK) {
         return VDOG_ERR_INVALID_ARG;
@@ -415,22 +422,44 @@ int vdog_capture_pop(vdog_capture_t *c, vdog_capture_frame_t *out)
     if (c->queue_len == 0u) {
         return VDOG_ERR_CAPTURE_EMPTY;
     }
+    if (c->held_len >= VDOG_CAPTURE_QUEUE_CAP_MAX) {
+        return VDOG_ERR_CAPTURE_STATE;  /* consumer-outstanding bound hit:  */
+    }                                   /* frame stays queued, nothing lost */
     *out = c->slots[0];
     for (k = 1u; k < c->queue_len; ++k) {
         c->slots[k - 1u] = c->slots[k];
     }
     c->queue_len--;
+    c->held[c->held_len++] = *out;      /* token tracked until release      */
     return VDOG_OK;
 }
 
 int vdog_capture_release(vdog_capture_t *c, const vdog_capture_frame_t *frame)
 {
+    uint8_t k;
+
     if (c == NULL || c->driver == NULL || frame == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (c->m.buffers_live == 0u) {
-        return VDOG_ERR_INVALID_ARG;        /* double release refused       */
+    /* Identity: only a frame THIS context handed out via pop and not yet
+     * released can be released — a double release, a forged frame or a
+     * frame still owned by the queue is refused without touching the
+     * driver, so buffers_live can never be corrupted by a misbehaving
+     * consumer. */
+    for (k = 0u; k < c->held_len; ++k) {
+        if (c->held[k].token == frame->token &&
+            c->held[k].data == frame->data &&
+            c->held[k].len == frame->len) {
+            break;
+        }
     }
+    if (k >= c->held_len) {
+        return VDOG_ERR_INVALID_ARG;        /* not an outstanding frame     */
+    }
+    for (; k + 1u < c->held_len; ++k) {
+        c->held[k] = c->held[k + 1u];
+    }
+    c->held_len--;
     c->driver->release(c->driver_ctx, frame);
     account_release(c, frame->len);
     return VDOG_OK;

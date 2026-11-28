@@ -20,6 +20,14 @@ uint8_t g_buf[JPEG_MAX];
 void fake_reset(void)
 {
     memset(&g_fake, 0, sizeof(g_fake));
+    g_fake.pool_n = 2u;           /* the plan's two-buffer pool            */
+}
+
+void fake_pool(unsigned n)
+{
+    TEST_ASSERT_NOT_EQUAL(0u, n);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(FAKE_POOL, n);
+    g_fake.pool_n = n;
 }
 
 void fake_feed(const uint8_t *bytes, size_t len, uint64_t t_us)
@@ -62,12 +70,13 @@ static int fake_acquire(void *ctx, vdog_capture_frame_t *out)
         f->acquire_calls++;
         return i->fail;
     }
-    for (s = 0u; s < FAKE_POOL; ++s) {
+    for (s = 0u; s < f->pool_n; ++s) {
         if (!f->pool_held[s]) {
             break;
         }
     }
-    if (s >= FAKE_POOL) {
+    if (s >= f->pool_n) {
+        f->pool_exhausted++;             /* the genuine exhaustion branch  */
         return -2;                       /* pool exhaustion: frame stays   */
     }
     buf = (uint8_t *)malloc(i->len == 0u ? 1u : i->len);
@@ -101,7 +110,7 @@ static void fake_release(void *ctx, const vdog_capture_frame_t *frame)
 
     TEST_ASSERT_NOT_NULL(frame);
     s = (unsigned)(uintptr_t)frame->token;
-    TEST_ASSERT_LESS_THAN_UINT(FAKE_POOL, s);
+    TEST_ASSERT_LESS_THAN_UINT(f->pool_n, s);
     TEST_ASSERT_EQUAL_UINT8(1u, f->pool_held[s]);   /* exactly-once proof  */
     TEST_ASSERT_EQUAL_PTR(f->pool_buf[s], (void *)frame->data);
     free(f->pool_buf[s]);
@@ -178,6 +187,7 @@ void jpeg_opts_valid(jpeg_opts_t *o, uint16_t w, uint16_t h)
     o->dht = 1;
     o->sos = 1;
     o->stuffing = 1;
+    o->sof_marker = 0xC0u;
 }
 
 size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
@@ -204,7 +214,7 @@ size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
         b[i++] = 0x00u; b[i++] = 0x42u;                  /* payload        */
     }
     if (!o->drop_sof) {
-        b[i++] = 0xFFu; b[i++] = 0xC0u;                  /* SOF0           */
+        b[i++] = 0xFFu; b[i++] = o->sof_marker;           /* SOF0 normally  */
         i = put16(b, i, 17u);
         b[i++] = 0x08u;                                  /* precision      */
         i = put16(b, i, o->sof_h);
@@ -216,8 +226,18 @@ size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
     }
     if (o->dht) {
         b[i++] = 0xFFu; b[i++] = 0xC4u;                  /* DHT            */
-        i = put16(b, i, 4u);
+        i = put16(b, i, (uint16_t)(o->dht_len != 0u ? o->dht_len : 4u));
         b[i++] = 0x00u; b[i++] = 0x42u;
+    }
+    if (o->dri) {
+        b[i++] = 0xFFu; b[i++] = 0xDDu;                  /* DRI            */
+        i = put16(b, i, 4u);
+        b[i++] = 0x00u; b[i++] = 0x08u;                  /* restart interval */
+    }
+    if (o->com) {
+        b[i++] = 0xFFu; b[i++] = 0xFEu;                  /* COM            */
+        i = put16(b, i, 6u);
+        b[i++] = 'v'; b[i++] = 'd'; b[i++] = 'o'; b[i++] = 'g';
     }
     if (o->eoi_mid) {
         b[i++] = 0xFFu; b[i++] = 0xD9u;                  /* stray EOI      */

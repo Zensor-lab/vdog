@@ -38,6 +38,10 @@ void test_init_validation(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
         vdog_capture_init(&g_cap, &g_driver, &g_fake, &g_cfg, 2u));
     cfg_vga(30u);
+    g_cfg.expected_kind = VDOG_SENSOR_KIND_OV2640; /* specific verdict kept */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_UNQUALIFIED,
+        vdog_capture_init(&g_cap, &g_driver, &g_fake, &g_cfg, 2u));
+    cfg_vga(30u);
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
         vdog_capture_init(&g_cap, &g_driver, &g_fake, &g_cfg, 1u));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
@@ -191,11 +195,21 @@ void test_pin_map_reviewed_passes(void)
         vdog_capture_check_pin_map(NULL, &why));
 }
 
-static void expect_map_reject(vdog_capture_pin_map_t map, const char *label)
+static void expect_map_reject_w(vdog_capture_pin_map_t map, const char *label,
+                                const char *want)
 {
     const char *why = NULL;
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_CAPTURE_PINMAP,
         vdog_capture_check_pin_map(&map, &why), label);
+    TEST_ASSERT_NOT_NULL_MESSAGE(why, label);    /* TE MAJOR-5: reason set  */
+    if (want != NULL) {
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(why, want), label);
+    }
+}
+
+static void expect_map_reject(vdog_capture_pin_map_t map, const char *label)
+{
+    expect_map_reject_w(map, label, NULL);
 }
 
 void test_pin_map_negative_battery(void)
@@ -238,14 +252,14 @@ void test_pin_map_negative_battery(void)
     /* duplicate camera GPIO across two functions */
     map = vdog_capture_reviewed_map;
     map.y3 = map.y2;
-    expect_map_reject(map, "duplicate");
+    expect_map_reject_w(map, "duplicate", "duplicate");
     /* pwdn/reset must be exactly -1 */
     map = vdog_capture_reviewed_map;
     map.pwdn = 5;
-    expect_map_reject(map, "pwdn");
+    expect_map_reject_w(map, "pwdn", "pwdn");
     map = vdog_capture_reviewed_map;
     map.reset = 1;
-    expect_map_reject(map, "reset");
+    expect_map_reject_w(map, "reset", "pwdn");
 #undef MUT
 }
 
@@ -254,20 +268,97 @@ void test_pin_map_role_mismatch(void)
     vdog_capture_pin_map_t map;
 
     /* PROVISIONAL camera pins with the WRONG camera role are rejected:
-     * claimant-blind PROVISIONAL alone is NOT sufficient (finding 2). */
+     * claimant-blind PROVISIONAL alone is NOT sufficient (finding 2).
+     * Each case injects a PROVISIONAL-but-wrong-role GPIO (SD candidates
+     * 7/8/9, unclaimed 21) into ONE slot so the walk must reach that
+     * slot's ROLE gate and name it. */
     map = vdog_capture_reviewed_map;
-    map.xclk = 15;         /* CAM_DATA pin where CAM_XCLK expected         */
-    expect_map_reject(map, "xclk-data");
+    map.xclk = 7;          /* PROVISIONAL, wrong role, where CAM_XCLK needed*/
+    expect_map_reject_w(map, "xclk-data", "XCLK");
     map = vdog_capture_reviewed_map;
-    map.href = 48;         /* CAM_DATA pin where CAM_SYNC expected         */
-    expect_map_reject(map, "href-data");
+    map.href = 8;          /* PROVISIONAL, wrong role, where CAM_SYNC needed*/
+    expect_map_reject_w(map, "href-data", "HREF");
     map = vdog_capture_reviewed_map;
-    map.pclk = 10;         /* CAM_XCLK pin where CAM_SYNC expected         */
-    expect_map_reject(map, "pclk-xclk");
+    map.pclk = 9;          /* PROVISIONAL, wrong role, where CAM_SYNC needed*/
+    expect_map_reject_w(map, "pclk-xclk", "PCLK");
     map = vdog_capture_reviewed_map;
-    map.sccb_scl = 13;     /* CAM_SYNC pin where CAM_SCCB expected         */
-    expect_map_reject(map, "scl-sync");
+    map.sccb_scl = 21;     /* unclaimed PROVISIONAL where CAM_SCCB needed   */
+    expect_map_reject_w(map, "scl-sync", "SCCB_SCL");
     map = vdog_capture_reviewed_map;
-    map.y2 = 40;           /* CAM_SCCB pin where CAM_DATA expected         */
-    expect_map_reject(map, "y2-sccb");
+    map.y2 = 21;           /* unclaimed PROVISIONAL where CAM_DATA needed   */
+    expect_map_reject_w(map, "y2-sccb", "Y2");
+}
+
+/* ---- reviewer round 1, finding 2: release identity + held bound ---------- */
+
+void test_release_identity_and_held_overflow(void)
+{
+    jpeg_opts_t o;
+    vdog_capture_frame_t got_a, got_b, forged;
+    vdog_capture_frame_t heldf[VDOG_CAPTURE_QUEUE_CAP_MAX];
+    size_t len;
+    unsigned rc;
+    uint8_t k;
+
+    /* (a) a double release while ANOTHER buffer is live is refused: the
+     * refused calls never reach the driver and never move buffers_live. */
+    init_default(2u);
+    jpeg_opts_valid(&o, 640u, 480u);
+    len = build_jpeg(g_buf, &o);
+    fake_feed(g_buf, len, 1ull);
+    fake_feed(g_buf, len, 2ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_a));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_b));
+    TEST_ASSERT_EQUAL_UINT32(2u, snap().buffers_live);
+    rc = g_fake.release_calls;
+    forged = got_a;                          /* same struct, forged content */
+    forged.data = (const uint8_t *)g_buf;
+    forged.len = 3u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_capture_release(&g_cap, &forged));
+    TEST_ASSERT_EQUAL_UINT(rc, g_fake.release_calls);     /* driver untouched */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_a));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,           /* double release   */
+                          vdog_capture_release(&g_cap, &got_a));
+    TEST_ASSERT_EQUAL_UINT(rc + 1u, g_fake.release_calls);
+    TEST_ASSERT_EQUAL_UINT32(1u, snap().buffers_live);    /* only one moved   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_b));
+    assert_zero_leak();
+
+    /* (b) consumer-outstanding bound: with the queue drained into 8 held
+     * frames, the next pop is refused STATE with the frame still queued;
+     * one release frees a slot and the pop succeeds. */
+    fake_reset();
+    fake_pool(9u);
+    cfg_vga(30u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_capture_init(&g_cap, &g_driver, &g_fake, &g_cfg,
+                          VDOG_CAPTURE_QUEUE_CAP_MAX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_start(&g_cap));
+    for (k = 0u; k < 9u; ++k) {
+        fake_feed(g_buf, len, (uint64_t)k + 1ull);
+    }
+    for (k = 0u; k < VDOG_CAPTURE_QUEUE_CAP_MAX; ++k) {
+        TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED,
+                              vdog_capture_step(&g_cap));
+    }
+    for (k = 0u; k < VDOG_CAPTURE_QUEUE_CAP_MAX; ++k) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &heldf[k]));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_STATE,
+                          vdog_capture_pop(&g_cap, &got_a));  /* held full   */
+    TEST_ASSERT_EQUAL_UINT32(9u, snap().buffers_live);        /* frame kept  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &heldf[0]));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &heldf[0]));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_EMPTY,
+                          vdog_capture_pop(&g_cap, &got_a));
+    for (k = 1u; k < VDOG_CAPTURE_QUEUE_CAP_MAX; ++k) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &heldf[k]));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &heldf[0]));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
+    assert_zero_leak();
 }

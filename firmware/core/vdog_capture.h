@@ -193,6 +193,8 @@ typedef struct {
     uint8_t queue_len;
     uint8_t state;
     vdog_capture_frame_t slots[VDOG_CAPTURE_QUEUE_CAP_MAX];
+    vdog_capture_frame_t held[VDOG_CAPTURE_QUEUE_CAP_MAX];
+    uint8_t held_len;              /* consumer-outstanding tokens          */
     vdog_capture_metrics_t m;
 } vdog_capture_t;
 
@@ -236,9 +238,11 @@ int vdog_capture_step(vdog_capture_t *c);
  * VDOG_ERR_CAPTURE_SHUTDOWN or VDOG_ERR_CAPTURE_EMPTY. */
 int vdog_capture_pop(vdog_capture_t *c, vdog_capture_frame_t *out);
 
-/* Release a consumer-held frame exactly once through the driver.
- * VDOG_OK; VDOG_ERR_INVALID_ARG on NULL or on a release when no buffer
- * is live (double release refused). */
+/* Release a consumer-held frame exactly once through the driver. Only a
+ * frame THIS context handed out by pop and not yet released is accepted
+ * (token + data + len identity): double releases, forged frames and frames
+ * still owned by the queue are refused with VDOG_ERR_INVALID_ARG without
+ * touching the driver. VDOG_OK or VDOG_ERR_INVALID_ARG. */
 int vdog_capture_release(vdog_capture_t *c, const vdog_capture_frame_t *frame);
 
 /* Stop (once, if started), drain every queued buffer exactly once and

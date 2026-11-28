@@ -198,6 +198,21 @@ static void test_compare_match_and_mismatch(void)
                           vdog_sensor_compare(&meas, &conf));
 }
 
+static void test_accept_probe_measured_source_required(void)
+{
+    vdog_sensor_id_t forged;
+
+    /* Reviewer round 1, finding 3: a CONFIGURED-tagged struct carrying a
+     * forged probed flag must NEVER satisfy an acceptance claim — the
+     * gate checks the evidence tag itself, not just `probed`. */
+    mk_probed(&forged, 0x5640u, VDOG_SENSOR_KIND_OV5640);
+    forged.source = (uint8_t)VDOG_SENSOR_SOURCE_CONFIGURED;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_SOURCE,
+                          vdog_sensor_accept_probe(&forged));
+    forged.source = (uint8_t)VDOG_SENSOR_SOURCE_MEASURED;  /* restored      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sensor_accept_probe(&forged));
+}
+
 static void test_compare_source_discipline(void)
 {
     vdog_sensor_id_t meas;
@@ -245,6 +260,7 @@ void app_main(void)
     RUN_TEST(test_accept_ov2640_unqualified);
     RUN_TEST(test_accept_unknown);
     RUN_TEST(test_accept_probe_failures);
+    RUN_TEST(test_accept_probe_measured_source_required);
     RUN_TEST(test_check_config);
     RUN_TEST(test_profile_dims);
     RUN_TEST(test_compare_match_and_mismatch);
@@ -263,6 +279,7 @@ int main(void)
     RUN_TEST(test_accept_ov2640_unqualified);
     RUN_TEST(test_accept_unknown);
     RUN_TEST(test_accept_probe_failures);
+    RUN_TEST(test_accept_probe_measured_source_required);
     RUN_TEST(test_check_config);
     RUN_TEST(test_profile_dims);
     RUN_TEST(test_compare_match_and_mismatch);

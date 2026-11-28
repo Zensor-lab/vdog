@@ -10,6 +10,7 @@
  * test_vdog_capture_steps.c. Shared fake driver + JPEG builders come
  * from fake_capture.c.
  */
+#include <stdlib.h>
 #include <string.h>
 
 #include "unity.h"
@@ -35,6 +36,8 @@ extern void test_start_failure_retry_and_double_start(void);
 extern void test_shutdown_drains_and_seals(void);
 extern void test_consumer_holds_during_shutdown(void);
 extern void test_release_double_refused_pop_empty(void);
+extern void test_release_identity_and_held_overflow(void);
+extern void test_release_identity_and_held_overflow(void);
 extern void test_pin_map_reviewed_passes(void);
 extern void test_pin_map_negative_battery(void);
 extern void test_pin_map_role_mismatch(void);
@@ -120,6 +123,27 @@ static void test_validator_boundary_verdicts(void)
 
     TEST_ASSERT_EQUAL_INT(VDOG_JPEG_ZERO_LEN,
         vdog_capture_validate_jpeg(NULL, 0u, 640u, 480u));
+    {
+        /* Reviewer round 1, finding 1: len==1 must return NO_SOI without
+         * EVER reading data[1] (guard-page proven upstream). */
+        static const uint8_t one[1] = { 0xFFu };
+        TEST_ASSERT_EQUAL_INT(VDOG_JPEG_NO_SOI,
+            vdog_capture_validate_jpeg(one, 1u, 640u, 480u));
+    }
+    {
+        /* Reviewer round 1, finding 1: len==1 must return NO_SOI without
+         * EVER reading data[1] (guard-page proven upstream). */
+        static const uint8_t one[1] = { 0xFFu };
+        TEST_ASSERT_EQUAL_INT(VDOG_JPEG_NO_SOI,
+            vdog_capture_validate_jpeg(one, 1u, 640u, 480u));
+    }
+    {
+        /* Reviewer round 1, finding 1: len==1 must return NO_SOI without
+         * EVER reading data[1] (guard-page proven upstream). */
+        static const uint8_t one[1] = { 0xFFu };
+        TEST_ASSERT_EQUAL_INT(VDOG_JPEG_NO_SOI,
+            vdog_capture_validate_jpeg(one, 1u, 640u, 480u));
+    }
     /* oversize BEFORE any inspection: even a NULL payload returns
      * OVERSIZE, proving oversized frames are never parsed */
     TEST_ASSERT_EQUAL_INT(VDOG_JPEG_OVERSIZE,
@@ -215,11 +239,17 @@ static void test_validator_truncated(void)
     TEST_ASSERT_EQUAL_INT(VDOG_JPEG_OK,
         vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
     for (cut = 0u; cut < len; ++cut) {
-        vdog_jpeg_verdict_t v =
-            vdog_capture_validate_jpeg(g_buf, cut, 640u, 480u);
+        /* exact-size copies: an over-read past the declared length cannot
+         * hide in a spare-global tail (reviewer round 1) */
+        uint8_t *exact = (uint8_t *)malloc(cut == 0u ? 1u : cut);
+        vdog_jpeg_verdict_t v;
+        TEST_ASSERT_NOT_NULL(exact);
+        memcpy(exact, g_buf, cut == 0u ? 1u : cut);
+        v = vdog_capture_validate_jpeg(exact, cut, 640u, 480u);
+        free(exact);
         TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_JPEG_OK, v, "prefix accepted!");
         TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_JPEG_OVERSIZE, v,
-                                  "prefix counted as oversize!");
+                                      "prefix counted as oversize!");
     }
 }
 
@@ -242,6 +272,74 @@ static void test_validator_dqt_is_never_sof(void)
         vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
 }
 
+static void test_validator_standalone_tem_rst(void)
+{
+    /* Plan v2 finding 1 pins TEM (FF 01) and RSTn (FF D0-D7) as
+     * STANDALONE (no length field) members of the marker walk — they are
+     * accepted anywhere between markers, including BEFORE the first SOS
+     * (where the entropy-data allowance below does not apply). Pinned
+     * here so the contract cannot drift. SOF0 says 480x640. */
+    static const uint8_t s[] = {
+        0xFFu, 0xD8u,                                       /* SOI          */
+        0xFFu, 0x01u,                                       /* TEM          */
+        0xFFu, 0xD0u,                                       /* RST0         */
+        0xFFu, 0xC0u, 0x00u, 0x11u, 0x08u,
+        0x01u, 0xE0u, 0x02u, 0x80u, 0x03u,
+        0x01u, 0x22u, 0x00u, 0x02u, 0x11u, 0x01u, 0x03u, 0x11u, 0x01u,
+        0xFFu, 0xDAu, 0x00u, 0x0Cu, 0x03u,                  /* SOS          */
+        0x01u, 0x00u, 0x02u, 0x11u, 0x03u, 0x11u, 0x00u, 0x3Fu, 0x00u,
+        0x11u, 0x22u,
+        0xFFu, 0x00u,                                       /* stuffed FF   */
+        0xFFu, 0xD1u,                                       /* RST1         */
+        0xFFu, 0xD9u                                        /* EOI          */
+    };
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_OK,
+        vdog_capture_validate_jpeg(s, sizeof(s), 640u, 480u));
+}
+
+static void test_validator_segments_and_sof_variants(void)
+{
+    jpeg_opts_t o;
+    size_t len;
+
+    /* COM and DRI ride the generic length-skipping path (T.81 B.2.4) */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.com = 1; o.dri = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_OK,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* a DHT whose length field lies past the tail is TRUNCATED */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.dht_len = 0xFFFFu;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_TRUNCATED,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* 0xC2 (progressive) is inside the exact SOF candidate set */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.sof_marker = 0xC2u;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_OK,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* 0xC4 is DHT, 0xC8/0xCC are reserved — NEVER SOF: with them as the
+     * only candidate the walk must skip them by length (uninterpreted)
+     * and the SOS then fails SOF_MISSING. */
+    {
+        static const uint8_t not_sof[] = { 0xC4u, 0xC8u, 0xCCu };
+        unsigned t;
+        for (t = 0u; t < 3u; ++t) {
+            jpeg_opts_valid(&o, 640u, 480u);
+            o.sof_marker = not_sof[t];
+            len = build_jpeg(g_buf, &o);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_JPEG_SOF_MISSING,
+                vdog_capture_validate_jpeg(g_buf, len, 640u, 480u),
+                "non-SOF marker credited as SOF!");
+        }
+    }
+}
+
 static void test_cpp_smoke_linkage(void)
 {
     TEST_ASSERT_EQUAL_INT(0, vdog_capture_cpp_smoke());
@@ -256,6 +354,8 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_validator_malformed);                                      \
     RUN_TEST(test_validator_truncated);                                      \
     RUN_TEST(test_validator_dqt_is_never_sof);                               \
+    RUN_TEST(test_validator_standalone_tem_rst);                                   \
+    RUN_TEST(test_validator_segments_and_sof_variants);                       \
     RUN_TEST(test_step_enqueues_valid);                                      \
     RUN_TEST(test_step_svga_profile);                                        \
     RUN_TEST(test_step_oversize_dropped_with_counter);                       \
@@ -270,6 +370,7 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_shutdown_drains_and_seals);                                \
     RUN_TEST(test_consumer_holds_during_shutdown);                           \
     RUN_TEST(test_release_double_refused_pop_empty);                         \
+    RUN_TEST(test_release_identity_and_held_overflow);                             \
     RUN_TEST(test_pin_map_reviewed_passes);                                  \
     RUN_TEST(test_pin_map_negative_battery);                                 \
     RUN_TEST(test_pin_map_role_mismatch);                                    \

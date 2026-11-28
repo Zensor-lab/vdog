@@ -14,7 +14,7 @@
 #include "vdog_capture.h"
 #include "vdog_sensor.h"
 
-#define FAKE_POOL 2u
+#define FAKE_POOL 10u
 #define FAKE_INJ_MAX 24u
 #define JPEG_MAX 512u
 
@@ -30,7 +30,9 @@ typedef struct {
     unsigned inj_n, inj_next;
     uint8_t *pool_buf[FAKE_POOL];
     uint8_t pool_held[FAKE_POOL];
+    unsigned pool_n;              /* runtime pool size (default 2, <= 10)   */
     unsigned mallocs, frees;
+    unsigned pool_exhausted;        /* times the pool scan failed -2  */
     uint64_t alloc_live, alloc_peak, alloc_total;
     int start_rc;
     unsigned start_calls, stop_calls, acquire_calls, release_calls;
@@ -43,16 +45,19 @@ extern uint8_t g_buf[JPEG_MAX];
 extern const vdog_capture_driver_t g_driver;
 
 void fake_reset(void);
+void fake_pool(unsigned n);      /* runtime pool resize (<= FAKE_POOL)  */
 void fake_feed(const uint8_t *bytes, size_t len, uint64_t t_us);
 void cfg_vga(uint16_t nominal_fps);
 void cfg_svga(uint16_t nominal_fps);
 void init_default(uint8_t queue_capacity);   /* reset+feed-ready+start     */
-/* Full-width 64-bit equality that works on BOTH Unity builds: the IDF
- * unity config here disables 64-bit support and its UINT64 asserts drop
- * their arguments, so compare the real uint64_t values ourselves. */
+/* Full-width 64-bit equality that works on BOTH Unity builds. The IDF
+ * unity config here has UNITY_ENABLE_64BIT off, and its UINT64 asserts
+ * then hard-FAIL with UnityStrErr64 (they do NOT silently pass — but do
+ * not switch back to them; ASSERT_U64 is width-correct everywhere and
+ * names both operands on failure). */
 #define ASSERT_U64(expected, actual)                                       \
     TEST_ASSERT_TRUE_MESSAGE((uint64_t)(expected) == (uint64_t)(actual),   \
-                             #actual)
+                             #expected " == " #actual)
 
 vdog_capture_metrics_t snap(void);
 void assert_zero_leak(void);
@@ -62,9 +67,11 @@ void assert_zero_leak(void);
  * EOI; options build the deliberate defects. */
 typedef struct {
     uint16_t sof_w, sof_h;
-    int app0, dqt, dht, sos, stuffing;
+    int app0, dqt, dht, sos, stuffing, com, dri;
     int drop_soi, drop_sof, drop_eoi;
     uint16_t dqt_len;                    /* 0 => default 4                 */
+    uint16_t dht_len;                    /* 0 => default 4                 */
+    uint8_t sof_marker;                  /* 0 in opts_valid => 0xC0 (SOF0) */
     size_t extra_after_eoi;              /* trailing bytes after EOI       */
     int eoi_mid;                         /* stray EOI mid-stream           */
     int ff00_before_marker;              /* FF 00 between markers          */
