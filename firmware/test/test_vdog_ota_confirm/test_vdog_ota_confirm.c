@@ -239,8 +239,11 @@ void test_null_sdk_fails_closed(void) {
     RUN_TEST(test_null_sdk_fails_closed);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
-/* Embedded build-only contract (compile/link qualification, never run in
- * package 1.2). */
+/* Embedded build-only contract: this runner exists so the embedded
+ * pio test build compiles AND links ([SKIPPED] qualification only — it
+ * never executes; CI runs embedded builds via pio run, never pio test).
+ * The guard was added in package 1.3, where the bare int-main variant
+ * failed to link on-target; lead-ratified (Item #27). */
 void app_main(void)
 {
     UNITY_BEGIN();
