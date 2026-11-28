@@ -61,8 +61,15 @@ The decision is the pure host-tested rule `vdog_ota_should_confirm()`
 (`firmware/core/vdog_recovery.c`, pinned by `test_vdog_recovery`): the
 check-in happens ONLY when ALL FOUR verdicts hold — board-identity and
 memory-baseline health, the running partition equal to the selected boot
-partition, and the RUNNING image's own record pending-verify. The slot
-verdicts matter because the pinned ESP-IDF 6.1 `app_update` check-in marks
+partition, and the RUNNING image's own record pending-verify. The plumbing
+around the rule is `src/vdog_ota_confirm.h`, a header-only adapter the boot
+path calls through injected function pointers, so the host suite
+`test_vdog_ota_confirm` drives the very lines the target runs: it pins that
+the state lookup is asked about the RUNNING partition — the pinned SDK
+answers `ESP_ERR_INVALID_ARG` for a NULL partition, so a NULL would make the
+check-in unreachable — and that mark-valid is called exactly once for a
+healthy, selected, pending image and zero times for every failing verdict.
+The slot verdicts matter because the pinned ESP-IDF 6.1 `app_update` check-in marks
 the GLOBALLY ACTIVE select record, not the image that booted: after a
 fallback (selected slot failed to LOAD, previous slot running) a healthy
 boot would otherwise certify the failed slot. An unconfirmed boot leaves

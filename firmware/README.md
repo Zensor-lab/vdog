@@ -49,7 +49,7 @@ authorized in this package; see the plan's non-goals.
 | `core/` | portable pure-C11 modules, no SDK/OS headers, C++-consumer-safe: `vdog_core.{h,c}` (semantic version), `vdog_board.{h,c}` (board profile + identity gate), and since 1.2 `vdog_mem.{h,c}` (memory baseline with per-field MEASURED/CONFIGURED evidence tags), `vdog_recovery.{h,c}` (boot-mode classifier + structurally sanitized identity line — MAC tail only + the pure OTA-confirm health gate), `vdog_straps.{h,c}` (strap/reserved/candidate claim gate; GPIO21 stays unclaimed, microphone disabled). Built by `native` via `lib_deps` **and** by the target through the component wrappers |
 | `components/vdog_core/`, `components/vdog_board/` | thin IDF-component wrappers (`idf_component_register`) that expose `core/` under a namespaced component name; `components/vdog_board/vdog_board_idf.c` is the target-side adapter that turns `CONFIG_*` macros into a profile; `vdog_board_hw.{h,c}` (1.2) is the read-only memory/identity adapter (chip queries only, no pin driving, no strap claims, no microphone init) |
 | `src/` | IDF `main` component (`main.c`, `idf_component.yml` with the pinned camera dependency) |
-| `test/test_vdog_core/`, `test/test_vdog_board/`, `test/test_vdog_mem/`, `test/test_vdog_recovery/`, `test/test_vdog_straps/` | Unity host tests + C++ consumer smoke TUs (72 host cases since 1.2 + Item #17 P1-4, PR-review rounds 1–4 included); `pio test -e native` is the only host harness — the embedded `--without-uploading --without-testing` run is compile/link qualification only (`[SKIPPED]`, never execution) |
+| `test/test_vdog_core/`, `test/test_vdog_board/`, `test/test_vdog_mem/`, `test/test_vdog_recovery/`, `test/test_vdog_straps/`, `test/test_vdog_ota_confirm/` | Unity host tests + C++ consumer smoke TUs (80 host cases since 1.2 + Item #17 P1-4, PR-review rounds 1–4 included; the `test_vdog_ota_confirm` half drives the target's OTA check-in adapter against a recording SDK fake); `pio test -e native` is the only host harness — the embedded `--without-uploading --without-testing` run is compile/link qualification only (`[SKIPPED]`, never execution) |
 | `scripts/` | build-time generators and gates (below) |
 | `partitions/vdog_8mb_two_ota.csv` | custom 8MB two-slot OTA table (matches `CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`) |
 | `sdkconfig.defaults` | explicit ESP-IDF configuration; keys may be added, never relaxed |
@@ -159,10 +159,16 @@ pending-verify. No partial credit; NULL fails closed. The two slot verdicts
 are not redundancy: the pinned ESP-IDF 6.1 check-in marks the GLOBALLY
 ACTIVE select record, so after a fallback boot (selected slot failed to
 LOAD, previous slot running) health alone would certify the slot whose
-image never booted. A refusal leaves any pending record untouched. The rule
-is host-pinned by four `test_vdog_recovery` cases (including the fallback
-and already-valid first boot); the target-side reads stay in `src/main.c`.
-Expect `pending_verify=no` on a first boot of freshly flashed firmware —
+image never booted. A refusal leaves any pending record untouched. The state
+lookup is asked for the RUNNING partition explicitly — the pinned SDK
+answers `ESP_ERR_INVALID_ARG` for a NULL partition, so a NULL would make the
+check-in unreachable. The rule is host-pinned by four `test_vdog_recovery`
+cases, and the boot path itself by eight `test_vdog_ota_confirm` cases that
+drive `src/vdog_ota_confirm.h` (the header-only adapter `main.c` calls)
+against a recording SDK fake: which partition pointer reaches the state
+lookup, and that a healthy, selected, pending image calls mark-valid exactly
+once while every failing verdict calls it zero times. Expect
+`pending_verify=no` on a first boot of freshly flashed firmware —
 the bootloader writes the valid sequence record before the app starts, so
 that refusal is normal (full bench interpretation in
 [docs/hardware-identity.md §2.1](../docs/hardware-identity.md)).

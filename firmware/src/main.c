@@ -27,6 +27,7 @@
 #include "vdog_board_hw.h"
 #include "vdog_mem.h"
 #include "vdog_recovery.h"
+#include "vdog_ota_confirm.h"
 
 /* Generated before compilation by firmware/scripts/gen_build_meta.py from
  * validated VDOG_SOURCE_SHA/VDOG_BUILD_ID inputs (gitignored; on the
@@ -82,6 +83,31 @@ static const char *vdog_mem_error_name(int code)
         return "unknown error";
     }
 }
+
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+/* The four OTA operations the check-in adapter calls, resolved against the
+ * pinned SDK here and nowhere else: the adapter (src/vdog_ota_confirm.h) is
+ * header-only so the host suite in test/test_vdog_ota_confirm/ executes the
+ * same lines against a recording fake (PR #10 round-2 P1). */
+static const esp_partition_t *vdog_sdk_running_partition(void) {
+    return esp_ota_get_running_partition();
+}
+static const esp_partition_t *vdog_sdk_boot_partition(void) {
+    return esp_ota_get_boot_partition();
+}
+static esp_err_t vdog_sdk_state_partition(const esp_partition_t *partition,
+                                          esp_ota_img_states_t *state) {
+    return esp_ota_get_state_partition(partition, state);
+}
+static esp_err_t vdog_sdk_mark_app_valid(void) {
+    return esp_ota_mark_app_valid_cancel_rollback();
+}
+
+static const vdog_ota_sdk_t VDOG_OTA_SDK = {
+    vdog_sdk_running_partition, vdog_sdk_boot_partition,
+    vdog_sdk_state_partition, vdog_sdk_mark_app_valid,
+};
+#endif /* CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE */
 
 void app_main(void)
 {
@@ -200,37 +226,26 @@ void app_main(void)
      * Pure rule: core/vdog_recovery.c, host-tested. Still initializes no
      * peripheral, pin, card, camera or microphone. */
     {
-        const esp_partition_t *running = esp_ota_get_running_partition();
-        const esp_partition_t *selected = esp_ota_get_boot_partition();
-        esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
-        const esp_err_t state_err = esp_ota_get_state_partition(NULL, &ota_state);
+        /* Plumbing lives in src/vdog_ota_confirm.h so the host suite drives
+         * the very lines the target runs; the decision remains the pure
+         * rule, and the state lookup is asked for the RUNNING partition —
+         * the pinned SDK rejects a NULL argument (round-2 P1). */
+        const vdog_ota_boot_verdict_t ota =
+            vdog_ota_confirm_boot(&VDOG_OTA_SDK, board_ok, memory_ok);
 
-        vdog_ota_confirm_gate_t ota_gate;
-        ota_gate.board_ok = board_ok;
-        ota_gate.memory_ok = memory_ok;
-        ota_gate.running_is_selected =
-            (running != NULL) && (selected != NULL) &&
-            (running->address == selected->address) &&
-            (running->size == selected->size);
-        ota_gate.running_pending_verify =
-            (state_err == ESP_OK) && (ota_state == ESP_OTA_IMG_PENDING_VERIFY);
-
-        if (vdog_ota_should_confirm(&ota_gate)) {
-            esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-            if (err == ESP_OK) {
-                ESP_LOGI(TAG, "ota=confirmed (board+memory health gate passed)");
-            } else {
-                ESP_LOGE(TAG, "OTA confirmation failed: %s",
-                         esp_err_to_name(err));
-            }
+        if (ota.confirm_attempted && ota.confirmed) {
+            ESP_LOGI(TAG, "ota=confirmed (board+memory health gate passed)");
+        } else if (ota.confirm_attempted) {
+            ESP_LOGE(TAG, "OTA confirmation failed: %s",
+                     esp_err_to_name(ota.mark_err));
         } else {
             ESP_LOGE(TAG,
                      "ota=not-confirmed (board_ok=%s memory_ok=%s "
                      "running_is_selected=%s pending_verify=%s) — rollback "
                      "NOT cancelled, pending record left as-is",
                      board_ok ? "yes" : "no", memory_ok ? "yes" : "no",
-                     ota_gate.running_is_selected ? "yes" : "no",
-                     ota_gate.running_pending_verify ? "yes" : "no");
+                     ota.gate.running_is_selected ? "yes" : "no",
+                     ota.gate.running_pending_verify ? "yes" : "no");
         }
     }
 #else

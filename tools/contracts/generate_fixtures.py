@@ -761,6 +761,8 @@ def _mutate_active_manifest_precedence(
     fixture: MediaFixture,
     built: BuiltClip,
     files: dict[str, bytes],
+    *,
+    stale_metadata_disagrees: bool = False,
 ) -> dict[str, bytes]:
     """Take an active segment through cutover, then fail the cleanup after it.
 
@@ -768,12 +770,31 @@ def _mutate_active_manifest_precedence(
     pre-rename residue an interrupted cleanup really leaves — and the completed
     manifest is published over those bytes. Verification against exactly these bytes
     is what earns the manifest its precedence over the stale active record.
+
+    With ``stale_metadata_disagrees`` the never-removed ``active.json`` instead
+    describes a DIFFERENT segment (a 48x48 profile over this clip's 64x64 one): a
+    stale record from an earlier interrupted capture the cleanup never reached. The
+    manifest must win the judgment on its own verified words — if anything still
+    consults the stale record's profile, this vector says so.
     """
     for base in CLIP_FILE_NAMES:
         files[base] = files[base + PART_SUFFIX]
     document = manifest_document(fixture.plan, built.payload, built.index)
     files[MANIFEST_NAME] = dump_json(document)
+    if stale_metadata_disagrees:
+        record = json.loads(files[ACTIVE_NAME])
+        record["profile"] = {**record["profile"], "width": 48, "height": 48}
+        files[ACTIVE_NAME] = dump_json(record)
     return files
+
+
+def _mutate_active_manifest_precedence_divergent(
+    fixture: MediaFixture, built: BuiltClip, files: dict[str, bytes]
+) -> dict[str, bytes]:
+    """Precedence over a stale active record whose profile is not this clip's."""
+    return _mutate_active_manifest_precedence(
+        fixture, built, files, stale_metadata_disagrees=True
+    )
 
 
 def _mutate_active_with_invalid_manifest(
@@ -820,6 +841,7 @@ FILE_MUTATIONS: Final[Mapping[str, FileMutation]] = {
     "active_ambiguous_payload": _mutate_active_ambiguous(CLIP_FILE_NAMES[0]),
     "active_ambiguous_index": _mutate_active_ambiguous(CLIP_FILE_NAMES[1]),
     "active_manifest_precedence": _mutate_active_manifest_precedence,
+    "active_manifest_precedence_divergent": _mutate_active_manifest_precedence_divergent,
     "active_with_invalid_manifest": _mutate_active_with_invalid_manifest,
     "active_torn_manifest_recovers": _mutate_active_torn_manifest_recovers,
     "duration_too_long_decimal": _raw_manifest_number("duration_us", "120000001.0"),

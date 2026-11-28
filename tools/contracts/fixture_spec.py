@@ -605,6 +605,23 @@ def _valid_media() -> tuple[MediaFixture, ...]:
             ),
         ),
         MediaFixture(
+            id="media/valid/active-manifest-precedence-divergent",
+            kind="active",
+            category="recovery",
+            plan=_plan(
+                "active-manifest-precedence-divergent", TWO_FRAME_TIMES, capture_order=61
+            ),
+            checksums=False,
+            corruption="active_manifest_precedence_divergent",
+            invariant=(
+                "AC-02/§6 precedence over a STALE record that is not this clip's: "
+                "active.json still describes an earlier 48x48 segment while the "
+                "published manifest completes this 64x64 clip under its final names — "
+                "the verified manifest wins the profile, the hashes and the walk, and "
+                "the disagreeing stale record is only what recovery gets to delete"
+            ),
+        ),
+        MediaFixture(
             id="media/valid/active-with-manifest",
             kind="active",
             category="recovery",

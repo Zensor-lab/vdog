@@ -85,6 +85,33 @@ def _read(fixture_id: str, name: str) -> bytes:
     return (FIXTURES / fixture_id / name).read_bytes()
 
 
+def _winning_record(entry: dict) -> str:
+    """The document §6 actually judges this directory against.
+
+    A finalized clip is judged against its manifest. An active directory is judged
+    against the manifest ONLY when that manifest verifies as the finalized clip —
+    both final names present and each declared hash matching the bytes beside it;
+    otherwise recovery judges it against ``active.json``. Corpus assertions must
+    read the WINNING side: reading the stale half of a precedence vector certifies
+    nothing (PR #10 round 2 asked for exactly this discrimination, and the divergent
+    precedence fixture is what makes it visible).
+    """
+    files = set(entry["files"])
+    if entry["kind"] != "active":
+        return MANIFEST_NAME
+    if MANIFEST_NAME not in files or not all(base in files for base in CLIP_FILE_NAMES):
+        return ACTIVE_NAME
+    try:
+        document = json.loads(_read(entry["id"], MANIFEST_NAME))
+    except json.JSONDecodeError:
+        return ACTIVE_NAME
+    for base in CLIP_FILE_NAMES:
+        declared = document.get("files", {}).get(base, {}).get("sha256")
+        if declared != hashlib.sha256(_read(entry["id"], base)).hexdigest():
+            return ACTIVE_NAME
+    return MANIFEST_NAME
+
+
 def _index_bytes(entry: dict) -> bytes:
     return _read(entry["id"], _committed_media_name(entry, INDEX_NAME))
 
@@ -203,10 +230,11 @@ def test_every_valid_frame_is_a_real_jpeg_matching_the_profile(index: list[dict]
     """AC-02: SOI/EOI, a real Pillow decode, and SOF dimensions that match the manifest."""
     for entry in media_entries(index, "valid"):
         payload = _payload_bytes(entry)
-        # The record that judges this directory states the profile: the active record
-        # for any directory read on the recovery path (which keeps its manifest only
-        # when that manifest cannot verify, per §6), the manifest for a finalized one.
-        record = ACTIVE_NAME if entry["kind"] == "active" else MANIFEST_NAME
+        # The record §6 actually judges this directory against states the
+        # profile: the manifest when it verifies as the finalized clip (even
+        # beside a stale active.json that disagrees), the active record when
+        # recovery is what carries the directory.
+        record = _winning_record(entry)
         document = json.loads(_read(entry["id"], record).decode("utf-8"))
         width = document["profile"]["width"]
         height = document["profile"]["height"]
@@ -528,6 +556,43 @@ def test_a_torn_manifest_beside_valid_active_metadata_recovers(
     with pytest.raises(json.JSONDecodeError):
         json.loads(_read(entry["id"], MANIFEST_NAME))
     assert validate_media_fixture(FIXTURES, entry, schemas) == []
+
+
+@pytest.mark.parametrize(
+    ("vector_id", "winner"),
+    [
+        ("media/valid/active-manifest-precedence", MANIFEST_NAME),
+        ("media/valid/active-manifest-precedence-divergent", MANIFEST_NAME),
+        ("media/valid/active-with-manifest", ACTIVE_NAME),
+        ("media/valid/active-torn-manifest-recovers", ACTIVE_NAME),
+    ],
+    ids=["precedence", "precedence-divergent", "unverifiable-manifest", "torn-manifest"],
+)
+def test_recovery_vectors_are_judged_by_the_record_that_wins(
+    index: list[dict], schemas: dict, vector_id: str, winner: str
+) -> None:
+    """§6 names one winning document per directory; the corpus must read THAT one.
+
+    The divergent vector is the discriminator: its stale ``active.json`` declares a
+    48x48 profile while the verified manifest completes this 64x64 clip, so an
+    assertion that kept reading the active record would measure frames against a
+    profile they were never recorded under — and pass while proving nothing.
+    """
+    entry = next(item for item in index if item["id"] == vector_id)
+    assert entry["kind"] == "active" and entry["expected"] == "valid"
+    assert _winning_record(entry) == winner, vector_id
+    assert validate_media_fixture(FIXTURES, entry, schemas) == []
+    document = json.loads(_read(entry["id"], winner).decode("utf-8"))
+    width = document["profile"]["width"]
+    height = document["profile"]["height"]
+    payload = _payload_bytes(entry)
+    for frame_record in _records(entry):
+        frame = payload[frame_record["offset"] : frame_record["offset"] + frame_record["size"]]
+        assert decode_size(frame) == (width, height), (vector_id, frame_record["seq"])
+        assert sof_dimensions(frame) == (width, height), (vector_id, frame_record["seq"])
+    if vector_id.endswith("-divergent"):
+        stale = json.loads(_read(entry["id"], ACTIVE_NAME).decode("utf-8"))
+        assert (stale["profile"]["width"], stale["profile"]["height"]) != (width, height)
 
 
 def _damage_precedence_not_json(files: dict[str, bytes]) -> None:

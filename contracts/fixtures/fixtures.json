@@ -8646,6 +8646,24 @@
       "kind": "active"
     },
     {
+      "category": "recovery",
+      "contract": "media-v1",
+      "corruption": "active_manifest_precedence_divergent",
+      "expected": "valid",
+      "expected_error_codes": [],
+      "files": [
+        "active.json",
+        "frames.jsonl",
+        "frames.jsonl.part",
+        "manifest.json",
+        "video.mjpg",
+        "video.mjpg.part"
+      ],
+      "id": "media/valid/active-manifest-precedence-divergent",
+      "invariant": "AC-02/§6 precedence over a STALE record that is not this clip's: active.json still describes an earlier 48x48 segment while the published manifest completes this 64x64 clip under its final names — the verified manifest wins the profile, the hashes and the walk, and the disagreeing stale record is only what recovery gets to delete",
+      "kind": "active"
+    },
+    {
       "category": "active-record",
       "contract": "media-v1",
       "corruption": "active_payload_renamed_final",
