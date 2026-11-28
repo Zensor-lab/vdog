@@ -190,16 +190,30 @@ void app_main(void)
              (vdog_camera_deinit_ref != NULL) ? "yes" : "no");
 
 #if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
-    /* Item #17 P1-4: the rollback check-in is a CLAIM of health, so it is
-     * gated on the combined board-identity + memory-baseline verdicts
-     * collected above (pure rule: core/vdog_recovery.c, host-tested). An
-     * unhealthy image leaves rollback armed and the bootloader reverts it
-     * on the next reset instead of being stranded on a known-bad image.
-     * Still initializes no peripheral, pin, card, camera or microphone. */
+    /* Item #17 P1-4 (PR B round-1 hardened): the rollback check-in is a
+     * CLAIM about the image that actually booted, so it is gated on the
+     * combined verdicts collected above AND on slot identity: the SDK call
+     * marks whichever otadata record is globally active, so a healthy
+     * fallback boot (selected slot failed to load, previous slot running)
+     * must not certify the failed slot. Confirm only when the running
+     * partition is the selected one and its own record is pending-verify.
+     * Pure rule: core/vdog_recovery.c, host-tested. Still initializes no
+     * peripheral, pin, card, camera or microphone. */
     {
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        const esp_partition_t *selected = esp_ota_get_boot_partition();
+        esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+        const esp_err_t state_err = esp_ota_get_state_partition(NULL, &ota_state);
+
         vdog_ota_confirm_gate_t ota_gate;
         ota_gate.board_ok = board_ok;
         ota_gate.memory_ok = memory_ok;
+        ota_gate.running_is_selected =
+            (running != NULL) && (selected != NULL) &&
+            (running->address == selected->address) &&
+            (running->size == selected->size);
+        ota_gate.running_pending_verify =
+            (state_err == ESP_OK) && (ota_state == ESP_OTA_IMG_PENDING_VERIFY);
 
         if (vdog_ota_should_confirm(&ota_gate)) {
             esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
@@ -211,9 +225,12 @@ void app_main(void)
             }
         } else {
             ESP_LOGE(TAG,
-                     "ota=not-confirmed (board_ok=%s memory_ok=%s) — "
-                     "rollback NOT cancelled",
-                     board_ok ? "yes" : "no", memory_ok ? "yes" : "no");
+                     "ota=not-confirmed (board_ok=%s memory_ok=%s "
+                     "running_is_selected=%s pending_verify=%s) — rollback "
+                     "NOT cancelled, pending record left as-is",
+                     board_ok ? "yes" : "no", memory_ok ? "yes" : "no",
+                     ota_gate.running_is_selected ? "yes" : "no",
+                     ota_gate.running_pending_verify ? "yes" : "no");
         }
     }
 #else

@@ -53,36 +53,51 @@ every boot ends with exactly ONE OTA line from `firmware/src/main.c`:
 
 ```text
 ota=confirmed (board+memory health gate passed)
-ota=not-confirmed (board_ok=<yes|no> memory_ok=<yes|no>) — rollback NOT cancelled
+ota=not-confirmed (board_ok=<yes|no> memory_ok=<yes|no> running_is_selected=<yes|no> pending_verify=<yes|no>) — rollback NOT cancelled, pending record left as-is
+OTA confirmation failed: <esp_err name>        (SDK call itself errored)
 ```
 
 The decision is the pure host-tested rule `vdog_ota_should_confirm()`
 (`firmware/core/vdog_recovery.c`, pinned by `test_vdog_recovery`): the
-rollback check-in happens ONLY when BOTH the board-identity verdict
-(`vdog_board_validate`) and the memory-baseline verdict
-(`vdog_mem_check_baseline`) passed. An unhealthy image leaves rollback armed,
-and the bootloader marks the pending-verify entry `ABORTED` on the next
-reset and reverts to the last valid slot (pinned ESP-IDF 6.1.0
-`bootloader_utility.c`, source-verified — host evidence; the live transcript
-below is PENDING).
+check-in happens ONLY when ALL FOUR verdicts hold — board-identity and
+memory-baseline health, the running partition equal to the selected boot
+partition, and the RUNNING image's own record pending-verify. The slot
+verdicts matter because the pinned ESP-IDF 6.1 `app_update` check-in marks
+the GLOBALLY ACTIVE select record, not the image that booted: after a
+fallback (selected slot failed to LOAD, previous slot running) a healthy
+boot would otherwise certify the failed slot. An unconfirmed boot leaves
+any pending record exactly as it was. Host evidence only; the live
+transcript below is PENDING.
 
-Two OTA-metadata facts are recorded here so the Part B session reads its
-console correctly (both verified against the pinned toolchain sources, not
-yet observed on the device):
+Bench-interpretation notes (source-verified against the pinned IDF 6.1.0
+`bootloader_utility.c`/`esp_ota_ops.c` and esptool 5.4.0; not yet observed
+on the device):
 
-1. **First boot initializes OTA metadata.** The table is factory-less
-   (app0/app1 = `ota_0`/`ota_1`). With otadata in its erased (all-0xFF)
-   state the IDF 6.1.0 bootloader logs "No factory image, trying OTA 0" and
+1. **A freshly flashed app0 can already be VALID.** The bootloader
+   initializes erased OTA data BEFORE starting the app: with the
+   factory-less table (app0/app1 = `ota_0`/`ota_1`) and otadata in its
+   erased (all-0xFF) state it logs "No factory image, trying OTA 0" and
    `set_actual_ota_seq()` writes `ota_seq=1`, `IMG_VALID` + CRC into the
-   otadata[0] sector (`bootloader_utility.c`, source-verified). The release
-   installer already writes that otadata itself at flash time, so this
-   self-initialization is what the plain esptool path relies on.
+   otadata[0] sector when app0 loads. The on-device valid sequence record
+   therefore originates from the **bootloader at first app0 boot** whenever
+   otadata is left erased (flashing erases only the sectors the written
+   images touch, so any route that does not write otadata gets this
+   initialization); the release installer additionally ships the
+   byte-identical initializer (`images/ota_data_initial.bin`) in its
+   four-image flash route, written through esptool's erase-before-write
+   path. Expect `pending_verify=no` on that first boot — it is normal, not
+   a gate failure.
 2. **Flashing erases the sectors it touches.** esptool 5.4.0 erases exactly
    the region each written image covers (rounded to flash erase blocks)
    before programming — "Flash will be erased from … to …" — and a full
    chip erase happens only with the opt-in `--erase-all`; otadata content
    survives unless an image explicitly includes it (`loader.py` /
    `cmds.py`, source-verified).
+3. **Rollback needs a bootable fallback.** Cancellation-or-rollback only
+   protects the device while another loadable slot exists; on a
+   single-image flash (no second slot filled) a failed image has nothing to
+   roll back to, so treat `pending_verify=yes` on first contact with
+   caution.
 
 | Row | Value | Tag | Status |
 | --- | --- | --- | --- |

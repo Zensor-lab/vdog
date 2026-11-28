@@ -161,21 +161,32 @@ int vdog_identity_set_board_tag(vdog_identity_t *id, const char *tag);
  * buffer contents unspecified on error. */
 int vdog_identity_format(const vdog_identity_t *id, char *buf, size_t cap);
 
-/* ---- OTA self-test confirmation gate (Item #17, P1-4) --------------------
+/*
+ * OTA self-test confirmation gate (Item #17, P1-4; hardened in PR B round 1).
  * The SDK rollback check-in ("mark app valid, cancel rollback", called by
- * the boot path) declares THIS image healthy. It must never be a reflex: an
- * image whose board identity or memory baseline is broken has not proven
- * itself, and cancelling rollback there would strand the device on a
- * known-bad image. The boot path collects the two validator verdicts and
- * this pure rule decides (host-tested; the target-side call stays in
- * main.c). */
+ * the boot path) declares THIS image healthy — but per the pinned IDF 6.1
+ * app_update implementation it marks the GLOBALLY ACTIVE otadata record,
+ * not the image actually running. ESP-IDF can mark OTA1 PENDING_VERIFY,
+ * fail to LOAD its image, and boot OTA0 instead (bootloader tries the
+ * slots backwards); a healthy running OTA0 calling the check-in there
+ * would certify the failed OTA1 record and strand the next reboot on it.
+ * So confirmation additionally requires that the running image IS the
+ * selected boot partition AND its own otadata record is PENDING_VERIFY —
+ * exactly the image that booted and owes the self-test verdict. The boot
+ * path collects all four verdicts and this pure rule decides
+ * (host-tested; the target-side reads stay in main.c). */
 typedef struct {
     bool board_ok;  /* vdog_board_validate()/vdog_board_report() == VDOG_OK */
     bool memory_ok; /* vdog_mem_check_baseline()/format_detected() == VDOG_OK */
+    bool running_is_selected;    /* running partition == selected boot
+                                  * partition (address + size equal)        */
+    bool running_pending_verify; /* the RUNNING image's own record is in
+                                  * pending-verify (self-test outstanding)  */
 } vdog_ota_confirm_gate_t;
 
-/* true ONLY when BOTH health verdicts passed — a healthy board never
- * vouches for a failing memory baseline and vice versa (no majority rule,
+/* true ONLY when ALL four verdicts hold — a healthy board never vouches
+ * for failing memory, and health never vouches for a slot other than the
+ * image that actually booted under a pending self-test (no majority rule,
  * no partial credit). NULL → false (fail closed, never assume healthy). */
 bool vdog_ota_should_confirm(const vdog_ota_confirm_gate_t *gate);
 

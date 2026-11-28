@@ -203,10 +203,10 @@ def test_every_valid_frame_is_a_real_jpeg_matching_the_profile(index: list[dict]
     """AC-02: SOI/EOI, a real Pillow decode, and SOF dimensions that match the manifest."""
     for entry in media_entries(index, "valid"):
         payload = _payload_bytes(entry)
-        # The record that judges this directory states the profile: the manifest when
-        # the directory is read against one (finalized, or active under §6 manifest
-        # precedence), the active record only for a purely interrupted segment.
-        record = MANIFEST_NAME if MANIFEST_NAME in entry["files"] else ACTIVE_NAME
+        # The record that judges this directory states the profile: the active record
+        # for any directory read on the recovery path (which keeps its manifest only
+        # when that manifest cannot verify, per §6), the manifest for a finalized one.
+        record = ACTIVE_NAME if entry["kind"] == "active" else MANIFEST_NAME
         document = json.loads(_read(entry["id"], record).decode("utf-8"))
         width = document["profile"]["width"]
         height = document["profile"]["height"]
@@ -476,15 +476,58 @@ def test_a_valid_manifest_takes_precedence_over_stale_active_metadata(
         assert _read(entry["id"], base + PART_SUFFIX) == data
 
 
-def test_a_manifest_naming_files_the_directory_lacks_cannot_take_precedence(
+def test_a_manifest_whose_close_never_arrived_cannot_veto_recovery(
     index: list[dict], schemas: dict
 ) -> None:
-    """The committed half: a completion record whose final names never arrived is refused."""
-    entry = next(item for item in index if item["id"] == "media/invalid/active-with-manifest")
-    found = validate_media_fixture(FIXTURES, entry, schemas)
-    assert {violation.code for violation in found} == {E.ACTIVE_WITH_MANIFEST}, [
-        violation.render() for violation in found
-    ]
+    """§6: an interrupted segment is judged on its active record, not on a manifest
+    whose final names the cutover never reached.
+
+    Refusing here would throw away a clip the recorder can still close: §6 recovers
+    the two files whenever ``active.json`` exists and no valid final manifest does.
+    The manifest is proven genuinely unverifiable — its hashes match the ``.part``
+    bytes but name final names the directory does not hold — so this is the fallback
+    carrying the directory, not the manifest accidentally passing its probe.
+    """
+    entry = next(item for item in index if item["id"] == "media/valid/active-with-manifest")
+    assert entry["kind"] == "active" and entry["expected"] == "valid"
+    assert set(entry["files"]) == {
+        ACTIVE_NAME,
+        MANIFEST_NAME,
+        PAYLOAD_NAME + PART_SUFFIX,
+        INDEX_NAME + PART_SUFFIX,
+    }
+    assert validate_media_fixture(FIXTURES, entry, schemas) == []
+    manifest = json.loads(_read(entry["id"], MANIFEST_NAME))
+    for base in CLIP_FILE_NAMES:
+        assert base not in entry["files"], (entry["id"], base)
+        assert manifest["files"][base]["sha256"] == hashlib.sha256(
+            _read(entry["id"], base + PART_SUFFIX)
+        ).hexdigest(), (entry["id"], base)
+
+
+def test_a_torn_manifest_beside_valid_active_metadata_recovers(
+    index: list[dict], schemas: dict
+) -> None:
+    """§6: recovery is not held hostage to a record that was never published intact.
+
+    Exactly one file per artifact, a valid ``active.json``, and a ``manifest.json``
+    stopped mid-write — the directory §5 step 4 leaves when the manifest write itself
+    dies. The probe cannot parse it, the fallback walks the segment clean under the
+    resolved names, and nothing blocks the clip.
+    """
+    entry = next(
+        item for item in index if item["id"] == "media/valid/active-torn-manifest-recovers"
+    )
+    assert entry["kind"] == "active" and entry["expected"] == "valid"
+    assert set(entry["files"]) == {
+        ACTIVE_NAME,
+        MANIFEST_NAME,
+        PAYLOAD_NAME,
+        INDEX_NAME + PART_SUFFIX,
+    }
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(_read(entry["id"], MANIFEST_NAME))
+    assert validate_media_fixture(FIXTURES, entry, schemas) == []
 
 
 def _damage_precedence_not_json(files: dict[str, bytes]) -> None:
@@ -501,15 +544,28 @@ def _damage_precedence_payload_hash(files: dict[str, bytes]) -> None:
 @pytest.mark.parametrize(
     ("damage", "codes"),
     [
-        (_damage_precedence_not_json, {E.ACTIVE_WITH_MANIFEST, E.MANIFEST_JSON_INVALID}),
-        (_damage_precedence_payload_hash, {E.ACTIVE_WITH_MANIFEST, E.MANIFEST_HASH_MISMATCH}),
+        (
+            _damage_precedence_not_json,
+            {E.ACTIVE_WITH_MANIFEST, E.MANIFEST_JSON_INVALID, E.CLIP_FILE_UNEXPECTED},
+        ),
+        (
+            _damage_precedence_payload_hash,
+            {E.ACTIVE_WITH_MANIFEST, E.MANIFEST_HASH_MISMATCH, E.CLIP_FILE_UNEXPECTED},
+        ),
     ],
     ids=["manifest-not-json", "payload-hash-flipped"],
 )
-def test_an_invalid_manifest_beside_active_metadata_is_refused(
+def test_a_manifest_that_cannot_verify_cannot_arbitrate_a_doubled_directory(
     tmp_path, schemas, damage, codes
 ) -> None:
-    """Precedence is earned by verifying, so a manifest that cannot verify refuses the mix."""
+    """Precedence is earned by verifying — and this directory cannot fall back either.
+
+    The precedence fixture keeps the stale ``.part`` copies beside the final names,
+    so when the manifest stops verifying, neither artifact has one honest name: the
+    segment cannot walk clean and the manifest's diagnostics are reported beside the
+    quarantine instead of being suppressed the way a recoverable segment suppresses
+    them.
+    """
     source = FIXTURES / "media" / "valid" / "active-manifest-precedence"
     files = {path.name: path.read_bytes() for path in sorted(source.iterdir())}
     damage(files)
@@ -518,6 +574,53 @@ def test_an_invalid_manifest_beside_active_metadata_is_refused(
         violation.code for violation in validate_media_fixture(tmp_path, entry, schemas)
     }
     assert observed == codes, sorted(observed)
+
+
+def test_an_unverifiable_manifest_is_reported_when_recovery_cannot_certify(
+    tmp_path, schemas
+) -> None:
+    """Suppression is earned by the segment, not granted to the directory.
+
+    Same torn manifest over one file per artifact — but with the active record itself
+    broken, recovery has nothing to certify, and the manifest's own diagnostics
+    travel beside the segment defect instead of being suppressed.
+    """
+    files = _active_files()
+    files[MANIFEST_NAME] = b'{"clip_id": "6f\n'
+    active = json.loads(files[ACTIVE_NAME])
+    active["clip_id"] = "not-a-clip-id"
+    files[ACTIVE_NAME] = json.dumps(active, separators=(",", ":")).encode("utf-8") + b"\n"
+    entry = synthetic_media_entry(
+        tmp_path, "active-torn-manifest-broken-recovery", files, kind="active"
+    )
+    observed = {
+        violation.code for violation in validate_media_fixture(tmp_path, entry, schemas)
+    }
+    assert observed == {
+        E.ACTIVE_WITH_MANIFEST,
+        E.ID_SYNTAX_INVALID,
+        E.ACTIVE_SCHEMA,
+    }, sorted(observed)
+
+
+def test_a_fixture_claiming_kind_active_must_ship_the_active_record(
+    tmp_path, schemas
+) -> None:
+    """``kind=active`` is a claim about recovery metadata, not a label on any directory.
+
+    A finalized clip copy wearing the active kind holds no record for §6 to judge;
+    the recovery path would wander onto ``.part`` names and report only missing-file
+    findings. What is refused here is the claim itself, by name.
+    """
+    baseline = FIXTURES / "media" / "valid" / "baseline"
+    files = {path.name: path.read_bytes() for path in sorted(baseline.iterdir())}
+    assert ACTIVE_NAME not in files and MANIFEST_NAME in files
+    entry = synthetic_media_entry(tmp_path, "active-claim-without-record", files, kind="active")
+    found = validate_media_fixture(tmp_path, entry, schemas)
+    assert [violation.code for violation in found] == [E.ACTIVE_JSON_INVALID], [
+        violation.render() for violation in found
+    ]
+    assert found[0].location.endswith(ACTIVE_NAME)
 
 
 def test_unknown_clock_vector_has_two_nulls(index: list[dict]) -> None:
@@ -581,10 +684,15 @@ REQUIRED_MEDIA_DEFECTS: dict[str, tuple[str, ...]] = {
     "media/invalid/checksums-size-non-integer": (E.CHECKSUMS_SCHEMA,),
     "media/invalid/index-records-above-clip-ceiling": (E.FRAME_COUNT_MISMATCH,),
     "media/invalid/clock-uncertainty-above-uint53": (E.CLOCK_NULLITY_MISMATCH, E.MANIFEST_SCHEMA),
-    # media-format.md §6: the interrupted-finalization names and the manifest that
-    # must verify before it may outrank the stale active metadata.
-    "media/invalid/active-with-manifest": (E.ACTIVE_WITH_MANIFEST,),
-    "media/invalid/active-with-invalid-manifest": (E.ACTIVE_WITH_MANIFEST, E.MANIFEST_HASH_MISMATCH),
+    # media-format.md §6: the interrupted-finalization names, and the manifest that
+    # may outrank the stale active metadata only by verifying — one that cannot
+    # verify falls the directory back onto recovery (asserted in its own tests), and
+    # only a doubled-name directory stays refused.
+    "media/invalid/active-with-invalid-manifest": (
+        E.ACTIVE_WITH_MANIFEST,
+        E.MANIFEST_JSON_INVALID,
+        E.CLIP_FILE_UNEXPECTED,
+    ),
     "media/invalid/active-ambiguous-payload": (E.CLIP_FILE_UNEXPECTED,),
     "media/invalid/active-ambiguous-index": (E.CLIP_FILE_UNEXPECTED,),
 }

@@ -604,6 +604,35 @@ def _valid_media() -> tuple[MediaFixture, ...]:
                 "the removal crashed, which recovery certifies and then cleans, never refuses"
             ),
         ),
+        MediaFixture(
+            id="media/valid/active-with-manifest",
+            kind="active",
+            category="recovery",
+            plan=_plan("active-with-manifest", TWO_FRAME_TIMES, capture_order=59),
+            checksums=False,
+            corruption="active_with_manifest",
+            invariant=(
+                "AC-02/§6 recovery over an unverifiable manifest: the manifest was published "
+                "before the active record's removal but names final names the directory never "
+                "reached — it cannot verify as the close, so recovery falls back to the active "
+                "path, judges the intact .part segment under active.json, and no manifest finding "
+                "blocks a clip that is whole"
+            ),
+        ),
+        MediaFixture(
+            id="media/valid/active-torn-manifest-recovers",
+            kind="active",
+            category="recovery",
+            plan=_plan("active-torn-manifest-recovers", TWO_FRAME_TIMES, capture_order=60),
+            checksums=False,
+            corruption="active_torn_manifest_recovers",
+            invariant=(
+                "AC-02/§6 recovery over a torn manifest: the cutover renamed the payload and "
+                "power failed while writing manifest.json, leaving torn bytes beside a valid "
+                "active.json with exactly one file per artifact — recovery is not held hostage "
+                "to a record that was never published intact"
+            ),
+        ),
     )
 
 
@@ -1225,29 +1254,21 @@ _NEGATIVE_MEDIA: Final[tuple[_Negative, ...]] = (
         invariant="AC-03 boundary: active.json is bounded at 16,384 bytes like the manifest",
     ),
     _Negative(
-        id="media/invalid/active-with-manifest",
-        kind="active",
-        category="active-record",
-        corruption="active_with_manifest",
-        codes=(ACTIVE_WITH_MANIFEST,),
-        invariant=(
-            "AC-03 §6 manifest precedence refused: a completion manifest sits beside active.json "
-            "while both segment files are still .part, so the manifest names final file names the "
-            "directory does not hold — the close it claims cannot verify, and an interrupted "
-            "segment may not publish one"
-        ),
-    ),
-    _Negative(
         id="media/invalid/active-with-invalid-manifest",
         kind="active",
         category="active-record",
         corruption="active_with_invalid_manifest",
-        codes=(ACTIVE_WITH_MANIFEST, MANIFEST_HASH_MISMATCH),
+        codes=(
+            ACTIVE_WITH_MANIFEST,
+            MANIFEST_JSON_INVALID,
+            CLIP_FILE_UNEXPECTED,
+        ),
         invariant=(
-            "AC-03 §6 manifest precedence refused: the final names and manifest.json are all "
-            "published, but the manifest's declared index digest is not the hash of those bytes, "
-            "so it is not the valid completed record that would outrank the stale active "
-            "metadata — the mixed directory is refused, not quietly finalized"
+            "AC-03 §6 recovery refused: a torn manifest.json sits beside active.json while "
+            "BOTH names of each artifact are present at once, so the manifest neither verifies "
+            "as the finalized clip nor can recovery guess which of the doubled files is the "
+            "segment — the directory is quarantined, with the manifest's own defects reported "
+            "beside the ambiguity"
         ),
         times=TWO_FRAME_TIMES,
     ),

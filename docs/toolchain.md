@@ -625,15 +625,20 @@ CLI exit-code contract above re-verified unchanged (0/1/2).
 ### F7(b) (1.1 carry-over) — LANDED on `main` (2026-11-28, Item #17 PR B)
 
 The two out-of-tree scenario drivers are re-homed as
-`tools/firmware/tests/test_firmware_gates.py` (123 cases): 31 for
+`tools/firmware/tests/test_firmware_gates.py` (131 cases): 81 for
 `check_board_config.py` — acceptance of the real repo baseline via the
 CI invocation, one poisoned variant per layer of the four-layer agreement
 (source declarations, resolved config, component definitions, effective
 partition table), the documented over-rejection controls, unreadable/
 missing/malformed inputs, the `0 = agree / 1 = gate failure / 2 = usage`
-exit contract, and the SCons-mode path (environment guard, `__test`/
-`nobuild`/`clean` skip targets, post-action registration, `*_test`
-build-dir tolerance) against a stub SCons `env`; 92 for
+exit contract, and the SCons-mode path executed the way `ExecScript`
+executes it (`Import` injected, `SCons.Script` stubbed): environment guard
+aborting with `Exit(1)`, the `__test`/`nobuild`/`clean` skip targets
+registering nothing even beside a real target, post-action registration on
+both release targets without early execution, and direct invocation of the
+registered action — release judgment with the `GetProjectOption` probe,
+`*_test` build-dir tolerance, and `Exit(1)` for a release build dir with no
+config; 50 for
 `check_core_purity.py` — every banned token class injected into a clean
 fixture core with its file:line reason, the documented look-alike
 controls (basename-anchored FatFs headers, `esp32s3` literal, generic

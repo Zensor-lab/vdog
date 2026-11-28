@@ -167,14 +167,20 @@ def validate_media_fixture(
     ``schemas`` holds the parsed ``contracts/media-v1`` documents.
 
     media-format.md §6 decides which record and which two file names a directory is
-    judged against. A directory with ``active.json`` and no completion manifest is an
-    interrupted segment: the cutover of section 5 step 4 renames payload and index
-    independently, so each of the two files may sit under its final *or* its ``.part``
-    name — but never under both, because then the clip is quarantined as ambiguous
-    rather than guessed at. A ``manifest.json`` beside ``active.json`` is not refused on
-    sight either: :func:`_validate_manifest_precedence` tests whether it is the valid
-    completion record it claims, a valid one takes precedence over the stale active
-    metadata, and an invalid one refuses the mixed directory.
+    judged against. A directory with ``active.json`` and no valid completion manifest
+    is an interrupted segment: the cutover of section 5 step 4 renames payload and
+    index independently, so each of the two files may sit under its final *or* its
+    ``.part`` name — but never under both, because then the clip is quarantined as
+    ambiguous rather than guessed at. A ``manifest.json`` beside ``active.json`` is
+    not refused on sight either: :func:`_validate_manifest_precedence` tests whether
+    it is the valid completion record it claims, a valid one takes precedence over
+    the stale active metadata, and one that cannot verify falls the directory back
+    onto the active path — the segment is still walked and judged under its resolved
+    names, with the unverifiable manifest's own diagnostics reported beside every
+    finding that kept it from verifying (recovery eligibility is explicit, never
+    terminated early). ``kind == "active"`` always requires ``active.json``: a
+    directory holding only a finalized clip is a ``valid/`` fixture, not a recovery
+    state.
     """
     entry_id = str(entry["id"])
     fixture_dir = root / entry_id
@@ -190,27 +196,62 @@ def validate_media_fixture(
         return missing
 
     active_state = entry["kind"] == "active"
-    if active_state and MANIFEST_NAME in committed:
-        return _validate_manifest_precedence(fixture_dir, entry, committed, schemas)
     if active_state:
+        if ACTIVE_NAME not in committed:
+            return [
+                Violation(
+                    E.ACTIVE_JSON_INVALID,
+                    f"{entry_id}/{ACTIVE_NAME}",
+                    "kind=active requires the active record: section 6 recovery "
+                    "judges active metadata, and a directory holding only a "
+                    "finalized clip is a completed fixture, not an active one",
+                )
+            ]
+        manifest_diags: list[Violation] = []
+        if MANIFEST_NAME in committed:
+            manifest_diags = _validate_manifest_precedence(
+                fixture_dir, entry, committed, schemas
+            )
+            if manifest_diags is None:
+                # The verified manifest takes precedence; the stale active
+                # record and any stale .part copies travel unjudged, because
+                # verification is exactly what licenses their removal.
+                return []
         payload_name, index_name, quarantine = _resolve_part_names(entry_id, committed)
         if quarantine:
-            # Ambiguity is terminal: section 6 quarantines rather than selects, so
-            # nothing below may pick one name and keep judging the bytes.
-            return quarantine
-        record_name = ACTIVE_NAME
-    else:
-        payload_name, index_name = CLIP_FILE_NAMES
-        record_name = MANIFEST_NAME
+            # Ambiguity is terminal for the walk: section 6 quarantines rather
+            # than selects, so nothing may pick a name and keep judging bytes —
+            # but the unverifiable manifest's own diagnostics still travel with
+            # the quarantine findings.
+            return manifest_diags + quarantine
+        findings = manifest_diags + _validate_segment(
+            fixture_dir,
+            entry,
+            committed,
+            schemas,
+            payload_name=payload_name,
+            index_name=index_name,
+            record_name=ACTIVE_NAME,
+            active_state=True,
+        )
+        if findings == manifest_diags:
+            # The segment itself walked clean under its resolved names — any
+            # real defect, at any depth, would ride in ``findings`` beside the
+            # manifest's own. The manifest is therefore the only thing "wrong"
+            # with this directory, and recovery is not held hostage to a
+            # completion record that never verified: its diagnostics become
+            # reportable rather than blocking, and the clip passes.
+            return []
+        return findings
     return _validate_segment(
         fixture_dir,
         entry,
         committed,
         schemas,
-        payload_name=payload_name,
-        index_name=index_name,
-        record_name=record_name,
-        active_state=active_state,
+        payload_name=CLIP_FILE_NAMES[0],
+        index_name=CLIP_FILE_NAMES[1],
+        record_name=MANIFEST_NAME,
+        active_state=False,
     )
 
 
@@ -261,18 +302,20 @@ def _validate_manifest_precedence(
     entry: Mapping[str, Any],
     committed: Sequence[str],
     schemas: Mapping[str, Mapping[str, Any]],
-) -> list[Violation]:
-    """media-format.md §6: a *valid* completed manifest outranks stale active metadata.
+) -> list[Violation] | None:
+    """Test the manifest as the completed record §6 lets outrank stale active metadata.
 
-    Refusing ``manifest.json`` the moment it appears beside ``active.json`` rejects the
-    exact directory section 5 step 4 leaves behind when the removal of the active
-    record never ran: final file names, a published manifest, and the stale active
-    record beside them. So the probe judges the directory as the finalized clip the
-    manifest states — its final file names, its hashes, the whole index walk — and on
-    success the stale ``active.json`` and any stale ``.part`` copies travel unjudged,
-    because verification is exactly what licenses their removal. On any defect the
-    manifest is not the close it claims, and the mixed directory is refused with
-    ``ACTIVE_WITH_MANIFEST`` beside every finding that kept it from verifying.
+    Returns ``None`` when the manifest VERIFIES as the finalized clip (its final
+    file names, its hashes, the whole index walk): the caller then accepts the
+    directory outright and the stale ``active.json`` and stale ``.part`` copies
+    travel unjudged, because verification is exactly what licenses their removal.
+
+    Returns the manifest's diagnostics otherwise — ``ACTIVE_WITH_MANIFEST``
+    beside every finding that kept it from verifying (missing final names, a
+    torn document, a hash that is not the bytes it claims). The caller does NOT
+    terminate: the directory falls back onto the active path and the segment is
+    still walked under each artifact's independently resolved name, so recovery
+    eligibility stays explicit instead of being cut short by the manifest.
     """
     entry_id = str(entry["id"])
     absent = [name for name in CLIP_FILE_NAMES if name not in committed]
@@ -282,8 +325,8 @@ def _validate_manifest_precedence(
                 E.ACTIVE_WITH_MANIFEST,
                 f"{entry_id}/{MANIFEST_NAME}",
                 f"names {', '.join(absent)} under its final name, which the directory does "
-                "not hold; an interrupted segment publishes active.json and no completion "
-                "manifest that cannot be verified",
+                "not hold; an interrupted segment may not publish a completion record "
+                "whose files cannot be verified",
             )
         ]
     verdict = _validate_segment(
@@ -297,13 +340,14 @@ def _validate_manifest_precedence(
         active_state=False,
     )
     if not verdict:
-        return []
+        return None
     return [
         Violation(
             E.ACTIVE_WITH_MANIFEST,
             f"{entry_id}/{MANIFEST_NAME}",
-            "does not verify against this directory, so it cannot take precedence over the "
-            "stale active metadata beside it",
+            "does not verify against this directory, so it cannot take precedence over "
+            "the stale active metadata beside it; the segment below is judged on the "
+            "active path",
         )
     ] + verdict
 

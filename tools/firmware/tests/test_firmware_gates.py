@@ -493,6 +493,105 @@ def test_gate_expected_table_is_the_pinned_one(
     assert module.EXPECTED_PARTITION_CSV == EXPECTED_CSV
 
 
+# The F7(b) point: the SCons branch is what a real `pio run` executes, and the
+# CLI cases above reach it only through subprocess/argv. These drive the module
+# exactly the way ExecScript does — ``Import`` injected, ``SCons.Script``
+# stubbed — and assert the wiring decisions themselves: which targets register
+# the gate, which never may, and what the registered action then judges.
+
+
+def test_the_scons_entry_refuses_a_foreign_environment(monkeypatch, tmp_path, capsys) -> None:
+    """The extra script loaded under another env must abort the build, naming it."""
+    env = FakeSconsEnv(scons_firmware_tree(tmp_path), pioenv="seeed_xiao_esp32s3")
+    with pytest.raises(SconsExit) as raised:
+        load_board_script_as_scons(monkeypatch, env, targets=("firmware",))
+    assert raised.value.code == 1 == env.exit_codes[-1]
+    err = capsys.readouterr().err
+    assert "may only be wired to" in err
+    assert "seeed_xiao_esp32s3" in err  # the env it was wrongly loaded under
+    assert env.post_actions == []
+
+
+@pytest.mark.parametrize(
+    "target", ["__test", "clean", "nobuild"], ids=["test", "clean", "nobuild"]
+)
+def test_the_scons_entry_registers_nothing_for_skipped_targets(
+    monkeypatch, tmp_path, capsys, target
+) -> None:
+    """`pio test`/`clean`/`nobuild` never (re)validate the release configuration.
+
+    A skip target beside a real one still skips: `pio test` passes `__test`
+    alongside everything else on the command line, and one registered gate
+    there would break the native suite (plan 1.1 §12 F7(b)).
+    """
+    env = FakeSconsEnv(scons_firmware_tree(tmp_path))
+    load_board_script_as_scons(monkeypatch, env, targets=(target, "firmware"))
+    out = capsys.readouterr().out
+    assert "vdog board-config gate: skipped (targets: %s)" % target in out
+    assert env.post_actions == []
+
+
+def test_the_scons_entry_registers_the_gate_on_both_release_targets(
+    monkeypatch, tmp_path
+) -> None:
+    """A normal build registers — but does not run — the action on both targets."""
+    tree = scons_firmware_tree(tmp_path)
+    env = FakeSconsEnv(tree)
+    module = load_board_script_as_scons(monkeypatch, env, targets=("firmware",))
+    assert [target for target, _ in env.post_actions] == [
+        "checkprogsize",
+        str(tree / ".pio" / "build" / ENVIRONMENT / "firmware.bin"),
+    ]
+    assert all(action is module._gate_action for _, action in env.post_actions)
+    # Registered, not executed: the partition option is probed when the action
+    # runs after the link, not while the script loads.
+    assert env.project_option_calls == []
+
+
+def test_the_registered_action_judges_the_release_build(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Invoking the callback judges all four layers and probes GetProjectOption."""
+    env = FakeSconsEnv(
+        scons_firmware_tree(tmp_path),
+        project_options={"board_build.partitions": "partitions/vdog_8mb_two_ota.csv"},
+    )
+    module = load_board_script_as_scons(monkeypatch, env, targets=("firmware",))
+    capsys.readouterr()  # discard registration chatter
+    module._gate_action(None, None, env)
+    out = capsys.readouterr().out
+    assert "vdog board-config gate:" in out
+    assert "partition table" in out and "agreed by all three sources" in out
+    assert "board_build.partitions" in env.project_option_calls
+
+
+def test_the_action_skips_a_test_build_dir_without_a_config(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Defence in depth: a redirected test build may lack a config; no release failure."""
+    tree = scons_firmware_tree(tmp_path, config=False)
+    env = FakeSconsEnv(tree, build_dir=tree / ".pio" / "build" / (ENVIRONMENT + "_test"))
+    module = load_board_script_as_scons(monkeypatch, env, targets=("firmware",))
+    capsys.readouterr()
+    module._gate_action(None, None, env)  # must not raise SconsExit
+    out = capsys.readouterr().out
+    assert "skipped (test build dir" in out
+    assert ENVIRONMENT + "_test" in out
+
+
+def test_the_action_fails_a_release_build_dir_without_a_config(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """The other half of the skip rule: a release build dir with no config aborts."""
+    env = FakeSconsEnv(scons_firmware_tree(tmp_path, config=False))
+    module = load_board_script_as_scons(monkeypatch, env, targets=("firmware",))
+    capsys.readouterr()
+    with pytest.raises(SconsExit) as raised:
+        module._gate_action(None, None, env)
+    assert raised.value.code == 1 == env.exit_codes[-1]
+    assert "sdkconfig.json" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "prepare",
     [
@@ -1125,7 +1224,8 @@ LAYER4_CASES = [
         lambda tree: tree.write_ini(
             BASELINE_INI.replace(
                 "board_build.partitions = partitions/vdog_8mb_two_ota.csv\n", ""
-            ).replace("[env:native]", "[env:other_board]"),
+            )
+            + "\n[env:other_board]\nboard_build.partitions = partitions/vdog_8mb_two_ota.csv\n"
         ),
         1,
         ("partition table mismatch", "= None"),
@@ -1393,6 +1493,3 @@ def test_purity_usage_errors_exit_two(purity_tree: PurityTree) -> None:
     assert result.returncode == 2, result.stdout + result.stderr
     assert "usage: check_core_purity.py (no arguments)" in result.stderr
     assert "ERROR" not in result.stderr
-
-
-

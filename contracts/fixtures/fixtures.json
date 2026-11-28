@@ -7446,7 +7446,8 @@
       "expected": "invalid",
       "expected_error_codes": [
         "ACTIVE_WITH_MANIFEST",
-        "MANIFEST_HASH_MISMATCH"
+        "CLIP_FILE_UNEXPECTED",
+        "MANIFEST_JSON_INVALID"
       ],
       "files": [
         "active.json",
@@ -7457,25 +7458,7 @@
         "video.mjpg.part"
       ],
       "id": "media/invalid/active-with-invalid-manifest",
-      "invariant": "AC-03 §6 manifest precedence refused: the final names and manifest.json are all published, but the manifest's declared index digest is not the hash of those bytes, so it is not the valid completed record that would outrank the stale active metadata — the mixed directory is refused, not quietly finalized",
-      "kind": "active"
-    },
-    {
-      "category": "active-record",
-      "contract": "media-v1",
-      "corruption": "active_with_manifest",
-      "expected": "invalid",
-      "expected_error_codes": [
-        "ACTIVE_WITH_MANIFEST"
-      ],
-      "files": [
-        "active.json",
-        "frames.jsonl.part",
-        "manifest.json",
-        "video.mjpg.part"
-      ],
-      "id": "media/invalid/active-with-manifest",
-      "invariant": "AC-03 §6 manifest precedence refused: a completion manifest sits beside active.json while both segment files are still .part, so the manifest names final file names the directory does not hold — the close it claims cannot verify, and an interrupted segment may not publish one",
+      "invariant": "AC-03 §6 recovery refused: a torn manifest.json sits beside active.json while BOTH names of each artifact are present at once, so the manifest neither verifies as the finalized clip nor can recovery guess which of the doubled files is the segment — the directory is quarantined, with the manifest's own defects reported beside the ambiguity",
       "kind": "active"
     },
     {
@@ -8678,6 +8661,22 @@
       "kind": "active"
     },
     {
+      "category": "recovery",
+      "contract": "media-v1",
+      "corruption": "active_torn_manifest_recovers",
+      "expected": "valid",
+      "expected_error_codes": [],
+      "files": [
+        "active.json",
+        "frames.jsonl.part",
+        "manifest.json",
+        "video.mjpg"
+      ],
+      "id": "media/valid/active-torn-manifest-recovers",
+      "invariant": "AC-02/§6 recovery over a torn manifest: the cutover renamed the payload and power failed while writing manifest.json, leaving torn bytes beside a valid active.json with exactly one file per artifact — recovery is not held hostage to a record that was never published intact",
+      "kind": "active"
+    },
+    {
       "category": "active-record",
       "contract": "media-v1",
       "corruption": null,
@@ -8690,6 +8689,22 @@
       ],
       "id": "media/valid/active-unknown-clock",
       "invariant": "AC-02 active vector: active.json published before the first payload append with the manifest field rules, payload and index carrying .part names and no manifest",
+      "kind": "active"
+    },
+    {
+      "category": "recovery",
+      "contract": "media-v1",
+      "corruption": "active_with_manifest",
+      "expected": "valid",
+      "expected_error_codes": [],
+      "files": [
+        "active.json",
+        "frames.jsonl.part",
+        "manifest.json",
+        "video.mjpg.part"
+      ],
+      "id": "media/valid/active-with-manifest",
+      "invariant": "AC-02/§6 recovery over an unverifiable manifest: the manifest was published before the active record's removal but names final names the directory never reached — it cannot verify as the close, so recovery falls back to the active path, judges the intact .part segment under active.json, and no manifest finding blocks a clip that is whole",
       "kind": "active"
     },
     {
