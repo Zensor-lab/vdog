@@ -19,7 +19,7 @@ recorded. A CONFIGURED value can never be reported as detected.
 | Unit tag (opaque label) | `PENDING` | owner photo of silk/label | PENDING |
 | Base board marking | `PENDING` | owner photo (bottom silk) | PENDING |
 | Sense expansion board | `PENDING` | owner photo (camera/ribbon presence) | PENDING |
-| Camera module + ribbon | `PENDING` | owner photo; sensor probing is **1.3** (deviation recorded in implementation-plan §1.2) | PENDING |
+| Camera module + ribbon | `PENDING` | owner photo; sensor probing is **1.3** (deviation recorded in implementation-plan §1.2). 1.3 Part A desk work IMPLEMENTED (BUILD/HOST, pending review): portable sensor-identity + capture cores host-tested against a fake driver, IDF adapter compiles link-only — **no probing has run**, on-silicon identity stays PENDING for Part B under owner direction | PENDING |
 | Flash part marking | `PENDING` | owner photo (can be read via `esp_flash_read_id` only in a Part B session) | PENDING |
 | PSRAM marking | `PENDING` | owner photo — must distinguish the documented XIAO ESP32S3 Sense (8 MB flash / 8 MB **octal** PSRAM) from **Plus / N16R8 / classic** variants | PENDING |
 | Board revision determination | `PENDING` | silk + `esp_chip_info` revision (Part B) | PENDING |

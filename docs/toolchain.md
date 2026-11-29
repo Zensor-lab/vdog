@@ -687,3 +687,147 @@ follow-up (the plan's 0.9-pending guard excludes it from this PR). Both
 collision states remain preserved at `tmp/opencode/1.2-collision-20261128/`
 for byte comparison. Ruling communicated in-thread (msg_416a06b416e2) and to
 the other session with a freeze request (msg_903c3a320897).
+
+### What package 1.3 added (Part A desk work, 2026-11-28)
+
+- **No toolchain movement.** Platform `platformio/espressif32` 8.0.0,
+  framework 4.60100.0 (IDF v6.1.0), toolchain 15.2.0+20251204 and the
+  component manager are unchanged; `espressif/esp32-camera` stays pinned at
+  **2.1.9** with transitive `esp_jpeg` **1.3.2** in `firmware/dependencies.lock`
+  (unchanged after a full `pio run` — `git diff --exit-code` clean; no
+  `idf_component.yml`, `sdkconfig.defaults` or `platformio.ini` edits). The
+  local `vdog-core` library was bumped **1.2.0 → 1.3.0** with the new headers
+  so the version-keyed native lib cache picks them up (known 1.2 trap).
+- **New portable core**: `core/vdog_sensor.{h,c}` (sensor identity model,
+  PID classification, configured-profile comparison) and
+  `core/vdog_capture.{h,c}` (driver-vtable capture: acquire/validate/enqueue/
+  pop/release ownership, media-v1 hard bounds 1..2,097,152 B and
+  1..1,600 px, marker-level JPEG structure validation against the exact
+  ITU-T T.81 SOF set, timestamp-tie drops, measured FPS/memory/drop counters,
+  reviewed camera pin-map claim gate). The core-purity gate now scans
+  **15 portable-core files** (was 11), still zero forbidden tokens.
+- **New ESP-IDF component** `firmware/components/vdog_camera` (added to
+  `firmware/src/CMakeLists.txt` REQUIRES): the only place allowed to touch
+  `esp_camera.h`/`sensor.h`; adapter compiles clean against the pinned
+  driver but nothing calls it — link-only proof: the final ELF contains no
+  `vdog_capture_*`, `vdog_sensor_*` or adapter symbols; the only camera-adjacent
+  symbols (`esp_camera_deinit`, `vdog_camera_deinit_ref`) are the pre-existing
+  `main.c` reference, and `main.c` is byte-identical to `main`.
+- **Build sizes with the camera linked**: RAM 19,216 B / 327,680 (5.9%) on
+  this bench's clean rebuild (19,212 B on some incremental builds — a 4 B
+  environment-dependent difference; the independent reviewer measured
+  19,216 B on their clean build; flash matches to the byte
+  at both benches), Flash 217,673 B / 3,145,728 (6.9%), esptool image
+  218,096 B; zero `warning:` lines in the board build.
+- **Host suites**: 8 environments-tests, **133 cases** (was 80) —
+  `test_vdog_sensor` 13 cases, `test_vdog_capture` 40 cases incl. 4 REAL-adapter
+  lifecycle cases compiled from the target source against a host frame-source
+  stub (validator
+  battery incl. every strict prefix of a canonical stream, NO_SCAN +
+  empty-scan/reserved-marker/entropy fill/restart cases, queue-full vs pool-exhaustion as distinct
+  conditions, timestamp ties, FIFO order, measured FPS proven from
+  timestamps, allocator-fact memory reconciled against a preallocated
+  slot pool, delivery-aliasing and deferred-teardown regressions,
+  identity-gate battery, pin-map negative/role-swap battery). All 8 embedded test builds
+  compile/link `[SKIPPED]` warning-free; the `test_vdog_ota_confirm` runner
+  gained the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard so its
+  embedded link no longer fails (behavior-neutral for the native harness).
+- **Review rounds folded into this package (pre-push)**: the ESP32 firmware
+  reviewer returned REQUEST CHANGES at `a8b33ae` — the MAJOR `len==1`
+  validator over-read (parser now refuses any frame shorter than 2 bytes
+  before touching `data[1]`; the prefix sweep runs against exact-size heap
+  copies) and the release-identity gap (consumer tokens now tracked:
+  double/forged releases refused without touching the driver; pop bounded
+  at 8 outstanding) plus `accept_probe` evidence-tag enforcement, adapter
+  retry `esp_camera_deinit()` + usable-after-failed-init shutdown,
+  init propagating the specific sensor verdict, and the dead OVERSIZE
+  invalid-counter arm. **Reviewer round 2 returned REQUEST CHANGES at
+  `7bbb0d5`** — five findings, all folded here: deferred adapter teardown
+  (the pinned frame source frees ALL buffers at deinit, including popped
+  ones — `shutdown` now returns VDOG_OK and completes the teardown from the
+  core's `all_returned` hook when the last consumer frame comes back;
+  re-init/start while owned returns the new `VDOG_ERR_CAMERA_OWNED`),
+  per-DELIVERY release identity (pop assigns a nonzero monotonic `serial`;
+  release must present token+data+len+serial — the driver reuses buffer
+  descriptors with repeated lengths, so token/address/length alone are NOT
+  an identity; the fake preallocates stable slots so the aliasing bug is
+  reproducible), a start-time identity gate (delivery requires a measured,
+  qualified identity matching the configured expectation;
+  `VDOG_ERR_SENSOR_REJECT` otherwise), a REQUIRED scan in the validator
+  (SOF+EOI without SOS => `VDOG_JPEG_NO_SCAN`) plus in-scan FF fill runs /
+  RSTn / TEM handling per T.81 B.2.4.4, and allocator-fact memory telemetry
+  through the optional `alloc_stats` vtable hook (the adapter measures the
+  PSRAM the frame pool consumed, never payload sums). **Reviewer round 3
+  returned REQUEST CHANGES at `d9786b4`** — four findings, all folded at
+  the next head: the adapter singleton is now a portable OWNER TICKET
+  (`vdog_capture_owner_claim/release/holds`) held from init until
+  teardown has TRULY completed — re-init of the owning handle and a fresh
+  handle during the deferred window are both refused before any state
+  mutation (the round-2 guard could be bypassed both ways); the delivery
+  serial moved to a process-wide monotonic counter (a per-capture counter
+  restarted at 1 after a clean restart and could alias a retained struct
+  from the previous session); the validator's entropy walk now admits
+  ONLY 0x00/TEM/RSTn in-scan (reserved JPG-extension markers go back to
+  the length-validating segment walk) and a scan header with ZERO entropy
+  octets is NO_SCAN; and allocator snapshots refresh at the right moments
+  — init publishes the pool facts immediately, both teardown paths
+  re-publish zeros, and the fake's counters share the adapter's meanings
+  exactly (bytes_* = committed pool while the session is up; buffers_* =
+  checked-out accounting + capacity). **Reviewer round 4 returned
+  REQUEST CHANGES at `1123dff`** — four findings folded at the next
+  heads (`1320159` metric-timing addendum + round-4 fold): every
+  post-claim init failure path releases the owner ticket (a rejected
+  config/pin map no longer locks out retries); init initializes ALL
+  handle state before any callback observes it (nonzero-filled caller
+  storage cannot surface a bogus allocator peak or phantom owned state);
+  the process-wide sharables are atomic (CAS claim, fetch-add delivery
+  serial, via compiler __atomic builtins — no C11 stdatomic.h crosses
+  into C++ TUs) with the per-context serialization contract stated
+  normatively in the header; and inside a scan a stuffed 0x00 escapes
+  exactly ONE coded 0xFF (FF FF 00 => MALFORMED — fill belongs before
+  markers only). `vdog_camera_step` also returns the documented
+  VDOG_ERR_CAPTURE_SHUTDOWN after teardown. **Round-4 follow-up:** the four
+  adapter behaviors are now asserted THROUGH the real adapter source — the
+  native suite compiles `components/vdog_camera/vdog_camera_idf.c` directly
+  into the capture test binary against a small host frame-source stub
+  (`test_vdog_capture/esp_camera_stub.{c,h}` + ESP-platform-guarded stub
+  headers), covering init rollback (rejected config/map/pump failure, then
+  corrected retry), first-use with 0xAA-filled caller storage (deterministic
+  allocator facts, no phantom owned), post-teardown `VDOG_ERR_CAPTURE_
+  SHUTDOWN`, and the deferred `esp_camera_deinit` window through the core's
+  `all_returned` hook — with the fake now mirroring the adapter EXACTLY
+  (reviewer round 5: the driver session falls at COMPLETION inside the
+  `all_returned` hook, never at stop, gated by the core's consumer-held
+  count like the adapter's deferral condition; the deferred tests assert
+  the pool LIVE before the last release and ZERO after, and removing the
+  core's post-hook allocator refresh now FAILS three cases —
+  mutation-proven, where round 3's pre-drop fake passed with it removed).
+  **Reviewer round 6 (verdict computed at `71e6419`)** added one validator
+  rule: the supported payload class is single-frame (non-hierarchical,
+  T.81 B.2.2/B.3), so a SECOND SOF — even byte-identical to the first,
+  landing after a completed scan where `saw_scan` would otherwise be
+  inherited and the second frame could reach EOI scanless — is
+  `VDOG_JPEG_MALFORMED` (builder defect `scanless_sof` + battery case;
+  mutation-proven: disabling the guard reddens exactly that assertion).
+  **Reviewer round 8** caught the round-5 fake over-correcting: the core
+  calls the `all_returned` hook on EVERY release that empties the held
+  list — including ordinary mid-session releases — while the adapter
+  deinits only with a shutdown pending. The fake now mirrors that gate
+  exactly (`defer_deinit` set by a held-back stop, cleared by the hook;
+  the event counter counts REAL deferred teardowns), and
+  `test_release_double_refused_pop_empty` asserts the pool stays
+  committed after a normal release (active bytes, zero checkouts, zero
+  teardowns) — removing the gate reddens it plus both deferred cases
+  (mutation-proven, restored byte-identical).
+  (Target build unaffected: platformio.ini untouched,
+  embedded battery compiles the guards out, RAM/flash unchanged).
+  The independent test engineer returned VERIFIED
+  WITH FINDINGS: pool exhaustion now reaches the fake's real
+  exhaustion branch (counter-proven), FIFO queue order asserted, peak
+  counters asserted exactly, the validator covers COM/DRI/lying-DHT-length
+  and the SOF candidate set beyond `0xC0` (`0xC2` accepted; `0xC4/C8/CC`
+  never credited), and every negative pin-map case asserts the `why`.
+- **Host battery (this Mac)**: `pio test -e native` 133/133; purity + board
+  gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
+  `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
+  operations were performed.
