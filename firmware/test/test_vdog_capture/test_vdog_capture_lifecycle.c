@@ -472,6 +472,10 @@ void test_deferred_teardown_contract(void)
      * once, when the last consumer frame returned — the deferred-
      * completion contract the target adapter's teardown depends on. */
     TEST_ASSERT_EQUAL_UINT(1u, g_fake.all_returned_events);
+    /* Reviewer P2 (round 3): once the deferred completion freed the pool,
+     * the counters report NOTHING live (re-refreshed after the hook). */
+    ASSERT_U64(0u, snap().bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap)); /* idemp */
     assert_zero_leak();
 }

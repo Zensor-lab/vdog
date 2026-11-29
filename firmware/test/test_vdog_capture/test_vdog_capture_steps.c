@@ -347,6 +347,12 @@ void test_measured_memory_counters(void)
     vdog_capture_metrics_t m;
     size_t len_valid, len_bad;
     init_default(2u);
+    /* Reviewer P2 (round 3): allocator facts are published from INIT —
+     * the committed pool is live before the first capture, nothing is
+     * checked out. */
+    m = snap();
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES, m.bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(0u, m.buffers_live);
     jpeg_opts_valid(&o, 640u, 480u);
     len_valid = build_jpeg(g_buf, &o);
     jpeg_opts_valid(&o, 640u, 480u); o.drop_eoi = 1;
