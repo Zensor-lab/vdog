@@ -770,7 +770,20 @@ the other session with a freeze request (msg_903c3a320897).
   — init publishes the pool facts immediately, both teardown paths
   re-publish zeros, and the fake's counters share the adapter's meanings
   exactly (bytes_* = committed pool while the session is up; buffers_* =
-  checked-out accounting + capacity).
+  checked-out accounting + capacity). **Reviewer round 4 returned
+  REQUEST CHANGES at `1123dff`** — four findings folded at the next
+  heads (`1320159` metric-timing addendum + round-4 fold): every
+  post-claim init failure path releases the owner ticket (a rejected
+  config/pin map no longer locks out retries); init initializes ALL
+  handle state before any callback observes it (nonzero-filled caller
+  storage cannot surface a bogus allocator peak or phantom owned state);
+  the process-wide sharables are atomic (CAS claim, fetch-add delivery
+  serial, via compiler __atomic builtins — no C11 stdatomic.h crosses
+  into C++ TUs) with the per-context serialization contract stated
+  normatively in the header; and inside a scan a stuffed 0x00 escapes
+  exactly ONE coded 0xFF (FF FF 00 => MALFORMED — fill belongs before
+  markers only). `vdog_camera_step` also returns the documented
+  VDOG_ERR_CAPTURE_SHUTDOWN after teardown.
   The independent test engineer returned VERIFIED
   WITH FINDINGS: pool exhaustion now reaches the fake's real
   exhaustion branch (counter-proven), FIFO queue order asserted, peak
