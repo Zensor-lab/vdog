@@ -38,6 +38,9 @@ extern "C" {
 /* Adapter status codes (portable codes live in the core headers). */
 #define VDOG_ERR_CAMERA_INIT (-50) /* frame source never came up          */
 #define VDOG_ERR_CAMERA_STATE (-51) /* used before init / after shutdown   */
+#define VDOG_ERR_CAMERA_OWNED (-52) /* teardown deferred: the driver is    */
+                                     /* still owned until consumer frames  */
+                                     /* return (reviewer P1)               */
 
 typedef struct {
     vdog_capture_t cap;            /* portable queue/validator/telemetry   */
@@ -47,6 +50,12 @@ typedef struct {
     uint8_t driver_ready;          /* frame source initialized             */
     uint8_t probed_ok;             /* probed field valid                   */
     uint8_t init_attempts;         /* attempts used by vdog_camera_init    */
+    uint8_t defer_deinit;          /* shutdown held back while consumer     */
+                                   /* frames are outstanding (P1)          */
+    uint8_t fb_live;               /* acquired-and-not-returned frame      */
+                                   /* buffers (measured, not requested)    */
+    uint32_t fb_bytes;             /* PSRAM bytes per frame buffer,        */
+                                   /* MEASURED at init (0 until known)     */
     uint64_t ts_fallback_count;    /* frames with unset driver timestamp   */
 } vdog_camera_handle_t;
 
@@ -72,16 +81,26 @@ int vdog_camera_probe_identity(vdog_camera_handle_t *h,
                                vdog_sensor_id_t *out,
                                int *compare_out);
 
-/* Portable lifecycle wrappers (thin — see vdog_capture.h contract). */
+/* Start delivery ONLY on a measured, qualified, matching identity
+ * (vdog_capture_identity_gate — reviewer P2): unprobed, probe-failed,
+ * UNKNOWN/OV2640 or a kind contradicting the configured expectation is
+ * refused (the specific sensor verdict, or VDOG_ERR_SENSOR_REJECT when
+ * nothing was ever measured) and the frame source never streams. Also
+ * refused VDOG_ERR_CAMERA_OWNED while a deferred teardown owns the
+ * driver. */
 int vdog_camera_start(vdog_camera_handle_t *h);
 int vdog_camera_step(vdog_camera_handle_t *h);
 int vdog_camera_pop(vdog_camera_handle_t *h, vdog_capture_frame_t *out);
 int vdog_camera_release(vdog_camera_handle_t *h,
                         const vdog_capture_frame_t *frame);
 
-/* Drain/stop through the core, then deinitialize the frame source once.
- * Idempotent; post-shutdown step/pop rejected by the core with
- * VDOG_ERR_CAPTURE_SHUTDOWN. */
+/* Drain/stop through the core, then deinitialize the frame source —
+ * UNLESS consumer-held frames are outstanding: esp_camera_deinit frees
+ * EVERY framebuffer including popped ones, so teardown is deferred
+ * (still VDOG_OK — the core's scope is complete) and runs the moment
+ * the last frame returns (core all_returned hook). Re-init/start while
+ * owned => VDOG_ERR_CAMERA_OWNED. Idempotent; post-shutdown step/pop
+ * rejected by the core with VDOG_ERR_CAPTURE_SHUTDOWN. */
 int vdog_camera_shutdown(vdog_camera_handle_t *h);
 
 /* Copy MEASURED capture telemetry (frames/drops/invalids/measured FPS/

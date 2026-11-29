@@ -1,9 +1,14 @@
 /*
  * Shared HOST test fixtures — definitions (package 1.3 capture suite).
- * The fake driver enforces the ownership contract from the driver side:
- * every buffer is malloc'd on acquire and freed on release EXACTLY once
- * (held-flag + pointer checks), so any path that forgets a release fails
- * loudly and assert_zero_leak() proves the core's zero-leak guarantee.
+ * The fake driver models the TARGET allocator honestly (reviewer P2):
+ * slots are PREALLOCATED at fake_pool() with a fixed FAKE_SLOT_BYTES
+ * (the PSRAM pool is allocated at init and reused across deliveries,
+ * so addresses are stable and payloads never size the accounting —
+ * allocator facts and payload lengths are distinct). The ownership
+ * contract is enforced driver-side with held-flags + exactly-once
+ * accounting (acquire_events == release_events), so any path that
+ * forgets a release fails loudly and assert_zero_leak() proves the
+ * core's zero-leak guarantee.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -17,17 +22,53 @@ vdog_capture_t g_cap;
 vdog_sensor_config_t g_cfg;
 uint8_t g_buf[JPEG_MAX];
 
+static void pool_alloc_all(void)
+{
+    unsigned s;
+
+    for (s = 0u; s < g_fake.pool_n; ++s) {
+        g_fake.pool_buf[s] = (uint8_t *)malloc(FAKE_SLOT_BYTES);
+        TEST_ASSERT_NOT_NULL(g_fake.pool_buf[s]);
+        memset(g_fake.pool_buf[s], 0, FAKE_SLOT_BYTES);
+        g_fake.mallocs++;
+    }
+}
+
+static void pool_free_all(void)
+{
+    unsigned s;
+
+    for (s = 0u; s < FAKE_POOL; ++s) {
+        if (g_fake.pool_buf[s] != NULL) {
+            free(g_fake.pool_buf[s]);
+            g_fake.pool_buf[s] = NULL;
+        }
+        g_fake.pool_held[s] = 0u;
+    }
+}
+
 void fake_reset(void)
 {
+    unsigned n = g_fake.pool_n;
+    unsigned keep_pool = (n != 0u) ? n : 2u;
+
+    pool_free_all();
     memset(&g_fake, 0, sizeof(g_fake));
-    g_fake.pool_n = 2u;           /* the plan's two-buffer pool            */
+    g_fake.pool_n = keep_pool;    /* same pool geometry across resets      */
+    pool_alloc_all();
 }
 
 void fake_pool(unsigned n)
 {
     TEST_ASSERT_NOT_EQUAL(0u, n);
     TEST_ASSERT_LESS_OR_EQUAL_UINT(FAKE_POOL, n);
+    if (n == g_fake.pool_n && g_fake.mallocs == n) {
+        return;                   /* already armed at this size            */
+    }
+    pool_free_all();
     g_fake.pool_n = n;
+    g_fake.mallocs = 0u;
+    pool_alloc_all();             /* preallocated NOW — never per-acquire  */
 }
 
 void fake_feed(const uint8_t *bytes, size_t len, uint64_t t_us)
@@ -79,24 +120,24 @@ static int fake_acquire(void *ctx, vdog_capture_frame_t *out)
         f->pool_exhausted++;             /* the genuine exhaustion branch  */
         return -2;                       /* pool exhaustion: frame stays   */
     }
-    buf = (uint8_t *)malloc(i->len == 0u ? 1u : i->len);
-    TEST_ASSERT_NOT_NULL(buf);
-    if (i->bytes != NULL) {
-        memcpy(buf, i->bytes, i->len);
-    } else {
-        memset(buf, 0, i->len);
+    buf = f->pool_buf[s];
+    TEST_ASSERT_NOT_NULL(buf);           /* preallocated at fake_pool()    */
+    if (i->bytes != NULL && !i->no_copy) {
+        size_t n = i->len < FAKE_SLOT_BYTES ? i->len : FAKE_SLOT_BYTES;
+        memcpy(buf, i->bytes, n);        /* oversize injections are not    */
+    } else if (i->bytes == NULL) {       /* copied — the payload is huge   */
+        memset(buf, 0, FAKE_SLOT_BYTES); /* and never validated            */
     }
-    f->pool_buf[s] = buf;
     f->pool_held[s] = 1u;
-    f->mallocs++;
-    f->alloc_live += i->len;
+    f->acquire_events++;
+    f->alloc_live += FAKE_SLOT_BYTES;    /* SLOT bytes: never payload len  */
     if (f->alloc_live > f->alloc_peak) {
         f->alloc_peak = f->alloc_live;
     }
-    f->alloc_total += i->len;
+    f->alloc_total += FAKE_SLOT_BYTES;
     f->inj_next++;
     f->acquire_calls++;
-    out->data = buf;
+    out->data = (i->bytes != NULL && i->no_copy) ? i->bytes : buf;
     out->len = i->len;
     out->t_us = i->t_us;
     out->token = (void *)(uintptr_t)s;
@@ -112,20 +153,36 @@ static void fake_release(void *ctx, const vdog_capture_frame_t *frame)
     s = (unsigned)(uintptr_t)frame->token;
     TEST_ASSERT_LESS_THAN_UINT(f->pool_n, s);
     TEST_ASSERT_EQUAL_UINT8(1u, f->pool_held[s]);   /* exactly-once proof  */
-    TEST_ASSERT_EQUAL_PTR(f->pool_buf[s], (void *)frame->data);
-    free(f->pool_buf[s]);
-    f->pool_buf[s] = NULL;
-    f->pool_held[s] = 0u;
+    f->pool_held[s] = 0u;                            /* slot stays armed   */
     f->frees++;
-    if (frame->len != 0u) {
-        TEST_ASSERT_NOT_EQUAL(0u, f->alloc_live);   /* never underflow     */
-    }
-    f->alloc_live -= frame->len;
+    f->release_events++;
+    TEST_ASSERT_NOT_EQUAL(0u, f->alloc_live);       /* never underflow     */
+    TEST_ASSERT_TRUE(f->alloc_live >= FAKE_SLOT_BYTES);
+    f->alloc_live -= FAKE_SLOT_BYTES;               /* SLOT bytes          */
     f->release_calls++;
+}
+
+int fake_alloc_stats(void *ctx, vdog_capture_alloc_stats_t *out)
+{
+    fake_t *f = (fake_t *)ctx;
+
+    out->bytes_live = f->alloc_live;
+    out->bytes_peak = f->alloc_peak;
+    out->bytes_total = f->alloc_total;
+    out->buffers_live = f->alloc_live / FAKE_SLOT_BYTES;
+    out->buffers_peak = (uint32_t)(f->alloc_peak / FAKE_SLOT_BYTES);
+    out->buffers_total = f->acquire_events;
+    return VDOG_OK;
+}
+
+uint8_t fake_consumer_held(void)
+{
+    return vdog_capture_consumer_held(&g_cap);
 }
 
 const vdog_capture_driver_t g_driver = {
     fake_start, fake_stop, fake_acquire, fake_release,
+    fake_alloc_stats, /* all_returned = */ NULL,
 };
 
 void cfg_vga(uint16_t nominal_fps)
@@ -164,7 +221,7 @@ void assert_zero_leak(void)
     vdog_capture_metrics_t m = snap();
     TEST_ASSERT_EQUAL_UINT32(0u, m.buffers_live);
     ASSERT_U64(0u, m.bytes_live);
-    TEST_ASSERT_EQUAL_UINT(g_fake.mallocs, g_fake.frees);
+    TEST_ASSERT_EQUAL_UINT(g_fake.acquire_events, g_fake.release_events);
     ASSERT_U64(0u, g_fake.alloc_live);
 }
 
@@ -188,11 +245,21 @@ void jpeg_opts_valid(jpeg_opts_t *o, uint16_t w, uint16_t h)
     o->sos = 1;
     o->stuffing = 1;
     o->sof_marker = 0xC0u;
+    o->no_scan = 0;
 }
 
 size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
 {
     size_t i = 0u;
+    jpeg_opts_t eff;               /* no_scan derived view (never dangles:
+                                    * lives for the whole build)            */
+
+    if (o->no_scan) {
+        eff = *o;
+        eff.sos = 0;                                 /* SOF+EOI, no scan   */
+        eff.stuffing = 0;
+        o = &eff;
+    }
 
     if (!o->drop_soi) {
         b[i++] = 0xFFu; b[i++] = 0xD8u;                  /* SOI            */
@@ -258,6 +325,12 @@ size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
             b[i++] = 0xFFu; b[i++] = 0x00u;              /* FF 00 stuffed  */
             b[i++] = 0xFFu; b[i++] = 0xD0u;              /* RST0 standalone*/
             b[i++] = 0xFFu; b[i++] = 0x00u;
+        }
+        if (o->fill_before_rst) {
+            b[i++] = 0xFFu;                       /* FF fill run (T.81     */
+            b[i++] = 0xFFu;                       /*  B.2.4.4) before an   */
+            b[i++] = 0xFFu;                       /* in-scan restart       */
+            b[i++] = 0xD1u;
         }
         b[i++] = 0x33u;
     }

@@ -34,7 +34,7 @@ void test_step_enqueues_valid(void)
     ASSERT_U64(0u, m.frames_dropped);
     ASSERT_U64(0u, m.frames_invalid);
     TEST_ASSERT_EQUAL_UINT32(1u, m.buffers_live);   /* queue owns buffer   */
-    ASSERT_U64((uint64_t)len, m.bytes_total);
+    ASSERT_U64(g_fake.alloc_total, m.bytes_total);  /* allocator facts (P2)*/
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got));
     ASSERT_U64(1000ull, got.t_us);
     TEST_ASSERT_EQUAL_UINT8(0xFFu, got.data[0]);
@@ -189,6 +189,7 @@ static void run_single_defect(const jpeg_opts_t *o, size_t len,
     const char *nm;
 
     (void)o;
+    (void)expect_name;   /* the counter assert below already pins the reason */
     before = snap();
     fake_feed(g_buf, len, before.last_retained_t_us + 1ull);
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_INVALID, vdog_capture_step(&g_cap));
@@ -219,6 +220,9 @@ static void run_single_defect(const jpeg_opts_t *o, size_t len,
     } else if (strcmp(nm, "zero_len") == 0) {
         ASSERT_U64(before.invalid_zero_len + 1u,
                                  after.invalid_zero_len);
+    } else if (strcmp(nm, "no_scan") == 0) {
+        ASSERT_U64(before.invalid_no_scan + 1u,
+                                 after.invalid_no_scan);
     } else {
         TEST_FAIL_MESSAGE("unexpected verdict in battery");
     }
@@ -270,6 +274,10 @@ void test_step_invalid_battery_releases_cleanly(void)
     jpeg_opts_valid(&o, 640u, 480u); o.ff00_before_marker = 1;
     len = build_jpeg(g_buf, &o);
     run_single_defect(&o, len, VDOG_JPEG_MALFORMED, "malformed");
+
+    jpeg_opts_valid(&o, 640u, 480u); o.no_scan = 1;
+    len = build_jpeg(g_buf, &o);
+    run_single_defect(&o, len, VDOG_JPEG_NO_SCAN, "no_scan");
 }
 
 void test_step_acquire_failure_counts(void)
@@ -337,8 +345,6 @@ void test_measured_memory_counters(void)
     jpeg_opts_t o;
     vdog_capture_metrics_t m;
     size_t len_valid, len_bad;
-    uint64_t expected_bytes;
-
     init_default(2u);
     jpeg_opts_valid(&o, 640u, 480u);
     len_valid = build_jpeg(g_buf, &o);
@@ -355,25 +361,21 @@ void test_measured_memory_counters(void)
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_INVALID, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_DROP_TS_TIE, vdog_capture_step(&g_cap));
 
-    expected_bytes = (uint64_t)len_valid
-                   + ((uint64_t)VDOG_CAPTURE_MAX_FRAME_BYTES + 1u)
-                   + (uint64_t)len_bad + (uint64_t)len_valid;
+    /* Reviewer P2: memory counters are ALLOCATOR facts measured at the
+     * driver boundary (fixed preallocated slots here, the PSRAM pool on
+     * target) — NOT sums of JPEG payload lengths. */
     m = snap();
     ASSERT_U64(4u, m.buffers_total);   /* every acquire seen  */
-    ASSERT_U64(expected_bytes, m.bytes_total);
-    /* TE MAJOR-3: exact peaks — the widest live window is valid+oversize
-     * (two buffers); the invalid and tie windows are strictly narrower. */
+    ASSERT_U64(4ull * FAKE_SLOT_BYTES, m.bytes_total);
     TEST_ASSERT_EQUAL_UINT32(2u, m.buffers_peak);
-    ASSERT_U64((uint64_t)len_valid
-                   + ((uint64_t)VDOG_CAPTURE_MAX_FRAME_BYTES + 1u),
-               m.bytes_peak);
+    ASSERT_U64(2ull * FAKE_SLOT_BYTES, m.bytes_peak);
     ASSERT_U64(1u, m.frames_accepted);
     TEST_ASSERT_EQUAL_UINT32(1u, m.buffers_live);   /* one queued frame    */
-    /* every counter agrees with the fake allocator's independent facts */
-    TEST_ASSERT_EQUAL_UINT(4u, g_fake.mallocs);
-    TEST_ASSERT_EQUAL_UINT(3u, g_fake.frees);
-    ASSERT_U64(expected_bytes, g_fake.alloc_total);
-    ASSERT_U64((uint64_t)len_valid, g_fake.alloc_live);
+    ASSERT_U64(1ull * FAKE_SLOT_BYTES, m.bytes_live);
+    /* payload accounting stays DISTINCT from allocator facts */
+    TEST_ASSERT_NOT_EQUAL((uint64_t)len_valid, m.bytes_live);
+    ASSERT_U64(4ull * FAKE_SLOT_BYTES, g_fake.alloc_total);
+    ASSERT_U64(1ull * FAKE_SLOT_BYTES, g_fake.alloc_live);
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));  /*drain  */
     assert_zero_leak();

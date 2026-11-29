@@ -137,9 +137,15 @@ void test_consumer_holds_during_shutdown(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got)); /* held */
     /* shutdown drains the QUEUED buffer; the consumer-held one is still
      * released exactly once afterwards by its owner */
+    TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
     TEST_ASSERT_EQUAL_UINT32(1u, snap().buffers_live);
+    TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
+    /* promised shutdown status (P1): success covers the core's scope
+     * while the consumer still owns a frame; the driver defers teardown */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap)); /* idemp */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got));
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&g_cap));
     assert_zero_leak();
 }
 
@@ -313,7 +319,7 @@ void test_release_identity_and_held_overflow(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_b));
     TEST_ASSERT_EQUAL_UINT32(2u, snap().buffers_live);
     rc = g_fake.release_calls;
-    forged = got_a;                          /* same struct, forged content */
+    forged = got_b;                           /* same struct, forged content */
     forged.data = (const uint8_t *)g_buf;
     forged.len = 3u;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
@@ -359,6 +365,145 @@ void test_release_identity_and_held_overflow(void)
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &heldf[k]));
     }
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &heldf[0]));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap)); /*drains*/
+    assert_zero_leak();
+}
+
+/* ---- reviewer round 2, P1: per-delivery identity + deferred teardown --- */
+
+void test_delivery_aliasing_regression(void)
+{
+    jpeg_opts_t o;
+    vdog_capture_frame_t old_copy, got_a, forged;
+    size_t len;
+    unsigned rc;
+
+    /* The driver reuses ONE buffer: same token, same address, same
+     * length across deliveries (preallocated pool + no_copy payloads).
+     * token+data+len alone would alias; the core-assigned serial must
+     * refuse the stale release WITHOUT touching the driver, and only
+     * the live delivery may return the buffer. */
+    init_default(4u);
+    jpeg_opts_valid(&o, 640u, 480u);
+    len = build_jpeg(g_buf, &o);
+    fake_feed(g_buf, len, 1ull);
+    g_fake.inj[0].no_copy = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_a));
+    old_copy = got_a;                          /* consumer kept a copy     */
+    ASSERT_U64(1ull, old_copy.serial);         /* pop assigns delivery ids */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_a));
+
+    fake_feed(g_buf, len, 2ull);               /* SAME driver buffer again */
+    g_fake.inj[1].no_copy = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_a));
+    ASSERT_U64(2ull, got_a.serial);
+    TEST_ASSERT_EQUAL_PTR(old_copy.data, got_a.data); /* identical identity */
+    TEST_ASSERT_EQUAL_PTR(old_copy.token, got_a.token);
+    ASSERT_U64((uint64_t)old_copy.len, (uint64_t)got_a.len);
+
+    rc = g_fake.release_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,       /* stale copy refused */
+                          vdog_capture_release(&g_cap, &old_copy));
+    TEST_ASSERT_EQUAL_UINT(rc, g_fake.release_calls); /* driver untouched   */
+    forged = got_a;                                   /* serial tampered    */
+    forged.serial = 999ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_capture_release(&g_cap, &forged));
+    TEST_ASSERT_EQUAL_UINT(rc, g_fake.release_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_a));
+    TEST_ASSERT_EQUAL_UINT(rc + 1u, g_fake.release_calls);
+    ASSERT_U64(2ull, vdog_capture_delivery_serial(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
     assert_zero_leak();
+}
+
+void test_deferred_teardown_contract(void)
+{
+    jpeg_opts_t o;
+    vdog_capture_frame_t held1, held2, late;
+    size_t len;
+
+    /* The core half of the adapter's deferred-deinit contract: shutdown
+     * is VDOG_OK while frames are outstanding, the driver sees no stop
+     * beyond the core's own, consumer-held buffers are NOT force-released
+     * (the adapter must therefore hold esp_camera_deinit back), and the
+     * late releases return them exactly once. */
+    init_default(2u);
+    jpeg_opts_valid(&o, 640u, 480u);
+    len = build_jpeg(g_buf, &o);
+    fake_feed(g_buf, len, 1ull);
+    fake_feed(g_buf, len, 2ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &held1));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &held2));
+    TEST_ASSERT_EQUAL_UINT8(2u, vdog_capture_consumer_held(&g_cap));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
+    TEST_ASSERT_EQUAL_UINT(1u, g_fake.stop_calls);
+    TEST_ASSERT_EQUAL_UINT8(2u, vdog_capture_consumer_held(&g_cap));
+    TEST_ASSERT_EQUAL_UINT32(2u, snap().buffers_live); /* not force-freed   */
+    ASSERT_U64(2ull * FAKE_SLOT_BYTES, snap().bytes_live);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_SHUTDOWN, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_SHUTDOWN,
+                          vdog_capture_pop(&g_cap, &late));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &held1));
+    TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &held2));
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&g_cap));
+    /* the driver's all_returned hook has fired (host fake: NULL hook is
+     * fine; the adapter's version would complete the deferred deinit) */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap)); /* idemp */
+    assert_zero_leak();
+}
+
+void test_identity_gate(void)
+{
+    vdog_sensor_id_t id;
+    vdog_sensor_config_t cfg;
+
+    /* Reviewer P2: delivery requires MEASURED + qualified + matching. */
+    cfg.profile = VDOG_SENSOR_PROFILE_VGA;
+    cfg.expected_kind = VDOG_SENSOR_KIND_OV5640;
+    cfg.nominal_fps = 30u;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_capture_identity_gate(NULL, &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_capture_identity_gate(&id, NULL));
+
+    /* never probed => reject, no frames may flow */
+    vdog_sensor_id_from_probe(VDOG_SENSOR_PID_OV5640, &id);
+    id.probed = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_REJECT,
+                          vdog_capture_identity_gate(&id, &cfg));
+
+    /* probed flag forged onto a CONFIGURED tag => SOURCE */
+    vdog_sensor_id_from_config(VDOG_SENSOR_KIND_OV5640, &id);
+    id.probed = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_SOURCE,
+                          vdog_capture_identity_gate(&id, &cfg));
+
+    /* stubbed OV2640 (the adapter repro): specific verdict, never OK */
+    vdog_sensor_id_from_probe(VDOG_SENSOR_PID_OV2640, &id);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_UNQUALIFIED,
+                          vdog_capture_identity_gate(&id, &cfg));
+
+    /* unknown probed ID */
+    vdog_sensor_id_from_probe(0x1234u, &id);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_UNKNOWN,
+                          vdog_capture_identity_gate(&id, &cfg));
+
+    /* qualified OV3660 contradicting the configured OV5640 => MISMATCH */
+    cfg.expected_kind = VDOG_SENSOR_KIND_OV3660;
+    vdog_sensor_id_from_probe(VDOG_SENSOR_PID_OV5640, &id);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SENSOR_MISMATCH,
+                          vdog_capture_identity_gate(&id, &cfg));
+
+    /* measured + qualified + matching => delivery allowed */
+    cfg.expected_kind = VDOG_SENSOR_KIND_OV5640;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_identity_gate(&id, &cfg));
 }

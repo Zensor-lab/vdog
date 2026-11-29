@@ -21,7 +21,7 @@ const vdog_capture_pin_map_t vdog_capture_reviewed_map = {
 static const char *const g_verdict_names[] = {
     "ok", "zero_len", "oversize", "no_soi", "no_eoi", "truncated",
     "malformed", "sof_missing", "sof_mismatch", "sof_overbound",
-    "bad_profile",
+    "no_scan", "bad_profile",
 };
 
 const char *vdog_jpeg_verdict_name(vdog_jpeg_verdict_t verdict)
@@ -75,6 +75,7 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
 {
     size_t i;
     int saw_sof = 0;
+    int saw_scan = 0;
 
     if (len == 0u) {
         return VDOG_JPEG_ZERO_LEN;    /* checked before any dereference     */
@@ -134,6 +135,12 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
              * already pins FFD9 at len-2; anything after an EOI here is
              * trailing data). */
             if (i == len && saw_sof) {
+                /* A frame is not a frame without at least one scan
+                 * (reviewer P2): SOF + EOI with no SOS anywhere is
+                 * NO_SCAN, never OK. */
+                if (!saw_scan) {
+                    return VDOG_JPEG_NO_SCAN;
+                }
                 return VDOG_JPEG_OK;
             }
             return (i != len) ? VDOG_JPEG_MALFORMED
@@ -182,27 +189,42 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
             if (!saw_sof) {
                 return VDOG_JPEG_SOF_MISSING; /* SOS without any SOF        */
             }
-            /* Entropy-coded data: skip FF 00 stuffing and standalone RSTn
-             * until the next real marker (multi-scan streams continue). */
-            while (i < len) {
-                if (data[i] != 0xFFu) {
-                    ++i;
+            saw_scan = 1;             /* the scan header exists (P2)        */
+            /* Entropy-coded data (T.81 B.2.4.4): FF 00 stuffed FF,
+             * restart markers (RSTn) and FF fill runs all stay INSIDE
+             * the scan (reviewer P2 — a fill run before an in-scan
+             * restart is legal and must not eject the walk); only a
+             * real marker returns to the segment walk. Multi-scan
+             * streams continue. */
+            for (;;) {
+                size_t start = i;
+                unsigned fill = 0u;
+                unsigned c;
+                if (i < len && data[i] != 0xFFu) {
+                    ++i;              /* plain entropy octet                */
                     continue;
                 }
-                if (i + 1u >= len) {
-                    return VDOG_JPEG_TRUNCATED; /* dangling FF at the tail  */
+                while (i < len && data[i] == 0xFFu) {
+                    ++i;
+                    ++fill;
                 }
-                {
-                    unsigned c = data[i + 1u];
-                    if (c == 0x00u || (c >= 0xD0u && c <= 0xD7u)) {
-                        i += 2u;
-                        continue;
-                    }
+                if (i >= len) {
+                    return VDOG_JPEG_TRUNCATED; /* entropy never terminated */
                 }
-                break;                /* real marker: back to the walk      */
-            }
-            if (i >= len) {
-                return VDOG_JPEG_TRUNCATED; /* entropy never terminated     */
+                c = data[i];
+                /* Maximal FF run: the code byte decides for the WHOLE run
+                 * (T.81 B.2.4.4 — fill octets before a marker, stuffed
+                 * FF 00, and in-scan RSTn/TEM all keep the scan open; a
+                 * real marker owns the entire run and returns to the
+                 * segment walk from its start). */
+                if (c == 0x00u || (c >= 0xD0u && c <= 0xD7u) ||
+                    c == 0x01u || (c >= 0xF0u && c <= 0xF7u) ||
+                    (c >= 0x02u && c <= 0xBFu && fill >= 2u)) {
+                    ++i;              /* consumes the code octet (i already */
+                    continue;         /* sits past the fill run)            */
+                }
+                i = start;            /* real marker: back to the walk      */
+                break;
             }
             continue;
         }
@@ -221,11 +243,37 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
 
 /* ---- capture context lifecycle ---------------------------------------- */
 
+static void refresh_alloc(vdog_capture_t *c)
+{
+    vdog_capture_alloc_stats_t s;
+
+    /* Allocator facts come from the driver (plan A2d): the target pool
+     * is allocated at init and stays allocated between frames, so
+     * payload lengths are NOT the allocator's live/peak/total. */
+    if (c->driver->alloc_stats != NULL &&
+        c->driver->alloc_stats(c->driver_ctx, &s) == VDOG_OK) {
+        c->m.bytes_live = s.bytes_live;
+        if (s.bytes_peak > c->m.bytes_peak) {
+            c->m.bytes_peak = s.bytes_peak;
+        }
+        c->m.bytes_total = s.bytes_total;
+        c->m.buffers_live = s.buffers_live;
+        if (s.buffers_peak > c->m.buffers_peak) {
+            c->m.buffers_peak = s.buffers_peak;
+        }
+        c->m.buffers_total = s.buffers_total;
+    }
+}
+
 static void account_acquire(vdog_capture_t *c, size_t len)
 {
     vdog_capture_metrics_t *m = &c->m;
 
-    m->buffers_live++;
+    if (c->driver->alloc_stats != NULL) {
+        refresh_alloc(c);             /* driver-reported facts            */
+        return;
+    }
+    m->buffers_live++;                /* host fallback: payload-sized     */
     if (m->buffers_live > m->buffers_peak) {
         m->buffers_peak = m->buffers_live;
     }
@@ -241,6 +289,10 @@ static void account_release(vdog_capture_t *c, size_t len)
 {
     vdog_capture_metrics_t *m = &c->m;
 
+    if (c->driver->alloc_stats != NULL) {
+        refresh_alloc(c);             /* driver-reported facts            */
+        return;
+    }
     if (m->buffers_live == 0u) {
         return; /* guarded by callers; belt-and-braces                      */
     }
@@ -281,6 +333,7 @@ static void count_invalid(vdog_capture_t *c, vdog_jpeg_verdict_t v)
     case VDOG_JPEG_SOF_MISSING:   c->m.invalid_sof_missing++;   break;
     case VDOG_JPEG_SOF_MISMATCH:  c->m.invalid_sof_mismatch++;  break;
     case VDOG_JPEG_SOF_OVERBOUND: c->m.invalid_sof_overbound++; break;
+    case VDOG_JPEG_NO_SCAN:       c->m.invalid_no_scan++;       break;
     default:                      c->m.invalid_bad_profile++;   break;
     }
 }
@@ -430,7 +483,9 @@ int vdog_capture_pop(vdog_capture_t *c, vdog_capture_frame_t *out)
         c->slots[k - 1u] = c->slots[k];
     }
     c->queue_len--;
-    c->held[c->held_len++] = *out;      /* token tracked until release      */
+    c->next_serial++;                   /* per-delivery identity (P1): the */
+    out->serial = c->next_serial;       /* same token/data/len can come    */
+    c->held[c->held_len++] = *out;      /* back as a DIFFERENT delivery    */
     return VDOG_OK;
 }
 
@@ -449,12 +504,17 @@ int vdog_capture_release(vdog_capture_t *c, const vdog_capture_frame_t *frame)
     for (k = 0u; k < c->held_len; ++k) {
         if (c->held[k].token == frame->token &&
             c->held[k].data == frame->data &&
-            c->held[k].len == frame->len) {
+            c->held[k].len == frame->len &&
+            c->held[k].serial == frame->serial) {
             break;
         }
     }
     if (k >= c->held_len) {
-        return VDOG_ERR_INVALID_ARG;        /* not an outstanding frame     */
+        return VDOG_ERR_INVALID_ARG;    /* not an OUTSTANDING DELIVERY: the
+                                         * serial separates a stale copy of
+                                         * an earlier delivery from a live
+                                         * one reusing the same driver
+                                         * buffer (reviewer P1) */
     }
     for (; k + 1u < c->held_len; ++k) {
         c->held[k] = c->held[k + 1u];
@@ -462,6 +522,9 @@ int vdog_capture_release(vdog_capture_t *c, const vdog_capture_frame_t *frame)
     c->held_len--;
     c->driver->release(c->driver_ctx, frame);
     account_release(c, frame->len);
+    if (c->held_len == 0u && c->driver->all_returned != NULL) {
+        c->driver->all_returned(c->driver_ctx); /* unblock deferred teardown */
+    }
     return VDOG_OK;
 }
 
@@ -483,7 +546,11 @@ int vdog_capture_shutdown(vdog_capture_t *c)
         account_release(c, c->slots[k].len);
     }
     c->queue_len = 0u;
+    refresh_alloc(c);                        /* allocator facts after drain  */
     c->state = VDOG_CAPTURE_STATE_SHUTDOWN;
+    /* Success covers the core's scope; a driver with consumer-held frames
+     * outstanding (vdog_capture_consumer_held) defers its OWN teardown —
+     * release of the last frame re-enters the driver via all_returned. */
     return VDOG_OK;
 }
 
@@ -495,6 +562,40 @@ int vdog_capture_metrics(const vdog_capture_t *c,
     }
     *out = c->m;
     return VDOG_OK;
+}
+
+uint8_t vdog_capture_consumer_held(const vdog_capture_t *c)
+{
+    return (c == NULL) ? 0u : c->held_len;
+}
+
+uint64_t vdog_capture_delivery_serial(const vdog_capture_t *c)
+{
+    return (c == NULL) ? 0ull : c->next_serial;
+}
+
+int vdog_capture_identity_gate(const vdog_sensor_id_t *probed,
+                               const vdog_sensor_config_t *config)
+{
+    vdog_sensor_id_t expected;
+    int r;
+
+    /* Reviewer P2: frames may only flow on a MEASURED, qualified
+     * identity that MATCHES the CONFIGURED expectation — a stubbed or
+     * contradicted sensor never reaches delivery. Pure + host-tested;
+     * the adapter enforces it in vdog_camera_start. */
+    if (probed == NULL || config == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (probed->probed == 0u) {
+        return VDOG_ERR_SENSOR_REJECT;  /* never probed: nothing measured   */
+    }
+    r = vdog_sensor_accept_probe(probed);
+    if (r != VDOG_OK) {
+        return r;                       /* specific UNKNOWN/UNQUALIFIED/... */
+    }
+    vdog_sensor_id_from_config(config->expected_kind, &expected);
+    return vdog_sensor_compare(probed, &expected);
 }
 
 int vdog_capture_get_config(const vdog_capture_t *c,

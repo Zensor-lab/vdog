@@ -15,11 +15,13 @@
  *   - frame size 1..2,097,152 bytes; oversized frames are DROPPED with a
  *     dedicated counter before any parse;
  *   - JPEG structure: SOI FFD8 at offset 0; EOI FFD9 as the exact final
- *     two bytes (trailing bytes after EOI are rejected); ITU-T T.81
- *     marker walk with explicit SOF set (C0-C3, C5-C7, C9-CB, CD-CF),
- *     standalone no-length markers (TEM 0x01, RSTn D0-D7) and
- *     length-bearing segments (APPn, DQT, DHT, DRI, COM, ...) skipped by
- *     length — DQT is never misparsed as SOF;
+ *     two bytes (trailing bytes after EOI are rejected); at least one
+ *     scan (SOS + entropy data) must be present; ITU-T T.81 marker walk
+ *     with explicit SOF set (C0-C3, C5-C7, C9-CB, CD-CF), standalone
+ *     no-length markers (TEM 0x01, RSTn D0-D7) and length-bearing
+ *     segments (APPn, DQT, DHT, DRI, COM, ...) skipped by length — DQT
+ *     is never misparsed as SOF; inside entropy data an FF fill run plus
+ *     a restart marker (RSTn) keeps the scan open (T.81 B.2.4.4);
  *   - every SOF before SOS must state EXACTLY the configured profile
  *     dimensions; entropy data after SOS skips FF 00 stuffing and RSTn
  *     until the terminating marker;
@@ -32,14 +34,21 @@
  *   acquire -> timestamp -> validate -> enqueue/deliver -> release.
  * Every acquired buffer is released exactly once on every path, including
  * validation-fail, queue-full, oversize, timestamp-drop and shutdown
- * paths. Queue capacity defaults to the two-buffer pool size (1..8);
+ * paths. Consumer-held frames (handed out by pop) stay owned until the
+ * consumer releases them — shutdown reports success immediately, the
+ * driver defers its own teardown until the last one returns (see
+ * vdog_capture_consumer_held / vdog_capture_driver_t.all_returned). Queue capacity defaults to the two-buffer pool size (1..8);
  * queue-full and driver pool exhaustion (acquire failure) are DISTINCT
  * conditions with distinct counters.
  *
  * Telemetry is MEASURED only: accepted/drop/invalid counters, FPS derived
  * exclusively from retained capture timestamps (never from the nominal
- * rate), and memory facts (live/peak/total buffers and bytes) observed
- * from actual acquisitions — never derived from requested settings.
+ * rate), and memory facts (live/peak/total buffers and bytes) reported by
+ * the driver's allocator through alloc_stats when it provides one (the
+ * target adapter reports the driver pool's PSRAM facts) — never derived
+ * from requested settings; payload lengths are NOT allocator facts and
+ * are never presented as them. A driver without alloc_stats (host-only
+ * convenience) keeps payload-sized accounting.
  */
 #ifndef VDOG_CAPTURE_H
 #define VDOG_CAPTURE_H
@@ -67,6 +76,8 @@ extern "C" {
 #define VDOG_ERR_CAPTURE_STATE    (-41) /* wrong lifecycle state           */
 #define VDOG_ERR_CAPTURE_PINMAP   (-42) /* pin map failed the claim gate   */
 #define VDOG_ERR_CAPTURE_EMPTY    (-43) /* pop on an empty queue           */
+#define VDOG_ERR_SENSOR_REJECT      (-44) /* delivery gate: identity not
+                                             * measured+qualified+matching  */
 
 /* media-v1 hard frame bound (inclusive), bytes. */
 #define VDOG_CAPTURE_MAX_FRAME_BYTES 2097152u
@@ -79,23 +90,50 @@ extern "C" {
 
 /* One delivered frame. `data`/`len` describe the JPEG payload owned by
  * the DRIVER until the consumer releases it; `token` is the driver's
- * opaque handle to the buffer (the core never dereferences it). */
+ * opaque handle to the buffer (the core never dereferences it). `serial`
+ * is the core's per-DELIVERY identity, assigned by pop: drivers reuse
+ * buffer descriptors (same token, same address, repeated lengths), so
+ * release matching requires token+data+len AND serial — a stale copy of
+ * an earlier delivery struct can never return a newer one. Consumers
+ * release with the exact frame struct pop wrote. */
 typedef struct {
     const uint8_t *data;
     size_t len;
     uint64_t t_us;   /* microseconds since boot at acquisition */
     void *token;
+    uint64_t serial; /* core-assigned at pop; nonzero, never reused       */
 } vdog_capture_frame_t;
 
 /* Driver vtable. acquire returns VDOG_OK filling *out, or nonzero when
  * no buffer/frame is available (pool exhaustion — counted separately
  * from queue-full). release is called exactly once per acquired frame
  * (core-guaranteed) with the frame as delivered. */
+/* Allocator facts measured at the driver's allocator boundary. The
+ * target adapter reports the frame source's PSRAM pool facts (the pool
+ * is allocated at init and stays allocated between frames — payload
+ * lengths are NOT allocator facts); the host fake reports its slot
+ * allocator. */
+typedef struct {
+    uint64_t bytes_live, bytes_peak, bytes_total;
+    uint32_t buffers_live, buffers_peak;
+    uint64_t buffers_total;
+} vdog_capture_alloc_stats_t;
+
 typedef struct {
     int (*start)(void *ctx);
     int (*stop)(void *ctx);
     int (*acquire)(void *ctx, vdog_capture_frame_t *out);
     void (*release)(void *ctx, const vdog_capture_frame_t *frame);
+    /* OPTIONAL (NULL allowed, host convenience): allocator facts merged
+     * into the core's measured memory counters. Omitting it falls back
+     * to payload-sized accounting — a HOST-only simplification; any
+     * production driver must provide real allocator facts (plan A2d). */
+    int (*alloc_stats)(void *ctx, vdog_capture_alloc_stats_t *out);
+    /* OPTIONAL (NULL allowed): called once when the LAST consumer-held
+     * frame has been returned, so a driver whose teardown is deferred
+     * while frames are outstanding (the target adapter frees ALL frame
+     * buffers at teardown, including popped ones) can finish it. */
+    void (*all_returned)(void *ctx);
 } vdog_capture_driver_t;
 
 /* JPEG validator verdicts (counted separately by the capture core). */
@@ -113,6 +151,7 @@ typedef enum {
     VDOG_JPEG_SOF_MISSING,   /* no SOF marker before SOS                    */
     VDOG_JPEG_SOF_MISMATCH,  /* SOF dimensions differ from the profile      */
     VDOG_JPEG_SOF_OVERBOUND, /* SOF states 0 or > 1600 in either dimension  */
+    VDOG_JPEG_NO_SCAN,       /* SOF + EOI but no SOS/scan anywhere          */
     VDOG_JPEG_BAD_PROFILE    /* caller's want dims are not a qualified      *
                               * profile (defensive: init already rejects)   */
 } vdog_jpeg_verdict_t;
@@ -160,10 +199,13 @@ typedef struct {
     uint64_t invalid_sof_missing;
     uint64_t invalid_sof_mismatch;
     uint64_t invalid_sof_overbound;
+    uint64_t invalid_no_scan;
     uint64_t invalid_bad_profile;
     uint64_t acquire_failures;       /* driver pool exhaustion              */
-    /* Memory facts observed from real acquisitions (never from requested
-     * settings): buffers and bytes currently live, peak, and cumulative. */
+    /* Memory facts from the driver's allocator (alloc_stats) when the
+     * driver provides it — allocator-backed, NOT payload lengths; the
+     * payload-free host fallback keeps payload-sized accounting here.
+     * Never from requested settings. */
     uint32_t buffers_live;
     uint32_t buffers_peak;
     uint64_t buffers_total;
@@ -194,7 +236,8 @@ typedef struct {
     uint8_t state;
     vdog_capture_frame_t slots[VDOG_CAPTURE_QUEUE_CAP_MAX];
     vdog_capture_frame_t held[VDOG_CAPTURE_QUEUE_CAP_MAX];
-    uint8_t held_len;              /* consumer-outstanding tokens          */
+    uint8_t held_len;              /* consumer-outstanding deliveries      */
+    uint64_t next_serial;          /* pop-assigned delivery identities     */
     vdog_capture_metrics_t m;
 } vdog_capture_t;
 
@@ -251,6 +294,27 @@ int vdog_capture_release(vdog_capture_t *c, const vdog_capture_frame_t *frame);
  * A consumer-held frame must be released by the consumer before/after —
  * double releases are refused, drains are core-guaranteed. */
 int vdog_capture_shutdown(vdog_capture_t *c);
+
+/* Number of frames handed to consumers via pop and not yet released —
+ * the driver's outstanding-frame count for deferred teardown (reviewer
+ * P1): a driver whose shutdown frees all buffers at once (the target
+ * frame source does)
+ * must defer until this reaches 0. */
+uint8_t vdog_capture_consumer_held(const vdog_capture_t *c);
+
+/* Serial of the most recent pop delivery (0 before the first). Release
+ * identity is (token, data, len, serial): token+data+len alone can
+ * alias across driver buffer reuse (reviewer P1). */
+uint64_t vdog_capture_delivery_serial(const vdog_capture_t *c);
+
+/* Delivery gate (reviewer P2): frame delivery may only start on a
+ * MEASURED, qualified identity that MATCHES the CONFIGURED expectation.
+ * Unprobed / probe-flag-cleared => VDOG_ERR_SENSOR_REJECT; otherwise the
+ * specific vdog_sensor verdict (UNKNOWN/UNQUALIFIED/MISMATCH/SOURCE) is
+ * propagated. The adapter enforces this in vdog_camera_start; portable
+ * and host-tested directly. */
+int vdog_capture_identity_gate(const vdog_sensor_id_t *probed,
+                               const vdog_sensor_config_t *config);
 
 /* Copy the MEASURED metrics. VDOG_OK or VDOG_ERR_INVALID_ARG. */
 int vdog_capture_metrics(const vdog_capture_t *c,

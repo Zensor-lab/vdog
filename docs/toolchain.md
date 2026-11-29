@@ -713,15 +713,19 @@ the other session with a freeze request (msg_903c3a320897).
   `vdog_capture_*`, `vdog_sensor_*` or adapter symbols; the only camera-adjacent
   symbols (`esp_camera_deinit`, `vdog_camera_deinit_ref`) are the pre-existing
   `main.c` reference, and `main.c` is byte-identical to `main`.
-- **Build sizes with the camera linked**: RAM 19,212 B / 327,680 (5.9%),
-  Flash 217,673 B / 3,145,728 (6.9%), esptool image 218,096 B; zero
-  `warning:` lines in the board build.
-- **Host suites**: 8 environments-tests, **122 cases** (was 80) —
-  `test_vdog_sensor` 13 cases, `test_vdog_capture` 29 cases (validator
-  battery incl. every strict prefix of a canonical stream, queue-full vs
-  pool-exhaustion as distinct conditions, timestamp ties, measured FPS
-  proven from timestamps, measured memory reconciled against the fake
-  allocator, pin-map negative/role-swap battery). All 8 embedded test builds
+- **Build sizes with the camera linked**: RAM 19,212 B / 327,680 (5.9%) on
+  this bench — the independent reviewer measured 19,216 B on their clean
+  build (a 4 B environment-dependent difference; flash matches to the byte
+  at both benches), Flash 217,673 B / 3,145,728 (6.9%), esptool image
+  218,096 B; zero `warning:` lines in the board build.
+- **Host suites**: 8 environments-tests, **126 cases** (was 80) —
+  `test_vdog_sensor` 13 cases, `test_vdog_capture` 33 cases (validator
+  battery incl. every strict prefix of a canonical stream, NO_SCAN +
+  entropy fill/restart cases, queue-full vs pool-exhaustion as distinct
+  conditions, timestamp ties, FIFO order, measured FPS proven from
+  timestamps, allocator-fact memory reconciled against a preallocated
+  slot pool, delivery-aliasing and deferred-teardown regressions,
+  identity-gate battery, pin-map negative/role-swap battery). All 8 embedded test builds
   compile/link `[SKIPPED]` warning-free; the `test_vdog_ota_confirm` runner
   gained the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard so its
   embedded link no longer fails (behavior-neutral for the native harness).
@@ -734,13 +738,30 @@ the other session with a freeze request (msg_903c3a320897).
   at 8 outstanding) plus `accept_probe` evidence-tag enforcement, adapter
   retry `esp_camera_deinit()` + usable-after-failed-init shutdown,
   init propagating the specific sensor verdict, and the dead OVERSIZE
-  invalid-counter arm. The independent test engineer returned VERIFIED
+  invalid-counter arm. **Reviewer round 2 returned REQUEST CHANGES at
+  `7bbb0d5`** — five findings, all folded here: deferred adapter teardown
+  (the pinned frame source frees ALL buffers at deinit, including popped
+  ones — `shutdown` now returns VDOG_OK and completes the teardown from the
+  core's `all_returned` hook when the last consumer frame comes back;
+  re-init/start while owned returns the new `VDOG_ERR_CAMERA_OWNED`),
+  per-DELIVERY release identity (pop assigns a nonzero monotonic `serial`;
+  release must present token+data+len+serial — the driver reuses buffer
+  descriptors with repeated lengths, so token/address/length alone are NOT
+  an identity; the fake preallocates stable slots so the aliasing bug is
+  reproducible), a start-time identity gate (delivery requires a measured,
+  qualified identity matching the configured expectation;
+  `VDOG_ERR_SENSOR_REJECT` otherwise), a REQUIRED scan in the validator
+  (SOF+EOI without SOS => `VDOG_JPEG_NO_SCAN`) plus in-scan FF fill runs /
+  RSTn / TEM handling per T.81 B.2.4.4, and allocator-fact memory telemetry
+  through the optional `alloc_stats` vtable hook (the adapter measures the
+  PSRAM the frame pool consumed, never payload sums).
+  The independent test engineer returned VERIFIED
   WITH FINDINGS: pool exhaustion now reaches the fake's real
   exhaustion branch (counter-proven), FIFO queue order asserted, peak
   counters asserted exactly, the validator covers COM/DRI/lying-DHT-length
   and the SOF candidate set beyond `0xC0` (`0xC2` accepted; `0xC4/C8/CC`
   never credited), and every negative pin-map case asserts the `why`.
-- **Host battery (this Mac)**: `pio test -e native` 122/122; purity + board
+- **Host battery (this Mac)**: `pio test -e native` 126/126; purity + board
   gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
   operations were performed.

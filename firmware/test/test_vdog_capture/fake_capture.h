@@ -23,15 +23,20 @@ typedef struct {
     size_t len;
     uint64_t t_us;
     int fail;               /* nonzero => this acquire fails cleanly       */
+    int no_copy;            /* 1 => payload bytes are NOT copied into the
+                             * slot (the caller's buffer stays authoritative
+                             * — lets two deliveries share one content)     */
 } inj_t;
 
 typedef struct {
     inj_t inj[FAKE_INJ_MAX];
     unsigned inj_n, inj_next;
-    uint8_t *pool_buf[FAKE_POOL];
+    uint8_t *pool_buf[FAKE_POOL]; /* preallocated at fake_pool(), like the
+                                   * target PSRAM pool: stable addresses
+                                   * reused across deliveries (P1 aliasing) */
     uint8_t pool_held[FAKE_POOL];
     unsigned pool_n;              /* runtime pool size (default 2, <= 10)   */
-    unsigned mallocs, frees;
+    unsigned mallocs, frees, acquire_events, release_events;
     unsigned pool_exhausted;        /* times the pool scan failed -2  */
     uint64_t alloc_live, alloc_peak, alloc_total;
     int start_rc;
@@ -44,6 +49,8 @@ extern vdog_sensor_config_t g_cfg;
 extern uint8_t g_buf[JPEG_MAX];
 extern const vdog_capture_driver_t g_driver;
 
+#define FAKE_SLOT_BYTES 4096u   /* fixed slot size: payload length and
+                                 * allocator byte facts are DISTINCT (P2) */
 void fake_reset(void);
 void fake_pool(unsigned n);      /* runtime pool resize (<= FAKE_POOL)  */
 void fake_feed(const uint8_t *bytes, size_t len, uint64_t t_us);
@@ -59,6 +66,9 @@ void init_default(uint8_t queue_capacity);   /* reset+feed-ready+start     */
     TEST_ASSERT_TRUE_MESSAGE((uint64_t)(expected) == (uint64_t)(actual),   \
                              #expected " == " #actual)
 
+int fake_alloc_stats(void *ctx, vdog_capture_alloc_stats_t *out);
+uint8_t fake_consumer_held(void);   /* core-side outstanding count         */
+
 vdog_capture_metrics_t snap(void);
 void assert_zero_leak(void);
 
@@ -69,6 +79,8 @@ typedef struct {
     uint16_t sof_w, sof_h;
     int app0, dqt, dht, sos, stuffing, com, dri;
     int drop_soi, drop_sof, drop_eoi;
+    int no_scan;                     /* 1 => no SOS at all (NO_SCAN)       */
+    int fill_before_rst;             /* FF fill run before in-scan RSTn    */
     uint16_t dqt_len;                    /* 0 => default 4                 */
     uint16_t dht_len;                    /* 0 => default 4                 */
     uint8_t sof_marker;                  /* 0 in opts_valid => 0xC0 (SOF0) */

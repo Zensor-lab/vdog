@@ -37,7 +37,9 @@ extern void test_shutdown_drains_and_seals(void);
 extern void test_consumer_holds_during_shutdown(void);
 extern void test_release_double_refused_pop_empty(void);
 extern void test_release_identity_and_held_overflow(void);
-extern void test_release_identity_and_held_overflow(void);
+extern void test_delivery_aliasing_regression(void);
+extern void test_deferred_teardown_contract(void);
+extern void test_identity_gate(void);
 extern void test_pin_map_reviewed_passes(void);
 extern void test_pin_map_negative_battery(void);
 extern void test_pin_map_role_mismatch(void);
@@ -340,6 +342,31 @@ static void test_validator_segments_and_sof_variants(void)
     }
 }
 
+static void test_validator_no_scan_and_entropy_fill(void)
+{
+    jpeg_opts_t o;
+    size_t len;
+
+    /* Reviewer P2 (a): SOF + EOI with NO SOS anywhere is NO_SCAN. */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.no_scan = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_NO_SCAN,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* Reviewer P2 (b): FF fill run + in-scan restart stays inside the
+     * scan (T.81 B.2.4.4) — the scan data that follows is legal. */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.fill_before_rst = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_OK,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* the new verdict has a stable name for logs/tests */
+    TEST_ASSERT_EQUAL_STRING("no_scan",
+                             vdog_jpeg_verdict_name(VDOG_JPEG_NO_SCAN));
+}
+
 static void test_cpp_smoke_linkage(void)
 {
     TEST_ASSERT_EQUAL_INT(0, vdog_capture_cpp_smoke());
@@ -355,7 +382,8 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_validator_truncated);                                      \
     RUN_TEST(test_validator_dqt_is_never_sof);                               \
     RUN_TEST(test_validator_standalone_tem_rst);                                   \
-    RUN_TEST(test_validator_segments_and_sof_variants);                       \
+    RUN_TEST(test_validator_segments_and_sof_variants);                      \
+    RUN_TEST(test_validator_no_scan_and_entropy_fill);                       \
     RUN_TEST(test_step_enqueues_valid);                                      \
     RUN_TEST(test_step_svga_profile);                                        \
     RUN_TEST(test_step_oversize_dropped_with_counter);                       \
@@ -370,7 +398,10 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_shutdown_drains_and_seals);                                \
     RUN_TEST(test_consumer_holds_during_shutdown);                           \
     RUN_TEST(test_release_double_refused_pop_empty);                         \
-    RUN_TEST(test_release_identity_and_held_overflow);                             \
+    RUN_TEST(test_release_identity_and_held_overflow);                       \
+    RUN_TEST(test_delivery_aliasing_regression);                             \
+    RUN_TEST(test_deferred_teardown_contract);                               \
+    RUN_TEST(test_identity_gate);                             \
     RUN_TEST(test_pin_map_reviewed_passes);                                  \
     RUN_TEST(test_pin_map_negative_battery);                                 \
     RUN_TEST(test_pin_map_role_mismatch);                                    \

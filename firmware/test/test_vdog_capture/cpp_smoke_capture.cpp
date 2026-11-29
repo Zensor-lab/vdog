@@ -40,6 +40,7 @@ static int sm_acquire(void *ctx, vdog_capture_frame_t *out)
     out->len = i;
     out->t_us = 42ull;
     out->token = (void *)0xA5A5A5A5u;
+    out->serial = 0ull;   /* core-assigned: the driver never sets it        */
     return 0;
 }
 
@@ -53,6 +54,8 @@ extern "C" int vdog_capture_cpp_smoke(void)
 {
     static const vdog_capture_driver_t drv = {
         sm_start, sm_stop, sm_acquire, sm_release,
+        /* alloc_stats */ 0,      /* host fallback accounting               */
+        /* all_returned */ 0,     /* nothing deferred in the smoke driver   */
     };
     vdog_capture_t cap;
     vdog_sensor_config_t cfg;
@@ -79,14 +82,24 @@ extern "C" int vdog_capture_cpp_smoke(void)
     if (vdog_capture_pop(&cap, &got) != VDOG_OK) {
         return 14;
     }
+    if (got.serial == 0ull || vdog_capture_delivery_serial(&cap) != got.serial) {
+        return 21;   /* per-delivery identity not assigned (reviewer P1)    */
+    }
+    if (vdog_capture_consumer_held(&cap) != 1u) {
+        return 22;   /* outstanding-delivery count wrong for the adapter    */
+    }
     if (vdog_capture_release(&cap, &got) != VDOG_OK) {
         return 15;
     }
     if (sm_released_frame == 0 ||
         sm_released_frame->data != sm_payload ||
         sm_released_frame->token != (void *)0xA5A5A5A5u ||
-        sm_released_frame->len == 0u) {
-        return 20;   /* release never forwarded the popped frame            */
+        sm_released_frame->len == 0u ||
+        sm_released_frame->serial != got.serial) {
+        return 20;   /* release never forwarded the popped delivery         */
+    }
+    if (vdog_capture_consumer_held(&cap) != 0u) {
+        return 23;   /* all_returned would be the adapter's deinit cue      */
     }
     if (vdog_capture_shutdown(&cap) != VDOG_OK) {
         return 16;
@@ -97,7 +110,8 @@ extern "C" int vdog_capture_cpp_smoke(void)
     if (vdog_capture_check_pin_map(&vdog_capture_reviewed_map, 0) != VDOG_OK) {
         return 18; /* the reviewed map clears the claim gate from C++ too  */
     }
-    if (vdog_jpeg_verdict_name(VDOG_JPEG_OK) == 0) {
+    if (vdog_jpeg_verdict_name(VDOG_JPEG_OK) == 0 ||
+        vdog_capture_identity_gate(0, 0) != VDOG_ERR_INVALID_ARG) {
         return 19;
     }
     return 0;

@@ -70,6 +70,12 @@ static int cam_start(void *ctx)
     return VDOG_OK;
 }
 
+/* MEASURED PSRAM free bytes; 0 if the query is unavailable. */
+static uint32_t psram_free_now(void)
+{
+    return (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+}
+
 static int cam_stop(void *ctx)
 {
     (void)ctx; /* teardown is vdog_camera_shutdown's single deinit call    */
@@ -86,6 +92,7 @@ static int cam_acquire(void *ctx, vdog_capture_frame_t *out)
     if (fb == NULL) {
         return VDOG_ERR_CAMERA_STATE; /* pool exhaustion / not ready      */
     }
+    h->fb_live++;                     /* measured outstanding-frame fact   */
     t_us = (uint64_t)fb->timestamp.tv_sec * 1000000ull +
            (uint64_t)fb->timestamp.tv_usec;
     if (t_us == 0ull) {
@@ -103,14 +110,61 @@ static int cam_acquire(void *ctx, vdog_capture_frame_t *out)
 
 static void cam_release(void *ctx, const vdog_capture_frame_t *frame)
 {
-    (void)ctx;
+    vdog_camera_handle_t *h = (vdog_camera_handle_t *)ctx;
+
     if (frame != NULL && frame->token != NULL) {
+        if (h->fb_live > 0u) {
+            h->fb_live--;             /* measured: back in the pool        */
+        }
         esp_camera_fb_return((camera_fb_t *)frame->token);
+    }
+}
+
+/* Allocator facts (plan A2d, reviewer P2). The pinned 2.1.9 driver has
+ * no allocator-stats API, so the adapter MEASURES what it can and never
+ * invents numbers: fb_bytes is the PSRAM delta observed across
+ * esp_camera_init (the frame pool allocated there, per buffer), and
+ * fb_live is counted through the acquire/release boundary. The pool is
+ * allocated at init and stays allocated between frames — so bytes_live
+ * is the POOL's live footprint (always pool-size while up), NEVER a sum
+ * of JPEG payload lengths (the driver hands out the same fixed buffers;
+ * payload bytes are not allocations at all). */
+static int cam_alloc_stats(void *ctx, vdog_capture_alloc_stats_t *out)
+{
+    vdog_camera_handle_t *h = (vdog_camera_handle_t *)ctx;
+    uint64_t pool;
+
+    if (!h->driver_ready || h->fb_bytes == 0u) {
+        return VDOG_ERR_CAMERA_STATE; /* nothing measured yet: report none */
+    }
+    pool = (uint64_t)h->fb_bytes * (uint64_t)VDOG_CAPTURE_POOL_SIZE;
+    out->bytes_live = pool;           /* fixed pool: allocated while up    */
+    out->bytes_peak = pool;           /* pool is never reallocated between */
+    out->bytes_total = pool;          /* frames (measured once at init)    */
+    out->buffers_live = h->fb_live;   /* acquired-not-returned (measured)  */
+    out->buffers_peak = 0u;           /* no driver high-water exists       */
+    out->buffers_total = 0u;
+    return VDOG_OK;
+}
+
+/* Deferred teardown (reviewer P1): esp_camera_deinit frees EVERY
+ * framebuffer including consumer-held ones, so shutdown defers it while
+ * frames are outstanding; the core re-enters here the moment the last
+ * one returns. */
+static void cam_all_returned(void *ctx)
+{
+    vdog_camera_handle_t *h = (vdog_camera_handle_t *)ctx;
+
+    if (h->defer_deinit && vdog_capture_consumer_held(&h->cap) == 0u) {
+        h->defer_deinit = 0u;
+        h->driver_ready = 0u;
+        (void)esp_camera_deinit();
     }
 }
 
 static const vdog_capture_driver_t g_capture_driver = {
     cam_start, cam_stop, cam_acquire, cam_release,
+    cam_alloc_stats, cam_all_returned,
 };
 
 /* ---- lifecycle --------------------------------------------------------- */
@@ -128,6 +182,10 @@ int vdog_camera_init(vdog_camera_handle_t *h,
 
     if (h == NULL || config == NULL || map == NULL) {
         return VDOG_ERR_INVALID_ARG;
+    }
+    if (h->defer_deinit) {
+        return VDOG_ERR_CAMERA_OWNED; /* teardown pending: the driver is
+                                       * still owned by consumer frames    */
     }
     r = vdog_sensor_check_config(config);
     if (r != VDOG_OK) {
@@ -154,6 +212,8 @@ int vdog_camera_init(vdog_camera_handle_t *h,
 
     cam_cfg = assemble_config(map, config->profile);
     for (attempt = 1u; attempt <= VDOG_CAMERA_INIT_RETRY_MAX; ++attempt) {
+        uint32_t before = psram_free_now();
+
         h->init_attempts = attempt;
         /* Deinit before every attempt (NULL-guarded in the pinned 2.1.9
          * driver): a failed esp_camera_init cleans itself up today, but
@@ -163,6 +223,15 @@ int vdog_camera_init(vdog_camera_handle_t *h,
         (void)esp_camera_deinit();
         err = esp_camera_init(&cam_cfg);
         if (err == ESP_OK) {
+            /* MEASURED allocator fact: the PSRAM the frame pool took at
+             * init is the driver's allocation — divided across the pool
+             * it documents (fb_count). Never derived from the requested
+             * frame size or payload lengths. */
+            uint32_t after = psram_free_now();
+            h->fb_bytes = (before > after)
+                              ? (before - after) / CAMERA_DRIVER_FB_COUNT
+                              : 0u;
+            h->fb_live = 0u;
             h->driver_ready = 1u;
             return VDOG_OK;
         }
@@ -208,8 +277,24 @@ int vdog_camera_probe_identity(vdog_camera_handle_t *h,
 
 int vdog_camera_start(vdog_camera_handle_t *h)
 {
-    if (h == NULL || !h->driver_ready) {
+    int r;
+
+    if (h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!h->driver_ready) {
         return VDOG_ERR_CAMERA_STATE;
+    }
+    if (h->defer_deinit) {
+        return VDOG_ERR_CAMERA_OWNED; /* teardown pending (P1)             */
+    }
+    /* Reviewer P2: a rejected probe (e.g. OV2640 -> UNQUALIFIED) or a
+     * qualified kind contradicting the configured expectation must block
+     * delivery, not just warn. MEASURED + qualified + matching or no
+     * frames flow through this adapter. */
+    r = vdog_capture_identity_gate(&h->probed, &h->config);
+    if (r != VDOG_OK) {
+        return r;
     }
     return vdog_capture_start(&h->cap);
 }
@@ -247,9 +332,17 @@ int vdog_camera_shutdown(vdog_camera_handle_t *h)
         return VDOG_ERR_INVALID_ARG;
     }
     r = vdog_capture_shutdown(&h->cap);   /* drains every queued buffer   */
-    if (h->driver_ready) {
-        (void)esp_camera_deinit();        /* exactly once                   */
-        h->driver_ready = 0u;
+    if (r == VDOG_OK && h->driver_ready) {
+        if (vdog_capture_consumer_held(&h->cap) > 0u) {
+            /* P1: esp_camera_deinit frees ALL framebuffers, including
+             * ones a consumer still holds — defer until all_returned. */
+            h->defer_deinit = 1u;
+        } else {
+            (void)esp_camera_deinit();    /* exactly once                   */
+            h->driver_ready = 0u;
+            h->fb_live = 0u;
+            h->fb_bytes = 0u;
+        }
     }
     h->probed_ok = 0u;
     return r;
