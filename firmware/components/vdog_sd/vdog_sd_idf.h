@@ -1,0 +1,114 @@
+/*
+ * vdog ESP-IDF SD adapter (package 1.4, plan A3).
+ *
+ * Target-side component only: it implements the portable qualification
+ * core's driver vtable (firmware/core/vdog_sd.h) on top of the pinned
+ * IDF SD-over-SPI + FAT filesystem stack, and nothing else. ALL policy —
+ * pin/claim gate, MBR/BPB classification, no-format invariant, capacity
+ * sanity, recording gate, chunking, handle ownership, latency telemetry,
+ * GPIO21 CS/user-LED arbitration — lives in the portable core and is
+ * HOST-tested; this file holds no policy, only configuration assembly
+ * and lifecycle plumbing (the components/vdog_camera precedent).
+ *
+ * The raw-card half is deliberately split from the filesystem half
+ * (plan v2 F2): probe/read_blocks/card_deinit drive the raw card path
+ * (bus init, device attach, card init, raw sector reads), while fs_mount
+ * only ever runs the FAT mount on an already-probed card with
+ * format_if_mount_failed = false. That ordering is what lets the core
+ * classify exFAT/unformatted/corrupt cards from raw reads BEFORE any
+ * mount tears the session down — and it never, ever formats.
+ *
+ * PART A STATUS: link-only. main.c does not include or call this
+ * component (exactly the 0.2/1.3 precedent), so NO pin is claimed and NO
+ * hardware is initialized by any boot path. The only call sites arrive
+ * with the GATED plan §8 device session.
+ *
+ * CALLER CONTRACT (the pinned sdspi host calls are documented NOT thread
+ * safe, and this adapter holds one process-wide card/files context):
+ *  - ALL SD calls (mount/unmount/file ops/notify_card_removed/shutdown)
+ *    run from ONE owner task, sequentially. No other task may touch the
+ *    SPI2 bus or esp_vfs_fat layer while an SD call is in flight; an LED
+ *    effect that needs GPIO21 must go through vdog_sd_idf_allow_led_effect
+ *    from any task, but the pad arbitration itself is enforced in the
+ *    core's token model.
+ *  - vdog_sd_idf_notify_card_removed() is only honest when called from
+ *    that same owner task (or deferred onto it): a pull detected elsewhere
+ *    must not race an in-flight file operation. FatFs-side detection is
+ *    enabled (disk_status_check_enable), so a physically pulled card
+ *    also surfaces as FR_NOT_READY => NO_CARD on the next file op.
+ *  - Task stack budget: mount() runs the raw classification plus the
+ *    qualification sequence with 512-byte sector locals plus the FatFs
+ *    per-FATFS/per-FIL caches. Give the owner task at least 8 kB and
+ *    measure high-water in Part B before trusting anything smaller.
+ *  - cid_name carries the SD 5-char product name only (char name[8] in
+ *    the pinned CID; longer MMC names truncate). allocation_unit_size=0
+ *    and max_files mirror the vfs layer's own mount behavior (they size
+ *    its registration, not our bounded file table).
+ */
+#ifndef VDOG_SD_IDF_H
+#define VDOG_SD_IDF_H
+
+#include "esp_err.h"
+
+#include "vdog_sd.h"
+#include "vdog_sd_led.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* CONFIGURED (never MEASURED until Part B) bus facts, per the reviewed
+ * pin-map rows sd,SPI_* and docs/specs/firmware.md §4. */
+#define VDOG_SD_IDF_SPI_HZ        10000000u /* post-init clock, CONFIGURED */
+#define VDOG_SD_IDF_SPI_MODE      0u        /* MODE 0, CONFIGURED          */
+#define VDOG_SD_IDF_CS_PULL_UP    1u        /* CS21 pull reviewed, Part B verifies */
+#define VDOG_SD_IDF_CHUNK         2048u     /* bounded driver chunk        */
+#define VDOG_SD_IDF_STALL_US      500000u   /* bounded slow-card tolerance */
+#define VDOG_SD_IDF_MAX_FILES     8u
+#define VDOG_SD_IDF_BASE_PATH     "/sdcard"
+
+/* Adapter diagnostics (host suite + Part B bench inspect these; they
+ * mirror driver facts, they fabricate nothing). */
+typedef struct {
+    int last_probe_err;        /* raw esp_err from the last probe step     */
+    int last_mount_err;        /* raw esp_err from the last mount attempt  */
+    int last_file_err;         /* raw FatFs result of the last file op     */
+    int last_mount_config_format_if_mount_failed; /* must stay 0          */
+    int last_mount_config_max_files;               /* bounded             */
+    int last_mount_config_disk_status_check;       /* must be 1: medium
+                                                    * state queried before
+                                                    * file ops (card pull
+                                                    * => FR_NOT_READY)     */
+} vdog_sd_idf_diag_t;
+
+typedef struct {
+    vdog_sd_t core;        /* the portable qualification core instance     */
+    uint8_t setup_done;    /* vdog_sd_idf_setup ran against this handle    */
+} vdog_sd_idf_t;
+
+/* Fill the CONFIGURED profile and bring the portable core to READY
+ * (pin/claim gate included — it refuses anything but SCK7/MISO8/MOSI9/
+ * CS21). Performs no driver calls at all. */
+int vdog_sd_idf_setup(vdog_sd_idf_t *a);
+
+/* The vtable the core runs on (stable, process-wide; one SD socket). */
+const vdog_sd_driver_t *vdog_sd_idf_driver(void);
+
+/* Thin lifecycle forwards to the portable core (policy lives there). */
+int vdog_sd_idf_mount(vdog_sd_idf_t *a);
+int vdog_sd_idf_unmount(vdog_sd_idf_t *a);
+int vdog_sd_idf_shutdown(vdog_sd_idf_t *a);
+int vdog_sd_idf_notify_card_removed(vdog_sd_idf_t *a);
+
+/* Pad gate forward: NO blink/heartbeat/PWM/direct LED effect may proceed
+ * while SD owns GPIO21 (plan A1; the refusal is enforced in the core). */
+int vdog_sd_idf_allow_led_effect(vdog_sd_idf_t *a,
+                                 vdog_sd_led_effect_t effect);
+
+const vdog_sd_idf_diag_t *vdog_sd_idf_diag(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VDOG_SD_IDF_H */

@@ -1,0 +1,43 @@
+/* Controls/observability for the host SDK emulation (package 1.4 Part A).
+ * The emulation implements every SDK entry point the REAL adapter calls
+ * against the shared fsd_t model, so the adapter suite counts the same
+ * physical calls the device path would make. Host-only. */
+#ifndef VDOG_ESP_SD_STUB_H
+#define VDOG_ESP_SD_STUB_H
+#ifndef ESP_PLATFORM
+
+#include <stdint.h>
+
+#include "ff.h"
+
+/* Scripted FRESULT outcomes for the file surface (0 = FR_OK). */
+extern int esp_sd_stub_f_open_rc;
+extern int esp_sd_stub_f_write_rc;
+extern int esp_sd_stub_f_read_rc;
+extern int esp_sd_stub_f_sync_rc;
+extern int esp_sd_stub_f_truncate_rc;
+extern int esp_sd_stub_f_close_rc;
+extern int esp_sd_stub_f_unlink_rc;
+extern int esp_sd_stub_f_lseek_rc;
+extern int esp_sd_stub_getfree_rc;
+
+/* esp_vfs_fat_info outcome after an otherwise-successful mount (esp_err_t
+ * int; 0 = ESP_OK). Models a marginal-contact failure of the 64-bit
+ * capacity query — the adapter must roll the mount back, not wedge.     */
+/* >0: f_lseek on a non-FA_WRITE handle clips at EOF, like ff.c.          */
+extern int esp_sd_stub_f_lseek_clip;
+
+extern int esp_sd_stub_fat_info_rc;
+
+/* Short-write model of a FULL volume (pinned ff.c behavior): when >0 and
+ * btw exceeds it, f_write lands (btw - this) bytes, reports FR_OK with
+ * that short *bw — the only honest media-full signal.                   */
+extern int esp_sd_stub_f_write_short;
+
+void esp_sd_stub_reset(void);              /* clear scripted outcomes       */
+void esp_sd_stub_card_geometry(int capacity_sectors, const char *name5);
+uint64_t esp_sd_stub_now_us_value(void);   /* last esp_timer_get_time value */
+void esp_sd_stub_set_now_us(uint64_t us);
+
+#endif /* !ESP_PLATFORM */
+#endif /* VDOG_ESP_SD_STUB_H */

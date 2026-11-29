@@ -1,0 +1,171 @@
+/*
+ * Shared scripted card model for the package 1.4 SD host suites
+ * (plan A4). ONE model backs BOTH driver surfaces:
+ *   - the portable core's vtable fake (fake_sd.c), used by the pure-core
+ *     suites, and
+ *   - the SDK emulation (esp_sd_stub.c) that the REAL target adapter
+ *     (components/vdog_sd/vdog_sd_idf.c) is host-compiled against,
+ * so every "zero writes / zero opens / zero mount calls" assertion below
+ * counts the same physical calls the device path would make.
+ */
+#ifndef FAKE_SD_H
+#define FAKE_SD_H
+
+#include <stdint.h>
+
+#include "vdog_sd.h"
+
+#define FAKE_SD_MAX_FILES 12u
+#define FAKE_SD_FILE_CAP  16384u
+
+typedef enum {
+    FSD_IMG_EMPTY = 0,      /* nothing meaningful at LBA 0                  */
+    FSD_IMG_SUPERFLOPPY,    /* BPB (or exFAT VBR) directly at LBA 0         */
+    FSD_IMG_MBR             /* MBR at LBA 0 + optional VBR at part_lba      */
+} fsd_image_t;
+
+typedef struct {
+    uint8_t data[FAKE_SD_FILE_CAP];
+    uint32_t size;
+    uint8_t exists;
+    uint8_t was_created;    /* proved a create actually happened            */
+    uint32_t open_opts;     /* VDOG_SD_OF_* of the last open (for f_lseek
+                             * clipping semantics, like FA_WRITE in FatFs)  */
+    char name[128];
+} fsd_file_t;
+
+typedef struct {
+    /* ---- card geometry / presence ---- */
+    uint8_t present;
+    uint8_t read_only;      /* physical WP: refuses writes                  */
+    uint32_t ocr;
+    char cid_name[6];
+    uint64_t total_sectors;
+
+    /* ---- boot-sector image ---- */
+    fsd_image_t image;
+    uint8_t lba0[512];
+    uint8_t vbr[512];
+    uint8_t vbr_valid;
+    uint32_t part_lba;      /* where partition-entry-0 starts (MBR)         */
+    uint8_t part_boot;      /* boot flag written at entry 0                 */
+
+    /* ---- scripted vtable outcomes (0 = VDOG_SD_DRV_OK) ---- */
+    int probe_rc;
+    int read_rc;
+    int fs_mount_rc;
+    vdog_sd_fs_kind_t fs_hint;
+    uint64_t fs_total, fs_free;
+    int file_open_rc, file_write_rc, file_read_rc, file_sync_rc,
+        file_truncate_rc, file_close_rc, file_remove_rc;
+    int remove_mid_file_ops;   /* nth file op "removes" the card (0 = off)  */
+    int corrupt_writes;      /* writes are silently dropped (media lie)   */
+    int stall_us;              /* make the clock jump this much per op (0=off)*/
+    int now_fail_at;           /* >0: the Nth clock call returns an error    */
+    int read_fail_after;       /* >0: reads AFTER this many succeed->IO      */
+
+    /* ---- counters (the evidence; shared by both surfaces) ---- */
+    unsigned probe_calls, read_blocks_calls, fs_mount_calls,
+             fs_unmount_calls, card_deinit_calls, file_open_calls,
+             file_write_calls, file_read_calls, file_sync_calls,
+             file_truncate_calls, file_close_calls, file_remove_calls;
+    unsigned file_op_total;    /* running count of file ops                 */
+
+    /* ---- opened files + content ---- */
+    fsd_file_t files[FAKE_SD_MAX_FILES];
+    char last_open_path[128];
+    uint32_t last_open_opts;
+    unsigned open_count;       /* currently open                            */
+
+    /* ---- SDK-emulation mirror (observability for the real adapter) ---- */
+    int sdk_spi_bus_init_calls, sdk_spi_bus_free_calls;
+    int sdk_host_init_calls, sdk_host_deinit_calls;
+    int sdk_dev_init_calls, sdk_dev_remove_calls;
+    int sdk_card_init_calls, sdk_read_sectors_calls;
+    int sdk_vfs_mount_calls, sdk_vfs_unmount_calls, sdk_fat_info_calls;
+    int sdk_card_init_rc;      /* inject raw-init failure (esp_err_t)       */
+    int sdk_bus_init_rc;       /* spi_bus_initialize outcome (esp_err_t)    */
+    int sdk_host_init_rc;      /* sdspi_host_init outcome                   */
+    int sdk_dev_init_rc;       /* sdspi_host_init_device outcome            */
+    int sdk_mount_rc;          /* esp_vfs_fat_mount_initialized outcome     */
+    int sdk_format_flag;       /* what mount_config.format_if_mount_failed was */
+    int sdk_max_files;         /* what mount_config.max_files was           */
+    int sdk_fs_type;           /* f_getfree's reported volume type          */
+    int sdk_mounted;
+    int sdk_spi_hz_bus, sdk_spi_mode_unused; /* bus wiring probe reads back */
+    int sdk_bus_mosi, sdk_bus_miso, sdk_bus_sclk, sdk_bus_cs;
+    /* applied-bus + drive-path + sequencing captures (reviewer rounds)    */
+    int sdk_host_max_freq_khz;    /* sdmmc_host_t.max_freq_khz at card init */
+    int sdk_host_io_voltage_milli;/* io_voltage * 1000                      */
+    int sdk_host_slot;            /* host.slot handed to card init          */
+    int sdk_dev_cd_nc, sdk_dev_wp_nc; /* gpio_cd/gpio_wp were GPIO_NUM_NC   */
+    int sdk_disk_status_check;    /* mount_config.disk_status_check_enable  */
+    int sdk_pullup_calls, sdk_pullup_pin, sdk_pullup_mode;
+    int sdk_truncate_at_pos;      /* fp->pos when f_truncate ran            */
+    int sdk_last_lseek_target;    /* last f_lseek ofs (order proof)         */
+    char sdk_last_open_full[160]; /* FULL path handed to f_open (drive-prefixed) */
+    char sdk_last_unlink_full[160];
+    int sdk_ctx_registered;       /* card registered with the vfs layer     */
+} fsd_t;
+
+extern fsd_t FAKE_SD;
+
+/* scripted monotonic clock (the core's ONLY latency source) */
+extern uint64_t FAKE_NOW;
+extern uint64_t FAKE_STEP_US;      /* per-op delta (default 1000)           */
+
+void fake_sd_reset(void);              /* clean slate: FAT32 MBR 32 GB card */
+/* Fill a portable-core configuration with the reviewed pin map, the
+ * scripted clock and the fake vtable (chunk_max varies per suite). */
+void fake_sd_fill_config(vdog_sd_config_t *cfg, uint16_t chunk_max);
+
+/* Value-semantics handles (1.4 review): every open must land in its own
+ * caller-owned cell, so a closed handle can never alias the next file
+ * opened in the same core slot. The suite hands out fresh cells from a
+ * rotating arena. */
+vdog_sd_handle_t *fake_sd_hcell(void);
+const vdog_sd_driver_t *fake_sd_driver(void);
+int fake_sd_now_us(void *ctx, uint64_t *out_us);
+
+/* ---- scenario builders ---- */
+void fake_sd_card(uint8_t present);
+void fake_sd_write_protect(uint8_t ro);
+void fake_sd_bpb(uint8_t *sec, uint32_t byts_per_sec, uint8_t sec_per_clus,
+                 uint32_t rsvd, uint8_t num_fats, uint32_t root_ent,
+                 uint32_t tot16, uint32_t fatsz16, uint32_t tot32,
+                 uint32_t fatsz32, const char *oem8);
+void fake_sd_bpb_fat32(uint8_t *sec, uint32_t tot_sec, const char *oem8);
+void fake_sd_exfat_vbr(uint8_t *sec);
+void fake_sd_mbr_entry(uint8_t *sec, unsigned idx, uint8_t boot, uint8_t type,
+                       uint32_t start_lba);
+
+void fake_sd_scenario_superfloppy_fat32(uint32_t tot_sec, const char *oem8);
+void fake_sd_scenario_mbr_fat32(uint32_t tot_sec, uint32_t part_lba,
+                                const char *oem8);
+void fake_sd_scenario_mbr_type(uint8_t type);   /* 0x07/0xEE/0x06/0x01/0x0B  */
+void fake_sd_scenario_fat16_superfloppy(void);
+void fake_sd_scenario_fat12_superfloppy(void);
+void fake_sd_scenario_exfat_superfloppy(void);  /* VBR + zeroed bytes 11..63 */
+void fake_sd_scenario_unformatted(void);        /* no 0x55AA anywhere        */
+void fake_sd_scenario_garbage_bpb(void);        /* sig present, geometry junk*/
+void fake_sd_set_capacity(uint64_t total_bytes, uint64_t free_bytes);
+void fake_sd_remove_mid_file_ops(int nth);      /* 0 disables                */
+
+/* content seeding + inspection */
+int fake_sd_seed_file(const char *name, const uint8_t *data, uint32_t len);
+const fsd_file_t *fake_sd_find_file(const char *name);
+int fake_sd_exists(const char *name);
+void fake_sd_clear_files(void);
+
+/* shared file model used by BOTH surfaces (vtable fake + SDK emulation) */
+int fsd_file_lookup(const char *name);              /* -1 when absent       */
+int fsd_file_open(const char *name, uint32_t opts); /* -> slot or -1        */
+int fsd_file_write(int slot, uint64_t off, const uint8_t *src, uint32_t len);
+int fsd_file_read(int slot, uint64_t off, uint8_t *dst, uint32_t want,
+                  uint32_t *got);
+int fsd_file_size(int slot, uint64_t *out);
+int fsd_file_truncate(int slot, uint64_t size);
+int fsd_file_remove(const char *name);
+int fsd_media_gone(void);                           /* present && !mid-op   */
+
+#endif /* FAKE_SD_H */

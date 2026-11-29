@@ -388,6 +388,26 @@ stage the dependencies listed in each package override simple numeric order.
 
 ### 1.4 Mount and qualify the SD adapter
 
+- Status: **PART A IMPLEMENTED (BUILD/HOST), pending review** — desk half on
+  `opencode/1.4-sd-adapter` (plan
+  [package 1.4 assignment](1.4-assignment.md)): portable storage
+  qualification core `core/vdog_sd.{h,c}` (pin/claim gate for the reviewed
+  SCK7/MISO8/MOSI9/CS21 map, an MBR/BPB FAT32 classifier that decides on
+  Microsoft-specified geometry and never on OEM-name bytes, 64-bit capacity
+  sanity that cannot underflow, chunked explicit-offset
+  read/write/sync/truncate, magic+generation handle ownership, per-op
+  latency measured only from the injected clock) plus
+  `core/vdog_sd_led.{h,c}` (GPIO21 SD-CS / user-LED single-owner arbitration
+  with unforgeable generation tokens and a pad-write gate), both reached
+  only through a driver vtable with no raw-write and no format entry point
+  at all; ESP-IDF adapter component `firmware/components/vdog_sd`
+  (link-only, zero image bytes; the raw card half is strictly separate from
+  the mount half so classification happens before any mount, and
+  `format_if_mount_failed = false` is host-asserted); host suite over a
+  scripted card model plus the REAL adapter compiled against an SDK
+  emulation (250 host cases). **No device was touched and no card was
+  mounted**: "real FAT32 card operations" and "measured latency" remain
+  Part B DEVICE evidence, on owner direction only.
 - Depends: 1.2, 0.7; can parallel 1.3 in separate bounded assignments.
 - Steps: explicit Sense SPI/SDSPI bus and reviewed CS/pulls/LED arbitration,
   32GB FAT32 mount, no-format error paths,
