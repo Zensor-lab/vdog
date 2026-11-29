@@ -795,7 +795,14 @@ the other session with a freeze request (msg_903c3a320897).
   corrected retry), first-use with 0xAA-filled caller storage (deterministic
   allocator facts, no phantom owned), post-teardown `VDOG_ERR_CAPTURE_
   SHUTDOWN`, and the deferred `esp_camera_deinit` window through the core's
-  `all_returned` hook (target build unaffected: platformio.ini untouched,
+  `all_returned` hook — with the fake now mirroring the adapter EXACTLY
+  (reviewer round 5: the driver session falls at COMPLETION inside the
+  `all_returned` hook, never at stop, gated by the core's consumer-held
+  count like the adapter's deferral condition; the deferred tests assert
+  the pool LIVE before the last release and ZERO after, and removing the
+  core's post-hook allocator refresh now FAILS three cases —
+  mutation-proven, where round 3's pre-drop fake passed with it removed).
+  (Target build unaffected: platformio.ini untouched,
   embedded battery compiles the guards out, RAM/flash unchanged).
   The independent test engineer returned VERIFIED
   WITH FINDINGS: pool exhaustion now reaches the fake's real

@@ -94,7 +94,18 @@ static int fake_stop(void *ctx)
 {
     fake_t *f = (fake_t *)ctx;
     f->stop_calls++;
-    f->session = 0u;                /* the driver session ends at stop    */
+    /* Mirrors the target adapter's cam_stop: stop itself frees NOTHING.
+     * The session ends when deinit RUNS — immediately when no consumer
+     * frame is outstanding, otherwise at deferred completion (see
+     * fake_all_returned). Reviewer round 5: dropping the pool at stop
+     * made the post-completion allocator refresh unobservable (removing
+     * it kept every case green). The gate is the CORE's consumer-held
+     * count — exactly the adapter's deferral condition — so drained
+     * queued frames (not consumer deliveries) do not hold the session
+     * open. */
+    if (vdog_capture_consumer_held(&g_cap) == 0u) {
+        f->session = 0u;
+    }
     return 0;
 }
 
@@ -201,6 +212,12 @@ uint8_t fake_consumer_held(void)
 static void fake_all_returned(void *ctx)
 {
     fake_t *f = (fake_t *)ctx;
+    /* Deferred deinit runs HERE, exactly as the target adapter's
+     * cam_all_returned runs esp_camera_deinit: the committed pool falls
+     * at completion, never at stop (reviewer round 5). The core
+     * re-refreshes allocator facts right after this hook returns, so a
+     * stale live pool would be caught by the deferred-teardown test. */
+    f->session = 0u;
     f->all_returned_events++;       /* core calls this EXACTLY when the
                                      * last consumer frame returns — the
                                      * deferred-teardown contract the

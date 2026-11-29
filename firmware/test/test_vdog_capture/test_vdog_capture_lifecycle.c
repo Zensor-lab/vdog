@@ -139,12 +139,13 @@ void test_consumer_holds_during_shutdown(void)
      * released exactly once afterwards by its owner */
     TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
-    /* Reviewer P2 (round 3): allocator facts track the DRIVER SESSION —
-     * past stop the counters read "nothing allocated", mirroring the
-     * target adapter (whose buffers_live reads 0 once driver_ready is
-     * cleared). The not-force-released proof is the fake's checkout
-     * accounting and the consumer-held count, asserted next. */
-    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
+    /* Reviewer (round 5): during the deferral window the pool is STILL
+     * COMMITTED (the adapter's esp_camera_deinit has not run) — bytes_live
+     * reads the live pool and buffers_live the outstanding checkout,
+     * exactly as the target reports while driver_ready is still set. */
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES,
+               snap().bytes_live);                  /* pool NOT freed yet   */
+    TEST_ASSERT_EQUAL_UINT32(1u, snap().buffers_live);
     TEST_ASSERT_EQUAL_UINT8(1u, g_fake.live_now);   /* STILL CHECKED OUT    */
     TEST_ASSERT_EQUAL_UINT8(1u, g_fake.pool_held[0]);
     TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
@@ -153,6 +154,12 @@ void test_consumer_holds_during_shutdown(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap)); /* idemp */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got));
     TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&g_cap));
+    /* Completion (fake_all_returned) tore the session down and the core
+     * re-refreshed after the hook: nothing live remains. Removing that
+     * post-hook refresh fails THIS assertion (mutation-proven). */
+    ASSERT_U64(0u, snap().bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
+    TEST_ASSERT_EQUAL_UINT(1u, g_fake.all_returned_events);
     assert_zero_leak();
 }
 
@@ -452,12 +459,15 @@ void test_deferred_teardown_contract(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
     TEST_ASSERT_EQUAL_UINT(1u, g_fake.stop_calls);
     TEST_ASSERT_EQUAL_UINT8(2u, vdog_capture_consumer_held(&g_cap));
-    /* Reviewer P2 (round 3): counters follow the DRIVER SESSION — past
-     * stop (where the target adapter completes its deferred deinit) they
-     * report nothing allocated, never a stale live pool. The
-     * not-force-released proof is the slot state itself. */
-    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
-    ASSERT_U64(0u, snap().bytes_live);
+    /* Reviewer (round 5): through the whole deferral window the driver
+     * session — and therefore the committed pool — is STILL LIVE: stop
+     * freed nothing, deinit runs only at completion. LIVE before the last
+     * release, ZERO after it: the pair makes the core's post-hook
+     * refresh_alloc load-bearing (mutation-proven, unlike round 3's
+     * pre-drop fake which passed with the refresh removed). */
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES,
+               snap().bytes_live);                  /* pool STILL allocated */
+    TEST_ASSERT_EQUAL_UINT32(2u, snap().buffers_live); /* both checked out  */
     TEST_ASSERT_EQUAL_UINT8(1u, g_fake.pool_held[0]); /* consumer still owns */
     TEST_ASSERT_EQUAL_UINT8(1u, g_fake.pool_held[1]);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_SHUTDOWN, vdog_capture_step(&g_cap));

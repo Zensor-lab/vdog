@@ -173,6 +173,15 @@ void test_adapter_deferred_teardown(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_camera_shutdown(&h));
     TEST_ASSERT_EQUAL_UINT(0u, esp_stub.deinit_calls); /* HELD BACK (P1)    */
 
+    /* Reviewer (round 5): through the window the REAL adapter still
+     * reports the LIVE pool (driver_ready set until the completion
+     * deinit) with the consumer's checkout outstanding — then ZERO
+     * after it. This pair is what makes the core's post-hook refresh
+     * observable on the production path. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_camera_metrics(&h, &m));
+    ASSERT_U64((uint64_t)ADAPTER_POOL_BYTES, m.bytes_live);
+    ASSERT_U64(1u, m.buffers_live);
+
     /* A fresh handle cannot steal the singleton mid-window (the round-3
      * bypass): refused before any state mutation. */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAMERA_OWNED,
