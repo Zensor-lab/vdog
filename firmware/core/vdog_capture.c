@@ -159,6 +159,15 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
         seglen = be16(data + i);
         if (marker_is_sof(code)) {
             uint16_t h, w;
+            if (saw_sof) {
+                /* Exactly ONE frame header per image: the supported
+                 * payload class is non-hierarchical (T.81 B.2.2/B.3 —
+                 * baseline/extended sequential & progressive DCT, all
+                 * single-frame). A second SOF could otherwise inherit
+                 * saw_scan from the first frame and reach EOI with NO
+                 * scan of its own (reviewer P2, round 6). */
+                return VDOG_JPEG_MALFORMED;
+            }
             if (seglen < 8u) {
                 return VDOG_JPEG_MALFORMED; /* prec + h + w + >=1 component */
             }

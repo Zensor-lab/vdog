@@ -411,6 +411,18 @@ static void test_validator_empty_scan_and_reserved(void)
     len = build_jpeg(g_buf, &o);
     TEST_ASSERT_EQUAL_INT(VDOG_JPEG_MALFORMED,
         vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* Reviewer P2 (round 6): a COMPLETED scan does not vouch for a second
+     * frame. A byte-identical SOF after the scan (legal size, matching
+     * dimensions) must be rejected — the supported payload class is
+     * single-frame, and here the second frame would reach EOI with no
+     * scan of its own while saw_scan still reports the first. */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.scanless_sof = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_JPEG_MALFORMED,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u),
+        "second (scanless) frame header accepted!");
 }
 
 static void test_cpp_smoke_linkage(void)

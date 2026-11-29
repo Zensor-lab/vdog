@@ -94,6 +94,10 @@ typedef struct {
     int ff00_multifill;              /* FF FF 00: fill octets before a
                                       * stuffed zero (only markers take
                                       * fill — reviewer P2 round 4)         */
+    int scanless_sof;                /* duplicate (matching) SOF after a
+                                      * completed scan — a second frame
+                                      * must not inherit the first scan
+                                      * (reviewer P2, round 6)             */
     uint16_t dqt_len;                    /* 0 => default 4                 */
     uint16_t dht_len;                    /* 0 => default 4                 */
     uint8_t sof_marker;                  /* 0 in opts_valid => 0xC0 (SOF0) */

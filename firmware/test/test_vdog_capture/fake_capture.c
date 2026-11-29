@@ -391,6 +391,20 @@ size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
                 b[i++] = 0xD1u;
             }
             b[i++] = 0x33u;
+            if (o->scanless_sof) {
+                /* byte-IDENTICAL second SOF0 header after the scan
+                 * payload: dimensions and size are legal, so only the
+                 * single-frame rule can reject it (reviewer P2 round 6) */
+                b[i++] = 0xFFu; b[i++] = o->sof_marker;
+                i = put16(b, i, 17u);
+                b[i++] = 0x08u;
+                i = put16(b, i, o->sof_h);
+                i = put16(b, i, o->sof_w);
+                b[i++] = 0x03u;
+                b[i++] = 0x01u; b[i++] = 0x22u; b[i++] = 0x00u;
+                b[i++] = 0x02u; b[i++] = 0x11u; b[i++] = 0x01u;
+                b[i++] = 0x03u; b[i++] = 0x11u; b[i++] = 0x01u;
+            }
         }
     }
     if (o->reserved_no_len) {

@@ -802,6 +802,13 @@ the other session with a freeze request (msg_903c3a320897).
   the pool LIVE before the last release and ZERO after, and removing the
   core's post-hook allocator refresh now FAILS three cases —
   mutation-proven, where round 3's pre-drop fake passed with it removed).
+  **Reviewer round 6 (verdict computed at `71e6419`)** added one validator
+  rule: the supported payload class is single-frame (non-hierarchical,
+  T.81 B.2.2/B.3), so a SECOND SOF — even byte-identical to the first,
+  landing after a completed scan where `saw_scan` would otherwise be
+  inherited and the second frame could reach EOI scanless — is
+  `VDOG_JPEG_MALFORMED` (builder defect `scanless_sof` + battery case;
+  mutation-proven: disabling the guard reddens exactly that assertion).
   (Target build unaffected: platformio.ini untouched,
   embedded battery compiles the guards out, RAM/flash unchanged).
   The independent test engineer returned VERIFIED
