@@ -809,6 +809,16 @@ the other session with a freeze request (msg_903c3a320897).
   inherited and the second frame could reach EOI scanless — is
   `VDOG_JPEG_MALFORMED` (builder defect `scanless_sof` + battery case;
   mutation-proven: disabling the guard reddens exactly that assertion).
+  **Reviewer round 8** caught the round-5 fake over-correcting: the core
+  calls the `all_returned` hook on EVERY release that empties the held
+  list — including ordinary mid-session releases — while the adapter
+  deinits only with a shutdown pending. The fake now mirrors that gate
+  exactly (`defer_deinit` set by a held-back stop, cleared by the hook;
+  the event counter counts REAL deferred teardowns), and
+  `test_release_double_refused_pop_empty` asserts the pool stays
+  committed after a normal release (active bytes, zero checkouts, zero
+  teardowns) — removing the gate reddens it plus both deferred cases
+  (mutation-proven, restored byte-identical).
   (Target build unaffected: platformio.ini untouched,
   embedded battery compiles the guards out, RAM/flash unchanged).
   The independent test engineer returned VERIFIED

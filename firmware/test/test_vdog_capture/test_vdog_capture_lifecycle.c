@@ -182,6 +182,14 @@ void test_release_double_refused_pop_empty(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got));
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,       /* double release     */
                           vdog_capture_release(&g_cap, &got));
+    /* Reviewer P2 (round 8): an ORDINARY release empties the held list,
+     * so the core fires all_returned — but NO shutdown was pending, so
+     * the adapter would not deinit and neither may the fake: the pool
+     * stays committed while the session runs. */
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES,
+               snap().bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
+    TEST_ASSERT_EQUAL_UINT(0u, g_fake.all_returned_events); /* no teardown */
     assert_zero_leak();
 }
 

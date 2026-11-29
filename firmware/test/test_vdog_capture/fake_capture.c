@@ -104,7 +104,11 @@ static int fake_stop(void *ctx)
      * queued frames (not consumer deliveries) do not hold the session
      * open. */
     if (vdog_capture_consumer_held(&g_cap) == 0u) {
-        f->session = 0u;
+        f->session = 0u;            /* immediate path: deinit runs now   */
+    } else {
+        f->defer_deinit = 1u;       /* deferred: completion falls from
+                                     * fake_all_returned — mirrors the
+                                     * adapter setting defer_deinit      */
     }
     return 0;
 }
@@ -212,16 +216,21 @@ uint8_t fake_consumer_held(void)
 static void fake_all_returned(void *ctx)
 {
     fake_t *f = (fake_t *)ctx;
-    /* Deferred deinit runs HERE, exactly as the target adapter's
-     * cam_all_returned runs esp_camera_deinit: the committed pool falls
-     * at completion, never at stop (reviewer round 5). The core
-     * re-refreshes allocator facts right after this hook returns, so a
-     * stale live pool would be caught by the deferred-teardown test. */
-    f->session = 0u;
-    f->all_returned_events++;       /* core calls this EXACTLY when the
-                                     * last consumer frame returns — the
-                                     * deferred-teardown contract the
-                                     * target adapter relies on          */
+    /* The core calls this hook whenever the last consumer checkout
+     * returns — INCLUDING ordinary releases in an ACTIVE session. The
+     * target adapter deinits only when a shutdown is pending
+     * (defer_deinit); the fake mirrors that gate exactly (reviewer P2,
+     * round 8): dropping the pool on an ordinary release made the live
+     * pool read zero while acquisition continued. Deferred deinit runs
+     * HERE — never at stop — so the core's post-hook allocator refresh
+     * stays observable (round 5). */
+    if (f->defer_deinit && vdog_capture_consumer_held(&g_cap) == 0u) {
+        f->defer_deinit = 0u;
+        f->session = 0u;
+        f->all_returned_events++;   /* counts REAL deferred teardowns,
+                                     * the adapter's observable effect
+                                     * (esp_camera_deinit) equivalent    */
+    }
 }
 
 const vdog_capture_driver_t g_driver = {

@@ -44,7 +44,15 @@ typedef struct {
     uint8_t session;                /* 1 while the preallocated pool is
                                      * committed (init..teardown), like
                                      * the target driver session        */
-    unsigned all_returned_events;   /* deferred-teardown hook firings   */
+    uint8_t defer_deinit;           /* 1 while a shutdown was held back
+                                     * for consumer frames — the fake's
+                                     * mirror of the adapter's
+                                     * defer_deinit                       */
+    unsigned all_returned_events;   /* DEFERRED TEARDINS executed by the
+                                     * hook (not raw hook calls: the core
+                                     * calls the hook on every ordinary
+                                     * release that empties the held list
+                                     * too — reviewer round 8)            */
     int start_rc;
     unsigned start_calls, stop_calls, acquire_calls, release_calls;
 } fake_t;
