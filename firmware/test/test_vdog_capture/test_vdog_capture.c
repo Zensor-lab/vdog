@@ -42,6 +42,10 @@ extern void test_deferred_teardown_contract(void);
 extern void test_identity_gate(void);
 extern void test_delivery_serial_across_restart(void);
 extern void test_owner_ticket_matrix(void);
+extern void test_adapter_init_rollback(void);
+extern void test_adapter_first_use_dirty_storage(void);
+extern void test_adapter_step_sealed_status(void);
+extern void test_adapter_deferred_teardown(void);
 extern void test_pin_map_reviewed_passes(void);
 extern void test_pin_map_negative_battery(void);
 extern void test_pin_map_role_mismatch(void);
@@ -447,6 +451,10 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_identity_gate);                                                 \
     RUN_TEST(test_delivery_serial_across_restart);                                \
     RUN_TEST(test_owner_ticket_matrix);                                           \
+    RUN_TEST(test_adapter_init_rollback);                                         \
+    RUN_TEST(test_adapter_first_use_dirty_storage);                               \
+    RUN_TEST(test_adapter_step_sealed_status);                                    \
+    RUN_TEST(test_adapter_deferred_teardown);                                     \
     RUN_TEST(test_pin_map_reviewed_passes);                                  \
     RUN_TEST(test_pin_map_negative_battery);                                 \
     RUN_TEST(test_pin_map_role_mismatch);                                    \

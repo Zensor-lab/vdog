@@ -713,13 +713,16 @@ the other session with a freeze request (msg_903c3a320897).
   `vdog_capture_*`, `vdog_sensor_*` or adapter symbols; the only camera-adjacent
   symbols (`esp_camera_deinit`, `vdog_camera_deinit_ref`) are the pre-existing
   `main.c` reference, and `main.c` is byte-identical to `main`.
-- **Build sizes with the camera linked**: RAM 19,212 B / 327,680 (5.9%) on
-  this bench — the independent reviewer measured 19,216 B on their clean
-  build (a 4 B environment-dependent difference; flash matches to the byte
+- **Build sizes with the camera linked**: RAM 19,216 B / 327,680 (5.9%) on
+  this bench's clean rebuild (19,212 B on some incremental builds — a 4 B
+  environment-dependent difference; the independent reviewer measured
+  19,216 B on their clean build; flash matches to the byte
   at both benches), Flash 217,673 B / 3,145,728 (6.9%), esptool image
   218,096 B; zero `warning:` lines in the board build.
-- **Host suites**: 8 environments-tests, **129 cases** (was 80) —
-  `test_vdog_sensor` 13 cases, `test_vdog_capture` 36 cases (validator
+- **Host suites**: 8 environments-tests, **133 cases** (was 80) —
+  `test_vdog_sensor` 13 cases, `test_vdog_capture` 40 cases incl. 4 REAL-adapter
+  lifecycle cases compiled from the target source against a host frame-source
+  stub (validator
   battery incl. every strict prefix of a canonical stream, NO_SCAN +
   empty-scan/reserved-marker/entropy fill/restart cases, queue-full vs pool-exhaustion as distinct
   conditions, timestamp ties, FIFO order, measured FPS proven from
@@ -783,14 +786,24 @@ the other session with a freeze request (msg_903c3a320897).
   normatively in the header; and inside a scan a stuffed 0x00 escapes
   exactly ONE coded 0xFF (FF FF 00 => MALFORMED — fill belongs before
   markers only). `vdog_camera_step` also returns the documented
-  VDOG_ERR_CAPTURE_SHUTDOWN after teardown.
+  VDOG_ERR_CAPTURE_SHUTDOWN after teardown. **Round-4 follow-up:** the four
+  adapter behaviors are now asserted THROUGH the real adapter source — the
+  native suite compiles `components/vdog_camera/vdog_camera_idf.c` directly
+  into the capture test binary against a small host frame-source stub
+  (`test_vdog_capture/esp_camera_stub.{c,h}` + ESP-platform-guarded stub
+  headers), covering init rollback (rejected config/map/pump failure, then
+  corrected retry), first-use with 0xAA-filled caller storage (deterministic
+  allocator facts, no phantom owned), post-teardown `VDOG_ERR_CAPTURE_
+  SHUTDOWN`, and the deferred `esp_camera_deinit` window through the core's
+  `all_returned` hook (target build unaffected: platformio.ini untouched,
+  embedded battery compiles the guards out, RAM/flash unchanged).
   The independent test engineer returned VERIFIED
   WITH FINDINGS: pool exhaustion now reaches the fake's real
   exhaustion branch (counter-proven), FIFO queue order asserted, peak
   counters asserted exactly, the validator covers COM/DRI/lying-DHT-length
   and the SOF candidate set beyond `0xC0` (`0xC2` accepted; `0xC4/C8/CC`
   never credited), and every negative pin-map case asserts the `why`.
-- **Host battery (this Mac)**: `pio test -e native` 129/129; purity + board
+- **Host battery (this Mac)**: `pio test -e native` 133/133; purity + board
   gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
   operations were performed.
