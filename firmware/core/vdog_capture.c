@@ -199,6 +199,7 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
             size_t scan_data = 0u;    /* real entropy octets in THIS scan   */
             for (;;) {
                 size_t start = i;
+                unsigned fill = 0u;
                 unsigned c;
                 if (i < len && data[i] != 0xFFu) {
                     ++i;              /* plain entropy octet                */
@@ -206,8 +207,9 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
                     continue;
                 }
                 while (i < len && data[i] == 0xFFu) {
-                    ++i;                /* the whole FF fill run belongs to */
-                }                       /* whatever code byte follows       */
+                    ++i;                /* fill octets belong before        */
+                    ++fill;             /* MARKERS (B.1.1.2) — counted here */
+                }
                 if (i >= len) {
                     return VDOG_JPEG_TRUNCATED; /* entropy never terminated */
                 }
@@ -225,14 +227,22 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
                  * whole FF run and let the SEGMENT WALK validate its length
                  * (reviewer P2: reserved markers must not be swallowed
                  * without their length field). */
-                if (c == 0x00u || c == 0x01u ||
-                    (c >= 0xD0u && c <= 0xD7u)) {
-                    ++i;              /* consumes the code octet (i already */
-                    if (c == 0x00u) { /* sits past the fill run). Stuffed   */
-                        ++scan_data;  /* FF 00 IS entropy data; a bare      */
-                    }                 /* RSTn/TEM is not (P2: empty scan)   */
+                if (c == 0x00u) {
+                    /* A stuffed 0x00 escapes ONE coded 0xFF: the run must
+                     * be exactly one FF. Extra FF octets before a 0x00 are
+                     * not fill (fill precedes markers only) — malformed
+                     * (reviewer P2 round 4, T.81 B.2.4.4). */
+                    if (fill != 1u) {
+                        return VDOG_JPEG_MALFORMED;
+                    }
+                    ++i;              /* consumes the code octet            */
+                    ++scan_data;      /* stuffed FF IS entropy data         */
                     continue;
                 }
+                if (c == 0x01u || (c >= 0xD0u && c <= 0xD7u)) {
+                    ++i;              /* consumes the code octet (i already */
+                    continue;         /* sits past the fill run). Bare      */
+                }                     /* RSTn/TEM is not entropy data       */
                 if (scan_data == 0u) {
                     return VDOG_JPEG_NO_SCAN; /* scan header, zero entropy  */
                 }
@@ -491,6 +501,7 @@ int vdog_capture_step(vdog_capture_t *c)
 int vdog_capture_pop(vdog_capture_t *c, vdog_capture_frame_t *out)
 {
     uint8_t k;
+    uint64_t next;
 
     if (c == NULL || out == NULL) {
         return VDOG_ERR_INVALID_ARG;
@@ -509,8 +520,10 @@ int vdog_capture_pop(vdog_capture_t *c, vdog_capture_frame_t *out)
         c->slots[k - 1u] = c->slots[k];
     }
     c->queue_len--;
-    out->serial = ++s_delivery_serial;  /* per-delivery identity (P1):     */
-    c->next_serial = s_delivery_serial; /* never resets across sessions,   */
+    next = __atomic_add_fetch(&s_delivery_serial, 1ull,
+                                  __ATOMIC_SEQ_CST);
+    out->serial = next;                 /* per-delivery identity (P1):     */
+    c->next_serial = next;              /* never resets across sessions,   */
     c->held[c->held_len++] = *out;      /* so stale copies stay stale      */
     return VDOG_OK;
 }
@@ -620,27 +633,40 @@ int vdog_capture_refresh_alloc(vdog_capture_t *c)
  * buffers the consumer still holds while the old session drains. */
 int vdog_capture_owner_claim(vdog_capture_owner_t *o, const void *h)
 {
+    const void *expected = NULL;
+
     if (o == NULL || h == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (o->owner != NULL) {
-        return VDOG_ERR_CAMERA_OWNED; /* active OR deferred-teardown pending */
+    /* One winner even if two init paths race (reviewer P2 round 4): the
+     * claim is a compare-and-swap, not a load-then-store. */
+    if (__atomic_compare_exchange_n(&o->owner, &expected, h, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return VDOG_OK;
     }
-    o->owner = h;
-    return VDOG_OK;
+    return VDOG_ERR_CAMERA_OWNED;     /* active OR deferred-teardown pending */
 }
 
 void vdog_capture_owner_release(vdog_capture_owner_t *o, const void *h)
 {
-    if (o != NULL && h != NULL && o->owner == h) {
-        o->owner = NULL;              /* only the owner can release          */
+    const void *expected = h;
+
+    if (o == NULL || h == NULL) {
+        return;
     }
+    (void)__atomic_compare_exchange_n(&o->owner, &expected, NULL, 0,
+                                      __ATOMIC_SEQ_CST,
+                                      __ATOMIC_SEQ_CST); /* owner only      */
 }
 
 uint8_t vdog_capture_owner_holds(const vdog_capture_owner_t *o,
                                  const void *h)
 {
-    return (o != NULL && h != NULL && o->owner == h) ? 1u : 0u;
+    if (o == NULL || h == NULL) {
+        return 0u;
+    }
+    return (__atomic_load_n(&((vdog_capture_owner_t *)o)->owner,
+                            __ATOMIC_SEQ_CST) == h) ? 1u : 0u;
 }
 
 int vdog_capture_identity_gate(const vdog_sensor_id_t *probed,

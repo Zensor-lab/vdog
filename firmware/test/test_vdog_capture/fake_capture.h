@@ -91,6 +91,9 @@ typedef struct {
     int rst_only;                    /* scan contains only RST0 (no data)  */
     int reserved_no_len;             /* FF F0 (reserved JPG ext) without
                                       * length before EOI (reviewer P2)    */
+    int ff00_multifill;              /* FF FF 00: fill octets before a
+                                      * stuffed zero (only markers take
+                                      * fill — reviewer P2 round 4)         */
     uint16_t dqt_len;                    /* 0 => default 4                 */
     uint16_t dht_len;                    /* 0 => default 4                 */
     uint8_t sof_marker;                  /* 0 in opts_valid => 0xC0 (SOF0) */

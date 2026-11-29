@@ -206,22 +206,43 @@ int vdog_camera_init(vdog_camera_handle_t *h,
     if (h == NULL || config == NULL || map == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    /* Singleton claim BEFORE any mutation (reviewer P1): an active session
-     * or a pending deferred teardown makes the frame source un-claimable —
-     * neither a re-init of the owning handle (which would clear the core's
-     * outstanding list and deinit the driver under held frames) nor a
-     * fresh handle during the deferred window can slip through. */
+    /* Singleton claim BEFORE any frame-source mutation (reviewer P1): an
+     * active session or a pending deferred teardown makes the frame source
+     * un-claimable — neither a re-init of the owning handle nor a fresh
+     * handle during the deferred window can slip through. The claim
+     * failure path touches NOTHING (a deferred handle keeps its state).
+     * EVERY failure path after the claim releases the ticket (reviewer P1,
+     * round 4): a rejected config or pin map must not lock out corrected
+     * retries. */
     if (vdog_capture_owner_claim(&s_cam_owner, h) != VDOG_OK) {
         return VDOG_ERR_CAMERA_OWNED;
     }
+    /* ALL adapter-owned handle state is initialized BEFORE any callback
+     * can observe it (reviewer P2, round 4): vdog_capture_init publishes
+     * allocator facts through cam_alloc_stats, which reads driver_ready/
+     * fb_live_peak, and start later reads defer_deinit — with caller-
+     * allocated (never-zeroed) storage these must not be read first. */
+    h->driver_ready = 0u;
+    h->probed_ok = 0u;
+    h->defer_deinit = 0u;
+    h->sealed = 0u;
+    h->fb_live = 0u;
+    h->fb_live_peak = 0u;
+    h->fb_bytes = 0u;
+    h->init_attempts = 0u;
+    h->ts_fallback_count = 0u;
+    memset(&h->probed, 0, sizeof(h->probed));
+
     r = vdog_sensor_check_config(config);
     if (r != VDOG_OK) {
+        vdog_capture_owner_release(&s_cam_owner, h);
         return r;
     }
     /* The claim gate runs BEFORE the frame source could touch any pin:
      * reviewed map only, roles exact, GPIO21/SD/straps/USB/mic excluded. */
     r = vdog_capture_check_pin_map(map, &why);
     if (r != VDOG_OK) {
+        vdog_capture_owner_release(&s_cam_owner, h);
         return r;
     }
     r = vdog_capture_init(&h->cap, &g_capture_driver, h, config,
@@ -230,13 +251,8 @@ int vdog_camera_init(vdog_camera_handle_t *h,
         vdog_capture_owner_release(&s_cam_owner, h);
         return r;
     }
-    memset(&h->probed, 0, sizeof(h->probed));
     h->config = *config;
     h->map = *map;
-    h->driver_ready = 0u;
-    h->probed_ok = 0u;
-    h->init_attempts = 0u;
-    h->ts_fallback_count = 0u;
 
     cam_cfg = assemble_config(map, config->profile);
     for (attempt = 1u; attempt <= VDOG_CAMERA_INIT_RETRY_MAX; ++attempt) {
@@ -337,8 +353,16 @@ int vdog_camera_start(vdog_camera_handle_t *h)
 
 int vdog_camera_step(vdog_camera_handle_t *h)
 {
-    if (h == NULL || !h->driver_ready) {
-        return VDOG_ERR_CAMERA_STATE;
+    if (h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (h->sealed) {
+        return VDOG_ERR_CAPTURE_SHUTDOWN; /* documented status after
+                                           * teardown (reviewer): sealed,
+                                           * not merely "wrong state"     */
+    }
+    if (!h->driver_ready) {
+        return VDOG_ERR_CAMERA_STATE;     /* init failed / never completed */
     }
     return vdog_capture_step(&h->cap);
 }
@@ -386,6 +410,9 @@ int vdog_camera_shutdown(vdog_camera_handle_t *h)
         }
     }
     h->probed_ok = 0u;
+    if (r == VDOG_OK) {
+        h->sealed = 1u;             /* step now reports CAPTURE_SHUTDOWN  */
+    }
     return r;
 }
 

@@ -52,6 +52,9 @@ typedef struct {
     uint8_t init_attempts;         /* attempts used by vdog_camera_init    */
     uint8_t defer_deinit;          /* shutdown held back while consumer     */
                                    /* frames are outstanding (P1)          */
+    uint8_t sealed;                /* shutdown completed for THIS handle:  */
+                                   /* step reports the core's documented   */
+                                   /* VDOG_ERR_CAPTURE_SHUTDOWN (reviewer) */
     uint8_t fb_live;               /* acquired-and-not-returned frame      */
                                    /* buffers (measured, not requested)    */
     uint8_t fb_live_peak;          /* high-water of fb_live (measured)     */

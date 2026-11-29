@@ -398,6 +398,15 @@ static void test_validator_empty_scan_and_reserved(void)
     TEST_ASSERT_TRUE_MESSAGE(
         vdog_capture_validate_jpeg(g_buf, len, 640u, 480u) != VDOG_JPEG_OK,
         "reserved marker consumed in-scan without its length!");
+
+    /* Reviewer P2 (round 4): fill octets precede MARKERS only — a stuffed
+     * zero escapes exactly ONE coded FF, so FF FF 00 inside the scan is
+     * malformed, never scan data. */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.ff00_multifill = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_MALFORMED,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
 }
 
 static void test_cpp_smoke_linkage(void)

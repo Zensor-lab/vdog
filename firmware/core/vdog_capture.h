@@ -327,11 +327,24 @@ int vdog_capture_refresh_alloc(vdog_capture_t *c);
  * VDOG_ERR_CAMERA_OWNED, so no re-init can clear the outstanding list
  * and free buffers a consumer still holds. */
 typedef struct {
-    const void *owner;
+    const void *owner;              /* CAS-claimed ticket (compiler atomic
+                                     * builtins in vdog_capture.c) — touch
+                                     * it ONLY through the API below       */
 } vdog_capture_owner_t;
 
 #define VDOG_CAPTURE_OWNER_FREE { NULL }
 
+/* SERIALIZATION CONTRACT (reviewer P2, round 4): per-context state (the
+ * queue, held list, counters) carries no internal locking — calls that
+ * mutate ONE vdog_capture_t (step/pop/release/shutdown) must be
+ * externally serialized, exactly like every other module in the portable
+ * core. The two PROCESS-WIDE sharables are made safe anyway: the owner
+ * ticket is a compare-and-swap (one winner) and the delivery serial is an
+ * atomic fetch-add (identities never repeat or tear), so concurrent init
+ * attempts and pops on independent contexts cannot corrupt them. The
+ * builtins used are the GCC/clang __atomic family (the only toolchains
+ * this firmware targets; no C11 <stdatomic.h> header crosses into the
+ * C++ smoke TUs). */
 int vdog_capture_owner_claim(vdog_capture_owner_t *o, const void *h);
 void vdog_capture_owner_release(vdog_capture_owner_t *o, const void *h);
 uint8_t vdog_capture_owner_holds(const vdog_capture_owner_t *o,

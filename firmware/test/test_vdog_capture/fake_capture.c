@@ -356,6 +356,10 @@ size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
         } else if (o->rst_only) {
             b[i++] = 0xFFu; b[i++] = 0xD0u;              /* RST0 is NOT   */
             /* entropy data (T.81 B.2.4.4) — still an empty scan           */
+        } else if (o->ff00_multifill) {
+            b[i++] = 0xFFu; b[i++] = 0xFFu; b[i++] = 0x00u;
+            /* two FF before the stuffed zero: each coded 0xFF needs its
+             * OWN 0x00; extra FF octets are not fill there (round 4)      */
         } else {
             b[i++] = 0x11u; b[i++] = 0x22u;              /* real entropy  */
             if (o->stuffing) {
