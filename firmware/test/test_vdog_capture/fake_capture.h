@@ -38,7 +38,13 @@ typedef struct {
     unsigned pool_n;              /* runtime pool size (default 2, <= 10)   */
     unsigned mallocs, frees, acquire_events, release_events;
     unsigned pool_exhausted;        /* times the pool scan failed -2  */
-    uint64_t alloc_live, alloc_peak, alloc_total;
+    uint8_t live_now, live_peak;    /* CHECKED-OUT slots + high-water —
+                                     * the same meaning as the target
+                                     * adapter's fb_live/fb_live_peak   */
+    uint8_t session;                /* 1 while the preallocated pool is
+                                     * committed (init..teardown), like
+                                     * the target driver session        */
+    unsigned all_returned_events;   /* deferred-teardown hook firings   */
     int start_rc;
     unsigned start_calls, stop_calls, acquire_calls, release_calls;
 } fake_t;
@@ -81,6 +87,10 @@ typedef struct {
     int drop_soi, drop_sof, drop_eoi;
     int no_scan;                     /* 1 => no SOS at all (NO_SCAN)       */
     int fill_before_rst;             /* FF fill run before in-scan RSTn    */
+    int empty_scan;                  /* SOS with ZERO entropy octets       */
+    int rst_only;                    /* scan contains only RST0 (no data)  */
+    int reserved_no_len;             /* FF F0 (reserved JPG ext) without
+                                      * length before EOI (reviewer P2)    */
     uint16_t dqt_len;                    /* 0 => default 4                 */
     uint16_t dht_len;                    /* 0 => default 4                 */
     uint8_t sof_marker;                  /* 0 in opts_valid => 0xC0 (SOF0) */

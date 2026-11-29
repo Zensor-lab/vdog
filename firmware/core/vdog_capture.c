@@ -196,18 +196,18 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
              * restart is legal and must not eject the walk); only a
              * real marker returns to the segment walk. Multi-scan
              * streams continue. */
+            size_t scan_data = 0u;    /* real entropy octets in THIS scan   */
             for (;;) {
                 size_t start = i;
-                unsigned fill = 0u;
                 unsigned c;
                 if (i < len && data[i] != 0xFFu) {
                     ++i;              /* plain entropy octet                */
+                    ++scan_data;
                     continue;
                 }
                 while (i < len && data[i] == 0xFFu) {
-                    ++i;
-                    ++fill;
-                }
+                    ++i;                /* the whole FF fill run belongs to */
+                }                       /* whatever code byte follows       */
                 if (i >= len) {
                     return VDOG_JPEG_TRUNCATED; /* entropy never terminated */
                 }
@@ -217,11 +217,24 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
                  * FF 00, and in-scan RSTn/TEM all keep the scan open; a
                  * real marker owns the entire run and returns to the
                  * segment walk from its start). */
-                if (c == 0x00u || (c >= 0xD0u && c <= 0xD7u) ||
-                    c == 0x01u || (c >= 0xF0u && c <= 0xF7u) ||
-                    (c >= 0x02u && c <= 0xBFu && fill >= 2u)) {
+                /* T.81 B.2.4.4 — the ONLY codes that live inside a scan
+                 * are 0x00 (stuffed FF), 0x01 (TEM) and 0xD0-0xD7 (RSTn),
+                 * each possibly preceded by a maximal FF fill run (B.1.1.2).
+                 * Everything else — reserved 02-BF, JPG extensions F0-F7,
+                 * EOI, a next SOF/SOS — is a real marker: rewind over the
+                 * whole FF run and let the SEGMENT WALK validate its length
+                 * (reviewer P2: reserved markers must not be swallowed
+                 * without their length field). */
+                if (c == 0x00u || c == 0x01u ||
+                    (c >= 0xD0u && c <= 0xD7u)) {
                     ++i;              /* consumes the code octet (i already */
-                    continue;         /* sits past the fill run)            */
+                    if (c == 0x00u) { /* sits past the fill run). Stuffed   */
+                        ++scan_data;  /* FF 00 IS entropy data; a bare      */
+                    }                 /* RSTn/TEM is not (P2: empty scan)   */
+                    continue;
+                }
+                if (scan_data == 0u) {
+                    return VDOG_JPEG_NO_SCAN; /* scan header, zero entropy  */
                 }
                 i = start;            /* real marker: back to the walk      */
                 break;
@@ -242,6 +255,14 @@ vdog_jpeg_verdict_t vdog_capture_validate_jpeg(const uint8_t *data,
 }
 
 /* ---- capture context lifecycle ---------------------------------------- */
+
+/* Process-wide delivery identity (reviewer P1, round 3): per-capture
+ * counters restart at 0 after re-initialization, so a driver descriptor
+ * reused across a clean shutdown/restart could match a delivery copy the
+ * consumer retained from the PREVIOUS session. This counter only moves
+ * forward for the lifetime of the image — a stale serial is therefore
+ * permanently stale, regardless of how often the capture is re-created. */
+static uint64_t s_delivery_serial;
 
 static void refresh_alloc(vdog_capture_t *c)
 {
@@ -371,6 +392,11 @@ int vdog_capture_init(vdog_capture_t *c,
     c->nominal_fps = config->nominal_fps;
     c->queue_capacity = queue_capacity;
     c->state = VDOG_CAPTURE_STATE_NEW;
+    if (driver->alloc_stats != NULL) {
+        refresh_alloc(c);             /* init-time snapshot: the pool is
+                                       * already allocated when a driver
+                                       * reports allocator facts          */
+    }
     return VDOG_OK;
 }
 
@@ -483,9 +509,9 @@ int vdog_capture_pop(vdog_capture_t *c, vdog_capture_frame_t *out)
         c->slots[k - 1u] = c->slots[k];
     }
     c->queue_len--;
-    c->next_serial++;                   /* per-delivery identity (P1): the */
-    out->serial = c->next_serial;       /* same token/data/len can come    */
-    c->held[c->held_len++] = *out;      /* back as a DIFFERENT delivery    */
+    out->serial = ++s_delivery_serial;  /* per-delivery identity (P1):     */
+    c->next_serial = s_delivery_serial; /* never resets across sessions,   */
+    c->held[c->held_len++] = *out;      /* so stale copies stay stale      */
     return VDOG_OK;
 }
 
@@ -524,6 +550,9 @@ int vdog_capture_release(vdog_capture_t *c, const vdog_capture_frame_t *frame)
     account_release(c, frame->len);
     if (c->held_len == 0u && c->driver->all_returned != NULL) {
         c->driver->all_returned(c->driver_ctx); /* unblock deferred teardown */
+        refresh_alloc(c);       /* a completed deferred teardown freed the
+                                 * pool — publish the final facts so metrics
+                                 * never report a freed pool as live        */
     }
     return VDOG_OK;
 }
@@ -572,6 +601,46 @@ uint8_t vdog_capture_consumer_held(const vdog_capture_t *c)
 uint64_t vdog_capture_delivery_serial(const vdog_capture_t *c)
 {
     return (c == NULL) ? 0ull : c->next_serial;
+}
+
+int vdog_capture_refresh_alloc(vdog_capture_t *c)
+{
+    if (c == NULL || c->driver == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (c->driver->alloc_stats != NULL) {
+        refresh_alloc(c);
+    }
+    return VDOG_OK;
+}
+
+/* Singleton-owner ticket (reviewer P1, round 3): a driver whose teardown
+ * is deferred stays CLAIMED until the teardown actually completes, so no
+ * init — from the same handle or a fresh one — can slip in and free
+ * buffers the consumer still holds while the old session drains. */
+int vdog_capture_owner_claim(vdog_capture_owner_t *o, const void *h)
+{
+    if (o == NULL || h == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (o->owner != NULL) {
+        return VDOG_ERR_CAMERA_OWNED; /* active OR deferred-teardown pending */
+    }
+    o->owner = h;
+    return VDOG_OK;
+}
+
+void vdog_capture_owner_release(vdog_capture_owner_t *o, const void *h)
+{
+    if (o != NULL && h != NULL && o->owner == h) {
+        o->owner = NULL;              /* only the owner can release          */
+    }
+}
+
+uint8_t vdog_capture_owner_holds(const vdog_capture_owner_t *o,
+                                 const void *h)
+{
+    return (o != NULL && h != NULL && o->owner == h) ? 1u : 0u;
 }
 
 int vdog_capture_identity_gate(const vdog_sensor_id_t *probed,

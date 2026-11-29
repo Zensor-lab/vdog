@@ -139,7 +139,14 @@ void test_consumer_holds_during_shutdown(void)
      * released exactly once afterwards by its owner */
     TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
-    TEST_ASSERT_EQUAL_UINT32(1u, snap().buffers_live);
+    /* Reviewer P2 (round 3): allocator facts track the DRIVER SESSION —
+     * past stop the counters read "nothing allocated", mirroring the
+     * target adapter (whose buffers_live reads 0 once driver_ready is
+     * cleared). The not-force-released proof is the fake's checkout
+     * accounting and the consumer-held count, asserted next. */
+    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
+    TEST_ASSERT_EQUAL_UINT8(1u, g_fake.live_now);   /* STILL CHECKED OUT    */
+    TEST_ASSERT_EQUAL_UINT8(1u, g_fake.pool_held[0]);
     TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
     /* promised shutdown status (P1): success covers the core's scope
      * while the consumer still owns a frame; the driver defers teardown */
@@ -391,14 +398,15 @@ void test_delivery_aliasing_regression(void)
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_a));
     old_copy = got_a;                          /* consumer kept a copy     */
-    ASSERT_U64(1ull, old_copy.serial);         /* pop assigns delivery ids */
+    TEST_ASSERT_TRUE_MESSAGE(old_copy.serial > 0ull,
+                             "pop must assign a nonzero delivery id");
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_a));
 
     fake_feed(g_buf, len, 2ull);               /* SAME driver buffer again */
     g_fake.inj[1].no_copy = 1;
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_a));
-    ASSERT_U64(2ull, got_a.serial);
+    ASSERT_U64(old_copy.serial + 1ull, got_a.serial); /* strictly next id  */
     TEST_ASSERT_EQUAL_PTR(old_copy.data, got_a.data); /* identical identity */
     TEST_ASSERT_EQUAL_PTR(old_copy.token, got_a.token);
     ASSERT_U64((uint64_t)old_copy.len, (uint64_t)got_a.len);
@@ -414,7 +422,7 @@ void test_delivery_aliasing_regression(void)
     TEST_ASSERT_EQUAL_UINT(rc, g_fake.release_calls);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_a));
     TEST_ASSERT_EQUAL_UINT(rc + 1u, g_fake.release_calls);
-    ASSERT_U64(2ull, vdog_capture_delivery_serial(&g_cap));
+    ASSERT_U64(got_a.serial, vdog_capture_delivery_serial(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
     assert_zero_leak();
 }
@@ -444,8 +452,14 @@ void test_deferred_teardown_contract(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
     TEST_ASSERT_EQUAL_UINT(1u, g_fake.stop_calls);
     TEST_ASSERT_EQUAL_UINT8(2u, vdog_capture_consumer_held(&g_cap));
-    TEST_ASSERT_EQUAL_UINT32(2u, snap().buffers_live); /* not force-freed   */
-    ASSERT_U64(2ull * FAKE_SLOT_BYTES, snap().bytes_live);
+    /* Reviewer P2 (round 3): counters follow the DRIVER SESSION — past
+     * stop (where the target adapter completes its deferred deinit) they
+     * report nothing allocated, never a stale live pool. The
+     * not-force-released proof is the slot state itself. */
+    TEST_ASSERT_EQUAL_UINT32(0u, snap().buffers_live);
+    ASSERT_U64(0u, snap().bytes_live);
+    TEST_ASSERT_EQUAL_UINT8(1u, g_fake.pool_held[0]); /* consumer still owns */
+    TEST_ASSERT_EQUAL_UINT8(1u, g_fake.pool_held[1]);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_SHUTDOWN, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_SHUTDOWN,
                           vdog_capture_pop(&g_cap, &late));
@@ -454,10 +468,82 @@ void test_deferred_teardown_contract(void)
     TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_consumer_held(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &held2));
     TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&g_cap));
-    /* the driver's all_returned hook has fired (host fake: NULL hook is
-     * fine; the adapter's version would complete the deferred deinit) */
+    /* Reviewer P1 (round 3): the driver's all_returned hook fired EXACTLY
+     * once, when the last consumer frame returned — the deferred-
+     * completion contract the target adapter's teardown depends on. */
+    TEST_ASSERT_EQUAL_UINT(1u, g_fake.all_returned_events);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap)); /* idemp */
     assert_zero_leak();
+}
+
+void test_delivery_serial_across_restart(void)
+{
+    jpeg_opts_t o;
+    vdog_capture_frame_t stale, got_a, got_b;
+    size_t len;
+    unsigned rc;
+
+    /* Reviewer P1 (round 3): delivery serials persist across a CLEAN
+     * shutdown/restart. The driver may hand back the very same descriptor
+     * (same token, address and length) in the new session; a struct the
+     * consumer retained from the PREVIOUS session must never be able to
+     * return the current session's buffer. */
+    init_default(2u);
+    jpeg_opts_valid(&o, 640u, 480u);
+    len = build_jpeg(g_buf, &o);
+    fake_feed(g_buf, len, 1ull);
+    g_fake.inj[0].no_copy = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_a));
+    stale = got_a;                             /* retained across sessions  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_a));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
+
+    init_default(2u);                          /* clean restart of the same */
+    fake_feed(g_buf, len, 2ull);               /* capture + driver reuse    */
+    g_fake.inj[0].no_copy = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_ENQUEUED, vdog_capture_step(&g_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got_b));
+    TEST_ASSERT_EQUAL_PTR(stale.token, got_b.token);   /* reused descriptor */
+    TEST_ASSERT_EQUAL_PTR(stale.data, got_b.data);
+    ASSERT_U64((uint64_t)stale.len, (uint64_t)got_b.len);
+    TEST_ASSERT_TRUE_MESSAGE(got_b.serial > stale.serial,
+                             "serial restarted at/below the previous session");
+
+    rc = g_fake.release_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,   /* stale struct stays dead */
+                          vdog_capture_release(&g_cap, &stale));
+    TEST_ASSERT_EQUAL_UINT(rc, g_fake.release_calls); /* driver untouched    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_release(&g_cap, &got_b));
+    TEST_ASSERT_EQUAL_UINT(rc + 1u, g_fake.release_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));
+    assert_zero_leak();
+}
+
+void test_owner_ticket_matrix(void)
+{
+    static vdog_capture_owner_t o = VDOG_CAPTURE_OWNER_FREE;
+    static char h1, h2;
+
+    /* Reviewer P1 (round 3): the adapter's singleton ticket must stay
+     * CLAIMED through the deferred-teardown window, so neither a re-init
+     * of the owning handle nor a fresh handle can steal the frame source
+     * while consumer frames are outstanding. Both init paths modelled. */
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_owner_holds(&o, &h1));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_owner_claim(&o, &h1));
+    TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_owner_holds(&o, &h1));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAMERA_OWNED,      /* path 1: re-init of  */
+                          vdog_capture_owner_claim(&o, &h1));   /* owner     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAMERA_OWNED,      /* path 2: fresh       */
+                          vdog_capture_owner_claim(&o, &h2));   /* handle    */
+    vdog_capture_owner_release(&o, &h2);              /* only owner releases */
+    TEST_ASSERT_EQUAL_UINT8(1u, vdog_capture_owner_holds(&o, &h1));
+    vdog_capture_owner_release(&o, &h1);              /* teardown completed  */
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_owner_holds(&o, &h1));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_owner_claim(&o, &h2));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_capture_owner_claim(NULL, &h1));
+    vdog_capture_owner_release(&o, &h2);
 }
 
 void test_identity_gate(void)

@@ -34,7 +34,8 @@ void test_step_enqueues_valid(void)
     ASSERT_U64(0u, m.frames_dropped);
     ASSERT_U64(0u, m.frames_invalid);
     TEST_ASSERT_EQUAL_UINT32(1u, m.buffers_live);   /* queue owns buffer   */
-    ASSERT_U64(g_fake.alloc_total, m.bytes_total);  /* allocator facts (P2)*/
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES,
+               m.bytes_total);       /* session pool committed (P2 unified) */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&g_cap, &got));
     ASSERT_U64(1000ull, got.t_us);
     TEST_ASSERT_EQUAL_UINT8(0xFFu, got.data[0]);
@@ -361,22 +362,29 @@ void test_measured_memory_counters(void)
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_INVALID, vdog_capture_step(&g_cap));
     TEST_ASSERT_EQUAL_INT(VDOG_CAPTURE_DROP_TS_TIE, vdog_capture_step(&g_cap));
 
-    /* Reviewer P2: memory counters are ALLOCATOR facts measured at the
-     * driver boundary (fixed preallocated slots here, the PSRAM pool on
-     * target) — NOT sums of JPEG payload lengths. */
+    /* Reviewer P2 (round 3): UNIFIED allocator meanings — bytes_* are the
+     * COMMITTED POOL for the driver session (never checkout sums, never
+     * payload lengths), buffers_live is CHECKED-OUT, buffers_peak its
+     * high-water, buffers_total the pool CAPACITY. */
     m = snap();
-    ASSERT_U64(4u, m.buffers_total);   /* every acquire seen  */
-    ASSERT_U64(4ull * FAKE_SLOT_BYTES, m.bytes_total);
-    TEST_ASSERT_EQUAL_UINT32(2u, m.buffers_peak);
-    ASSERT_U64(2ull * FAKE_SLOT_BYTES, m.bytes_peak);
+    ASSERT_U64((uint64_t)g_fake.pool_n, m.buffers_total);
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES, m.bytes_total);
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES, m.bytes_peak);
+    ASSERT_U64((uint64_t)g_fake.pool_n * FAKE_SLOT_BYTES, m.bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(2u, m.buffers_peak);   /* concurrent checkouts  */
     ASSERT_U64(1u, m.frames_accepted);
-    TEST_ASSERT_EQUAL_UINT32(1u, m.buffers_live);   /* one queued frame    */
-    ASSERT_U64(1ull * FAKE_SLOT_BYTES, m.bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(1u, m.buffers_live);   /* one queued frame      */
     /* payload accounting stays DISTINCT from allocator facts */
     TEST_ASSERT_NOT_EQUAL((uint64_t)len_valid, m.bytes_live);
-    ASSERT_U64(4ull * FAKE_SLOT_BYTES, g_fake.alloc_total);
-    ASSERT_U64(1ull * FAKE_SLOT_BYTES, g_fake.alloc_live);
+    TEST_ASSERT_NOT_EQUAL((uint64_t)len_valid * 4ull, m.bytes_total);
+    TEST_ASSERT_EQUAL_UINT8(2u, g_fake.live_peak);  /* checkout high-water   */
+    TEST_ASSERT_EQUAL_UINT8(1u, g_fake.live_now);
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&g_cap));  /*drain  */
+    /* Reviewer P2 (round 3): after teardown the counters report the freed
+     * pool as NOT live — never a stale snapshot. */
+    m = snap();
+    ASSERT_U64(0u, m.bytes_live);
+    TEST_ASSERT_EQUAL_UINT32(0u, m.buffers_live);
     assert_zero_leak();
 }

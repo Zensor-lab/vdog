@@ -374,7 +374,7 @@ stage the dependencies listed in each package override simple numeric order.
   enqueue/pop/release, media-v1 bounds, marker-level JPEG validation, measured
   FPS/memory/drop counters, reviewed camera-pin-map gate) reached only through a
   driver vtable; ESP-IDF adapter component `firmware/components/vdog_camera`
-  (link-only, zero image bytes); fake-driver host suite (126 host cases).
+  (link-only, zero image bytes); fake-driver host suite (129 host cases).
   **No device was touched**: on-silicon probing, exposure/timing, Part B and
   every DEVICE claim wait for owner direction.
 - Depends: 1.2. Writable: camera component and host fakes/tests.

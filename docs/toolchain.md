@@ -718,10 +718,10 @@ the other session with a freeze request (msg_903c3a320897).
   build (a 4 B environment-dependent difference; flash matches to the byte
   at both benches), Flash 217,673 B / 3,145,728 (6.9%), esptool image
   218,096 B; zero `warning:` lines in the board build.
-- **Host suites**: 8 environments-tests, **126 cases** (was 80) —
-  `test_vdog_sensor` 13 cases, `test_vdog_capture` 33 cases (validator
+- **Host suites**: 8 environments-tests, **129 cases** (was 80) —
+  `test_vdog_sensor` 13 cases, `test_vdog_capture` 36 cases (validator
   battery incl. every strict prefix of a canonical stream, NO_SCAN +
-  entropy fill/restart cases, queue-full vs pool-exhaustion as distinct
+  empty-scan/reserved-marker/entropy fill/restart cases, queue-full vs pool-exhaustion as distinct
   conditions, timestamp ties, FIFO order, measured FPS proven from
   timestamps, allocator-fact memory reconciled against a preallocated
   slot pool, delivery-aliasing and deferred-teardown regressions,
@@ -754,14 +754,30 @@ the other session with a freeze request (msg_903c3a320897).
   (SOF+EOI without SOS => `VDOG_JPEG_NO_SCAN`) plus in-scan FF fill runs /
   RSTn / TEM handling per T.81 B.2.4.4, and allocator-fact memory telemetry
   through the optional `alloc_stats` vtable hook (the adapter measures the
-  PSRAM the frame pool consumed, never payload sums).
+  PSRAM the frame pool consumed, never payload sums). **Reviewer round 3
+  returned REQUEST CHANGES at `d9786b4`** — four findings, all folded at
+  the next head: the adapter singleton is now a portable OWNER TICKET
+  (`vdog_capture_owner_claim/release/holds`) held from init until
+  teardown has TRULY completed — re-init of the owning handle and a fresh
+  handle during the deferred window are both refused before any state
+  mutation (the round-2 guard could be bypassed both ways); the delivery
+  serial moved to a process-wide monotonic counter (a per-capture counter
+  restarted at 1 after a clean restart and could alias a retained struct
+  from the previous session); the validator's entropy walk now admits
+  ONLY 0x00/TEM/RSTn in-scan (reserved JPG-extension markers go back to
+  the length-validating segment walk) and a scan header with ZERO entropy
+  octets is NO_SCAN; and allocator snapshots refresh at the right moments
+  — init publishes the pool facts immediately, both teardown paths
+  re-publish zeros, and the fake's counters share the adapter's meanings
+  exactly (bytes_* = committed pool while the session is up; buffers_* =
+  checked-out accounting + capacity).
   The independent test engineer returned VERIFIED
   WITH FINDINGS: pool exhaustion now reaches the fake's real
   exhaustion branch (counter-proven), FIFO queue order asserted, peak
   counters asserted exactly, the validator covers COM/DRI/lying-DHT-length
   and the SOF candidate set beyond `0xC0` (`0xC2` accepted; `0xC4/C8/CC`
   never credited), and every negative pin-map case asserts the `why`.
-- **Host battery (this Mac)**: `pio test -e native` 126/126; purity + board
+- **Host battery (this Mac)**: `pio test -e native` 129/129; purity + board
   gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
   operations were performed.

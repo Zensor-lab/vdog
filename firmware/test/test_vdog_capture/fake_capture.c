@@ -32,6 +32,7 @@ static void pool_alloc_all(void)
         memset(g_fake.pool_buf[s], 0, FAKE_SLOT_BYTES);
         g_fake.mallocs++;
     }
+    g_fake.session = 1u;            /* pool committed: the session is up  */
 }
 
 static void pool_free_all(void)
@@ -45,6 +46,7 @@ static void pool_free_all(void)
         }
         g_fake.pool_held[s] = 0u;
     }
+    g_fake.session = 0u;            /* torn down: nothing is allocated    */
 }
 
 void fake_reset(void)
@@ -92,6 +94,7 @@ static int fake_stop(void *ctx)
 {
     fake_t *f = (fake_t *)ctx;
     f->stop_calls++;
+    f->session = 0u;                /* the driver session ends at stop    */
     return 0;
 }
 
@@ -130,11 +133,10 @@ static int fake_acquire(void *ctx, vdog_capture_frame_t *out)
     }
     f->pool_held[s] = 1u;
     f->acquire_events++;
-    f->alloc_live += FAKE_SLOT_BYTES;    /* SLOT bytes: never payload len  */
-    if (f->alloc_live > f->alloc_peak) {
-        f->alloc_peak = f->alloc_live;
-    }
-    f->alloc_total += FAKE_SLOT_BYTES;
+    f->live_now++;                       /* CHECKED OUT (checkout, not     */
+    if (f->live_now > f->live_peak) {    /* allocation: the pool is        */
+        f->live_peak = f->live_now;      /* preallocated — like the PSRAM  */
+    }                                    /* pool on target)                */
     f->inj_next++;
     f->acquire_calls++;
     out->data = (i->bytes != NULL && i->no_copy) ? i->bytes : buf;
@@ -156,9 +158,8 @@ static void fake_release(void *ctx, const vdog_capture_frame_t *frame)
     f->pool_held[s] = 0u;                            /* slot stays armed   */
     f->frees++;
     f->release_events++;
-    TEST_ASSERT_NOT_EQUAL(0u, f->alloc_live);       /* never underflow     */
-    TEST_ASSERT_TRUE(f->alloc_live >= FAKE_SLOT_BYTES);
-    f->alloc_live -= FAKE_SLOT_BYTES;               /* SLOT bytes          */
+    TEST_ASSERT_NOT_EQUAL(0u, f->live_now);         /* never underflow     */
+    f->live_now--;
     f->release_calls++;
 }
 
@@ -166,12 +167,29 @@ int fake_alloc_stats(void *ctx, vdog_capture_alloc_stats_t *out)
 {
     fake_t *f = (fake_t *)ctx;
 
-    out->bytes_live = f->alloc_live;
-    out->bytes_peak = f->alloc_peak;
-    out->bytes_total = f->alloc_total;
-    out->buffers_live = f->alloc_live / FAKE_SLOT_BYTES;
-    out->buffers_peak = (uint32_t)(f->alloc_peak / FAKE_SLOT_BYTES);
-    out->buffers_total = f->acquire_events;
+    /* UNIFIED allocator meanings (reviewer P2, round 3) — identical to
+     * the target adapter: bytes_* are the COMMITTED POOL for the session
+     * (0 once torn down, never a per-checkout sum, never payload lengths);
+     * buffers_live is CHECKED-OUT, buffers_peak its high-water,
+     * buffers_total the pool CAPACITY. */
+    if (!f->session) {                  /* like the target's driver_ready
+                                         * gate: a torn-down session has
+                                         * NOTHING allocated or checked
+                                         * out — never stale facts        */
+        out->bytes_live = 0ull;
+        out->bytes_peak = 0ull;
+        out->bytes_total = 0ull;
+        out->buffers_live = 0u;
+        out->buffers_peak = 0u;
+        out->buffers_total = 0u;
+        return VDOG_OK;
+    }
+    out->bytes_live = (uint64_t)f->pool_n * FAKE_SLOT_BYTES;
+    out->bytes_peak = out->bytes_live;
+    out->bytes_total = out->bytes_live;
+    out->buffers_live = f->live_now;
+    out->buffers_peak = f->live_peak;
+    out->buffers_total = f->pool_n;
     return VDOG_OK;
 }
 
@@ -180,9 +198,18 @@ uint8_t fake_consumer_held(void)
     return vdog_capture_consumer_held(&g_cap);
 }
 
+static void fake_all_returned(void *ctx)
+{
+    fake_t *f = (fake_t *)ctx;
+    f->all_returned_events++;       /* core calls this EXACTLY when the
+                                     * last consumer frame returns — the
+                                     * deferred-teardown contract the
+                                     * target adapter relies on          */
+}
+
 const vdog_capture_driver_t g_driver = {
     fake_start, fake_stop, fake_acquire, fake_release,
-    fake_alloc_stats, /* all_returned = */ NULL,
+    fake_alloc_stats, fake_all_returned,
 };
 
 void cfg_vga(uint16_t nominal_fps)
@@ -218,11 +245,14 @@ vdog_capture_metrics_t snap(void)
 
 void assert_zero_leak(void)
 {
+    /* Leak proof under the UNIFIED allocator semantics: every CHECKED-
+     * OUT slot has been returned (live_now / buffers_live == 0). The
+     * committed pool bytes are session state, not a leak — they fall to
+     * 0 when the session tears down. */
     vdog_capture_metrics_t m = snap();
     TEST_ASSERT_EQUAL_UINT32(0u, m.buffers_live);
-    ASSERT_U64(0u, m.bytes_live);
     TEST_ASSERT_EQUAL_UINT(g_fake.acquire_events, g_fake.release_events);
-    ASSERT_U64(0u, g_fake.alloc_live);
+    TEST_ASSERT_EQUAL_UINT8(0u, g_fake.live_now);
 }
 
 /* ---- crafted JPEG builders --------------------------------------------- */
@@ -320,19 +350,32 @@ size_t build_jpeg(uint8_t *b, const jpeg_opts_t *o)
         b[i++] = 0x02u; b[i++] = 0x11u;
         b[i++] = 0x03u; b[i++] = 0x11u;
         b[i++] = 0x00u; b[i++] = 0x3Fu; b[i++] = 0x00u;
-        b[i++] = 0x11u; b[i++] = 0x22u;
-        if (o->stuffing) {
-            b[i++] = 0xFFu; b[i++] = 0x00u;              /* FF 00 stuffed  */
-            b[i++] = 0xFFu; b[i++] = 0xD0u;              /* RST0 standalone*/
-            b[i++] = 0xFFu; b[i++] = 0x00u;
+        if (o->empty_scan) {
+            /* nothing: SOS immediately followed by the next marker —
+             * a scan HEADER with zero entropy data (reviewer P2)     */
+        } else if (o->rst_only) {
+            b[i++] = 0xFFu; b[i++] = 0xD0u;              /* RST0 is NOT   */
+            /* entropy data (T.81 B.2.4.4) — still an empty scan           */
+        } else {
+            b[i++] = 0x11u; b[i++] = 0x22u;              /* real entropy  */
+            if (o->stuffing) {
+                b[i++] = 0xFFu; b[i++] = 0x00u;          /* FF 00 stuffed */
+                b[i++] = 0xFFu; b[i++] = 0xD0u;          /* RST0          */
+                b[i++] = 0xFFu; b[i++] = 0x00u;
+            }
+            if (o->fill_before_rst) {
+                b[i++] = 0xFFu;                   /* FF fill run (T.81    */
+                b[i++] = 0xFFu;                   /*  B.2.4.4) before an  */
+                b[i++] = 0xFFu;                   /* in-scan restart      */
+                b[i++] = 0xD1u;
+            }
+            b[i++] = 0x33u;
         }
-        if (o->fill_before_rst) {
-            b[i++] = 0xFFu;                       /* FF fill run (T.81     */
-            b[i++] = 0xFFu;                       /*  B.2.4.4) before an   */
-            b[i++] = 0xFFu;                       /* in-scan restart       */
-            b[i++] = 0xD1u;
-        }
-        b[i++] = 0x33u;
+    }
+    if (o->reserved_no_len) {
+        b[i++] = 0xFFu; b[i++] = 0xF0u;                  /* reserved JPG  */
+        /* extension consumed in-scan without its length => the segment
+         * walk MUST validate it (reviewer P2 round 3)                    */
     }
     if (!o->drop_eoi) {
         b[i++] = 0xFFu; b[i++] = 0xD9u;                  /* EOI            */

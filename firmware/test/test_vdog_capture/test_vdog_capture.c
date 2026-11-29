@@ -40,6 +40,8 @@ extern void test_release_identity_and_held_overflow(void);
 extern void test_delivery_aliasing_regression(void);
 extern void test_deferred_teardown_contract(void);
 extern void test_identity_gate(void);
+extern void test_delivery_serial_across_restart(void);
+extern void test_owner_ticket_matrix(void);
 extern void test_pin_map_reviewed_passes(void);
 extern void test_pin_map_negative_battery(void);
 extern void test_pin_map_role_mismatch(void);
@@ -367,6 +369,37 @@ static void test_validator_no_scan_and_entropy_fill(void)
                              vdog_jpeg_verdict_name(VDOG_JPEG_NO_SCAN));
 }
 
+static void test_validator_empty_scan_and_reserved(void)
+{
+    jpeg_opts_t o;
+    size_t len;
+
+    /* Reviewer P2 (round 3): a scan HEADER with zero entropy octets is
+     * not a scan — SOS immediately followed by EOI is NO_SCAN, ... */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.empty_scan = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_NO_SCAN,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* ... and a bare in-scan RST0 is a restart marker, not data. */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.rst_only = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_EQUAL_INT(VDOG_JPEG_NO_SCAN,
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u));
+
+    /* A reserved JPG-extension marker must never be swallowed inside the
+     * scan without its length field: the segment walk owns it (here the
+     * EOI octets would masquerade as the length -> out of bounds). */
+    jpeg_opts_valid(&o, 640u, 480u);
+    o.reserved_no_len = 1;
+    len = build_jpeg(g_buf, &o);
+    TEST_ASSERT_TRUE_MESSAGE(
+        vdog_capture_validate_jpeg(g_buf, len, 640u, 480u) != VDOG_JPEG_OK,
+        "reserved marker consumed in-scan without its length!");
+}
+
 static void test_cpp_smoke_linkage(void)
 {
     TEST_ASSERT_EQUAL_INT(0, vdog_capture_cpp_smoke());
@@ -384,6 +417,7 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_validator_standalone_tem_rst);                                   \
     RUN_TEST(test_validator_segments_and_sof_variants);                      \
     RUN_TEST(test_validator_no_scan_and_entropy_fill);                       \
+    RUN_TEST(test_validator_empty_scan_and_reserved);                        \
     RUN_TEST(test_step_enqueues_valid);                                      \
     RUN_TEST(test_step_svga_profile);                                        \
     RUN_TEST(test_step_oversize_dropped_with_counter);                       \
@@ -401,7 +435,9 @@ static void test_cpp_smoke_linkage(void)
     RUN_TEST(test_release_identity_and_held_overflow);                       \
     RUN_TEST(test_delivery_aliasing_regression);                             \
     RUN_TEST(test_deferred_teardown_contract);                               \
-    RUN_TEST(test_identity_gate);                             \
+    RUN_TEST(test_identity_gate);                                                 \
+    RUN_TEST(test_delivery_serial_across_restart);                                \
+    RUN_TEST(test_owner_ticket_matrix);                                           \
     RUN_TEST(test_pin_map_reviewed_passes);                                  \
     RUN_TEST(test_pin_map_negative_battery);                                 \
     RUN_TEST(test_pin_map_role_mismatch);                                    \

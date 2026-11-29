@@ -54,6 +54,7 @@ typedef struct {
                                    /* frames are outstanding (P1)          */
     uint8_t fb_live;               /* acquired-and-not-returned frame      */
                                    /* buffers (measured, not requested)    */
+    uint8_t fb_live_peak;          /* high-water of fb_live (measured)     */
     uint32_t fb_bytes;             /* PSRAM bytes per frame buffer,        */
                                    /* MEASURED at init (0 until known)     */
     uint64_t ts_fallback_count;    /* frames with unset driver timestamp   */

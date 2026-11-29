@@ -78,6 +78,11 @@ extern "C" {
 #define VDOG_ERR_CAPTURE_EMPTY    (-43) /* pop on an empty queue           */
 #define VDOG_ERR_SENSOR_REJECT      (-44) /* delivery gate: identity not
                                              * measured+qualified+matching  */
+#define VDOG_ERR_CAMERA_OWNED       (-52) /* the process-unique frame source
+                                             * is claimed: by an active
+                                             * session or by a deferred
+                                             * teardown awaiting consumer
+                                             * frames (owner ticket)        */
 
 /* media-v1 hard frame bound (inclusive), bytes. */
 #define VDOG_CAPTURE_MAX_FRAME_BYTES 2097152u
@@ -237,7 +242,7 @@ typedef struct {
     vdog_capture_frame_t slots[VDOG_CAPTURE_QUEUE_CAP_MAX];
     vdog_capture_frame_t held[VDOG_CAPTURE_QUEUE_CAP_MAX];
     uint8_t held_len;              /* consumer-outstanding deliveries      */
-    uint64_t next_serial;          /* pop-assigned delivery identities     */
+    uint64_t next_serial;          /* last pop-assigned delivery identity  */
     vdog_capture_metrics_t m;
 } vdog_capture_t;
 
@@ -306,6 +311,31 @@ uint8_t vdog_capture_consumer_held(const vdog_capture_t *c);
  * identity is (token, data, len, serial): token+data+len alone can
  * alias across driver buffer reuse (reviewer P1). */
 uint64_t vdog_capture_delivery_serial(const vdog_capture_t *c);
+
+/* Re-read the driver's allocator facts into the measured counters NOW
+ * (reviewer P2, round 3): a driver that (re)allocates its pool outside
+ * the core's acquire/release path — e.g. at init, or when a deferred
+ * teardown completes — calls this so metrics are never a stale snapshot.
+ * No-op VDOG_OK when the driver provides no alloc_stats hook. */
+int vdog_capture_refresh_alloc(vdog_capture_t *c);
+
+/* Singleton-owner ticket for a process-unique frame source (reviewer P1,
+ * round 3). The adapter CLAIMS before touching the driver and releases
+ * ONLY when teardown has truly completed — including the deferred case,
+ * where consumer frames are still outstanding. While claimed, every
+ * init (same handle or a fresh one) must be refused with
+ * VDOG_ERR_CAMERA_OWNED, so no re-init can clear the outstanding list
+ * and free buffers a consumer still holds. */
+typedef struct {
+    const void *owner;
+} vdog_capture_owner_t;
+
+#define VDOG_CAPTURE_OWNER_FREE { NULL }
+
+int vdog_capture_owner_claim(vdog_capture_owner_t *o, const void *h);
+void vdog_capture_owner_release(vdog_capture_owner_t *o, const void *h);
+uint8_t vdog_capture_owner_holds(const vdog_capture_owner_t *o,
+                                 const void *h);
 
 /* Delivery gate (reviewer P2): frame delivery may only start on a
  * MEASURED, qualified identity that MATCHES the CONFIGURED expectation.
