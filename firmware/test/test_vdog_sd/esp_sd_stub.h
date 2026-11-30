@@ -49,6 +49,9 @@ extern int esp_sd_stub_mount_fail_after_reg;
 extern int esp_sd_stub_mount_fail_mid;
 /* >0: fail like mount_prepare_mem (BEFORE any registration).            */
 extern int esp_sd_stub_leak_registration; /* unmount keeps stale s_cards */
+/* R5-1: non-zero => unmount runs the full pinned body (card free at count
+ * 1) then returns THIS error (unregister_path status after the free).    */
+extern int esp_sd_stub_unmount_path_rc;
 extern int esp_sd_stub_mount_fail_early;
 
 /* Unrelated healthy FatFs volume on drive 0 (R2-1 counterexample): the
@@ -61,6 +64,8 @@ int esp_sd_stub_open_slots_in_use(void);  /* FIL slots still checked out   */
 /* ---- R3-2 / R3-3 model surfaces ---------------------------------------- */
 int esp_sd_stub_ctx_count(void);      /* live SD contexts (vfs ctx array)    */
 int esp_sd_stub_ctx_overflow(void);   /* save_ctx exceeded its bounded array */
+int esp_sd_stub_dev_attached(void);   /* SDSPI devices still attached      */
+extern int esp_sd_stub_bus_free_last_rc; /* last spi_bus_free verdict       */
 int esp_sd_stub_impl_alive(int drv);  /* diskio callback table entry         */
 /* Plant a stale s_cards[] binding (a leaked registration from a previous
  * session aliasing a card address): the adapter must not act on it.       */
@@ -72,6 +77,8 @@ int esp_sd_stub_binding_clear_calls(int drv);
 /* R4-3 window probes: run inside the pinned cleanup ops. */
 extern void (*esp_sd_stub_f_sync_cb)(void);
 extern void (*esp_sd_stub_host_deinit_cb)(void);
+/* R5-2c: runs inside mount_initialized post-registration (pre late-fail). */
+extern void (*esp_sd_stub_mount_mid_cb)(sdmmc_card_t *card);
 int esp_sd_stub_registered_pdrv(void);
 int esp_sd_stub_vol_alive(int drv);
 int esp_sd_stub_drv_alive(int drv);  /* pinned diskio impls[] entry alive  */

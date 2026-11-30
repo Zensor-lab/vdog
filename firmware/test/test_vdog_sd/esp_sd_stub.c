@@ -76,6 +76,19 @@ static int s_diskio_unreg[STUB_FF_VOLUMES];  /* ff_diskio_register(d,NULL)  */
 static int s_foreign_drv = -1;               /* drive of the unrelated vol  */
 
 int esp_sd_stub_mount_fail_mid;   /* mount_internal-style self-clean fail   */
+/* Review 1.4 R5-1 injection: non-zero makes esp_vfs_fat_sdcard_unmount
+ * run the COMPLETE pinned body — including the count-1 card free and
+ * host deinit — and then return THIS value, exactly like the pinned
+ * esp_vfs_fat_unregister_path status arriving AFTER the free
+ * (vfs_fat_sdmmc.c:468-474). The adapter must not free the card again. */
+int esp_sd_stub_unmount_path_rc;
+/* Review 1.4 R5-2a fidelity: pinned spi_bus_free answers
+ * ESP_ERR_INVALID_STATE while an SDSPI device is still attached. The
+ * stub tracks the attach pair so a leaked device wedges the bus in the
+ * emulation exactly as it does on hardware.                             */
+static int s_dev_attached;
+int esp_sd_stub_bus_free_last_rc;
+int esp_sd_stub_dev_attached(void) { return s_dev_attached; }
 int esp_sd_stub_leak_registration; /* 1: the unmount leaves the pinned stale
                                     * s_cards[] binding in place (R3-2 face:
                                     * a leaked registration aliasing a card
@@ -84,6 +97,10 @@ int esp_sd_stub_leak_registration; /* 1: the unmount leaves the pinned stale
  * a test can grab the pad mid-flush / right at the hardware release.     */
 void (*esp_sd_stub_f_sync_cb)(void);        /* every f_sync                */
 void (*esp_sd_stub_host_deinit_cb)(void);   /* host release in unmount     */
+/* R5-2c window: runs inside esp_vfs_fat_mount_initialized AFTER the
+ * registration lands and BEFORE the (injectable) late save_ctx failure —
+ * lets a test plant a foreign s_cards[] binding on the attempt's card.  */
+void (*esp_sd_stub_mount_mid_cb)(sdmmc_card_t *card);
 static int s_binding_clear[STUB_FF_VOLUMES];/* register_sdmmc(d, NULL) hits */
 int esp_sd_stub_mount_fail_early; /* mount_prepare fail: NOTHING registered */
 
@@ -303,6 +320,9 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_mount_fail_mid = 0;
     esp_sd_stub_mount_fail_early = 0;
     esp_sd_stub_leak_registration = 0;
+    esp_sd_stub_unmount_path_rc = 0;
+    s_dev_attached = 0;
+    esp_sd_stub_bus_free_last_rc = 0;
     s_now = 0ull;
     memset(s_open_slots, 0xFF, sizeof(s_open_slots));
     s_volume.fs_type = FAKE_SD.sdk_fs_type;
@@ -323,6 +343,7 @@ void esp_sd_stub_reset(void)
     memset(s_binding_clear, 0, sizeof(s_binding_clear));
     esp_sd_stub_f_sync_cb = NULL;
     esp_sd_stub_host_deinit_cb = NULL;
+    esp_sd_stub_mount_mid_cb = NULL;
 }
 
 void esp_sd_stub_card_geometry(int capacity_sectors, const char *name5)
@@ -398,6 +419,15 @@ esp_err_t spi_bus_free(spi_host_device_t host_id)
 {
     (void)host_id;
     FAKE_SD.sdk_spi_bus_free_calls++;
+    /* Pinned driver/spi_master.c: the bus refuses to free while any
+     * device is still attached (review 1.4 R5-2a: an adapter that
+     * forgets sdspi_host_remove_device wedges SPI2_HOST on hardware —
+     * the emulation must fail the same way).                           */
+    if (s_dev_attached > 0) {
+        esp_sd_stub_bus_free_last_rc = (int)ESP_ERR_INVALID_STATE;
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_sd_stub_bus_free_last_rc = 0;
     return ESP_OK;
 }
 
@@ -423,6 +453,7 @@ esp_err_t sdspi_host_init_device(const sdspi_device_config_t *slot_config,
     FAKE_SD.sdk_bus_cs = (int)slot_config->gpio_cs;
     FAKE_SD.sdk_dev_cd_nc = (slot_config->gpio_cd == GPIO_NUM_NC) ? 1 : 0;
     FAKE_SD.sdk_dev_wp_nc = (slot_config->gpio_wp == GPIO_NUM_NC) ? 1 : 0;
+    s_dev_attached++; /* attached until sdspi_host_remove_device            */
     *out_handle = 7; /* arbitrary live handle                                */
     return ESP_OK;
 }
@@ -431,6 +462,9 @@ esp_err_t sdspi_host_remove_device(sdspi_dev_handle_t handle)
 {
     (void)handle;
     FAKE_SD.sdk_dev_remove_calls++;
+    if (s_dev_attached > 0) {
+        s_dev_attached--;
+    }
     return ESP_OK; /* pinned signature returns esp_err_t                     */
 }
 
@@ -777,6 +811,9 @@ esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
     s_volume.volbase = v.volbase;
     s_registered_pdrv = pdrv;
     FAKE_SD.sdk_mounted = 1;
+    if (esp_sd_stub_mount_mid_cb != NULL) {
+        esp_sd_stub_mount_mid_cb(card); /* R5-2c: plant a foreign binding  */
+    }
     if (esp_sd_stub_mount_fail_after_reg > 0) {
         /* Pinned esp_vfs_fat_save_ctx calloc OOM (vfs_fat_sdmmc.c:425):
          * volume + VFS path + diskio binding STAY registered (its cleanup
@@ -906,7 +943,16 @@ esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
     if (cnt == 1u) {
         /* pinned: call_host_deinit + free(card) for a lone registration    */
         FAKE_SD.sdk_dev_remove_calls++;
+        if (s_dev_attached > 0) {
+            s_dev_attached--; /* pinned call_host_deinit -> remove_device   */
+        }
         free(card);
+    }
+    /* Review 1.4 R5-1: the pinned wrapper's status comes from
+     * esp_vfs_fat_unregister_path INSIDE unmount_card_core — i.e. AFTER
+     * the card free above. The knob injects exactly that face.          */
+    if (esp_sd_stub_unmount_path_rc != 0) {
+        return (esp_err_t)esp_sd_stub_unmount_path_rc;
     }
     return ESP_OK;
 }

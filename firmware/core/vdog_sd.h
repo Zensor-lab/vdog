@@ -50,8 +50,12 @@ extern "C" {
 #define VDOG_ERR_INVALID_ARG (-1)
 #endif
 
-/* Module-specific status codes (portable range -64..-80; the led
- * arbitration module owns -60..-63). */
+/* Module-specific status codes (portable range -64..-82; the led
+ * arbitration module owns -60..-63). All public codes are PAIRWISE
+ * DISTINCT — an error-code collision (VDOG_ERR_DRIVER and
+ * VDOG_ERR_SD_NOT_FOUND both answered -77 through round 5, review
+ * 1.4 R5-3) lets a bounded NOT_FOUND masquerade as a contract fault at
+ * the call site. A host test asserts uniqueness of every code below.  */
 #define VDOG_ERR_SD_STATE         (-64) /* wrong lifecycle state            */
 #define VDOG_ERR_SD_NOT_QUALIFIED (-65) /* file op before QUALIFIED         */
 #define VDOG_ERR_SD_HANDLE        (-66) /* forged/stale/closed handle       */
@@ -67,7 +71,11 @@ extern "C" {
 #define VDOG_ERR_SD_OUT_OF_SPACE  (-76) /* media full (bounded, not fatal)  */
 #define VDOG_ERR_SD_NOT_FOUND     (-77) /* path not on the volume
                                                  * (bounded, not fatal)   */
-#define VDOG_ERR_DRIVER           (-77) /* driver misbehaved (contract)     */
+#define VDOG_ERR_DRIVER           (-82) /* driver misbehaved (contract) —
+                                                 * DISTINCT from every
+                                                 * bounded answer above,
+                                                 * esp. NOT_FOUND (-77)
+                                                 * (review 1.4 R5-3)      */
 #define VDOG_ERR_SD_EXISTS        (-78) /* exclusive create hit an existing
                                                  * file (bounded, never
                                                  * truncates the incumbent) */

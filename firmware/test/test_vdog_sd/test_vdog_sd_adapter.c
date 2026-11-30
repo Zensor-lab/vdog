@@ -1259,6 +1259,152 @@ static void wp_cb_host(void)
     s_wp_hits++;
 }
 
+/* Review 1.4 R5-1 (the Reviewer's reproduction): the pinned
+ * esp_vfs_fat_sdcard_unmount frees the ctx, then unmount_card_core frees
+ * the card AND deinits the host device at count 1 — and the status the
+ * wrapper returns is esp_vfs_fat_unregister_path's, arriving AFTER that
+ * free (vfs_fat_sdmmc.c:468-474/477-492). The round-5 adapter asked
+ * `uret == ESP_OK` before trusting the free, saw a refusal, fell into
+ * the not-freed branch and freed the SAME card a second time (heap
+ * corruption). The free decision must be the pre-call ctx + binding
+ * count. The stub's unmount returned ESP_OK unconditionally, which
+ * masked this for four rounds — now injectable.                          */
+void test_adapter_unmount_path_failure_frees_card_once(void)
+{
+    sdmmc_card_t *card;
+    void *p[4];
+    unsigned i, j;
+    int dr0;
+    int bc0;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_sd_idf_mount(&A), "r5f1 mount");
+    card = s_hw.card;
+    dr0 = FAKE_SD.sdk_dev_remove_calls;
+    bc0 = esp_sd_stub_binding_clear_calls(0); /* our drive: 0 (no foreign) */
+    esp_sd_stub_unmount_path_rc = 0x105; /* status AFTER the pinned free   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    esp_sd_stub_unmount_path_rc = 0;
+    /* The pinned path ran its single free + host release...             */
+    TEST_ASSERT_EQUAL_UINT((unsigned)(dr0 + 1),
+                           (unsigned)FAKE_SD.sdk_dev_remove_calls);
+    /* ...and the adapter still blanked our drive's binding (R4-2 face).  */
+    TEST_ASSERT_TRUE(esp_sd_stub_binding_clear_calls(0) >= bc0 + 1);
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_cnt_card(card));
+    /* ZERO double-free proof: a chunk freed TWICE sits in the allocator
+     * twice, so same-size allocations start handing out DUPLICATE
+     * addresses. One free => four allocations, four distinct chunks.    */
+    for (i = 0u; i < 4u; ++i) {
+        p[i] = malloc(sizeof(sdmmc_card_t));
+        TEST_ASSERT_NOT_NULL(p[i]);
+    }
+    for (i = 0u; i < 4u; ++i) {
+        for (j = i + 1u; j < 4u; ++j) {
+            TEST_ASSERT_NOT_EQUAL(p[i], p[j]);
+        }
+    }
+    for (i = 0u; i < 4u; ++i) {
+        free(p[i]);
+    }
+    /* Fully down, balanced, and the socket remounts (the refused path
+     * status never wedged anything).                                     */
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_ctx_count());
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_dev_attached());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
+/* Review 1.4 R5-2b: a STALE alias on a LOWER drive than ours. The pinned
+ * unmount_card_core takes pdrv = ff_diskio_get_pdrv_card(card) — the
+ * LOWEST binding naming the card — so it unmounts the WRONG drive and
+ * frees the volume object our own FatFs[s_live_pdrv] still points at.
+ * The adapter must f_mount(NULL) ITS OWN drive through the take-down
+ * (FatFs slot cleared) before unregistering/blanking, pin the still-
+ * named buffer, and release the SDSPI device the pinned path skipped.  */
+void test_adapter_aliased_unmount_lower_drive_alias(void)
+{
+    sdmmc_card_t *card;
+    int fu1;
+    int bc1;
+    int q0;
+
+    adapter_up();
+    esp_sd_stub_mount_foreign_volume(); /* healthy FATFS owns drive 0      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A)); /* ours: drive 1 */
+    card = s_hw.card;
+    esp_sd_stub_set_stale_impl(0, card); /* foreign leak on the LOWER drive */
+    TEST_ASSERT_EQUAL_UINT(2u, (unsigned)esp_sd_stub_drv_cnt_card(card));
+    fu1 = esp_sd_stub_force_unmount_calls(1);
+    bc1 = esp_sd_stub_binding_clear_calls(1);
+    q0 = vdog_sd_idf_card_quarantine_count();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    /* OUR drive was taken down by US, not by the confused pinned core:
+     * forced f_mount(NULL,"1:") + callbacks dead + binding blanked.     */
+    TEST_ASSERT_TRUE(esp_sd_stub_force_unmount_calls(1) >= fu1 + 1);
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_impl_alive(1));
+    TEST_ASSERT_TRUE(esp_sd_stub_binding_clear_calls(1) >= bc1 + 1);
+    /* Still named by the foreign drive-0 binding => PINNED (never freed
+     * under a live binding).                                             */
+    TEST_ASSERT_EQUAL_INT(q0 + 1, vdog_sd_idf_card_quarantine_count());
+    /* The pinned path skipped the host release (count != 1): the card
+     * de-init ladder removed the device and the bus freed cleanly.      */
+    TEST_ASSERT_EQUAL_UINT((unsigned)FAKE_SD.sdk_dev_init_calls,
+                           (unsigned)FAKE_SD.sdk_dev_remove_calls);
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_dev_attached());
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_bus_free_last_rc);
+    /* Recovery: the foreign owner releases -> the sweep recycles the
+     * pinned buffer; the next mount qualifies.                           */
+    esp_sd_stub_clear_planted(0);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(q0, vdog_sd_idf_card_quarantine_count());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
+/* Review 1.4 R5-2c: the ROLLED-BACK mount that PINS its card. The late
+ * save_ctx-OOM face leaves our registration; a foreign binding planted
+ * mid-mount keeps the buffer named after our take-down blanks OUR drive,
+ * so the rollback parks it: s_hw.card goes NULL while s_hw.slot_inited
+ * is STILL 1. The round-5 card_deinit only removed the SDSPI device
+ * under a non-NULL card — SPI2_HOST then failed spi_bus_free forever.   */
+static sdmmc_card_t *s_planted_card; /* captured by the mid-mount hook     */
+
+static void plant_alias_mid_mount(sdmmc_card_t *card)
+{
+    esp_sd_stub_set_stale_impl(2, card); /* foreign binding, OUR card     */
+    s_planted_card = card;
+}
+
+void test_adapter_parked_rollback_releases_spi_device(void)
+{
+    int q0;
+
+    (void)s_planted_card;
+    adapter_up();
+    q0 = vdog_sd_idf_card_quarantine_count();
+    esp_sd_stub_mount_mid_cb = plant_alias_mid_mount;
+    esp_sd_stub_mount_fail_after_reg = 1; /* late face: registration lives */
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_idf_mount(&A));
+    esp_sd_stub_mount_fail_after_reg = 0;
+    esp_sd_stub_mount_mid_cb = NULL;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A)); /* settle    */
+    /* The card was still named (drive 2) => PINNED by the rollback.      */
+    TEST_ASSERT_EQUAL_INT(q0 + 1, vdog_sd_idf_card_quarantine_count());
+    /* And the core's rollback ladder STILL released the SDSPI device
+     * (un-nested from the card pointer) and freed the bus successfully.  */
+    TEST_ASSERT_EQUAL_UINT((unsigned)FAKE_SD.sdk_dev_init_calls,
+                           (unsigned)FAKE_SD.sdk_dev_remove_calls);
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_dev_attached());
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_bus_free_last_rc);
+    /* Recovery: foreign releases -> sweep recycles -> mount qualifies.   */
+    esp_sd_stub_clear_planted(2);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(q0, vdog_sd_idf_card_quarantine_count());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
 void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void)
 {
     vdog_sd_handle_t *h;
@@ -1312,6 +1458,15 @@ void test_adapter_aliased_unmount_pins_and_recycles_card(void)
     /* The pinned path skipped the free (cnt != 1): the buffer is still
      * named by drive 2's binding — it must be PINNED, not freed.        */
     TEST_ASSERT_EQUAL_INT(q0 + 1, vdog_sd_idf_card_quarantine_count());
+    /* Review 1.4 R5-2a: the pinned path ALSO skipped call_host_deinit
+     * (count != 1), so the adapter's card-deinit ladder must still
+     * remove the SDSPI device — real IDF spi_bus_free answers
+     * ESP_ERR_INVALID_STATE while a device is attached (the round-5
+     * unconditional slot_inited = 0 wedged SPI2_HOST forever).          */
+    TEST_ASSERT_EQUAL_UINT((unsigned)FAKE_SD.sdk_dev_init_calls,
+                           (unsigned)FAKE_SD.sdk_dev_remove_calls);
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_dev_attached());
+    TEST_ASSERT_EQUAL_INT(0, esp_sd_stub_bus_free_last_rc);
     /* Recovery: the foreign owner releases its stale binding ...         */
     esp_sd_stub_clear_planted(2);
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_cnt_card(card));
@@ -1423,6 +1578,9 @@ void test_adapter_scratch_denied_is_io_not_readonly(void) {}
 
 void test_adapter_unconfigured_handle_cannot_reserve_pad(void) {}
 void test_adapter_rollback_attributes_current_registration_only(void) {}
+void test_adapter_unmount_path_failure_frees_card_once(void) {}
+void test_adapter_aliased_unmount_lower_drive_alias(void) {}
+void test_adapter_parked_rollback_releases_spi_device(void) {}
 void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void) {}
 void test_adapter_aliased_unmount_pins_and_recycles_card(void) {}
 void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void) {}

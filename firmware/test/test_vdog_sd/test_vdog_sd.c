@@ -74,6 +74,9 @@ extern void test_adapter_rollback_attributes_current_registration_only(void);
 extern void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void);
 extern void test_adapter_aliased_unmount_pins_and_recycles_card(void);
 extern void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void);
+extern void test_adapter_unmount_path_failure_frees_card_once(void);
+extern void test_adapter_aliased_unmount_lower_drive_alias(void);
+extern void test_adapter_parked_rollback_releases_spi_device(void);
 extern void test_adapter_rollback_tracked_never_touches_foreign(void);
 extern void test_adapter_mount_target_mismatch_refused(void);
 extern void test_adapter_led_authorization_and_handoff_model(void);
@@ -1984,6 +1987,164 @@ void test_out_of_space_is_bounded(void)
  * fell back to the file size and reported 128 bytes written for an
  * overwrite that began at 0. The sentinel contract stops progress at the
  * last verified byte, credits nothing, and does not advance the offset. */
+/* Review 1.4 R5-3: through round 5 VDOG_ERR_DRIVER and
+ * VDOG_ERR_SD_NOT_FOUND were BOTH -77, so test_open_missing_recording
+ * could not tell a bounded file-not-found from a contract/OOM/clock
+ * fault. Every public code is now pairwise distinct (DRIVER moved to
+ * -82); this test locks that invariant for good.                         */
+void test_error_codes_pairwise_unique(void)
+{
+    const int v[] = { VDOG_ERR_SD_STATE, VDOG_ERR_SD_NOT_QUALIFIED,
+        VDOG_ERR_SD_HANDLE, VDOG_ERR_SD_PINMAP, VDOG_ERR_SD_RANGE,
+        VDOG_ERR_SD_CAPACITY, VDOG_ERR_SD_NO_CARD, VDOG_ERR_SD_UNSUPPORTED,
+        VDOG_ERR_SD_CORRUPT, VDOG_ERR_SD_READ_ONLY, VDOG_ERR_SD_IO,
+        VDOG_ERR_SD_STALL, VDOG_ERR_SD_OUT_OF_SPACE, VDOG_ERR_SD_NOT_FOUND,
+        VDOG_ERR_DRIVER, VDOG_ERR_SD_EXISTS, VDOG_ERR_SD_DENIED,
+        VDOG_ERR_SD_LOCK, VDOG_ERR_SD_WRITE_UNKNOWN };
+    const unsigned n = (unsigned)(sizeof(v) / sizeof(v[0]));
+    unsigned i;
+    unsigned j;
+    TEST_ASSERT_EQUAL_UINT(19u, n);
+    for (i = 0u; i < n; ++i) {
+        for (j = i + 1u; j < n; ++j) {
+            TEST_ASSERT_NOT_EQUAL_MESSAGE(v[i], v[j],
+                "public vdog_sd error codes must be pairwise distinct");
+        }
+    }
+    /* The round-5 collision, pinned explicitly: */
+    TEST_ASSERT_EQUAL_INT(-77, VDOG_ERR_SD_NOT_FOUND);
+    TEST_ASSERT_EQUAL_INT(-82, VDOG_ERR_DRIVER);
+    TEST_ASSERT_NOT_EQUAL(VDOG_ERR_SD_NOT_FOUND, VDOG_ERR_DRIVER);
+}
+
+/* Review 1.4 R5-4: a FILE-level DRV_DENIED anywhere in qualification
+ * (write, sync, truncate) must NEVER mint the READ_ONLY state — that
+ * verdict belongs to the driver alone (R2-8 rule; the write/sync halves
+ * carried `|| DRV_DENIED -> READ_ONLY` through round 5, and truncate's
+ * fail_session(rc) even left the core in READY with a half-alive
+ * scratch). Each face ends the session as a bounded IO fault, and the
+ * next honest mount still qualifies.                                     */
+static void qual_step_denied(int *rc_slot, const char *what)
+{
+    sd_up(); /* healthy media + init; qualification runs inside mount      */
+    *rc_slot = VDOG_SD_DRV_DENIED;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_IO, vdog_sd_mount(&SD), what);
+    *rc_slot = 0;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_SD_READ_ONLY,
+                                  (int)vdog_sd_state(&SD), what);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_SD_IO_FAULT,
+                                  (int)vdog_sd_state(&SD), what);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    /* Bounded: the very next mount on the honest medium qualifies.        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+}
+
+void test_qualification_write_denied_is_io_fault(void)
+{
+    qual_step_denied(&FAKE_SD.file_write_rc, "qualification write DENIED");
+}
+
+void test_qualification_sync_denied_is_io_fault(void)
+{
+    qual_step_denied(&FAKE_SD.file_sync_rc, "qualification sync DENIED");
+}
+
+void test_qualification_truncate_denied_is_io_fault(void)
+{
+    qual_step_denied(&FAKE_SD.file_truncate_rc, "qual truncate DENIED");
+}
+
+/* Review 1.4 R5-5: three BPB shapes round 5 accepted or mislabeled.
+ * (1) A FAT16-SHAPED BPB (root entries + fatsz16, fatsz32 zero) whose
+ *     cluster count reaches the FAT32 threshold: the round-5 classifier
+ *     dropped the shape fact, ran the FAT32 extended-record checks on a
+ *     layout that lacks them and ACCEPTED it as FAT32 — fs_mount then
+ *     ran on a corrupt BPB. (2) fatsz zero: counted as FAT12/FAT16
+ *     (UNSUPPORTED) instead of CORRUPT. (3) Cluster heap beyond the
+ *     pinned ff.c:3628 MAX_FAT32 (0x0FFFFFF5): unbounded acceptance.
+ * All three must refuse with CORRUPT and ZERO mount attempts.           */
+void test_classify_non_fat32_shapes_are_corrupt(void)
+{
+    /* Face 1: FAT16 shape wearing FAT32 cluster counts. */
+    fake_sd_scenario_superfloppy_fat32(200000u, "MSDOS5.0");
+    FAKE_SD.lba0[13] = 1u;                    /* BPB_SecPerClus 1          */
+    FAKE_SD.lba0[17] = 0x00u; FAKE_SD.lba0[18] = 0x02u; /* RootEnt 512    */
+    FAKE_SD.lba0[22] = 0xFFu; FAKE_SD.lba0[23] = 0xFFu; /* FATSz16 65535  */
+    FAKE_SD.lba0[36] = 0u; FAKE_SD.lba0[37] = 0u;
+    FAKE_SD.lba0[38] = 0u; FAKE_SD.lba0[39] = 0u;       /* FATSz32 0      */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_mount_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+
+    /* Face 2: a FAT table that occupies no sectors at all. */
+    fake_sd_scenario_superfloppy_fat32(200000u, "MSDOS5.0");
+    FAKE_SD.lba0[36] = 0u; FAKE_SD.lba0[37] = 0u;
+    FAKE_SD.lba0[38] = 0u; FAKE_SD.lba0[39] = 0u;       /* FATSz32 0      */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_mount_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+
+    /* Face 3: cluster heap beyond MAX_FAT32 (0x0FFFFFF5). */
+    fake_sd_scenario_superfloppy_fat32(0x10200000u, "MSDOS5.0");
+    FAKE_SD.total_sectors = 0x10400000ull; /* the media LIE holds it       */
+    FAKE_SD.lba0[13] = 1u;                    /* BPB_SecPerClus 1          */
+    FAKE_SD.lba0[36] = 0x00u; FAKE_SD.lba0[37] = 0x00u;
+    FAKE_SD.lba0[38] = 0x08u; FAKE_SD.lba0[39] = 0x00u; /* FATSz32 512Ki  */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_mount_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+}
+
+/* R5 cleanup (vdog_sd_read): the dead-clock check must come BEFORE the
+ * EOF break. A clock that dies on the t1 sample of the chunk that ends
+ * the stream must still return VDOG_ERR_DRIVER with the landed bytes —
+ * never a silent VDOG_OK that hides the fault behind a lucky EOF.       */
+void test_read_dead_clock_on_eof_chunk_returns_driver(void)
+{
+    vdog_sd_handle_t *h;
+    static uint8_t wb[40];
+    static uint8_t rb[128];
+    uint32_t written = 0u;
+    uint32_t got = 999u;
+    unsigned i;
+    for (i = 0u; i < sizeof(wb); ++i) { wb[i] = (uint8_t)(i * 3u + 1u); }
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    h = open_rec("/recordings/deadclock.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_write(&SD, h, wb, 40u, &written));
+    TEST_ASSERT_EQUAL_UINT(40u, written);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 0ull));
+    FAKE_SD.now_fail_at = 2; /* t0 lands, the t1 of THIS single chunk dies */
+    got = 999u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER,
+                          vdog_sd_read(&SD, h, rb, 128u, &got));
+    FAKE_SD.now_fail_at = 0;
+    TEST_ASSERT_EQUAL_UINT(40u, got); /* the bytes really landed            */
+    TEST_ASSERT_EQUAL_UINT(wb[0], rb[0]);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    /* The stream is intact: the retry answers EOF cleanly.                */
+    got = 999u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_read(&SD, h, rb, 128u, &got));
+    TEST_ASSERT_EQUAL_UINT(0u, got);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+}
+
 void test_silent_out_of_space_credits_no_unverified_bytes(void)
 {
     static uint8_t payload[128];
@@ -2278,6 +2439,12 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_huge_capacity_classifies_without_wrap);                       \
     RUN_TEST(test_out_of_space_is_bounded);                                     \
     RUN_TEST(test_silent_out_of_space_credits_no_unverified_bytes);                           \
+    RUN_TEST(test_error_codes_pairwise_unique);                                               \
+    RUN_TEST(test_qualification_write_denied_is_io_fault);                                    \
+    RUN_TEST(test_qualification_sync_denied_is_io_fault);                                     \
+    RUN_TEST(test_qualification_truncate_denied_is_io_fault);                                 \
+    RUN_TEST(test_classify_non_fat32_shapes_are_corrupt);                                     \
+    RUN_TEST(test_read_dead_clock_on_eof_chunk_returns_driver);                               \
     RUN_TEST(test_no_hook_driver_releases_pad_after_last_hw_op);                              \
     RUN_TEST(test_fatal_io_mid_write_kills_the_session);                        \
     RUN_TEST(test_fatal_write_quiesces_before_close_and_keeps_reservation);                   \
@@ -2368,6 +2535,9 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_repeated_volbase_mismatch_no_ctx_leak);                             \
     RUN_TEST(test_adapter_aliased_unmount_pins_and_recycles_card);                            \
     RUN_TEST(test_adapter_fatal_teardown_keeps_pad_through_last_hw_op);                       \
+    RUN_TEST(test_adapter_unmount_path_failure_frees_card_once);                              \
+    RUN_TEST(test_adapter_aliased_unmount_lower_drive_alias);                                 \
+    RUN_TEST(test_adapter_parked_rollback_releases_spi_device);                               \
     RUN_TEST(test_adapter_source_has_no_format_path);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3

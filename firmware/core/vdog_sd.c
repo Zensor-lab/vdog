@@ -387,6 +387,7 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
     uint32_t byts_per_sec, sec_per_clus, rsvd, num_fats, root_ent;
     uint32_t fatsz16, fatsz32, tot16, tot32, hidd, fat_sz, tot_sec;
     uint32_t root_dir_secs;
+    int fat32_shape; /* BPB layout is FAT32-shaped (R5-5)    */
     uint64_t used, clusters, vol_first, vol_last;
 
     *detail = VDOG_SD_FS_NONE;
@@ -420,7 +421,15 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
         return VDOG_ERR_SD_CORRUPT;
     }
 
-    if (root_ent == 0u && fatsz16 == 0u && fatsz32 != 0u) {
+    /* Review 1.4 R5-5: RECORD which shape the BPB actually has. The
+     * round-5 classifier dropped this fact on the floor, so a corrupt
+     * FAT16-SHAPED BPB (root entries present, fatsz16 carrying the FAT
+     * size) could count >= 65525 clusters, sail through every FAT32
+     * extended-record check below and be ACCEPTED as FAT32. The shape
+     * test is not cosmetic: only a root_ent == 0 && fatsz16 == 0 &&
+     * fatsz32 != 0 layout may ever be classified FAT32.                */
+    fat32_shape = (root_ent == 0u && fatsz16 == 0u && fatsz32 != 0u);
+    if (fat32_shape) {
         /* FAT32-shaped: CountOfClusters decides (>= 65525 is FAT32). */
         fat_sz = fatsz32;
         tot_sec = (tot32 != 0u) ? tot32 : tot16;
@@ -430,6 +439,13 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
         fat_sz = (fatsz16 != 0u) ? fatsz16 : fatsz32;
         tot_sec = (tot16 != 0u) ? tot16 : tot32;
         root_dir_secs = ((root_ent * 32u) + 511u) / 512u;
+    }
+    if (fat_sz == 0u) {
+        /* No FAT table occupies a single sector: not FAT12, not FAT16,
+         * not FAT32 — a corrupt BPB (review 1.4 R5-5: round 5 counted
+         * it as FAT12/FAT16 and answered UNSUPPORTED, calling a corrupt
+         * table a merely-wrong-format card).                            */
+        return VDOG_ERR_SD_CORRUPT;
     }
     if (tot_sec == 0u) {
         return VDOG_ERR_SD_CORRUPT;
@@ -469,6 +485,18 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
     }
 
     clusters = (((uint64_t)tot_sec - used) / (uint64_t)sec_per_clus);
+    if (clusters > 0x0FFFFFF5ull) {
+        /* Pinned ff.c:3628 MAX_FAT32: beyond this the FAT table cannot
+         * address its own cluster heap; no real card is shaped this
+         * way (review 1.4 R5-5).                                        */
+        return VDOG_ERR_SD_CORRUPT;
+    }
+    if (!fat32_shape && clusters >= 65525u) {
+        /* A FAT16-shaped BPB claiming a FAT32 cluster heap is CORRUPT,
+         * not UNSUPPORTED — the FAT32 extended-record checks below must
+         * never see a layout that lacks those fields (R5-5).           */
+        return VDOG_ERR_SD_CORRUPT;
+    }
     if (clusters < 4085u) {
         *detail = VDOG_SD_FS_FAT12;
         return VDOG_ERR_SD_UNSUPPORTED;
@@ -860,8 +888,9 @@ static int driver_failure_is_fatal(int drv_rc)
  * probe. The three honest faces stay distinct:
  *   - DRV_READ_ONLY: the driver's own write-protect verdict (this board
  *     has no WP pin — only a driver that truly knows it may say so);
- *   - DRV_DENIED at scratch creation: the filesystem refuses new files
- *     entirely, which the plan's acceptance row reports as READ_ONLY;
+ *   - DRV_DENIED anywhere (open/write/sync/truncate of the scratch):
+ *     a FILESYSTEM refusal, never a write-protect claim — it ends the
+ *     session as a bounded IO fault (reviews 1.4 R2-8 + R5-4);
  *   - anything else (DRV_IO, timeouts that are not the driver's stall
  *     verdict): a storage fault, landed as IO_FAULT like any other. */
 static int qualification_write_fault(vdog_sd_t *sd, int rc)
@@ -888,9 +917,9 @@ static int bounded_drv_err(vdog_sd_t *sd, int rc)
     }
     if (rc == VDOG_SD_DRV_DENIED) {
         return VDOG_ERR_SD_DENIED; /* bounded file-level refusal — NOT a
-                                    * write-protect claim (review R1-11);
-                                    * only a driver READ_ONLY verdict or
-                                    * scratch-creation refusal is said    */
+                                    * write-protect claim (reviews R1-11
+                                    * + R5-4): READ_ONLY is ONLY ever the
+                                    * driver's own DRV_READ_ONLY verdict  */
     }
     return VDOG_ERR_DRIVER;
 }
@@ -1188,9 +1217,17 @@ int vdog_sd_mount(vdog_sd_t *sd)
         if (rc == VDOG_SD_DRV_OK) {
         record_op(sd, SD_OP_WRITE, t0, t1);
     }
-        if (rc == VDOG_SD_DRV_READ_ONLY || rc == VDOG_SD_DRV_DENIED) {
+        if (rc == VDOG_SD_DRV_READ_ONLY) {
             (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
             return fail_session(sd, VDOG_SD_DRV_READ_ONLY);
+        }
+        if (rc == VDOG_SD_DRV_DENIED) {
+            /* Review 1.4 R5-4: same rule as the scratch OPEN (R2-8) —
+             * a FILE-level refusal on the qualification write is NOT a
+             * write-protect claim (that verdict belongs to the driver
+             * alone). It ends the session as a bounded IO fault.       */
+            (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
+            return fail_session(sd, VDOG_SD_DRV_IO);
         }
         if (rc != VDOG_SD_DRV_OK) {
             (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
@@ -1211,9 +1248,16 @@ int vdog_sd_mount(vdog_sd_t *sd)
     if (rc == VDOG_SD_DRV_OK) {
         record_op(sd, SD_OP_SYNC, t0, t1);
     }
-    if (rc == VDOG_SD_DRV_READ_ONLY || rc == VDOG_SD_DRV_DENIED) {
+    if (rc == VDOG_SD_DRV_READ_ONLY) {
         (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
         return fail_session(sd, VDOG_SD_DRV_READ_ONLY);
+    }
+    if (rc == VDOG_SD_DRV_DENIED) {
+        /* Review 1.4 R5-4: the sync half of qualification follows the
+         * same rule as open/write — a file-level refusal never minted
+         * the READ_ONLY state (it lands as IO_FAULT).                 */
+        (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
+        return fail_session(sd, VDOG_SD_DRV_IO);
     }
     if (rc != VDOG_SD_DRV_OK) {
         (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
@@ -1276,7 +1320,14 @@ int vdog_sd_mount(vdog_sd_t *sd)
     }
     if (rc != VDOG_SD_DRV_OK) {
         (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
-        return fail_session(sd, rc);
+        /* Review 1.4 R5-4: DRV_DENIED through fail_session would map to
+         * a BOUNDED refusal and LEAVE sd->state == READY while the
+         * qualification scratch stays half-alive — mid-qualification a
+         * refusal is a session-ending storage fault like every other
+         * step, and never a write-protect claim.                       */
+        return fail_session(sd,
+                            (rc == VDOG_SD_DRV_DENIED) ? VDOG_SD_DRV_IO
+                                                       : rc);
     }
     (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
     /* Remove exactly the scratch THIS mount created (R3-5) — never a
@@ -1621,16 +1672,20 @@ int vdog_sd_read(vdog_sd_t *sd, const vdog_sd_handle_t *h,
         }
         done += got;
         off += got;
-        if (got < n) {
-            break; /* EOF: short chunk ends the stream honestly             */
-        }
         if (!timed) {
-            /* bytes landed; only the telemetry died (review 1.4 R2-6)     */
+            /* bytes landed; only the telemetry died (review 1.4 R2-6).
+             * Review 1.4 R5 cleanup: this check comes BEFORE the EOF
+             * break — a dead clock on the chunk that happens to end the
+             * stream must still surface VDOG_ERR_DRIVER, never a silent
+             * VDOG_OK that hides the fault for one lucky EOF.           */
             sd->slots[h->slot].offset = off;
             if (got_out != NULL) {
                 *got_out = done;
             }
             return VDOG_ERR_DRIVER;
+        }
+        if (got < n) {
+            break; /* EOF: short chunk ends the stream honestly             */
         }
     }
     sd->slots[h->slot].offset = off;

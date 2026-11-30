@@ -386,11 +386,14 @@ static int drv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
     if (s_hw.card == NULL || dst == NULL) {
         return VDOG_SD_DRV_STATE;
     }
-    if ((s_hw.card->csd.capacity > 0) &&
-        (count > (uint32_t)s_hw.card->csd.capacity ||
-         sector + count > (uint64_t)s_hw.card->csd.capacity)) {
+    if ((uint64_t)s_hw.card->csd.capacity > 0ull &&
+        (sector >= (uint64_t)s_hw.card->csd.capacity ||
+         (uint64_t)count >
+             (uint64_t)s_hw.card->csd.capacity - sector)) {
         /* A crafted/rotten table can never push a read command past the
-         * card's own capacity (plan v2 F4). */
+         * card's own capacity (plan v2 F4). Review 1.4 R5 cleanup: the
+         * subtraction is guarded by the sector < capacity test, so the
+         * uint64 sum can never wrap past the check.                    */
         return VDOG_SD_DRV_STATE;
     }
     err = sdmmc_read_sectors(s_hw.card, dst, (size_t)sector, (size_t)count);
@@ -411,11 +414,17 @@ static int card_deinit_locked(void *ctx)
          * this state, so take that path rather than refusing forever. */
         (void)drv_fs_unmount(ctx);
     }
+    /* Review 1.4 R5-2c: the device release is NOT nested under the
+     * card pointer. A parked buffer (card == NULL by design: a stale
+     * s_cards[] binding still names the address) or a card the pinned
+     * unmount refused to free must never strand the SDSPI device —
+     * real IDF spi_bus_free() answers ESP_ERR_INVALID_STATE while a
+     * device is attached, wedging SPI2_HOST until reboot.              */
+    if (s_hw.slot_inited) {
+        (void)sdspi_host_remove_device(s_hw.slot);
+        s_hw.slot_inited = 0u;
+    }
     if (s_hw.card != NULL) {
-        if (s_hw.slot_inited) {
-            (void)sdspi_host_remove_device(s_hw.slot);
-            s_hw.slot_inited = 0u;
-        }
         free(s_hw.card);
         s_hw.card = NULL;
     }
@@ -728,8 +737,9 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
         /* Late ctx failure AFTER mount reported success (reviews 1.4
          * R1-6 + R3-2): no ctx ever landed, so the ordinary unmount
          * cannot route through it — unwind exactly what THIS attempt
-         * acquired (drive `want`, confirmed by f_getfree on the drive
-         * get_drive handed us). */
+         * acquired (drive `want`, attributed in pure RAM: get_drive
+         * re-ask + the s_cards[] binding count — never the medium,
+         * review 1.4 R4-1). */
         s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
         fs_rollback_partial_volume(want, 1); /* RAM-attributed take-down     */
         return VDOG_SD_DRV_IO;
@@ -783,6 +793,8 @@ static int drv_fs_unmount(void *ctx)
 {
     BYTE pdrv = s_live_pdrv; /* the drive recorded at mount success          */
     BYTE cnt_pre;
+    int had_ctx;
+    int sdk_freed;
     esp_err_t uret;
     (void)ctx;
     if (!s_hw.mounted) {
@@ -791,43 +803,64 @@ static int drv_fs_unmount(void *ctx)
     cnt_pre = (s_hw.card != NULL)
                   ? ff_diskio_get_pdrv_cnt_card(s_hw.card)
                   : 0u;
-    /* Owns FatFs unmount, diskio unregister, host device release and the
-     * card free for the LONE registration (pinned vfs unmount contract:
-     * unmount_card_core counts s_cards[] entries and frees the card only
-     * at count 1 — and clears NOTHING from s_cards[] itself).           */
+    /* Review 1.4 R5-1: the free decision is the CONTEXT + binding count
+     * seen BEFORE the call, NEVER the returned status. Pinned
+     * esp_vfs_fat_sdcard_unmount frees the ctx, then unmount_card_core
+     * frees the card AND calls call_host_deinit at count 1 — and only
+     * THEN esp_vfs_fat_unregister_path's status comes back
+     * (vfs_fat_sdmmc.c:454-492). A non-OK uret with had_ctx && count 1
+     * therefore describes an ALREADY-FREED card: freeing it again here
+     * (the round-5 else-branch) was a double free.                       */
+    had_ctx = (s_hw.card != NULL &&
+               get_vfs_fat_get_sd_ctx(s_hw.card) != NULL);
     uret = esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
     s_hw.mounted = 0u;
     s_live_pdrv = 0xFFu;
-    if (uret == ESP_OK && cnt_pre == 1u) {
-        /* The pinned unmount freed the card. Its s_cards[] binding still
-         * names the now-free address — blank it (RAM only) so the next
-         * allocation at that address cannot be mistaken for a mounted
-         * card by the pinned scans (review 1.4 R4-2).                   */
-        if (pdrv != 0xFFu && reg_drive_is_mine(pdrv)) {
+    sdk_freed = (had_ctx && cnt_pre == 1u);
+    if (sdk_freed) {
+        /* The pinned path freed the card AND released the host device
+         * (count was exactly 1, so the drive it took down is OURS).
+         * Blank the s_cards[] binding it leaves behind so the freed
+         * address comes back COLD (R4-2); if the wrapper still refused
+         * (unregister_path status arrived after the free), finish the
+         * take-down ourselves — same single code path, idempotent.    */
+        if (uret != ESP_OK) {
+            fs_take_down_registration(pdrv);
+        } else if (pdrv != 0xFFu && reg_drive_is_mine(pdrv)) {
             ff_diskio_register_sdmmc(pdrv, NULL);
             (void)ff_diskio_unregister(pdrv);
         }
         s_hw.card = NULL;
+        s_hw.slot_inited = 0u; /* call_host_deinit really ran            */
     } else if (s_hw.card != NULL) {
-        /* Unmount refused (dead ctx / INVALID_ARG) or the aliased-binding
-         * face (cnt != 1: a stale entry stole the count, so the pinned
-         * path skipped the card + host release). Blank OUR drive's
-         * binding first (it is ours to clean), then decide by what
-         * REMAINS named: a foreign binding still naming the buffer means
-         * PIN (leak over alias — reg_sweep recycles when it provably
-         * vanishes); nothing naming it means the buffer is freeable.    */
-        if (pdrv != 0xFFu && reg_drive_is_mine(pdrv)) {
-            ff_diskio_register_sdmmc(pdrv, NULL);
-            (void)ff_diskio_unregister(pdrv);
-        }
-        if (ff_diskio_get_pdrv_cnt_card(s_hw.card) != 0u) {
-            (void)reg_park(s_hw.card, pdrv); /* pool full: leak by design   */
-        } else {
-            free(s_hw.card);               /* provably unbound: safe        */
+        /* The pinned path released NOTHING: no ctx (INVALID_ARG before
+         * the core), count 0, or count > 1 — the ALIASED face where a
+         * stale binding stole the count so the card free AND the host
+         * deinit were skipped. Take OUR drive fully down through the
+         * same take-down as the rollback: f_mount(NULL) FIRST so
+         * FatFs[s_live_pdrv] cannot dangle — with a lower stale alias
+         * the pinned core unmounted the WRONG (lowest) drive and freed
+         * the volume object our FatFs slot still pointed at (review
+         * 1.4 R5-2b) — then unregister + blank our binding. Decide the
+         * buffer by what STILL names it: any surviving (foreign)
+         * binding means PIN (leak over alias; the sweep recycles once
+         * it provably vanishes); provably-unbound buffers are parked
+         * too (R5 cleanup: a hot address goes through the ledger, not
+         * straight back to the allocator). The SDSPI device was NOT
+         * released by the pinned path in this face, so slot_inited
+         * STAYS 1 and card_deinit_locked removes it (R5-2a: clearing
+         * it here wedged SPI2_HOST forever).                            */
+        fs_take_down_registration(pdrv);
+        if (reg_park(s_hw.card, pdrv) != 0 &&
+            ff_diskio_get_pdrv_cnt_card(s_hw.card) == 0u) {
+            free(s_hw.card); /* provably unbound AND no ledger slot: safe */
         }
         s_hw.card = NULL;
+    } else {
+        /* Mounted flag without a card buffer: still take our
+         * registration down through the attributed path.                 */
+        fs_take_down_registration(pdrv);
     }
-    s_hw.slot_inited = 0u; /* released by the unmount path                   */
     return VDOG_SD_DRV_OK;
 }
 
@@ -1130,6 +1163,14 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         if (fr != FR_OK) {
             return map_fr_file(fr); /* R2-7: same open-handle diagnosis (probe) */
         }
+        if ((uint64_t)f_tell(&s->file) != size) {
+            /* Review 1.4 R5 cleanup: same position proof as
+             * drv_file_read/drv_file_write — truncate cuts at the
+             * POINTER, so a lseek that "succeeded" without moving it
+             * must never reach f_truncate.                              */
+            s_diag.last_file_err = (int)FR_INT_ERR;
+            return VDOG_SD_DRV_IO;
+        }
         fr = f_truncate(&s->file); /* drop everything past the pointer     */
         s_diag.last_file_err = (int)fr;
         if (fr != FR_OK) {
@@ -1339,10 +1380,10 @@ int vdog_sd_idf_shutdown(vdog_sd_idf_t *a)
      * still cannot outlive a shutdown. Every step is flag-gated, so this
      * is idempotent and never double-frees. */
     if (s_hw.mounted) {
-        (void)esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
-        s_hw.mounted = 0u;
-        s_hw.card = NULL;
-        s_hw.slot_inited = 0u;
+        /* Review 1.4 R5 cleanup: shutdown takes the SAME take-down as
+         * the ordinary unmount — the s_cards[] blanking, the s_live_pdrv
+         * reset and the aliased-face decisions are never bypassed.    */
+        (void)drv_fs_unmount(NULL);
     }
     {
         unsigned i;
