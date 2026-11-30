@@ -22,6 +22,8 @@
  * semantics (review 1.4 R1-4) — the incumbent keeps every byte. */
 #define FSFD_EXISTS (-2)
 
+#define FAKE_SD_MAX_EXTRA 8 /* installed-sector table slots (R2-4)  */
+
 typedef enum {
     FSD_IMG_EMPTY = 0,      /* nothing meaningful at LBA 0                  */
     FSD_IMG_SUPERFLOPPY,    /* BPB (or exFAT VBR) directly at LBA 0         */
@@ -53,6 +55,18 @@ typedef struct {
     uint8_t vbr_valid;
     uint32_t part_lba;      /* where partition-entry-0 starts (MBR)         */
     uint8_t part_boot;      /* boot flag written at entry 0                 */
+    /* Independently-formatted extra sectors (review 1.4 R2-4): any LBA —
+     * partition VBRs beyond entry 0, counterexample EBRs — served by BOTH
+     * read surfaces (core vtable fake and SDK emulation) so the stub's
+     * ff.c-faithful find_volume and the core's classifier see the SAME
+     * bytes the tests install. */
+    struct {
+        uint64_t lba;
+        uint8_t sec[512];
+        uint8_t valid;
+    } extra[FAKE_SD_MAX_EXTRA];
+    uint64_t last_expect_volbase; /* fs_mount's R2-4 confirmation target    */
+    int expect_volbase_valid;
 
     /* ---- scripted vtable outcomes (0 = VDOG_SD_DRV_OK) ---- */
     int probe_rc;
@@ -67,8 +81,11 @@ typedef struct {
     int write_partial_commit;  /* >0 && len > value: vtable f_write commits
                                 * exactly this many bytes then answers
                                 * OUT_OF_SPACE (media-full mid-chunk, R1-8) */
+    int mutex_create_fail;   /* >0: recursive mutex creation fails     */
     int stall_us;              /* make the clock jump this much per op (0=off)*/
     int now_fail_at;           /* >0: the Nth clock call returns an error    */
+    unsigned now_calls;          /* clock samples taken (baseline marker)   */
+    int now_fail_after_rel;      /* >=0: fail any sample after NOW_MARK+N   */
     int read_fail_after;       /* >0: reads AFTER this many succeed->IO      */
 
     /* ---- counters (the evidence; shared by both surfaces) ---- */
@@ -116,6 +133,9 @@ typedef struct {
     char sdk_last_unlink_full[160];
     int sdk_ctx_registered;       /* card registered with the vfs layer     */
     int sdk_fatfs_unmount_calls;  /* esp_vfs_fat_unregister_path (R1-6)     */
+    int sdk_diskio_unreg_calls;   /* ff_diskio_unregister (R2-1)            */
+    int fs_force_unmount_foreign_calls; /* f_mount(NULL) on the FOREIGN drive
+                                         * — must stay 0 (R2-1)              */
     int sdk_get_status_calls;     /* sdmmc_get_status (CMD13, probe half)   */
     int fs_force_unmount_calls;   /* f_mount(NULL,...) forced volume drops  */
     int sdk_f_mount_null_calls;   /* f_mount(NULL,...) volume force-out     */
@@ -157,6 +177,11 @@ void fake_sd_mbr_entry(uint8_t *sec, unsigned idx, uint8_t boot, uint8_t type,
  * Reset to 0; honest values are 0 (partition-relative) or part_lba
  * (disk-absolute); anything else is a geometry lie the core must refuse. */
 void fake_sd_set_hiddsec(uint32_t hidd);
+/* Installed-sector table (R2-4): last write to an LBA wins; both read
+ * surfaces (fv_read_blocks and sdmmc_read_sectors) answer from it.      */
+void fake_sd_clock_mark(void); /* reset the RELATIVE clock-fault baseline */
+void fake_sd_install_sector(uint64_t lba, const uint8_t *sec);
+int fake_sd_lookup_sector(uint64_t lba, uint8_t *out); /* 1 = served     */
 
 void fake_sd_scenario_superfloppy_fat32(uint32_t tot_sec, const char *oem8);
 void fake_sd_scenario_superfloppy_fat32_hidd(uint32_t tot_sec, uint32_t hidd);

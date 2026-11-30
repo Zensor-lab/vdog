@@ -8,6 +8,7 @@
 #ifndef ESP_PLATFORM
 #include <stdint.h>
 #include <stdlib.h>
+#include "../fake_sd.h" /* scripted mutex-creation OOM (R2-2)          */
 
 typedef void *SemaphoreHandle_t;
 typedef int BaseType_t;
@@ -16,7 +17,9 @@ typedef int BaseType_t;
 #define portMAX_DELAY ((unsigned)0xFFFFFFFFu)
 
 typedef struct {
-    int held;   /* 1 while taken; observable by tests for leak checks      */
+    int held;   /* nesting depth of the owner; 0 = free. The real target
+                 * lock is a RECURSIVE mutex (lifecycle wrappers nest with
+                 * the raw bring-up), so the model counts depth (R2-2).   */
     int takes;  /* lifetime counters                                       */
     int gives;
 } stub_semaphore_t;
@@ -25,33 +28,59 @@ typedef struct {
 extern "C" {
 #endif
 
-static inline SemaphoreHandle_t xSemaphoreCreateMutex(void)
+/* The host build is single-threaded: "same holder" is always true, so a
+ * recursive take is a depth bump and never blocks. Give pops one level;
+ * the lock frees at depth 0. Mirrors xSemaphoreCreateRecursiveMutex /
+ * TakeRecursive / GiveRecursive on the target. */
+static inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void)
 {
-    stub_semaphore_t *s = (stub_semaphore_t *)calloc(1u, sizeof(*s));
-    return (SemaphoreHandle_t)s;
+    stub_semaphore_t *s;
+    if (FAKE_SD.mutex_create_fail) {
+        return NULL; /* scripted OOM: lifecycle steps must REFUSE (R2-2)   */
+    }
+    s = (stub_semaphore_t *)calloc(1u, sizeof(*s));
+    return (stub_semaphore_t *)s ? (SemaphoreHandle_t)s : NULL;
 }
 
-static inline BaseType_t xSemaphoreTake(SemaphoreHandle_t h, unsigned t)
+static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
+                                                 unsigned t)
 {
     stub_semaphore_t *s = (stub_semaphore_t *)h;
     (void)t;
     if (s == NULL) {
         return pdFALSE;
     }
-    s->held = 1;
+    s->held++;
     s->takes++;
     return pdTRUE;
 }
 
-static inline BaseType_t xSemaphoreGive(SemaphoreHandle_t h)
+static inline BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t h)
 {
     stub_semaphore_t *s = (stub_semaphore_t *)h;
     if (s == NULL || s->held == 0) {
         return pdFALSE;
     }
-    s->held = 0;
+    s->held--;
     s->gives++;
     return pdTRUE;
+}
+
+/* Non-recursive spellings kept as thin aliases so no other host call site
+ * breaks while the adapter's pad lock migrates to the recursive API.     */
+static inline SemaphoreHandle_t xSemaphoreCreateMutex(void)
+{
+    return xSemaphoreCreateRecursiveMutex();
+}
+
+static inline BaseType_t xSemaphoreTake(SemaphoreHandle_t h, unsigned t)
+{
+    return xSemaphoreTakeRecursive(h, t);
+}
+
+static inline BaseType_t xSemaphoreGive(SemaphoreHandle_t h)
+{
+    return xSemaphoreGiveRecursive(h);
 }
 
 void vdog_sd_stub_pad_lock_stats(int *held, int *takes, int *gives);

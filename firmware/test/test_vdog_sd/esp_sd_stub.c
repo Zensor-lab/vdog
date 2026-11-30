@@ -46,7 +46,125 @@ static const char *s_card_name = "SD32G";
 #define STUB_VOLUMES 4 /* >= CONFIG_FATFS_VOLUME_COUNT's default of 2      */
 #endif
 static FATFS s_volume;
+static FATFS s_foreign_volume;   /* an UNRELATED healthy volume (R2-1)      */
 static int s_registered_pdrv = -1;
+static int s_ctx_alive;          /* save_ctx step landed (get_sd_ctx truth) */
+static int s_path_alive;         /* the /sdcard vfs registration is up       */
+
+/* ---- pinned ff_diskio registry model (review 1.4 R2-1) ------------------ *
+ * s_diskio_card[d] mirrors diskio_sdmmc.c's s_cards[d]: the card pointer a
+ * drive's disk I/O is bound to. ff_diskio_get_pdrv_card(card) answers with
+ * the EXACT drive bound to a card (0xff = none) — the adapter's rollback
+ * tracks through this instead of scanning f_getfree and force-unmounting
+ * whoever happens to be healthy (the R2-1 blocker). */
+#define STUB_FF_VOLUMES 16
+static sdmmc_card_t *s_diskio_card[STUB_FF_VOLUMES];
+static int s_vol_alive[STUB_FF_VOLUMES];     /* FatFs volume registered     */
+static int s_force_unmount[STUB_FF_VOLUMES]; /* f_mount(NULL,"d:",.) calls  */
+static int s_diskio_unreg[STUB_FF_VOLUMES];  /* ff_diskio_register(d,NULL)  */
+static int s_foreign_drv = -1;               /* drive of the unrelated vol  */
+
+int esp_sd_stub_mount_fail_mid;   /* mount_internal-style self-clean fail   */
+int esp_sd_stub_mount_fail_early; /* mount_prepare fail: NOTHING registered */
+
+static int stub_first_free_drv(void)
+{
+    int d;
+    for (d = 0; d < STUB_FF_VOLUMES; ++d) {
+        if (s_diskio_card[d] == NULL && s_vol_alive[d] == 0 &&
+            d != s_foreign_drv) {
+            return d;
+        }
+    }
+    return -1; /* FF_DRV_NOT_USED: mount_prepare fails (pinned behavior)   */
+}
+
+BYTE ff_diskio_get_pdrv_card(const sdmmc_card_t *card)
+{
+    int d;
+    if (card != NULL) {
+        for (d = 0; d < STUB_FF_VOLUMES; ++d) {
+            if (s_diskio_card[d] == (sdmmc_card_t *)card) {
+                return (BYTE)d; /* pinned diskio_sdmmc.c semantics          */
+            }
+        }
+    }
+    return (BYTE)0xff;
+}
+
+BYTE ff_diskio_get_pdrv_cnt_card(const sdmmc_card_t *card)
+{
+    int d;
+    BYTE n = 0;
+    if (card != NULL) {
+        for (d = 0; d < STUB_FF_VOLUMES; ++d) {
+            if (s_diskio_card[d] == (sdmmc_card_t *)card) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+void ff_diskio_register(BYTE pdrv, const void *impl)
+{
+    /* Pinned diskio_impl.h: ff_diskio_unregister(d) == register(d, NULL). */
+    if (pdrv >= STUB_FF_VOLUMES) {
+        return;
+    }
+    if (impl == NULL) {
+        if (s_diskio_card[pdrv] != NULL) {
+            s_diskio_unreg[pdrv]++;
+            FAKE_SD.sdk_diskio_unreg_calls++;
+        }
+        s_diskio_card[pdrv] = NULL;
+        return;
+    }
+    /* registration with a card binding happens only from the mount path */
+}
+
+/* Drive whose f_mount(NULL, ...) calls the tests must watch (R2-1). */
+int esp_sd_stub_open_slots_in_use(void)
+{
+    int i, n = 0;
+    for (i = 0; i < STUB_MAX_OPEN; ++i) {
+        if (s_open_slots[i] >= 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* The drive the single-volume file model lives on: OUR registered drive
+ * while mounted (an unrelated volume shifts it off 0, R2-1), else 0. */
+static int stub_file_drive(void)
+{
+    return (s_registered_pdrv >= 0) ? s_registered_pdrv : 0;
+}
+
+int esp_sd_stub_force_unmount_calls(int drv)
+{
+    return (drv >= 0 && drv < STUB_FF_VOLUMES) ? s_force_unmount[drv] : 0;
+}
+int esp_sd_stub_diskio_unreg_calls(int drv)
+{
+    return (drv >= 0 && drv < STUB_FF_VOLUMES) ? s_diskio_unreg[drv] : 0;
+}
+
+/* Install an UNRELATED healthy FatFs volume (flash FATFS, second socket…)
+ * on drive 0 before any SD mount: the rollback under test must never
+ * touch it (f_getfree keeps succeeding there, force-unmount stays 0).  */
+void esp_sd_stub_mount_foreign_volume(void)
+{
+    s_foreign_drv = 0;
+    s_vol_alive[0] = 1;
+    s_foreign_volume.fs_type = 3;
+    s_foreign_volume.volbase = 0u;
+}
+int esp_sd_stub_foreign_alive(void)
+{
+    return (s_foreign_drv >= 0) ? s_vol_alive[s_foreign_drv] : 0;
+}
 
 void esp_sd_stub_reset(void)
 {
@@ -65,9 +183,21 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_f_lseek_extend = 0;
     esp_sd_stub_get_status_rc = 0;
     esp_sd_stub_mount_fail_after_reg = 0;
+    esp_sd_stub_mount_fail_mid = 0;
+    esp_sd_stub_mount_fail_early = 0;
     s_now = 0ull;
     memset(s_open_slots, 0xFF, sizeof(s_open_slots));
     s_volume.fs_type = FAKE_SD.sdk_fs_type;
+    s_volume.volbase = 0u;
+    /* the whole registration world resets with the socket (R2-1)          */
+    s_registered_pdrv = -1;
+    s_ctx_alive = 0;
+    s_path_alive = 0;
+    s_foreign_drv = -1;
+    memset(s_diskio_card, 0, sizeof(s_diskio_card));
+    memset(s_vol_alive, 0, sizeof(s_vol_alive));
+    memset(s_force_unmount, 0, sizeof(s_force_unmount));
+    memset(s_diskio_unreg, 0, sizeof(s_diskio_unreg));
 }
 
 void esp_sd_stub_card_geometry(int capacity_sectors, const char *name5)
@@ -259,6 +389,13 @@ esp_err_t sdmmc_read_sectors(sdmmc_card_t *card, void *dst,
         memcpy(dst, FAKE_SD.vbr, 512u);
         return ESP_OK;
     }
+    if (sector_count == 1u) {
+        uint8_t installed[512];
+        if (fake_sd_lookup_sector((uint64_t)start_sector, installed)) {
+            memcpy(dst, installed, 512u); /* R2-4 installed-sector table    */
+            return ESP_OK;
+        }
+    }
     /* Anywhere else: a per-command timeout is what a real SD SPI read of
      * a nonsense/absent sector reports (and map_read_err must call it a
      * transport fault, never "card absent").                               */
@@ -275,10 +412,191 @@ esp_err_t gpio_set_pull_mode(gpio_num_t gpio, gpio_pullup_t pull)
 
 /* ---- filesystem half (mount on an already-probed card) ------------------ */
 
+/* ---- review 1.4 R2-4: the mount DECISION is derived from the installed
+ * bytes with a port of the pinned ff.c check_fs + find_volume + the
+ * mount_fat32 geometry block (ff.c 3369-3660). The old model let a preset
+ * "mount result" hide fixtures real FatFs rejects, and let FatFs land on a
+ * different volume than the core had classified. No presets here: LBA 0 is
+ * checked first as SFD, then the four partition STARTS in table order with
+ * NO boot-flag and NO type filter — exactly ff.c's (and deliberately NOT
+ * the core classifier's boot/type discipline). */
+static uint16_t st_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t st_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static int stub_read_image(uint64_t lba, uint8_t *out)
+{
+    if (lba == 0ull) {
+        memcpy(out, FAKE_SD.lba0, 512u);
+        return 1;
+    }
+    if (FAKE_SD.image == FSD_IMG_MBR && FAKE_SD.vbr_valid &&
+        lba == (uint64_t)FAKE_SD.part_lba) {
+        memcpy(out, FAKE_SD.vbr, 512u);
+        return 1;
+    }
+    return fake_sd_lookup_sector(lba, out);
+}
+
+/* ff.c check_fs: 0 FAT VBR, 2 not-FAT valid BS, 3 not-FAT invalid BS,
+ * 4 unreadable (disk error). exFAT is compiled out (CONFIG_FATFS_FS_EXFAT
+ * n in the pinned SDK), exactly like the target build. */
+static unsigned stub_check_fs(const uint8_t *w)
+{
+    const uint16_t sign = st_le16(w + 510u);
+    const uint8_t b = w[0];
+
+    if (b == 0xEBu || b == 0xE9u || b == 0xE8u) {
+        if (sign == 0xAA55u && memcmp(w + 82u, "FAT32   ", 8u) == 0) {
+            return 0u; /* It is an FAT32 VBR — the marker ff.c REQUIRES */
+        }
+        {
+            const uint16_t ws = st_le16(w + 11u);
+            const uint8_t spc = w[13u];
+            if ((ws & (ws - 1u)) == 0u && ws >= 512u && ws <= 4096u &&
+                spc != 0u && (spc & (spc - 1u)) == 0u &&
+                st_le16(w + 14u) != 0u &&
+                (unsigned)w[16u] - 1u <= 1u &&
+                st_le16(w + 17u) != 0u &&
+                (st_le16(w + 19u) >= 4u || st_le32(w + 32u) >= 0x10000u) &&
+                st_le16(w + 22u) != 0u) {
+                return 0u; /* presumable legacy FAT VBR (FAT12/16)          */
+            }
+        }
+    }
+    return (sign == 0xAA55u) ? 2u : 3u;
+}
+
+/* ff.c mount_fat32 geometry block: returns FS_FAT12/16/32 (1/2/3) or 0. */
+static int stub_fat_geometry(const uint8_t *w)
+{
+    uint32_t fasize, tsect, nclst;
+    uint64_t fas, sysect, used;
+    uint8_t nf, spc;
+    uint16_t root, nrsv;
+
+    if (st_le16(w + 11u) != 512u) {
+        return 0;
+    }
+    fasize = st_le16(w + 22u);
+    if (fasize == 0u) {
+        fasize = st_le32(w + 36u);
+    }
+    nf = w[16u];
+    if (nf != 1u && nf != 2u) {
+        return 0;
+    }
+    if (nf == 2u && fasize > 0xFFFFFFFFu / 2u) {
+        return 0; /* CVE-hardening guard in the pinned ff.c               */
+    }
+    fas = (uint64_t)fasize * nf;
+    spc = w[13u];
+    if (spc == 0u || (spc & (spc - 1u))) {
+        return 0;
+    }
+    root = st_le16(w + 17u);
+    if (root % 16u) {
+        return 0;
+    }
+    tsect = st_le16(w + 19u);
+    if (tsect == 0u) {
+        tsect = st_le32(w + 32u);
+    }
+    nrsv = st_le16(w + 14u);
+    if (nrsv == 0u) {
+        return 0;
+    }
+    sysect = (uint64_t)nrsv + fas + (uint64_t)(root / 16u);
+    if (tsect < sysect) {
+        return 0;
+    }
+    nclst = (uint32_t)(((uint64_t)tsect - sysect) / spc);
+    if (nclst == 0u) {
+        return 0;
+    }
+    if (nclst > 65524u) {
+        /* FAT32: revision 0.0, root dir in the cluster heap at a REAL
+         * cluster, and the FAT must cover its entry table (szbfat).    */
+        uint32_t rootclus = st_le32(w + 44u);
+        uint64_t need = (((uint64_t)nclst + 2ull) * 4ull + 511ull) / 512ull;
+        if (st_le16(w + 64u) != 0u) {
+            return 0;
+        }
+        if (root != 0u) {
+            return 0;
+        }
+        if (rootclus < 2u || (uint64_t)rootclus >= (uint64_t)nclst + 2ull) {
+            return 0;
+        }
+        if ((uint64_t)fasize < need) {
+            return 0;
+        }
+        (void)used;
+        return 3;
+    }
+    return (nclst <= 4085u) ? 1 : 2;
+}
+
+struct stub_vol {
+    int found;    /* an FAT VBR was selected                              */
+    int fmt;      /* 1/2/3 = FAT12/16/32                                  */
+    uint32_t volbase;
+};
+
+static struct stub_vol stub_find_volume(void)
+{
+    struct stub_vol v;
+    uint8_t w[512];
+    unsigned fmt, i;
+    uint32_t mbr_pt[4];
+
+    memset(&v, 0, sizeof(v));
+    fmt = stub_check_fs(FAKE_SD.lba0);          /* SFD check on LBA 0      */
+    if (fmt != 2u) {
+        if (fmt == 0u) {
+            if (stub_read_image(0ull, w) &&
+                (v.fmt = stub_fat_geometry(w)) != 0) {
+                v.found = 1;
+                v.volbase = 0u;
+            }
+        }
+        return v; /* fmt 0 handled above; 2 falls through to the scan;
+                   * 3 (or geometry-refused SFD after the pinned
+                   * FR_NO_FILESYSTEM) = not mounted                       */
+    }
+    for (i = 0u; i < 4u; ++i) {
+        mbr_pt[i] = st_le32(FAKE_SD.lba0 + 446u + i * 16u + 8u);
+    }
+    i = 0u;
+    do {
+        if (mbr_pt[i] == 0u) {
+            fmt = 3u;
+        } else if (!stub_read_image((uint64_t)mbr_pt[i], w)) {
+            fmt = 4u; /* disk error: ff.c returns 4 -> mount fails         */
+        } else {
+            fmt = stub_check_fs(w);
+        }
+    } while (fmt >= 2u && ++i < 4u);
+    if (fmt == 0u) {
+        v.fmt = stub_fat_geometry(w);
+        if (v.fmt != 0) {
+            v.found = 1;
+            v.volbase = mbr_pt[i];
+        }
+    }
+    return v;
+}
+
 esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
                                         const char *base_path,
                                         const esp_vfs_fat_mount_config_t *cfg)
 {
+    struct stub_vol v;
+    int pdrv;
+
     FAKE_SD.sdk_vfs_mount_calls++;
     FAKE_SD.fs_mount_calls++;
     if (card == NULL || base_path == NULL || cfg == NULL) {
@@ -287,32 +605,68 @@ esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
     FAKE_SD.sdk_format_flag = cfg->format_if_mount_failed ? 1 : 0;
     FAKE_SD.sdk_max_files = cfg->max_files;
     FAKE_SD.sdk_disk_status_check = cfg->disk_status_check_enable ? 1 : 0;
-    s_volume.fs_type = FAKE_SD.sdk_fs_type;
+    if (esp_sd_stub_mount_fail_early != 0) {
+        /* mount_prepare_mem failure (no free drive / strdup OOM): the
+         * pinned code returns BEFORE any registration — nothing here is
+         * registered and NOTHING may be unwound (R2-1 early face).       */
+        return ESP_ERR_NO_MEM;
+    }
     if (FAKE_SD.sdk_mount_rc != 0) {
         return (esp_err_t)FAKE_SD.sdk_mount_rc;
     }
     if (!FAKE_SD.present) {
         return ESP_ERR_NOT_FOUND;
     }
-    /* Mirror the pinned registration: the volume gets the first free drive
-     * number and a context the adapter must read its real path from.      */
-    s_registered_pdrv = 0;
-    FAKE_SD.sdk_ctx_registered = 1;
-    FAKE_SD.sdk_mounted = 1;
-    if (esp_sd_stub_mount_fail_after_reg > 0) {
-        /* Pinned esp_vfs_fat_mount_initialized can still fail AFTER
-         * ff_diskio_register + context alloc (vfs registration,
-         * critical-lock creation) while the FatFs volume stays claimed. */
+    /* mount_prepare_mem: claim the first free drive (an unrelated mounted
+     * volume shifts ours — the R2-1 counterexample).                     */
+    pdrv = stub_first_free_drv();
+    if (pdrv < 0) {
+        return ESP_ERR_NO_MEM;
+    }
+    /* esp_vfs_fat_mount_internal step 1: bind the disk I/O to THIS card. */
+    s_diskio_card[pdrv] = card;
+    /* The mount DECISION from the installed bytes (R2-4). */
+    v = stub_find_volume();
+    if (!v.found) {
+        /* ff.c f_mount FR_NO_FILESYSTEM -> pinned s_f_mount returns
+         * ESP_FAIL after esp_vfs_fat_mount_internal's self-cleanup: the
+         * diskio binding is released right here (early-ish face).        */
+        s_diskio_card[pdrv] = NULL;
         return ESP_FAIL;
     }
+    if (esp_sd_stub_mount_fail_mid != 0) {
+        /* esp_vfs_fat_mount_internal failure (vfs register / f_mount):
+         * the pinned fail label unwinds EVERYTHING it took.              */
+        s_diskio_card[pdrv] = NULL;
+        return ESP_FAIL;
+    }
+    s_vol_alive[pdrv] = 1;
+    s_path_alive = 1; /* esp_vfs_fat_register claimed the vfs path          */
+    s_volume.fs_type = (FAKE_SD.sdk_fs_type >= 0) ? FAKE_SD.sdk_fs_type
+                                                  : v.fmt;
+    s_volume.volbase = v.volbase;
+    s_registered_pdrv = pdrv;
+    FAKE_SD.sdk_mounted = 1;
+    if (esp_sd_stub_mount_fail_after_reg > 0) {
+        /* Pinned esp_vfs_fat_save_ctx calloc OOM (vfs_fat_sdmmc.c:425):
+         * volume + VFS path + diskio binding STAY registered (its cleanup
+         * only frees dup_path) while get_sd_ctx(card) answers NULL. The
+         * adapter must unwind exactly THIS drive — diskio included, or
+         * the registration outlives the card (R2-1 late face).           */
+        FAKE_SD.sdk_ctx_registered = 0;
+        s_ctx_alive = 0;
+        return ESP_FAIL;
+    }
+    FAKE_SD.sdk_ctx_registered = 1;
+    s_ctx_alive = 1;
     return ESP_OK;
 }
 
 vfs_fat_sd_ctx_t *get_vfs_fat_get_sd_ctx(const sdmmc_card_t *card)
 {
     static vfs_fat_sd_ctx_t s_ctx;
-    if (s_registered_pdrv < 0 || card == NULL) {
-        return NULL; /* never mounted: nothing to look up                   */
+    if (s_registered_pdrv < 0 || card == NULL || !s_ctx_alive) {
+        return NULL; /* never mounted, or the save_ctx entry is gone        */
     }
     s_ctx.pdrv = (uint8_t)s_registered_pdrv;
     s_ctx.fs = &s_volume;
@@ -342,24 +696,49 @@ esp_err_t esp_vfs_fat_info(const char *base_path, uint64_t *out_total_bytes,
 
 esp_err_t esp_vfs_fat_unregister_path(const char *base_path)
 {
-    /* Pinned split-half rollback primitive: drops ONLY the FatFs volume
-     * registration + vfs mapping (ctx freed); the bus and card stay.    */
+    /* Pinned split-half rollback primitive: drops ONLY OUR FatFs volume
+     * registration + vfs mapping (ctx freed); the bus and card stay. An
+     * unclaimed path answers NOT_FOUND harmlessly — it can never reach
+     * across to another volume's registration (R2-1).                    */
     (void)base_path;
+    if (!s_path_alive) {
+        return ESP_ERR_NOT_FOUND; /* no /sdcard registration of OURS to drop */
+    }
     FAKE_SD.sdk_fatfs_unmount_calls++;
     FAKE_SD.sdk_mounted = 0;
-    s_registered_pdrv = -1;
+    s_path_alive = 0;
+    if (s_registered_pdrv >= 0) {
+        s_vol_alive[s_registered_pdrv] = 0;
+        s_registered_pdrv = -1;
+    }
     FAKE_SD.sdk_ctx_registered = 0;
+    s_ctx_alive = 0;
     return ESP_OK;
 }
 
 esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
 {
+    /* Pinned unmount_card_core routes through ff_diskio_get_pdrv_card:
+     * exactly our card's drive comes down — never a neighbor's.          */
+    BYTE pdrv;
     (void)base_path;
+    if (card == NULL || ff_diskio_get_pdrv_card(card) == (BYTE)0xff) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    pdrv = ff_diskio_get_pdrv_card(card);
     FAKE_SD.sdk_vfs_unmount_calls++;
     FAKE_SD.fs_unmount_calls++;
     FAKE_SD.sdk_mounted = 0;
-    s_registered_pdrv = -1;
+    if (s_registered_pdrv == (int)pdrv) {
+        s_registered_pdrv = -1;
+    }
+    s_vol_alive[pdrv] = 0;
     FAKE_SD.sdk_ctx_registered = 0;
+    s_ctx_alive = 0;
+    s_path_alive = 0;
+    s_diskio_card[pdrv] = NULL;
+    s_diskio_unreg[pdrv]++;
+    FAKE_SD.sdk_diskio_unreg_calls++;
     if (card != NULL) {
         /* mirrors the pinned unmount path: device release + card free      */
         FAKE_SD.sdk_dev_remove_calls++;
@@ -386,7 +765,7 @@ FRESULT f_open(FIL *fp, const char *path, BYTE mode)
         FAKE_SD.sdk_last_open_full[sizeof(FAKE_SD.sdk_last_open_full) - 1u] =
             '\0';
     }
-    if (fp == NULL || vol == NULL || drive != 0) {
+    if (fp == NULL || vol == NULL || drive != stub_file_drive()) {
         return (vol == NULL) ? FR_NO_PATH : FR_INVALID_DRIVE;
     }
     if (!FAKE_SD.present) {
@@ -576,6 +955,9 @@ FRESULT f_sync(FIL *fp)
     if (file_slot_of(fp) < 0) {
         return FR_INT_ERR;
     }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR; /* dead medium: the pinned diskio cannot sync  */
+    }
     if (esp_sd_stub_f_sync_rc != 0) {
         return (FRESULT)esp_sd_stub_f_sync_rc;
     }
@@ -589,6 +971,9 @@ FRESULT f_truncate(FIL *fp)
     FAKE_SD.file_op_total++;
     if (slot < 0) {
         return FR_INT_ERR;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR; /* dead medium: f_truncate's IO step fails     */
     }
     if (FAKE_SD.read_only) {
         return FR_WRITE_PROTECTED; /* medium-level WP verdict (ff.c)       */
@@ -639,7 +1024,7 @@ FRESULT f_unlink(const char *path)
     if (vol == NULL) {
         return FR_NO_PATH;
     }
-    if (drive != 0) {
+    if (drive != stub_file_drive()) {
         return FR_INVALID_DRIVE;
     }
     if (esp_sd_stub_f_unlink_rc != 0) {
@@ -650,32 +1035,63 @@ FRESULT f_unlink(const char *path)
 
 FRESULT f_mount(FATFS *fs, const char *path, BYTE opt)
 {
-    /* ff.c f_mount: fs==NULL + opt=1 FORCE-unmounts the drive's volume —
-     * exactly what the adapter's partial-registration rollback needs.  */
+    /* ff.c f_mount: fs==NULL releases THE DRIVE's volume — keyed by the
+     * path's drive letter, so the adapter's tracked rollback can only
+     * ever drop the volume its own pdrv names. A call landing on the
+     * FOREIGN drive is counted separately and must stay at zero.       */
+    int d;
     (void)opt;
-    FAKE_SD.fs_force_unmount_calls++;
     if (path == NULL) {
         return FR_INT_ERR;
     }
-    if (fs == NULL && s_registered_pdrv >= 0) {
-        s_registered_pdrv = -1;
-        FAKE_SD.sdk_mounted = 0;
+    FAKE_SD.fs_force_unmount_calls++;
+    if (path[0] < '0' || path[0] > '9') {
+        return FR_INT_ERR;
+    }
+    d = path[0] - '0';
+    if (fs == NULL) {
+        s_force_unmount[d]++; /* per-drive evidence for the R2-1 asserts   */
+        if (d == s_registered_pdrv) {
+            s_registered_pdrv = -1;
+            s_vol_alive[d] = 0;
+            FAKE_SD.sdk_mounted = 0;
+        } else if (d == s_foreign_drv) {
+            s_vol_alive[d] = 0;
+            FAKE_SD.fs_force_unmount_foreign_calls++; /* R2-1 evidence    */
+        }
     }
     return FR_OK;
 }
 
 FRESULT f_getfree(const char *path, DWORD *nclst, FATFS **fat)
 {
+    int d;
+    if (path == NULL || path[0] < '0' || path[0] > '9') {
+        return FR_NOT_READY;
+    }
+    d = path[0] - '0';
+    if (d == s_foreign_drv && s_vol_alive[d]) {
+        /* The unrelated healthy volume: always answers (the R2-1
+         * counterexample must stay getfree-healthy while our card dies). */
+        if (nclst != NULL) {
+            *nclst = 999u;
+        }
+        if (fat != NULL) {
+            *fat = &s_foreign_volume;
+        }
+        return FR_OK;
+    }
     if (esp_sd_stub_getfree_rc != 0) {
         return (FRESULT)esp_sd_stub_getfree_rc;
     }
-    /* Faithful to ff.c: a drive answers only while a volume object is
-     * mounted on it (this stub registers at most one, pdrv 0). The
-     * adapter's rollback scan therefore sees reality, not a free pass. */
-    if (s_registered_pdrv < 0 || path == NULL || path[0] != '0') {
+    /* Faithful to ff.c: a drive answers only while ITS volume object is
+     * registered on it. Medium-dead cleanup scripts this to fail — the
+     * old scan-based rollback could not even FIND its own volume then;
+     * the tracked rollback does not care (R2-1). */
+    if (s_registered_pdrv < 0 || d != s_registered_pdrv ||
+        !s_vol_alive[d]) {
         return FR_NOT_READY; /* no volume mounted on that drive            */
     }
-    s_volume.fs_type = FAKE_SD.sdk_fs_type;
     if (nclst != NULL) {
         *nclst = 1000u;
     }

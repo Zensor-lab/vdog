@@ -99,9 +99,11 @@ static int clock_now(vdog_sd_t *sd, uint64_t *out)
  * counts as a stall (a threshold of 0 disables counting). Stalls are
  * MEASUREMENT: they never retroactively fail an op that the driver
  * completed — the session reaches IO_STALL through the state machine
- * only when the DRIVER itself reports DRV_TIMEOUT, which both its raw
- * sector layer and its file layer can surface. A stalled op is still
- * counted, never hidden. */
+ * only when the DRIVER itself reports DRV_TIMEOUT. On the pinned IDF 6.1
+ * target that verdict is producible by the RAW sector layer alone (the
+ * sector-read command's own timeout; the file layer collapses every
+ * host-driver error into RES_ERROR, pinned diskio glue). A stalled op
+ * is still counted, never hidden. */
 static void record_op(vdog_sd_t *sd, int cls, uint64_t t0, uint64_t t1)
 {
     vdog_sd_op_stats_t *st = op_stats(sd, cls);
@@ -128,9 +130,25 @@ static void record_op(vdog_sd_t *sd, int cls, uint64_t t0, uint64_t t1)
     }
 }
 
+/* Count one ATTEMPTED op without touching any duration field: the op ran,
+ * but the injected clock died before the second sample, so its elapsed is
+ * UNKNOWN — recording 0 there would be a fabricated measurement. The
+ * driver's own outcome is applied independently (review 1.4 R2-6). */
+static void record_op_count(vdog_sd_t *sd, int cls)
+{
+    vdog_sd_op_stats_t *st = op_stats(sd, cls);
+    if (st != NULL) {
+        st->ops += 1u;
+    }
+}
+
 /* Map a driver return onto (core error, resulting state). OUT_OF_SPACE is
  * deliberately NOT a storage fault: it is bounded media feedback and the
- * caller may delete material and continue (Stage 1.5+ owns that policy). */
+ * caller may delete material and continue (Stage 1.5+ owns that policy).
+ * DENIED is the same kind of answer (a filesystem refusal — dir full,
+ * target is a dir): bounded, state untouched, and NEVER a write-protect
+ * claim (review 1.4 R2-8 — an ordinary scratch-directory refusal must not
+ * report as a write-protected card). */
 static int map_drv_error(vdog_sd_t *sd, int rc, vdog_sd_state_t *state_out)
 {
     sd->last_error = (uint8_t)rc;
@@ -148,9 +166,13 @@ static int map_drv_error(vdog_sd_t *sd, int rc, vdog_sd_state_t *state_out)
             *state_out = VDOG_SD_CORRUPT_FS;
             return VDOG_ERR_SD_CORRUPT;
         case VDOG_SD_DRV_READ_ONLY:
-        case VDOG_SD_DRV_DENIED:
-            *state_out = VDOG_SD_READ_ONLY;
+            *state_out = VDOG_SD_READ_ONLY; /* driver's OWN verdict, the
+                                             * only honest road here      */
             return VDOG_ERR_SD_READ_ONLY;
+        case VDOG_SD_DRV_DENIED:
+            *state_out = sd->state; /* filesystem refusal: bounded, the
+                                     * media is alive (review 1.4 R2-8)   */
+            return VDOG_ERR_SD_DENIED;
         case VDOG_SD_DRV_TIMEOUT:
             *state_out = VDOG_SD_IO_STALL;
             return VDOG_ERR_SD_STALL;
@@ -378,7 +400,8 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
         sec_per_clus > 128u) {
         return VDOG_ERR_SD_CORRUPT;
     }
-    if (rsvd < 1u || num_fats < 1u) {
+    if (rsvd < 1u || num_fats < 1u || num_fats > 2u) {
+        /* pinned ff.c mount_volume: the number of FATs must be 1 or 2 */
         return VDOG_ERR_SD_CORRUPT;
     }
 
@@ -439,16 +462,26 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
         *detail = VDOG_SD_FS_FAT16;
         return VDOG_ERR_SD_UNSUPPORTED;
     }
-    /* FAT32 extended boot record (review 1.4 R1-2), offsets per the
-     * pinned FatFs (ff.c BPB_RootClus32=44, BPB_FSInfo32=48,
-     * BPB_BkBootSec32=50): the root directory must start at the FIRST
-     * usable cluster (2 — clusters 0/1 are reserved), and FSInfo /
-     * backup-boot must be absent (0) or sit inside the reserved region.
-     * Deliberately NOT consulted: the bytes after 64 (volume ID, label,
-     * FilSysType) — those are cosmetic and random on real cards; a check
-     * there would reject healthy media, the exact class of bug R1-1 was. */
-    if (sd_le32(sec + 44u) < 2u) {
-        return VDOG_ERR_SD_CORRUPT;          /* BPB_RootClus32 != 2        */
+    /* FAT32 extended boot record (review 1.4 R1-2 + R2-4), offsets per
+     * the pinned FatFs (ff.c BPB_RootClus32=44, BPB_FSInfo32=48,
+     * BPB_BkBootSec32=50, BPB_FSVer32=64): the root directory must start
+     * at a REAL usable cluster — ff.c mounts dirbase = RootClus32, so it
+     * must lie in [2, clusters+2) — FSInfo / backup-boot must be absent
+     * (0) or sit inside the reserved region, the FAT revision must be 0.0
+     * (pinned mount_fat32: BPB_FSVer32 != 0 is FR_NO_FILESYSTEM), and the
+     * FAT table must COVER its cluster heap (ff.c szbfat check): per-FAT
+     * sectors >= ceil((clusters+2)*4 / 512). Deliberately NOT consulted:
+     * the cosmetic bytes (volume ID, label, FilSysType) — random on real
+     * cards; a check there would reject healthy media, the exact class of
+     * bug R1-1 was. */
+    if (sd_le32(sec + 44u) < 2u || sd_le32(sec + 44u) >= clusters + 2u) {
+        return VDOG_ERR_SD_CORRUPT;    /* root cluster not a real cluster  */
+    }
+    if (sd_le16(sec + 64u) != 0u) {
+        return VDOG_ERR_SD_CORRUPT;            /* BPB_FSVer32 must be 0.0  */
+    }
+    if ((uint64_t)fat_sz < (((clusters + 2u) * 4u) + 511u) / 512u) {
+        return VDOG_ERR_SD_CORRUPT; /* FAT shorter than its own entry table */
     }
     {
         const uint32_t fsinfo = sd_le16(sec + 48u);
@@ -491,7 +524,8 @@ static int classify_read(vdog_sd_t *sd, uint64_t lba, uint8_t *sector)
 }
 
 static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
-                         vdog_sd_fs_detail_t *detail)
+                         vdog_sd_fs_detail_t *detail,
+                         uint64_t *vol_base_out)
 {
     uint8_t sector[512];
     const uint8_t *table;
@@ -500,6 +534,7 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
     int rc;
 
     *detail = VDOG_SD_FS_NONE;
+    *vol_base_out = 0ull;
     memset(sector, 0, sizeof(sector));
     if (sd->cfg.drv->read_blocks == NULL) {
         return VDOG_ERR_DRIVER;
@@ -575,7 +610,14 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
             if (rc != VDOG_SD_DRV_OK) {
                 return VDOG_ERR_SD_IO;
             }
-            return classify_bpb(vbr, detail, lba, len, total_sectors, 1);
+            rc = classify_bpb(vbr, detail, lba, len, total_sectors, 1);
+            if (rc == VDOG_OK) {
+                /* ff.c find_volume sets volbase to the PARTITION START it
+                 * scanned (whatever HiddSec claims): that is the value
+                 * fs_mount must confirm after the mount (R2-4).          */
+                *vol_base_out = (uint64_t)lba;
+            }
+            return rc;
         }
         /* Unknown partition type: never mounted, never written. */
         return VDOG_ERR_SD_CORRUPT;
@@ -586,7 +628,77 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
     }
     /* Superfloppy: BPB (or exFAT VBR) directly at LBA 0; the whole card
      * is the extent the BPB must fit inside. */
-    return classify_bpb(sector, detail, 0u, 0u, total_sectors, 0);
+    rc = classify_bpb(sector, detail, 0u, 0u, total_sectors, 0);
+    if (rc == VDOG_OK) {
+        *vol_base_out = 0ull; /* FatFs lands on the same LBA 0 it checked */
+    }
+    return rc;
+}
+
+/* The qualification pattern, defined ONCE: chunk at logical position
+ * `pos` holds qualify_byte(pos). The scratch-ownership evidence read
+ * (review 1.4 R2-3) compares against this same generator, so sweep and
+ * qualification can never drift apart. */
+static uint8_t qualify_byte(uint32_t pos)
+{
+    return (uint8_t)((pos * 31u) + 7u);
+}
+
+/* Review 1.4 R2-3 — evidence of ownership for a colliding qualification
+ * scratch. The NAME is not evidence: an unrelated file at the scratch
+ * path must survive qualification untouched. The incumbent is "ours" only
+ * when its measured size equals the qualification pattern AND every byte
+ * reads back equal to it — exactly what an interrupted qualification of
+ * this core leaves behind. Any doubt (open fails, size differs, short
+ * read, byte differs) says "stranger": preserve. Read-only traffic only;
+ * this function never writes, removes or truncates. */
+static int scratch_is_ours(vdog_sd_t *sd, const char *path)
+{
+    vdog_sd_file_id_t fid = 0u;
+    static uint8_t buf[VDOG_SD_CHUNK_MAX];
+    uint64_t sz = 0ull;
+    uint32_t off;
+    int rc;
+
+    if (sd->cfg.drv->file_open(sd->cfg.drv->ctx, path, VDOG_SD_OF_READ,
+                               &fid) != VDOG_SD_DRV_OK) {
+        return 0;
+    }
+    if (sd->cfg.drv->file_size(sd->cfg.drv->ctx, fid, &sz) !=
+            VDOG_SD_DRV_OK ||
+        sz > (uint64_t)VDOG_SD_QUALIFY_BYTES) {
+        (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
+        return 0;
+    }
+    /* An interrupted qualification can leave any PREFIX of the pattern:
+     * zero bytes (killed right after the exclusive create), a few chunks,
+     * or the full 1024 (killed between write completion and removal).
+     * Every byte that exists must equal qualify_byte(pos); a stranger is
+     * caught at its first byte (1/256 per byte to fool, and it must fool
+     * ALL of them). Anything larger than the pattern is not ours.       */
+    for (off = 0u; off < (uint32_t)sz; ) {
+        const uint32_t want =
+            (uint32_t)(((uint64_t)sd->cfg.chunk_max >
+                        ((uint32_t)sz - off))
+                           ? ((uint32_t)sz - off)
+                           : sd->cfg.chunk_max);
+        uint32_t got = 0u, i;
+        rc = sd->cfg.drv->file_read(sd->cfg.drv->ctx, fid, (uint64_t)off,
+                                    buf, want, &got);
+        if (rc != VDOG_SD_DRV_OK || got != want) {
+            (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
+            return 0;
+        }
+        for (i = 0u; i < want; ++i) {
+            if (buf[i] != qualify_byte(off + i)) {
+                (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
+                return 0;
+            }
+        }
+        off += want;
+    }
+    (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
+    return 1;
 }
 
 /* ---- path hygiene (plan v2 F4) ------------------------------------------ */
@@ -831,6 +943,7 @@ int vdog_sd_mount(vdog_sd_t *sd)
     }
     sd->fs_detail = VDOG_SD_FS_NONE;
     sd->last_error = 0u;
+    sd->vol_base = 0ull;
 
     /* GPIO21 single ownership BEFORE anything can touch the pad. */
     if (vdog_sd_led_acquire_sd(&sd->led, &sd->led_token) != VDOG_OK) {
@@ -869,7 +982,7 @@ int vdog_sd_mount(vdog_sd_t *sd)
 
     /* 2. MBR/BPB classification from RAW reads — zero writes/opens/mounts
      *    on refusal (the host suite counts every call). */
-    crc = classify_card(sd, card.total_sectors, &detail);
+    crc = classify_card(sd, card.total_sectors, &detail, &sd->vol_base);
     if (crc != VDOG_OK) {
         sd->fs_detail = detail;
         if (crc == VDOG_ERR_SD_UNSUPPORTED) {
@@ -903,7 +1016,11 @@ int vdog_sd_mount(vdog_sd_t *sd)
     if (clock_now(sd, &t0) != VDOG_OK) {
         return fail_state(sd, VDOG_ERR_DRIVER, VDOG_SD_IO_FAULT);
     }
-    rc = sd->cfg.drv->fs_mount(sd->cfg.drv->ctx, &info);
+    /* The driver must confirm FatFs mounted the SAME volume the raw
+     * classifier validated (R2-4): ff.c picks LBA 0 first and then scans
+     * partition starts with no boot-flag/type filter, so a crafted or
+     * rotten table can land it somewhere else entirely. */
+    rc = sd->cfg.drv->fs_mount(sd->cfg.drv->ctx, &info, sd->vol_base);
     if (rc == VDOG_SD_DRV_OK) {
         sd->mounted = 1u; /* registered before the second clock sample     */
     }
@@ -959,12 +1076,22 @@ int vdog_sd_mount(vdog_sd_t *sd)
         }
         rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx, sd->cfg.qualify_path,
                                     qopts, &qfid);
-        if (rc == VDOG_SD_DRV_EXISTS &&
-            sd->cfg.drv->file_remove(sd->cfg.drv->ctx,
-                                     sd->cfg.qualify_path) ==
-                VDOG_SD_DRV_OK) {
-            rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx,
-                                        sd->cfg.qualify_path, qopts, &qfid);
+        if (rc == VDOG_SD_DRV_EXISTS) {
+            /* Review 1.4 R2-3: a collision means an incumbent FILE, not
+             * a stale scratch. Remove only a provable leftover of OUR
+             * qualification (exact size + byte-for-byte pattern); any
+             * other stranger is preserved untouched and the mount is
+             * refused — an unrelated file at this path never dies here. */
+            if (!scratch_is_ours(sd, sd->cfg.qualify_path)) {
+                return fail_session(sd, VDOG_SD_DRV_IO);
+            }
+            if (sd->cfg.drv->file_remove(sd->cfg.drv->ctx,
+                                         sd->cfg.qualify_path) ==
+                    VDOG_SD_DRV_OK) {
+                rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx,
+                                            sd->cfg.qualify_path,
+                                            qopts, &qfid);
+            }
         }
         if (rc == VDOG_SD_DRV_OK) {
             qfid_valid = 1u; /* registered before the second clock sample   */
@@ -982,10 +1109,14 @@ int vdog_sd_mount(vdog_sd_t *sd)
             return fail_session(sd, VDOG_SD_DRV_READ_ONLY);
         }
         if (rc == VDOG_SD_DRV_DENIED) {
-            /* The volume refuses even the core-owned scratch file: from
-             * the qualification's point of view the card behaves
-             * read-only — the plan's acceptance row, said honestly. */
-            return fail_session(sd, VDOG_SD_DRV_READ_ONLY);
+            /* Review 1.4 R2-8: FR_DENIED is a FILESYSTEM refusal (root
+             * dir full, path is a directory, permissions) — the media
+             * itself may be perfectly writable. A WRITE-PROTECT claim
+             * belongs to a driver's OWN verdict (DRV_READ_ONLY / the
+             * pinned ff.c's FR_WRITE_PROTECTED for STA_PROTECT), never
+             * to a guess from a generic refusal: honest landing here is
+             * an IO fault, not READ_ONLY. */
+            return fail_session(sd, VDOG_SD_DRV_IO);
         }
         if (rc != VDOG_SD_DRV_OK) {
             return fail_session(sd, rc);
@@ -1000,13 +1131,14 @@ int vdog_sd_mount(vdog_sd_t *sd)
                                       ? (VDOG_SD_QUALIFY_BYTES - off)
                                       : sd->cfg.chunk_max);
         for (i = 0u; i < n; ++i) {
-            pattern[i] = (uint8_t)(((off + i) * 31u) + 7u);
+            pattern[i] = qualify_byte(off + i);
         }
         if (clock_now(sd, &t0) != VDOG_OK) {
             (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
             return fail_state(sd, VDOG_ERR_DRIVER, VDOG_SD_IO_FAULT);
         }
-        rc = sd->cfg.drv->file_write(sd->cfg.drv->ctx, qfid, off, pattern, n);
+        rc = sd->cfg.drv->file_write(sd->cfg.drv->ctx, qfid, off, pattern,
+                                     n, NULL);
         if (clock_now(sd, &t1) != VDOG_OK) {
             (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
             return fail_state(sd, VDOG_ERR_DRIVER, VDOG_SD_IO_FAULT);
@@ -1135,6 +1267,14 @@ int vdog_sd_shutdown(vdog_sd_t *sd)
     if (sd == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
+    /* Review 1.4 R2-2: a live LED reservation SURVIVES shutdown — the
+     * pad stays claimed by the effect until vdog_sd_led_end_effect (or
+     * release) hands it back, so shutdown while an effect holds the pad
+     * is refused outright. That is what keeps the next adapter from
+     * taking the socket (and the pad) underneath a live reservation.  */
+    if (vdog_sd_led_owner(&sd->led) == VDOG_SD_LED_LED) {
+        return VDOG_ERR_SD_LED_OWNED;
+    }
     if (sd->state != VDOG_SD_UNINIT) {
         teardown_resources(sd);
     }
@@ -1256,9 +1396,12 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
         return VDOG_ERR_INVALID_ARG;
     }
     off = sd->slots[h->slot].offset;
-    if (len != 0u &&
-        (off > VDOG_SD_FAT32_MAX_BYTES ||
-         (off + (uint64_t)len - 1u) > VDOG_SD_FAT32_MAX_BYTES)) {
+    if (len != 0u && (off + (uint64_t)len) > VDOG_SD_FAT32_MAX_BYTES) {
+        /* A FAT32 file cannot reach 4 GiB: the pinned ff.c clips a write
+         * whose END hits 4 GiB (fptr-wrap guard in the file-write loop)
+         * into FR_OK
+         * + short count, which would masquerade as media-full. Refuse
+         * honestly BEFORE any driver call (review 1.4 R2-5).              */
         return VDOG_ERR_SD_RANGE; /* plan v2 F3: zero driver calls          */
     }
     while (done < len) {
@@ -1269,37 +1412,52 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
                            : sd->cfg.chunk_max);
         uint64_t t0 = 0u;
         uint64_t t1 = 0u;
+        uint32_t committed = 0u;
+        int timed;
         if (clock_now(sd, &t0) != VDOG_OK) {
+            /* telemetry died BEFORE the driver ran: nothing new landed    */
             sd->slots[h->slot].offset = off;
+            if (written_out != NULL) {
+                *written_out = done;
+            }
             return VDOG_ERR_DRIVER;
         }
         rc = sd->cfg.drv->file_write(sd->cfg.drv->ctx,
                                      sd->slots[h->slot].fid, off,
-                                     src + done, n);
-        if (clock_now(sd, &t1) != VDOG_OK) {
-            sd->slots[h->slot].offset = off;
-            return VDOG_ERR_DRIVER;
-        }
-        if (rc == VDOG_SD_DRV_OK) {
-        record_op(sd, SD_OP_WRITE, t0, t1);
-    }
-        if (rc == VDOG_SD_DRV_OUT_OF_SPACE) {
-            /* Media-full mid-chunk (review 1.4 R1-8): the driver already
-             * committed what the volume could hold. Ask for the measured
-             * file size and advance by the HONEST committed count —
-             * never claim 0 after bytes landed, never leave the stream
-             * offset behind the medium's own end. */
-            uint64_t sz = 0ull;
-            if (sd->cfg.drv->file_size(sd->cfg.drv->ctx,
-                                       sd->slots[h->slot].fid,
-                                       &sz) == VDOG_SD_DRV_OK &&
-                sz > off) {
-                const uint64_t room = (uint64_t)len - (uint64_t)done;
-                const uint64_t committed =
-                    ((sz - off) > room) ? room : (sz - off);
-                done += (uint32_t)committed;
-                off += committed;
+                                     src + done, n, &committed);
+        timed = (clock_now(sd, &t1) == VDOG_OK);
+        if (timed) {
+            if (rc == VDOG_SD_DRV_OK) {
+                record_op(sd, SD_OP_WRITE, t0, t1);
             }
+        } else {
+            record_op_count(sd, SD_OP_WRITE); /* attempt counted, elapsed
+                                               * UNKNOWN — never fake a 0 */
+        }
+        if (rc == VDOG_SD_DRV_OUT_OF_SPACE) {
+            /* Media-full mid-chunk (reviews 1.4 R1-8 + R2-5): advance by
+             * the byte count the DRIVER reports committed — the pinned
+             * ff.c *bw carried through the vtable. A size-delta estimate
+             * is WRONG for overwrites (the existing size stays put while
+             * only part of the new request lands), so it is used only
+             * when the driver could not say, and even then never claims
+             * 0 after bytes landed or trails the medium's own end.       */
+            const uint64_t room = (uint64_t)len - (uint64_t)done;
+            uint64_t landed = (uint64_t)committed;
+            if (landed == 0ull) {
+                uint64_t sz = 0ull;
+                if (sd->cfg.drv->file_size(sd->cfg.drv->ctx,
+                                           sd->slots[h->slot].fid,
+                                           &sz) == VDOG_SD_DRV_OK &&
+                    sz > off) {
+                    landed = sz - off;
+                }
+            }
+            if (landed > room) {
+                landed = room;
+            }
+            done += (uint32_t)landed;
+            off += landed;
             sd->slots[h->slot].offset = off; /* partial progress is honest  */
             if (written_out != NULL) {
                 *written_out = done;
@@ -1316,8 +1474,20 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
             }
             return bounded_drv_err(sd, rc);
         }
+        /* DRV_OK contract: the driver committed the whole chunk. */
         done += n;
         off += n;
+        if (!timed) {
+            /* The op COMPLETED on the medium (review 1.4 R2-6): telemetry
+             * loss never swallows that fact — progress is applied FIRST,
+             * then the clock failure surfaces, so a retry resumes from
+             * the honest offset instead of re-issuing accepted bytes.    */
+            sd->slots[h->slot].offset = off;
+            if (written_out != NULL) {
+                *written_out = done;
+            }
+            return VDOG_ERR_DRIVER;
+        }
     }
     sd->slots[h->slot].offset = off;
     if (written_out != NULL) {
@@ -1361,19 +1531,24 @@ int vdog_sd_read(vdog_sd_t *sd, const vdog_sd_handle_t *h,
         uint32_t got = 0u;
         uint64_t t0 = 0u;
         uint64_t t1 = 0u;
+        int timed;
         if (clock_now(sd, &t0) != VDOG_OK) {
             sd->slots[h->slot].offset = off;
+            if (got_out != NULL) {
+                *got_out = done;
+            }
             return VDOG_ERR_DRIVER;
         }
         rc = sd->cfg.drv->file_read(sd->cfg.drv->ctx, sd->slots[h->slot].fid,
                                     off, dst + done, n, &got);
-        if (clock_now(sd, &t1) != VDOG_OK) {
-            sd->slots[h->slot].offset = off;
-            return VDOG_ERR_DRIVER;
+        timed = (clock_now(sd, &t1) == VDOG_OK);
+        if (timed) {
+            if (rc == VDOG_SD_DRV_OK) {
+                record_op(sd, SD_OP_READ, t0, t1);
+            }
+        } else {
+            record_op_count(sd, SD_OP_READ);
         }
-        if (rc == VDOG_SD_DRV_OK) {
-        record_op(sd, SD_OP_READ, t0, t1);
-    }
         if (rc != VDOG_SD_DRV_OK) {
             sd->slots[h->slot].offset = off;
             if (got_out != NULL) {
@@ -1389,6 +1564,14 @@ int vdog_sd_read(vdog_sd_t *sd, const vdog_sd_handle_t *h,
         if (got < n) {
             break; /* EOF: short chunk ends the stream honestly             */
         }
+        if (!timed) {
+            /* bytes landed; only the telemetry died (review 1.4 R2-6)     */
+            sd->slots[h->slot].offset = off;
+            if (got_out != NULL) {
+                *got_out = done;
+            }
+            return VDOG_ERR_DRIVER;
+        }
     }
     sd->slots[h->slot].offset = off;
     if (got_out != NULL) {
@@ -1401,6 +1584,7 @@ int vdog_sd_flush(vdog_sd_t *sd, const vdog_sd_handle_t *h)
 {
     uint64_t t0 = 0u;
     uint64_t t1 = 0u;
+    int timed;
     int rc = validate_handle(sd, h, 1);
 
     if (sd == NULL) {
@@ -1416,17 +1600,25 @@ int vdog_sd_flush(vdog_sd_t *sd, const vdog_sd_handle_t *h)
         return VDOG_ERR_DRIVER;
     }
     rc = sd->cfg.drv->file_sync(sd->cfg.drv->ctx, sd->slots[h->slot].fid);
-    if (clock_now(sd, &t1) != VDOG_OK) {
-        return VDOG_ERR_DRIVER;
+    timed = (clock_now(sd, &t1) == VDOG_OK);
+    if (timed) {
+        if (rc == VDOG_SD_DRV_OK) {
+            record_op(sd, SD_OP_SYNC, t0, t1);
+        }
+    } else {
+        record_op_count(sd, SD_OP_SYNC);
     }
-    if (rc == VDOG_SD_DRV_OK) {
-        record_op(sd, SD_OP_SYNC, t0, t1);
-    }
+    /* The driver's verdict is applied whether or not the clock survived
+     * (review 1.4 R2-6): a removal or timeout reported by file_sync must
+     * reach the state machine, never be masked by a telemetry failure.  */
     if (rc != VDOG_SD_DRV_OK) {
         if (driver_failure_is_fatal(rc)) {
             return fail_session(sd, rc);
         }
         return bounded_drv_err(sd, rc);
+    }
+    if (!timed) {
+        return VDOG_ERR_DRIVER; /* the flush landed; only telemetry died   */
     }
     return VDOG_OK;
 }
@@ -1435,6 +1627,7 @@ int vdog_sd_truncate(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t size)
 {
     uint64_t t0 = 0u;
     uint64_t t1 = 0u;
+    int timed;
     int rc = validate_handle(sd, h, 1);
 
     if (sd == NULL) {
@@ -1454,16 +1647,19 @@ int vdog_sd_truncate(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t size)
     }
     rc = sd->cfg.drv->file_truncate(sd->cfg.drv->ctx,
                                     sd->slots[h->slot].fid, size);
-    if (clock_now(sd, &t1) != VDOG_OK) {
-        return VDOG_ERR_DRIVER;
-    }
-    if (rc == VDOG_SD_DRV_OK) {
-        record_op(sd, SD_OP_TRUNCATE, t0, t1);
+    timed = (clock_now(sd, &t1) == VDOG_OK);
+    if (timed) {
+        if (rc == VDOG_SD_DRV_OK) {
+            record_op(sd, SD_OP_TRUNCATE, t0, t1);
+        }
+    } else {
+        record_op_count(sd, SD_OP_TRUNCATE);
     }
     if (rc != VDOG_SD_DRV_OK) {
         /* A full volume turning truncate-extent short is bounded: the
          * caller gets OUT_OF_SPACE and the session stays QUALIFIED
-         * (review 1.4 R1-8) — never a session fault. */
+         * (review 1.4 R1-8) — never a session fault. Driver verdicts win
+         * over telemetry failures (review 1.4 R2-6). */
         if (driver_failure_is_fatal(rc)) {
             return fail_session(sd, rc);
         }
@@ -1471,6 +1667,9 @@ int vdog_sd_truncate(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t size)
     }
     if (sd->slots[h->slot].offset > size) {
         sd->slots[h->slot].offset = size; /* clamp stream past new EOF      */
+    }
+    if (!timed) {
+        return VDOG_ERR_DRIVER; /* the truncate landed; only telemetry died */
     }
     return VDOG_OK;
 }

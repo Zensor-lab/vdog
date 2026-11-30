@@ -40,6 +40,10 @@ typedef struct {
 
 typedef struct {
     int fs_type;   /* FS_FAT32 & friends                                    */
+    uint32_t volbase; /* ff.c find_volume's chosen volume-start LBA: THE
+                       * identity the adapter must confirm (review 1.4
+                       * R2-4). The pinned ff.h exposes FATFS fully; so
+                       * does this model.                                    */
 } FATFS;
 
 FRESULT f_open(FIL *fp, const char *path, BYTE mode);

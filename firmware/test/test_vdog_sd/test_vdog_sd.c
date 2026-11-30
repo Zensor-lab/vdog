@@ -69,6 +69,12 @@ extern void test_adapter_open_modes_no_phantom(void);
 extern void test_adapter_double_setup_refused(void);
 extern void test_adapter_removal_surfaces_no_card(void);
 extern void test_adapter_source_has_no_format_path(void);
+extern void test_adapter_rollback_tracked_never_touches_foreign(void);
+extern void test_adapter_mount_target_mismatch_refused(void);
+extern void test_adapter_led_authorization_and_handoff_model(void);
+extern void test_adapter_pad_lock_fail_closed_and_balanced(void);
+extern void test_adapter_truncate_pull_is_no_card(void);
+extern void test_adapter_scratch_denied_is_io_not_readonly(void);
 
 static vdog_sd_t SD;
 static vdog_sd_config_t CFG;
@@ -1388,19 +1394,172 @@ void test_open_recording_exclusive_create_preserves_incumbent(void)
 /* A stale scratch from an interrupted session is the ONE legitimate
  * incumbent at the qualification path: remove it once, retry once,
  * qualify. Power loss must not brick the mount forever. */
-void test_stale_scratch_is_swept_and_mount_qualifies(void)
+/* R2-3: the sweep is EVIDENCE-based. A provable leftover of a previous
+ * qualification — the full 1024-byte pattern — is removed and the mount
+ * proceeds. (The round-1 test seeded ARBITRARY bytes and demanded their
+ * deletion; that demand was itself the bug the Reviewer caught.)      */
+static void seed_scratch(const uint8_t *bytes, uint32_t len)
 {
-    static uint8_t junk[64];
     int slot = fsd_file_open("/vdog_sd_qual.tmp",
                              VDOG_SD_OF_READ | VDOG_SD_OF_WRITE |
                              VDOG_SD_OF_CREATE);
     TEST_ASSERT_TRUE(slot >= 0);
-    TEST_ASSERT_EQUAL_INT(0, fsd_file_write(slot, 0ull, junk, sizeof(junk)));
+    TEST_ASSERT_EQUAL_INT(0, fsd_file_write(slot, 0ull, bytes, len));
+}
+static void fill_qualify_pattern(uint8_t *dst, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0u; i < n; ++i) { dst[i] = (uint8_t)((i * 31u) + 7u); }
+}
+void test_stale_scratch_is_swept_and_mount_qualifies(void)
+{
+    static uint8_t pat[VDOG_SD_QUALIFY_BYTES];
+    fill_qualify_pattern(pat, sizeof(pat));
+    seed_scratch(pat, sizeof(pat)); /* provably OURS: interrupted qualify  */
     sd_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
     TEST_ASSERT_TRUE(fsd_file_lookup("/vdog_sd_qual.tmp") < 0); /* cleaned */
+}
+
+/* R2-3 (the Reviewer's counterexample): an UNRELATED file at the scratch
+ * path must survive qualification with every byte, and qualification must
+ * refuse without ever touching it. */
+void test_foreign_scratch_incumbent_is_preserved(void)
+{
+    static uint8_t foreign[1024];
+    uint8_t *kept = (uint8_t *)0;
+    static uint8_t rb_guard[1];
+    int slot;
+    unsigned i;
+    for (i = 0u; i < sizeof(foreign); ++i) { foreign[i] = (uint8_t)(0xC0u + (i % 37u)); }
+    foreign[0] = 0x2Au; /* cannot match qualify_byte(0)=7                    */
+    seed_scratch(foreign, sizeof(foreign));
+    sd_up();
+    FAKE_SD.file_remove_calls = 0u; /* count only what THIS mount does      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_remove_calls); /* never deleted */
+    slot = fsd_file_lookup("/vdog_sd_qual.tmp");
+    TEST_ASSERT_TRUE(slot >= 0); /* the stranger lives                       */
+    kept = (uint8_t *)foreign;   /* reuse: read the incumbent over itself     */
+    memset(rb_guard, 0, sizeof(rb_guard));
+    {
+        static uint8_t readback[1024];
+        uint32_t rgot = 0u;
+        TEST_ASSERT_EQUAL_INT(0, fsd_file_read(slot, 0ull, readback,
+                                                sizeof(readback), &rgot));
+        TEST_ASSERT_EQUAL_UINT(sizeof(foreign), rgot);
+        TEST_ASSERT_EQUAL_INT(0, memcmp(readback, foreign, sizeof(foreign)));
+    }
+    (void)kept;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD)); /* recoverable    */
+}
+
+/* An interrupted qualification may leave ANY prefix of the pattern (zero
+ * bytes after the create, whole chunks after a killed write loop). All
+ * are ours and all get swept. */
+void test_partial_and_empty_qualification_leftovers_are_swept(void)
+{
+    static uint8_t pat[512];
+    static const uint8_t none[1] = { 0u };
+    fill_qualify_pattern(pat, sizeof(pat));
+    seed_scratch(none, 0u); /* zero-length leftover (killed after create)   */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+    seed_scratch(pat, sizeof(pat)); /* 512-byte chunk-prefix leftover       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+}
+
+/* R2-4 (core side): the classifier's validated volume-start LBA must be
+ * handed to fs_mount — partition start for MBR media, 0 for superfloppy. */
+void test_mount_threads_validated_volbase(void)
+{
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_TRUE(FAKE_SD.expect_volbase_valid);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)FAKE_SD.part_lba,
+                             FAKE_SD.last_expect_volbase);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    fake_sd_scenario_superfloppy_fat32(62491808u, "MSDOS5.0");
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_UINT64(0ull, FAKE_SD.last_expect_volbase);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+}
+
+/* R2-5: the committed count is the DRIVER's word, not a size estimate.
+ * The Reviewer's repro: a 1024-byte file overwritten at 0 where only 924
+ * land. The size-based estimate would claim 1024 (size never moves on an
+ * overwrite); the *bw pass-through must report exactly 924 and advance
+ * the stream by 924. */
+void test_short_overwrite_reports_real_committed_bytes(void)
+{
+    static uint8_t payload[1024];
+    static uint8_t rb[1024];
+    vdog_sd_handle_t *h;
+    uint32_t written = 999u, got = 999u;
+    uint64_t sz = 999ull;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)(i + 1u); }
+    sd_mount_ok();
+    h = open_rec("/recordings/overw.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&SD, h, payload, 1024u, &written));
+    TEST_ASSERT_EQUAL_UINT(1024u, written);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 0ull));
+    FAKE_SD.write_partial_commit = 924; /* only 924 land this time         */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_OUT_OF_SPACE,
+        vdog_sd_write(&SD, h, payload, 1024u, &written));
+    FAKE_SD.write_partial_commit = 0;
+    TEST_ASSERT_EQUAL_UINT(924u, written); /* NOT 1024: the medium's truth  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&SD, h, &sz));
+    TEST_ASSERT_EQUAL_UINT64(1024ull, sz); /* overwrite: size unchanged     */
+    /* the stream advanced by 924: the next read starts at 924              */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_read(&SD, h, rb, 1024u, &got));
+    TEST_ASSERT_EQUAL_UINT(100u, got); /* 1024-924 tail                     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+/* R2-5 boundary: the pinned ff.c CLIPS a write whose end hits 4 GiB into
+ * FR_OK+short-count (which would masquerade as media-full). The core must
+ * refuse that before a single driver call. Last writable byte is 4 GiB-2. */
+void test_write_end_at_4gib_refused_before_driver(void)
+{
+    static uint8_t payload[8];
+    vdog_sd_handle_t *h;
+    uint32_t written = 9u;
+    unsigned calls_before;
+    sd_mount_ok();
+    h = open_rec("/recordings/edge.bin", 1, 1);
+    /* end == 4 GiB: the clipped face — refused with ZERO driver calls      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h,
+        VDOG_SD_FAT32_MAX_BYTES));
+    calls_before = FAKE_SD.file_write_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_RANGE,
+        vdog_sd_write(&SD, h, payload, 1u, &written));
+    TEST_ASSERT_EQUAL_UINT(calls_before, FAKE_SD.file_write_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h,
+        VDOG_SD_FAT32_MAX_BYTES - 4ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_RANGE,
+        vdog_sd_write(&SD, h, payload, 8u, &written));
+    TEST_ASSERT_EQUAL_UINT(calls_before, FAKE_SD.file_write_calls);
+    /* end == 4 GiB-1 exactly: LEGAL (ff.c's non-wrap guard passes). The
+     * fake file store cannot model a 4 GiB extent, so the outcome itself
+     * is not asserted — only that the CORE guard let it through to the
+     * driver (one call made) and that the refusals above made none.     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h,
+        VDOG_SD_FAT32_MAX_BYTES - 1ull));
+    calls_before = FAKE_SD.file_write_calls;
+    (void)vdog_sd_write(&SD, h, payload, 1u, &written);
+    TEST_ASSERT_EQUAL_UINT(calls_before + 1u, FAKE_SD.file_write_calls);
+    (void)vdog_sd_close(&SD, h);
 }
 
 /* R1-3 (core side): reading at/past EOF answers zero bytes and must
@@ -1453,6 +1612,161 @@ void test_write_short_reports_committed_count(void)
     TEST_ASSERT_EQUAL_UINT64(300ull, sz);
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+
+/* ================= review 1.4 R2-6: telemetry never rules outcomes ====== */
+
+/* A clock death AFTER a chunk committed must keep every committed byte:
+ * written_out lands, the stream offset advances, the medium stays
+ * QUALIFIED — and the clock loss still surfaces as VDOG_ERR_DRIVER. */
+void test_clock_fail_after_write_keeps_progress(void)
+{
+    static uint8_t payload[1024];
+    static uint8_t rb[1040];
+    vdog_sd_handle_t *h;
+    uint32_t written = 999u, got = 999u;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)(i + 3u); }
+    sd_mount_ok();
+    h = open_rec("/recordings/clkw.bin", 1, 1);
+    fake_sd_clock_mark();
+    FAKE_SD.now_fail_after_rel = 1; /* t0 fine, driver runs, t1 dies      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    FAKE_SD.now_fail_after_rel = -1;
+    TEST_ASSERT_EQUAL_UINT(1024u, written); /* the committed truth, kept   */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    /* the stream is at 1024: a retry continues past the accepted bytes     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_write(&SD, h, payload, 16u, &written));
+    TEST_ASSERT_EQUAL_UINT(16u, written);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 0ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_read(&SD, h, rb, 1040u, &got));
+    TEST_ASSERT_EQUAL_UINT(1040u, got);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+/* The same clock death must NOT hide a removal or a timeout the driver
+ * reported for that very op — the driver's verdict outranks telemetry. */
+void test_clock_fail_hides_no_driver_verdict(void)
+{
+    static uint8_t payload[64];
+    vdog_sd_handle_t *h;
+    uint32_t written = 9u;
+    sd_mount_ok();
+    h = open_rec("/recordings/clkd.bin", 1, 1);
+    FAKE_SD.file_write_rc = VDOG_SD_DRV_NO_CARD;
+    fake_sd_clock_mark();
+    FAKE_SD.now_fail_after_rel = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_CARD,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    FAKE_SD.now_fail_after_rel = -1;
+    FAKE_SD.file_write_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    /* timeout: honest stall face, not a masked clock error                */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    h = open_rec("/recordings/clkt.bin", 1, 1);
+    FAKE_SD.file_write_rc = VDOG_SD_DRV_TIMEOUT;
+    fake_sd_clock_mark();
+    FAKE_SD.now_fail_after_rel = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STALL,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    FAKE_SD.now_fail_after_rel = -1;
+    FAKE_SD.file_write_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_STALL, (int)vdog_sd_state(&SD));
+}
+
+/* flush/truncate: the EFFECT applies (op counted, size changed, offset
+ * clamped) even when the second clock sample dies. */
+void test_clock_fail_flush_truncate_apply_effects(void)
+{
+    static uint8_t payload[2000];
+    static uint8_t rb[200];
+    vdog_sd_handle_t *h;
+    uint32_t written = 0u, got = 9u;
+    uint64_t sz = 9ull;
+    vdog_sd_stats_t st;
+    unsigned sync_before;
+    sd_mount_ok();
+    h = open_rec("/recordings/clkf.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&SD, &st));
+    sync_before = st.sync.ops;
+    fake_sd_clock_mark();
+    FAKE_SD.now_fail_after_rel = 1; /* sync runs, t1 dies                   */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER, vdog_sd_flush(&SD, h));
+    FAKE_SD.now_fail_after_rel = -1;
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.file_sync_calls - sync_before);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    fake_sd_clock_mark();
+    FAKE_SD.now_fail_after_rel = 1; /* truncate runs, t1 dies               */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER, vdog_sd_truncate(&SD, h, 100ull));
+    FAKE_SD.now_fail_after_rel = -1;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&SD, h, &sz));
+    TEST_ASSERT_EQUAL_UINT64(100ull, sz); /* the truncate LANDED            */
+    /* the stream offset clamped to the new EOF despite the clock error    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 50ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_read(&SD, h, rb, 200u, &got));
+    TEST_ASSERT_EQUAL_UINT(50u, got); /* EOF sits at 100                    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+/* ============ review 1.4 R2-2: reservations survive shutdown ============ */
+
+void test_shutdown_refused_while_led_effect_holds_pad(void)
+{
+    vdog_sd_led_token_t tok = 0u;
+    sd_mount_ok();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    /* the pad is free: reserve it for an effect — shutdown must now refuse */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_led_begin_effect(&SD.led, VDOG_SD_LED_EFFECT_BLINK, &tok));
+    TEST_ASSERT_NOT_EQUAL(0, (int)tok);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_OWNED, vdog_sd_shutdown(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_LED, (int)vdog_sd_led_owner(&SD.led));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_led_end_effect(&SD.led, tok));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_UNINIT, (int)vdog_sd_state(&SD));
+}
+
+/* =============== review 1.4 R2-4: classifier completeness =============== */
+
+/* Counterexamples the round-1 battery missed, each the pinned ff.c's own
+ * FR_NO_FILESYSTEM face — a volume real FatFs refuses must never mount
+ * here either (the round-1 shared fixture's fixed 3,079-sector FAT was
+ * one of these). */
+void test_mount_rejects_bad_fat32_shapes(void)
+{
+    static uint8_t vbr[512];
+    const uint32_t tot = (uint32_t)FAKE_SD.total_sectors - 8192u;
+    /* (a) FAT too small for its cluster heap (the old fixture's flaw)    */
+    fake_sd_scenario_mbr_fat32_geom(tot, 8192u, tot, 8192u);
+    fake_sd_bpb(vbr, 512u, 8u, 32u, 2u, 0u, 0u, 0u, tot, 3079u, NULL);
+    memcpy(FAKE_SD.vbr, vbr, 512u);
+    FAKE_SD.vbr_valid = 1u;
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, (int)vdog_sd_state(&SD));
+    /* (b) root cluster beyond the cluster heap (clusters+2 boundary)      */
+    fake_sd_scenario_mbr_fat32_geom(tot, 8192u, tot, 8192u);
+    FAKE_SD.vbr[44] = 0xFFu; FAKE_SD.vbr[45] = 0xFFu;
+    FAKE_SD.vbr[46] = 0xFFu; FAKE_SD.vbr[47] = 0xFFu; /* 0xFFFFFF >= n+2   */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    /* (c) FAT revision not 0.0 (pinned mount_fat32 refuses BPB_FSVer32)   */
+    fake_sd_scenario_mbr_fat32_geom(tot, 8192u, tot, 8192u);
+    FAKE_SD.vbr[64] = 1u;
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    /* (d) three FATs (ff.c admits only 1 or 2)                            */
+    fake_sd_scenario_mbr_fat32_geom(tot, 8192u, tot, 8192u);
+    FAKE_SD.vbr[16] = 3u;
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
 }
 
 /* R1-10: slot+generation ids from a PREVIOUS session must never be
@@ -1734,6 +2048,16 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_mount_unknown_hint_refused_before_scratch);               \
     RUN_TEST(test_open_recording_exclusive_create_preserves_incumbent);     \
     RUN_TEST(test_stale_scratch_is_swept_and_mount_qualifies);              \
+    RUN_TEST(test_foreign_scratch_incumbent_is_preserved);                                    \
+    RUN_TEST(test_partial_and_empty_qualification_leftovers_are_swept);                       \
+    RUN_TEST(test_mount_threads_validated_volbase);                                           \
+    RUN_TEST(test_short_overwrite_reports_real_committed_bytes);                              \
+    RUN_TEST(test_write_end_at_4gib_refused_before_driver);                                   \
+    RUN_TEST(test_clock_fail_after_write_keeps_progress);                                     \
+    RUN_TEST(test_clock_fail_hides_no_driver_verdict);                                        \
+    RUN_TEST(test_clock_fail_flush_truncate_apply_effects);                                   \
+    RUN_TEST(test_shutdown_refused_while_led_effect_holds_pad);                               \
+    RUN_TEST(test_mount_rejects_bad_fat32_shapes);                                            \
     RUN_TEST(test_read_at_eof_is_zero_bytes_and_never_extends);             \
     RUN_TEST(test_write_short_reports_committed_count);                     \
     RUN_TEST(test_stale_handle_after_fresh_init_is_refused);                \
@@ -1768,6 +2092,12 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_open_modes_no_phantom);                               \
     RUN_TEST(test_adapter_double_setup_refused);                                \
     RUN_TEST(test_adapter_removal_surfaces_no_card);                            \
+    RUN_TEST(test_adapter_rollback_tracked_never_touches_foreign);                            \
+    RUN_TEST(test_adapter_mount_target_mismatch_refused);                                     \
+    RUN_TEST(test_adapter_led_authorization_and_handoff_model);                               \
+    RUN_TEST(test_adapter_pad_lock_fail_closed_and_balanced);                                 \
+    RUN_TEST(test_adapter_truncate_pull_is_no_card);                                          \
+    RUN_TEST(test_adapter_scratch_denied_is_io_not_readonly);                                 \
     RUN_TEST(test_adapter_source_has_no_format_path);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3

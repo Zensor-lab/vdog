@@ -234,14 +234,45 @@ void fake_sd_bpb(uint8_t *sec, uint32_t byts_per_sec, uint8_t sec_per_clus,
             put16(sec + 48u, 1u);             /* BPB_FSInfo32               */
             put16(sec + 50u, 6u);             /* BPB_BkBootSec32            */
         }
+        /* Review 1.4 R2-4: the pinned ff.c check_fs identifies a FAT32
+         * VBR by this very string (BS_FilSysType32, ff.c:3388) — without
+         * it find_volume SKIPS the volume, so an encoder that omits it
+         * silently tests a filesystem the real FatFs would never mount. */
+        memcpy(sec + 82u, "FAT32   ", 8u);    /* BS_FilSysType32            */
     }
     sec[510] = 0x55u;
     sec[511] = 0xAAu;
 }
 
+/* Honest per-FAT size for a FAT32 volume: entries must cover clusters+2
+ * (4 bytes each) and the whole FAT area must still fit the volume — the
+ * SAME szbfat bound the pinned ff.c mount_fat32 enforces (review 1.4
+ * R2-4: the old fixed 3,079-sector FAT was a filesystem no real FatFs
+ * would mount at tens of millions of sectors). Fixed-point iteration. */
+uint32_t fake_sd_fat32_fatsz(uint32_t tot_sec, uint32_t rsvd,
+                             uint8_t n_fats, uint8_t spc)
+{
+    uint32_t fat_sz = 1u;
+    unsigned pass;
+
+    for (pass = 0u; pass < 8u; ++pass) {
+        const uint64_t data = (uint64_t)tot_sec - (uint64_t)rsvd -
+                              ((uint64_t)n_fats * fat_sz);
+        const uint64_t clusters = data / spc;
+        const uint64_t need =
+            ((clusters + 2ull) * 4ull + 511ull) / 512ull;
+        if (need <= fat_sz) {
+            break;
+        }
+        fat_sz = (uint32_t)need;
+    }
+    return fat_sz;
+}
+
 void fake_sd_bpb_fat32(uint8_t *sec, uint32_t tot_sec, const char *oem8)
 {
-    fake_sd_bpb(sec, 512u, 8u, 32u, 2u, 0u, 0u, 0u, tot_sec, 3079u, oem8);
+    fake_sd_bpb(sec, 512u, 8u, 32u, 2u, 0u, 0u, 0u, tot_sec,
+                fake_sd_fat32_fatsz(tot_sec, 32u, 2u, 8u), oem8);
 }
 
 void fake_sd_exfat_vbr(uint8_t *sec)
@@ -271,6 +302,42 @@ void fake_sd_mbr_entry(uint8_t *sec, unsigned idx, uint8_t boot, uint8_t type,
 void fake_sd_set_hiddsec(uint32_t hidd)
 {
     s_bpb_hidd = hidd;
+}
+
+/* R2-4: independently-formatted extra sectors (partition VBRs at entries
+ * 1..3, counterexample EBRs…). Last install to an LBA wins. Both read
+ * surfaces serve them, so the core classifier, the ff.c-faithful stub
+ * mount decision and any raw probe all see the same installed bytes.   */
+void fake_sd_install_sector(uint64_t lba, const uint8_t *sec)
+{
+    unsigned i, free_i = FAKE_SD_MAX_EXTRA;
+    for (i = 0u; i < FAKE_SD_MAX_EXTRA; ++i) {
+        if (FAKE_SD.extra[i].valid && FAKE_SD.extra[i].lba == lba) {
+            free_i = i; /* overwrite in place                                */
+            break;
+        }
+        if (!FAKE_SD.extra[i].valid && free_i == FAKE_SD_MAX_EXTRA) {
+            free_i = i;
+        }
+    }
+    if (free_i == FAKE_SD_MAX_EXTRA) {
+        free_i = 0u; /* table full: recycle slot 0 (test-scale table)         */
+    }
+    FAKE_SD.extra[free_i].lba = lba;
+    memcpy(FAKE_SD.extra[free_i].sec, sec, 512u);
+    FAKE_SD.extra[free_i].valid = 1u;
+}
+
+int fake_sd_lookup_sector(uint64_t lba, uint8_t *out)
+{
+    unsigned i;
+    for (i = 0u; i < FAKE_SD_MAX_EXTRA; ++i) {
+        if (FAKE_SD.extra[i].valid && FAKE_SD.extra[i].lba == lba) {
+            memcpy(out, FAKE_SD.extra[i].sec, 512u);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void mbr_bootstrap(uint8_t *sec)
@@ -453,6 +520,7 @@ void fake_sd_reset(void)
     s_bpb_hidd = 0u; /* never leak a scripted geometry across scenarios     */
     FAKE_NOW = 0u;
     FAKE_STEP_US = 1000u;
+    FAKE_SD.now_fail_after_rel = -1; /* clock always answers unless armed    */
 
     FAKE_SD.present = 1u;
     FAKE_SD.ocr = 0x40FF8000u;
@@ -476,11 +544,21 @@ void fake_sd_reset(void)
 
 /* ---- the monotonic clock the core is allowed to see --------------------- */
 
+void fake_sd_clock_mark(void)
+{
+    FAKE_SD.now_calls = 0u;
+}
+
 int fake_sd_now_us(void *ctx, uint64_t *out_us)
 {
     (void)ctx;
     if (out_us == NULL) {
         return VDOG_ERR_INVALID_ARG;
+    }
+    FAKE_SD.now_calls++;
+    if (FAKE_SD.now_fail_after_rel >= 0 &&
+        (int)FAKE_SD.now_calls > FAKE_SD.now_fail_after_rel) {
+        return VDOG_ERR_DRIVER; /* die after the marked baseline (R2-6)     */
     }
     if (FAKE_SD.now_fail_at > 0) {
         FAKE_SD.now_fail_at--;
@@ -549,13 +627,19 @@ static int fv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
         memcpy(dst, FAKE_SD.vbr, 512u);
         return VDOG_SD_DRV_OK;
     }
+    if (count == 1u && fake_sd_lookup_sector(sector, dst)) {
+        return VDOG_SD_DRV_OK; /* installed-sector table (R2-4)              */
+    }
     return VDOG_SD_DRV_IO; /* nothing else on this card is addressable     */
 }
 
-static int fv_fs_mount(void *ctx, vdog_sd_fs_info_t *out)
+static int fv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
+                       uint64_t expect_volbase)
 {
     (void)ctx;
     FAKE_SD.fs_mount_calls++;
+    FAKE_SD.last_expect_volbase = expect_volbase; /* R2-4 threading check   */
+    FAKE_SD.expect_volbase_valid = 1;
     if (out == NULL) {
         return VDOG_SD_DRV_STATE;
     }
@@ -644,11 +728,15 @@ static int fv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
 }
 
 static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
-                         const uint8_t *src, uint32_t len)
+                         const uint8_t *src, uint32_t len,
+                         uint32_t *committed_out)
 {
     (void)ctx;
     FAKE_SD.file_write_calls++;
     FAKE_SD.file_op_total++;
+    if (committed_out != NULL) {
+        *committed_out = 0u; /* the driver's word: what ACTUALLY landed     */
+    }
     if (fsd_media_gone()) {
         return VDOG_SD_DRV_NO_CARD;
     }
@@ -668,6 +756,9 @@ static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         if (fsd_file_write(FSD_SLOT(id), offset, src, land) != 0) {
             return VDOG_SD_DRV_IO;
         }
+        if (committed_out != NULL) {
+            *committed_out = land; /* the honest committed count (R2-5)     */
+        }
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (FAKE_SD.corrupt_writes != 0) {
@@ -679,9 +770,13 @@ static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
                    ? VDOG_SD_DRV_OK
                    : VDOG_SD_DRV_IO;
     }
-    return (fsd_file_write(FSD_SLOT(id), offset, src, len) == 0)
-               ? VDOG_SD_DRV_OK
-               : VDOG_SD_DRV_IO;
+    if (fsd_file_write(FSD_SLOT(id), offset, src, len) != 0) {
+        return VDOG_SD_DRV_IO;
+    }
+    if (committed_out != NULL) {
+        *committed_out = len; /* DRV_OK contract: whole chunk landed (R2-5) */
+    }
+    return VDOG_SD_DRV_OK;
 }
 
 static int fv_file_size(void *ctx, vdog_sd_file_id_t id, uint64_t *out)

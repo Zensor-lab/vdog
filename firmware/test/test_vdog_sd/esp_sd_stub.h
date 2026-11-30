@@ -43,6 +43,20 @@ extern int esp_sd_stub_get_status_rc;
  * the registration so a retry can succeed).                             */
 extern int esp_sd_stub_mount_fail_after_reg;
 
+/* >0: fail like the pinned esp_vfs_fat_mount_internal (self-cleaning: the
+ * pinned fail label unwinds diskio+volume+path) — nothing stays claimed. */
+extern int esp_sd_stub_mount_fail_mid;
+/* >0: fail like mount_prepare_mem (BEFORE any registration).            */
+extern int esp_sd_stub_mount_fail_early;
+
+/* Unrelated healthy FatFs volume on drive 0 (R2-1 counterexample): the
+ * adapter's rollback must leave it mounted and untouched.                */
+void esp_sd_stub_mount_foreign_volume(void);
+int esp_sd_stub_foreign_alive(void);
+int esp_sd_stub_force_unmount_calls(int drv); /* f_mount(NULL,"d:",..)     */
+int esp_sd_stub_open_slots_in_use(void);  /* FIL slots still checked out   */
+int esp_sd_stub_diskio_unreg_calls(int drv);  /* ff_diskio_unregister(d)   */
+
 extern int esp_sd_stub_fat_info_rc;
 
 /* Short-write model of a FULL volume (pinned ff.c behavior): when >0 and

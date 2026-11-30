@@ -825,6 +825,216 @@ void test_adapter_led_effect_reserves_pad(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
 }
 
+
+/* ============ review 1.4 R2-1: tracked rollback, never a foreign vol === */
+
+/* An unrelated healthy FatFs volume (flash FATFS, second socket…) shares
+ * the FF_VOLUMES space. The pinned ff_diskio_get_pdrv_card card-pointer
+ * identity is the ONLY thing the rollback may act on: the old f_getfree
+ * scan force-unmounted whoever answered first — here, the innocent
+ * neighbor on drive 0 while our card died on drive 1. */
+void test_adapter_rollback_tracked_never_touches_foreign(void)
+{
+    adapter_up();
+    esp_sd_stub_mount_foreign_volume();
+
+    /* EARLY face — mount_prepare_mem style (no free drive / strdup OOM):
+     * the pinned code fails BEFORE any registration, so the adapter's
+     * tracked rollback must touch NOTHING, not even probe. */
+    esp_sd_stub_mount_fail_early = 1;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_idf_mount(&A));
+    esp_sd_stub_mount_fail_early = 0;
+    TEST_ASSERT_EQUAL_INT(1, esp_sd_stub_foreign_alive());
+    TEST_ASSERT_EQUAL_UINT(0u, esp_sd_stub_force_unmount_calls(0));
+    TEST_ASSERT_EQUAL_UINT(0u, esp_sd_stub_diskio_unreg_calls(0));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.sdk_diskio_unreg_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_force_unmount_foreign_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+
+    /* LATE face — pinned esp_vfs_fat_save_ctx calloc OOM (its cleanup
+     * only frees dup_path): volume + VFS path + diskio binding stay
+     * ALIVE, bound to the card the core is about to free. Exactly OUR
+     * drive (1: the foreign volume shifted us off 0) must come down —
+     * diskio binding included — and the neighbor must not flicker. */
+    esp_sd_stub_mount_fail_after_reg = 1;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_idf_mount(&A));
+    esp_sd_stub_mount_fail_after_reg = 0;
+    TEST_ASSERT_EQUAL_INT(1, esp_sd_stub_foreign_alive());
+    TEST_ASSERT_EQUAL_UINT(0u, esp_sd_stub_force_unmount_calls(0));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_force_unmount_foreign_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, esp_sd_stub_diskio_unreg_calls(0));
+    TEST_ASSERT_TRUE(FAKE_SD.sdk_fatfs_unmount_calls >= 1); /* our path     */
+    TEST_ASSERT_TRUE(FAKE_SD.sdk_diskio_unreg_calls >= 1);  /* our binding  */
+    TEST_ASSERT_TRUE(esp_sd_stub_force_unmount_calls(1) >= 1); /* our volume*/
+    /* The leak proof: the diskio slot is truly released, so a REMOUNT
+     * lands clean. (The scan-era rollback left the registration bound
+     * to a freed card: the next mount double-registered.)               */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
+/* ============= review 1.4 R2-4: mount must land where we classified === */
+
+/* ff.c find_volume checks the four partition STARTS in table order with
+ * NO boot-flag and NO type filter. Entry 0 here carries a genuine FAT32
+ * VBR behind a boot flag (0x29) the core classifier ignores, so the core
+ * validates entry 1 (LBA 8192) while FatFs would mount 4096 — bytes that
+ * were never classified. The adapter compares fs->volbase against the
+ * validated volume and refuses BEFORE any scratch or file I/O. */
+void test_adapter_mount_target_mismatch_refused(void)
+{
+    static uint8_t mbr[512];
+    static uint8_t vbr[512];
+    uint32_t len = (uint32_t)FAKE_SD.total_sectors - 8192u;
+
+    adapter_up();
+    memcpy(vbr, FAKE_SD.vbr, 512u);
+    fake_sd_install_sector(4096ull, vbr); /* the never-classified volume   */
+    memcpy(mbr, FAKE_SD.lba0, 512u);
+    mbr[446u] = 0x29u;                    /* entry 0: boot flag the core
+                                           * ignores; ff.c does not care   */
+    mbr[454u] = 0x00u; mbr[455u] = 0x10u; /* entry 0 start = 4096          */
+    mbr[456u] = 0x00u; mbr[457u] = 0x00u;
+    mbr[462u] = 0x00u; mbr[463u] = 0x01u; /* entry 0 length (irrelevant)   */
+    mbr[446u + 16u + 0u] = 0x80u;         /* entry 1: the validated volume */
+    mbr[446u + 16u + 4u] = 0x0Bu;
+    mbr[446u + 16u + 8u] = (uint8_t)(8192u & 0xFFu);
+    mbr[446u + 16u + 9u] = (uint8_t)((8192u >> 8) & 0xFFu);
+    mbr[446u + 16u + 10u] = 0u;
+    mbr[446u + 16u + 11u] = 0u;
+    mbr[446u + 16u + 12u] = (uint8_t)(len & 0xFFu);
+    mbr[446u + 16u + 13u] = (uint8_t)((len >> 8) & 0xFFu);
+    mbr[446u + 16u + 14u] = (uint8_t)((len >> 16) & 0xFFu);
+    mbr[446u + 16u + 15u] = (uint8_t)((len >> 24) & 0xFFu);
+    memcpy(FAKE_SD.lba0, mbr, 512u);
+
+    FAKE_SD.file_op_total = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_op_total); /* zero scratch I/O */
+    /* the mislanded volume is fully unwound, diskio binding included     */
+    TEST_ASSERT_TRUE(esp_sd_stub_force_unmount_calls(0) >= 1);
+    TEST_ASSERT_TRUE(FAKE_SD.sdk_diskio_unreg_calls >= 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
+/* ============= review 1.4 R2-2: pad authorization + fail-closed lock === */
+
+/* The Reviewer's repro pair: (a) the advisory allow peek on a FOREIGN
+ * handle answered through a live mount — refused; (b) shutdown released
+ * the socket while a reservation was live, letting a second adapter take
+ * the pad under an in-flight LED effect — now refused end to end. */
+void test_adapter_led_authorization_and_handoff_model(void)
+{
+    vdog_sd_idf_t B;
+    vdog_sd_led_token_t tok = 0u;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    memset(&B, 0, sizeof(B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE,
+        vdog_sd_idf_allow_led_effect(&B, VDOG_SD_LED_EFFECT_BLINK));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_idf_led_effect_begin(&A, VDOG_SD_LED_EFFECT_BLINK, &tok));
+    TEST_ASSERT_NOT_EQUAL(0, (int)tok);
+    /* shutdown REFUSES while the reservation lives: nothing is released  */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_OWNED, vdog_sd_idf_shutdown(&A));
+    TEST_ASSERT_EQUAL_UINT(1u, A.setup_done);
+    /* …and no next adapter can claim the socket underneath the effect    */
+    memset(&B, 0, sizeof(B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE, vdog_sd_idf_setup(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_led_effect_end(&A, tok));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_shutdown(&A));
+}
+
+/* Every lifecycle window is a balanced recursive-lock region, and a lock
+ * that cannot be created makes every step REFUSE instead of running
+ * unsynchronized (fail closed, never fail open). */
+void test_adapter_pad_lock_fail_closed_and_balanced(void)
+{
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(s_pad_takes, s_pad_gives); /* recursion balanced */
+
+    s_pad_lock = NULL;                 /* force the creation path          */
+    FAKE_SD.mutex_create_fail = 1;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LOCK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LOCK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LOCK, vdog_sd_idf_shutdown(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, (int)vdog_sd_led_owner(&A.core.led));
+    FAKE_SD.mutex_create_fail = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));  /* recovers    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(s_pad_takes, s_pad_gives);
+}
+
+/* ============ review 1.4 R2-7: truncate shares the death probe ======== */
+
+/* All four f_* failures inside drv_file_truncate route through the same
+ * open-handle diagnosis as write/read: when the medium dies mid-shrink or
+ * mid-extend, the session surfaces NO_CARD (the probe's verdict), never a
+ * generic I/O fault on a card that stopped answering. */
+void test_adapter_truncate_pull_is_no_card(void)
+{
+    static uint8_t payload[3000];
+    vdog_sd_handle_t *h;
+    uint32_t written = 0u;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    h = fake_sd_hcell();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_open_recording(&A.core, "/recordings/trq.bin", 1, 1, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, h, payload, sizeof(payload), &written));
+    FAKE_SD.present = 0u; /* the card leaves mid-shrink                    */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_CARD,
+        vdog_sd_truncate(&A.core, h, 1000ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    FAKE_SD.present = 1u;
+
+    /* extend leg: die while zero-filling past EOF */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    h = fake_sd_hcell();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_open_recording(&A.core, "/recordings/trx.bin", 1, 1, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, h, payload, 64u, &written));
+    FAKE_SD.present = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_CARD,
+        vdog_sd_truncate(&A.core, h, 4096ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, (int)vdog_sd_state(&A.core));
+    FAKE_SD.present = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
+/* ============ review 1.4 R2-8: file-layer denial is NOT write-protect = */
+
+/* The pinned ESP diskio can never produce a file-layer WP verdict (no
+ * CTRL_GET_WP; every ESP error collapses to RES_ERROR), so FR_DENIED at
+ * scratch-create is an unexplained driver denial: the session goes
+ * IO_FAULT. Only the driver's OWN WP verdict may ever reach READ_ONLY —
+ * and on this stack that verdict comes from the raw layer, never f_*  . */
+void test_adapter_scratch_denied_is_io_not_readonly(void)
+{
+    adapter_up();
+    esp_sd_stub_f_open_rc = FR_DENIED;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, (int)vdog_sd_state(&A.core));
+    esp_sd_stub_f_open_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A)); /* recoverable   */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
 #else /* ESP_PLATFORM: compile-only qualification (never run on target). */
 
 void test_adapter_second_owner_refused(void);
@@ -881,5 +1091,12 @@ void test_adapter_open_modes_no_phantom(void) {}
 void test_adapter_double_setup_refused(void) {}
 void test_adapter_removal_surfaces_no_card(void) {}
 void test_adapter_source_has_no_format_path(void) {}
+
+void test_adapter_rollback_tracked_never_touches_foreign(void) {}
+void test_adapter_mount_target_mismatch_refused(void) {}
+void test_adapter_led_authorization_and_handoff_model(void) {}
+void test_adapter_pad_lock_fail_closed_and_balanced(void) {}
+void test_adapter_truncate_pull_is_no_card(void) {}
+void test_adapter_scratch_denied_is_io_not_readonly(void) {}
 
 #endif /* ESP_PLATFORM */

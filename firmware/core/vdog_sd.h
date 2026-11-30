@@ -50,7 +50,7 @@ extern "C" {
 #define VDOG_ERR_INVALID_ARG (-1)
 #endif
 
-/* Module-specific status codes (portable range -64..-79; the led
+/* Module-specific status codes (portable range -64..-80; the led
  * arbitration module owns -60..-63). */
 #define VDOG_ERR_SD_STATE         (-64) /* wrong lifecycle state            */
 #define VDOG_ERR_SD_NOT_QUALIFIED (-65) /* file op before QUALIFIED         */
@@ -77,6 +77,13 @@ extern "C" {
                                                  * bounded; distinct from a
                                                  * confirmed write-protect
                                                  * verdict (READ_ONLY)     */
+#define VDOG_ERR_SD_LOCK          (-80) /* the pad mutex could not be taken
+                                                 * or created: the physical
+                                                 * GPIO21 window cannot be
+                                                 * serialized, so the step
+                                                 * refuses instead of
+                                                 * running unprotected
+                                                 * (review 1.4 R2-2)       */
 
 /* FAT32 single-file limit: every offset/size beyond this is refused
  * cleanly with VDOG_ERR_SD_RANGE, never narrowed to 32 bits (plan v2 F3). */
@@ -178,8 +185,17 @@ typedef struct vdog_sd_driver {
     /* Raw sector reads (MBR/BPB inspection before any fs involvement). */
     int (*read_blocks)(void *ctx, uint64_t sector, uint32_t count,
                        uint8_t *dst);
-    /* FAT filesystem mount on the probed card; NEVER formats. */
-    int (*fs_mount)(void *ctx, vdog_sd_fs_info_t *out);
+    /* FAT filesystem mount on the probed card; NEVER formats.
+     * expect_volbase (review 1.4 R2-4): the volume-start LBA the raw
+     * classifier VALIDATED (partition start, or 0 for a superfloppy BPB).
+     * FatFs picks its own volume (LBA 0 first, then raw partition-entry
+     * scan — no boot-flag/type filter, pinned ff.c find_volume), so the
+     * driver must confirm the MOUNTED volume's fs->volbase equals this
+     * value before any file I/O, and refuse (CORRUPT_FS, fully rolled
+     * back) if FatFs landed on a different volume than the one classified.
+     */
+    int (*fs_mount)(void *ctx, vdog_sd_fs_info_t *out,
+                    uint64_t expect_volbase);
     int (*fs_unmount)(void *ctx);
     /* Undo of probe (raw card + bus teardown). */
     int (*card_deinit)(void *ctx);
@@ -188,8 +204,15 @@ typedef struct vdog_sd_driver {
                      vdog_sd_file_id_t *out);
     int (*file_read)(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
                      uint8_t *dst, uint32_t want, uint32_t *got);
+    /* committed_out (review 1.4 R2-5): the driver reports the byte count
+     * it ACTUALLY committed — the pinned ff.c *bw, never an estimate.
+     * Required whenever the op does not complete: OUT_OF_SPACE must carry
+     * the real short count (0 only when truly nothing landed). On DRV_OK
+     * the contract is *committed_out == len. NULL: driver could not say
+     * (the core then falls back to a size-confirmed measurement).       */
     int (*file_write)(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
-                      const uint8_t *src, uint32_t len);
+                      const uint8_t *src, uint32_t len,
+                      uint32_t *committed_out);
     int (*file_size)(void *ctx, vdog_sd_file_id_t id, uint64_t *out);
     int (*file_sync)(void *ctx, vdog_sd_file_id_t id);
     int (*file_truncate)(void *ctx, vdog_sd_file_id_t id, uint64_t size);
@@ -218,13 +241,20 @@ typedef struct {
     uint8_t spi_mode;            /* CONFIGURED                             */
     uint8_t cs_pull_up;          /* CONFIGURED (reviewed CS pulls)         */
     uint16_t chunk_max;          /* VDOG_SD_CHUNK_MIN..VDOG_SD_CHUNK_MAX   */
-    uint32_t stall_timeout_us;   /* planned state machine (plan §A2): a
-                                 * measured op whose elapsed EXCEEDS (not
-                                 * equals) this bound is counted AND faults
-                                 * the session to IO_STALL with the gate
-                                 * re-locked — same landing as a
-                                 * driver-reported timeout. 0 disables both
-                                 * counting and the transition             */
+    uint32_t stall_timeout_us;   /* measured op whose elapsed EXCEEDS (not
+                                 * equals) this bound counts toward the
+                                 * per-class stall stats. Counting NEVER
+                                 * retroactively faults a completed op:
+                                 * IO_STALL is reached only through the
+                                 * DRIVER's own DRV_TIMEOUT report. On the
+                                 * pinned IDF 6.1 target that verdict is
+                                 * producible by the RAW sector layer alone
+                                 * (the sector-read command's own timeout
+                                 * verdict); the file layer collapses every
+                                 * host-driver error into RES_ERROR (pinned
+                                 * diskio glue), so a slow file
+                                 * op surfaces as IO until it returns.
+                                 * 0 disables counting.                   */
     const char *qualify_path;    /* NULL => VDOG_SD_QUALIFY_PATH           */
     const char *record_prefix;   /* NULL => VDOG_SD_RECORD_PREFIX          */
     vdog_sd_now_us_fn now_us;    /* required                               */
@@ -241,9 +271,17 @@ typedef enum {
     VDOG_SD_UNSUPPORTED_FS,
     VDOG_SD_CORRUPT_FS,
     VDOG_SD_CAP_FAIL,   /* capacity sanity refused (never underflowed)    */
-    VDOG_SD_READ_ONLY,
+    VDOG_SD_READ_ONLY,  /* driver's explicit write-protect verdict ONLY.
+                         * The pinned IDF 6.1 SD-over-SPI stack CANNOT
+                         * produce it (diskio_sdmmc status returns 0 or
+                         * STA_NOINIT; no CTRL_GET_WP handler), so on this
+                         * board a physically write-protected card
+                         * observably lands as IO_FAULT while reads keep
+                         * working — READ_ONLY is reserved for a driver
+                         * with real WP evidence (see toolchain record).  */
     VDOG_SD_IO_FAULT,
-    VDOG_SD_IO_STALL
+    VDOG_SD_IO_STALL    /* driver-reported DRV_TIMEOUT only (raw layer on
+                         * the pinned target); measured-slow ops COUNT    */
 } vdog_sd_state_t;
 
 typedef struct {
@@ -312,6 +350,8 @@ typedef struct {
     vdog_sd_stats_t stats;
     uint8_t probed;                    /* raw card bring-up outstanding    */
     uint8_t mounted;                   /* fs_mount outstanding             */
+    uint64_t vol_base;                 /* classifier-validated volume-start
+                                        * LBA handed to fs_mount (R2-4)    */
     uint8_t last_error;                /* last vdog_sd_drv_t seen          */
     uint32_t session;                  /* monotonic id from init (see the
                                         * handle stamp in vdog_sd_handle_t) */
@@ -392,9 +432,13 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
 int vdog_sd_read(vdog_sd_t *sd, const vdog_sd_handle_t *h,
                  uint8_t *dst, uint32_t want, uint32_t *got_out);
 int vdog_sd_flush(vdog_sd_t *sd, const vdog_sd_handle_t *h);
-/* size <= VDOG_SD_FAT32_MAX_BYTES (else VDOG_ERR_SD_RANGE, zero driver
- * calls); the driver guarantees shrink / extend-zero / zero-length
- * semantics; the handle offset clamps to size. */
+/* The largest writable FAT32 file is VDOG_SD_FAT32_MAX_BYTES bytes
+ * (4 GiB-1): the pinned ff.c clips any write whose END reaches 4 GiB
+ * (fptr-wrap guard), and that clipped FR_OK+short-count would masquerade
+ * as media-full — so writes with offset+len > VDOG_SD_FAT32_MAX_BYTES and
+ * truncate sizes above it refuse with VDOG_ERR_SD_RANGE, zero driver
+ * calls (review 1.4 R2-5); the driver guarantees shrink / extend-zero /
+ * zero-length semantics; the handle offset clamps to size. */
 int vdog_sd_truncate(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t size);
 int vdog_sd_size(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t *out);
 int vdog_sd_close(vdog_sd_t *sd, const vdog_sd_handle_t *h);

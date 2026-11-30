@@ -27,10 +27,20 @@
  * safe, and this adapter holds one process-wide card/files context):
  *  - ALL SD calls (mount/unmount/file ops/notify_card_removed/shutdown)
  *    run from ONE owner task, sequentially. No other task may touch the
- *    SPI2 bus or esp_vfs_fat layer while an SD call is in flight; an LED
- *    effect that needs GPIO21 must go through vdog_sd_idf_allow_led_effect
- *    from any task, but the pad arbitration itself is enforced in the
- *    core's token model.
+ *    SPI2 bus or esp_vfs_fat layer while an SD call is in flight.
+ *    GPIO21 WRITE AUTHORIZATION (review 1.4 R2-2): vdog_sd_idf_allow_
+ *    led_effect is an ADVISORY peek on the owner's pad state and
+ *    authorizes NOTHING — it even refuses on a non-owner handle. The ONLY
+ *    sanctioned road to a GPIO21 write while this adapter exists is
+ *    vdog_sd_idf_led_effect_begin / _end: the reservation is taken under
+ *    the same recursive pad mutex that serializes mount/unmount/shutdown
+ *    (both sides of the physical ownership transition), so a checked pad
+ *    cannot be undercut by SD acquiring CS mid-effect. shutdown REFUSES
+ *    (VDOG_ERR_SD_LED_OWNED) while a reservation is live: reservations
+ *    survive across owner handoff until ended, so no second adapter can
+ *    take the socket underneath one. A lifecycle step whose mutex cannot
+ *    be created/taken returns VDOG_ERR_SD_LOCK instead of running
+ *    unsynchronized.
  *  - vdog_sd_idf_notify_card_removed() is only honest when called from
  *    that same owner task (or deferred onto it): a pull detected elsewhere
  *    must not race an in-flight file operation. FatFs-side detection is
