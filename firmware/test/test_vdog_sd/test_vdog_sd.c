@@ -72,6 +72,8 @@ extern void test_adapter_removal_surfaces_no_card(void);
 extern void test_adapter_source_has_no_format_path(void);
 extern void test_adapter_rollback_attributes_current_registration_only(void);
 extern void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void);
+extern void test_adapter_aliased_unmount_pins_and_recycles_card(void);
+extern void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void);
 extern void test_adapter_rollback_tracked_never_touches_foreign(void);
 extern void test_adapter_mount_target_mismatch_refused(void);
 extern void test_adapter_led_authorization_and_handoff_model(void);
@@ -101,6 +103,7 @@ static void sd_up_chunk(uint16_t chunk)
 {
     cfg_fill(&CFG, chunk);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    fake_sd_bind_core(&SD); /* the fake's quiesce hook owns this pad token  */
     TEST_ASSERT_EQUAL_INT(VDOG_SD_READY, vdog_sd_state(&SD));
 }
 
@@ -1414,16 +1417,32 @@ static void fill_qualify_pattern(uint8_t *dst, uint32_t n)
     uint32_t i;
     for (i = 0u; i < n; ++i) { dst[i] = (uint8_t)((i * 31u) + 7u); }
 }
-void test_stale_scratch_is_swept_and_mount_qualifies(void)
+void test_stale_scratch_is_preserved_and_mount_qualifies(void)
 {
+    /* R4-4 (the Reviewer's reproduction): a pre-existing file whose bytes
+     * match the PUBLIC qualification pattern is NOT ours — content is
+     * not ownership. It survives byte-for-byte at the fixed path while
+     * qualification runs on a candidate file THIS attempt exclusively
+     * created; the only removal is our own.                              */
     static uint8_t pat[VDOG_SD_QUALIFY_BYTES];
+    static uint8_t rb[VDOG_SD_QUALIFY_BYTES];
+    int slot;
+    uint32_t got = 0u;
     fill_qualify_pattern(pat, sizeof(pat));
-    seed_scratch(pat, sizeof(pat)); /* provably OURS: interrupted qualify  */
+    seed_scratch(pat, sizeof(pat)); /* lookalike planted by someone else   */
     sd_up();
+    FAKE_SD.file_remove_calls = 0u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.file_remove_calls); /* ours only    */
+    slot = fsd_file_lookup("/vdog_sd_qual.tmp");
+    TEST_ASSERT_TRUE(slot >= 0); /* the lookalike lives                    */
+    TEST_ASSERT_EQUAL_INT(0, fsd_file_read(slot, 0ull, rb, sizeof(rb), &got));
+    TEST_ASSERT_EQUAL_UINT(sizeof(pat), got);
+    TEST_ASSERT_EQUAL_INT(0, memcmp(rb, pat, sizeof(pat)));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
-    TEST_ASSERT_TRUE(fsd_file_lookup("/vdog_sd_qual.tmp") < 0); /* cleaned */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+    (void)fsd_file_remove("/vdog_sd_qual.tmp"); /* suite cleanup           */
 }
 
 /* R2-3 + R3-5 (the Reviewer's counterexamples): an UNRELATED file at the
@@ -1463,7 +1482,7 @@ void test_foreign_scratch_incumbent_is_preserved(void)
 /* An interrupted qualification may leave ANY prefix of the pattern (zero
  * bytes after the create, whole chunks after a killed write loop). All
  * are ours and all get swept. */
-void test_partial_and_empty_qualification_leftovers_are_swept(void)
+void test_partial_and_empty_qualification_leftovers_are_preserved(void)
 {
     static uint8_t pat[512];
     static const uint8_t none[1] = { 0u };
@@ -1481,11 +1500,17 @@ void test_partial_and_empty_qualification_leftovers_are_swept(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
     (void)fsd_file_remove("/vdog_sd_qual.tmp");
-    seed_scratch(pat, sizeof(pat)); /* 512-byte chunk-prefix leftover       */
+    seed_scratch(pat, sizeof(pat)); /* 512-byte chunk-prefix lookalike      */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    fake_sd_bind_core(&SD);
+    FAKE_SD.file_remove_calls = 0u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.file_remove_calls); /* ours only    */
+    TEST_ASSERT_TRUE(fsd_file_lookup("/vdog_sd_qual.tmp") >= 0); /* kept   */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+    (void)fsd_file_remove("/vdog_sd_qual.tmp"); /* suite cleanup           */
 }
 
 /* R3-5 (the Reviewer's reproduction): a SHORT incumbent whose bytes
@@ -1952,6 +1977,78 @@ void test_out_of_space_is_bounded(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
 }
 
+/* R4-5 (the Reviewer's reproduction): a SILENT portable driver reporting
+ * media-full must never be answered with a size guess. A 128-byte file
+ * already exists; 32-byte chunks; the driver claims full while landing
+ * nothing AND leaving the committed sentinel untouched. The round-4 core
+ * fell back to the file size and reported 128 bytes written for an
+ * overwrite that began at 0. The sentinel contract stops progress at the
+ * last verified byte, credits nothing, and does not advance the offset. */
+void test_silent_out_of_space_credits_no_unverified_bytes(void)
+{
+    static uint8_t payload[128];
+    static uint8_t rb[4];
+    vdog_sd_handle_t *h;
+    uint32_t written = 999u, got = 999u;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)(0x81u + i); }
+    sd_up_chunk(32u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    h = open_rec("/recordings/silent.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&SD, h, payload, 128u, &written));
+    TEST_ASSERT_EQUAL_UINT(128u, written); /* honest baseline               */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 0ull));
+    FAKE_SD.write_silent_oos = 1; /* full, and NOT ONE WORD about bytes    */
+    written = 999u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_WRITE_UNKNOWN,
+        vdog_sd_write(&SD, h, payload, 128u, &written));
+    FAKE_SD.write_silent_oos = 0;
+    TEST_ASSERT_EQUAL_UINT(0u, written); /* NOTHING credited, not 128      */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    /* The stream did not advance over the unverified chunk: the next read
+     * still starts at 0 and sees the pre-existing bytes.                  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_read(&SD, h, rb, 4u, &got));
+    TEST_ASSERT_EQUAL_UINT(4u, got);
+    TEST_ASSERT_EQUAL_UINT(payload[0], rb[0]);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+}
+
+/* R4-3 (fallback face): a driver WITHOUT the session_quiesce hook gets
+ * the core's plain release — and it must come only after the session's
+ * hardware work is done (close drained, unmount + card de-init called),
+ * never while the medium could still see traffic. */
+void test_no_hook_driver_releases_pad_after_last_hw_op(void)
+{
+    vdog_sd_handle_t *h;
+    uint8_t buf[2048];
+    uint32_t written = 0u;
+    unsigned closes0;
+    cfg_fill(&CFG, 1024u);
+    CFG.drv = fake_sd_driver_no_quiesce(); /* no hook: plain release path   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    fake_sd_bind_core(&SD); /* hook is NULL; bind is harmless here          */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_SD, (int)vdog_sd_led_owner(&SD.led));
+    h = open_rec("/recordings/nohook.bin", 1, 1);
+    memset(buf, 0x5Au, sizeof(buf));
+    closes0 = FAKE_SD.file_close_calls;
+    FAKE_SD.file_write_rc = VDOG_SD_DRV_IO;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO,
+        vdog_sd_write(&SD, h, buf, (uint32_t)sizeof(buf), &written));
+    /* The plain release ran (no hook exists to own it), and it ran AFTER
+     * the handle close + unmount + card de-init: all three are observable
+     * as completed work with the pad finally down.                        */
+    TEST_ASSERT_TRUE(FAKE_SD.file_close_calls > closes0);
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_unmount_calls);
+    TEST_ASSERT_TRUE(FAKE_SD.card_deinit_calls >= 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, (int)vdog_sd_led_owner(&SD.led));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+}
+
 void test_fatal_io_mid_write_kills_the_session(void)
 {
     vdog_sd_handle_t *h;
@@ -1995,9 +2092,11 @@ void test_fatal_write_quiesces_before_close_and_keeps_reservation(void)
     h = open_rec("/recordings/fatalpad.bin", 1, 1);
     memset(buf, 0x5Au, sizeof(buf));
     closes0 = FAKE_SD.file_close_calls;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)FAKE_SD.quiesce_calls, "q pre");
     FAKE_SD.file_write_rc = VDOG_SD_DRV_IO; /* fatal mid-recording          */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO,
         vdog_sd_write(&SD, h, buf, (uint32_t)sizeof(buf), &written));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)FAKE_SD.quiesce_calls, "q post");
     TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, (int)vdog_sd_state(&SD));
     /* Ordering (R3-4): quiesce ran exactly once, BEFORE any handle close
      * of THIS op, while the recording handle was still checked out.     */
@@ -2010,8 +2109,11 @@ void test_fatal_write_quiesces_before_close_and_keeps_reservation(void)
                  FAKE_SD.closes_before_quiesce - closes0);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)FAKE_SD.quiesce_calls, m);
     }
-    TEST_ASSERT_EQUAL_INT(closes0, FAKE_SD.closes_before_quiesce);
-    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)FAKE_SD.quiesce_open_handles);
+    /* R4-3 ordering: the recording handle was closed BEFORE the hook
+     * (the hook runs last, after the final hardware op), and every core
+     * slot was checked back in by then.                                  */
+    TEST_ASSERT_EQUAL_INT(closes0 + 1, FAKE_SD.closes_before_quiesce);
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)FAKE_SD.quiesce_open_handles);
     /* The fatal teardown released the session's OWN pad token, and an
      * LED side that was locked out now gets the pad cleanly.            */
     TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, (int)vdog_sd_led_owner(&SD.led));
@@ -2175,6 +2277,8 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_chunk_boundaries_min_max);                                    \
     RUN_TEST(test_huge_capacity_classifies_without_wrap);                       \
     RUN_TEST(test_out_of_space_is_bounded);                                     \
+    RUN_TEST(test_silent_out_of_space_credits_no_unverified_bytes);                           \
+    RUN_TEST(test_no_hook_driver_releases_pad_after_last_hw_op);                              \
     RUN_TEST(test_fatal_io_mid_write_kills_the_session);                        \
     RUN_TEST(test_fatal_write_quiesces_before_close_and_keeps_reservation);                   \
     RUN_TEST(test_card_removed_mid_write);                                      \
@@ -2205,10 +2309,10 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_mount_rootclus_not_two_is_corrupt);                       \
     RUN_TEST(test_mount_unknown_hint_refused_before_scratch);               \
     RUN_TEST(test_open_recording_exclusive_create_preserves_incumbent);     \
-    RUN_TEST(test_stale_scratch_is_swept_and_mount_qualifies);              \
+    RUN_TEST(test_stale_scratch_is_preserved_and_mount_qualifies);                            \
     RUN_TEST(test_foreign_scratch_incumbent_is_preserved);                                    \
     RUN_TEST(test_short_matching_scratch_incumbent_survives);                                 \
-    RUN_TEST(test_partial_and_empty_qualification_leftovers_are_swept);                       \
+    RUN_TEST(test_partial_and_empty_qualification_leftovers_are_preserved);                   \
     RUN_TEST(test_mount_threads_validated_volbase);                                           \
     RUN_TEST(test_short_overwrite_reports_real_committed_bytes);                              \
     RUN_TEST(test_zero_commit_report_never_claims_progress);                                  \
@@ -2262,6 +2366,8 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_scratch_denied_is_io_not_readonly);                                 \
     RUN_TEST(test_adapter_rollback_attributes_current_registration_only);                     \
     RUN_TEST(test_adapter_repeated_volbase_mismatch_no_ctx_leak);                             \
+    RUN_TEST(test_adapter_aliased_unmount_pins_and_recycles_card);                            \
+    RUN_TEST(test_adapter_fatal_teardown_keeps_pad_through_last_hw_op);                       \
     RUN_TEST(test_adapter_source_has_no_format_path);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3

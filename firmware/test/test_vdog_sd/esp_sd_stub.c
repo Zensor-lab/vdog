@@ -80,6 +80,11 @@ int esp_sd_stub_leak_registration; /* 1: the unmount leaves the pinned stale
                                     * s_cards[] binding in place (R3-2 face:
                                     * a leaked registration aliasing a card
                                     * address that gets reallocated)        */
+/* Review 1.4 R4-3 windows: callbacks run INSIDE the pinned cleanup ops so
+ * a test can grab the pad mid-flush / right at the hardware release.     */
+void (*esp_sd_stub_f_sync_cb)(void);        /* every f_sync                */
+void (*esp_sd_stub_host_deinit_cb)(void);   /* host release in unmount     */
+static int s_binding_clear[STUB_FF_VOLUMES];/* register_sdmmc(d, NULL) hits */
 int esp_sd_stub_mount_fail_early; /* mount_prepare fail: NOTHING registered */
 
 /* pinned diskio.c ff_diskio_get_drive: the LOWEST drive with no callback
@@ -122,9 +127,27 @@ static int stub_first_free_drv(void)
 static void stub_register_sdmmc(int d, sdmmc_card_t *card)
 {
     if (d >= 0 && d < STUB_FF_VOLUMES) {
+        if (s_diskio_card[d] != NULL && card == NULL) {
+            s_binding_clear[d]++;
+        }
         s_diskio_card[d] = card;   /* never cleared again — pinned          */
         s_impl_alive[d] = 1;
     }
+}
+
+/* Public pinned entry (diskio_sdmmc.h): the ADAPTER blanks a stale binding
+ * on its OWN drive via ff_diskio_register_sdmmc(d, NULL) — the pinned
+ * write is unconditional (diskio_sdmmc.c:133) and installs the sdmmc
+ * callback, which the adapter's next ff_diskio_unregister blanks again.  */
+void ff_diskio_register_sdmmc(unsigned char pdrv, sdmmc_card_t *card)
+{
+    stub_register_sdmmc((int)pdrv, card);
+}
+
+/* How often the adapter blanked a live binding on THIS drive (R4-2). */
+int esp_sd_stub_binding_clear_calls(int drv)
+{
+    return (drv >= 0 && drv < STUB_FF_VOLUMES) ? s_binding_clear[drv] : 0;
 }
 
 BYTE ff_diskio_get_pdrv_card(const sdmmc_card_t *card)
@@ -186,6 +209,13 @@ void esp_sd_stub_plant_stale_card(int drv, const sdmmc_card_t *p)
 {
     if (drv >= 0 && drv < STUB_FF_VOLUMES) {
         s_diskio_card[drv] = (sdmmc_card_t *)p;
+    }
+}
+
+void esp_sd_stub_clear_planted(int drv)
+{
+    if (drv >= 0 && drv < STUB_FF_VOLUMES) {
+        s_diskio_card[drv] = NULL;
     }
 }
 
@@ -290,6 +320,9 @@ void esp_sd_stub_reset(void)
     memset(s_vol_alive, 0, sizeof(s_vol_alive));
     memset(s_force_unmount, 0, sizeof(s_force_unmount));
     memset(s_diskio_unreg, 0, sizeof(s_diskio_unreg));
+    memset(s_binding_clear, 0, sizeof(s_binding_clear));
+    esp_sd_stub_f_sync_cb = NULL;
+    esp_sd_stub_host_deinit_cb = NULL;
 }
 
 void esp_sd_stub_card_geometry(int capacity_sectors, const char *name5)
@@ -404,6 +437,9 @@ esp_err_t sdspi_host_remove_device(sdspi_dev_handle_t handle)
 esp_err_t sdspi_host_deinit(void)
 {
     FAKE_SD.sdk_host_deinit_calls++;
+    if (esp_sd_stub_host_deinit_cb != NULL) {
+        esp_sd_stub_host_deinit_cb(); /* R4-3: right at the hw release        */
+    }
     return ESP_OK;
 }
 
@@ -859,11 +895,13 @@ esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
     FAKE_SD.sdk_fatfs_unmount_calls++;
     FAKE_SD.fs_force_unmount_calls++; /* pinned calls f_mount(0, drv, 0)    */
     s_force_unmount[pdrv]++;
-    (void)ff_diskio_register(pdrv, NULL); /* callback table only (pinned)   */
+    /* Pinned unmount_card_core calls ff_diskio_unregister(pdrv) — which
+     * clears the CALLBACK table ONLY. s_cards[] keeps its binding here
+     * forever (diskio_sdmmc.c clears it nowhere): blanking it is the
+     * ADAPTER's job on a drive it owns (review 1.4 R4-2). The leak knob
+     * models a foreign component that never even released the callbacks. */
     if (!esp_sd_stub_leak_registration) {
-        s_diskio_card[pdrv] = NULL; /* healthy teardown releases the binding;
-                                     * the leak knob models a foreign driver
-                                     * that never released (R3-2)           */
+        (void)ff_diskio_register(pdrv, NULL); /* callback table only        */
     }
     if (cnt == 1u) {
         /* pinned: call_host_deinit + free(card) for a lone registration    */
@@ -1078,6 +1116,9 @@ FRESULT f_sync(FIL *fp)
 {
     FAKE_SD.file_sync_calls++;
     FAKE_SD.file_op_total++;
+    if (esp_sd_stub_f_sync_cb != NULL) {
+        esp_sd_stub_f_sync_cb(); /* R4-3: pad window probe mid-flush         */
+    }
     if (file_slot_of(fp) < 0) {
         return FR_INT_ERR;
     }

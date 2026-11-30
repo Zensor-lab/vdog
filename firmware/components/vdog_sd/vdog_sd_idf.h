@@ -119,8 +119,15 @@ int vdog_sd_idf_allow_led_effect(vdog_sd_idf_t *a,
  * effect AND serialize it against driver pad operations on the pad
  * mutex, so the effect's actual GPIO21 write can never have SD drop CS
  * underneath it mid-write. begin hands out a token; end demands it
- * (forged/stale tokens return VDOG_ERR_SD_LED_TOKEN). Only the live
- * adapter owner may drive the shared pad. */
+ * (forged/stale tokens return VDOG_ERR_SD_LED_TOKEN). Only the LIVE,
+ * configured adapter owner (handle == owner AND set up, checked INSIDE
+ * the pad window — review 1.4 R3-4) may drive the shared pad; a
+ * memset-fresh or shut-down handle is refused VDOG_ERR_SD_STATE. While a
+ * session is mounted the pad token is SD-owned and begin is refused
+ * THROUGH the write gate — and during a fatal teardown the token stays
+ * SD-owned through the LAST hardware operation (close flushes, unmount,
+ * card de-init), coming down only inside the quiesce hook (review 1.4
+ * R4-3): an effect cannot mint a token mid-flush. */
 int vdog_sd_idf_led_effect_begin(vdog_sd_idf_t *a,
                                  vdog_sd_led_effect_t effect,
                                  vdog_sd_led_token_t *out_token);
@@ -129,8 +136,11 @@ int vdog_sd_idf_led_effect_end(vdog_sd_idf_t *a, vdog_sd_led_token_t token);
 #ifndef ESP_PLATFORM
 /* Host-only: pad mutex observability (held flag + take/give counters).   */
 void vdog_sd_idf_pad_lock_stats(int *held, int *takes, int *gives);
-/* Host-only: retired-card pool occupancy (review 1.4 R3-2) and a reset
- * hook so each test case starts from a clean process-wide adapter.       */
+/* Host-only: registration-ledger occupancy — card buffers PINNED because
+ * a stale s_cards[] binding could still alias their address (reviews 1.4
+ * R3-2 + R4-2; pinned buffers recycle automatically once the binding
+ * provably vanishes), plus a reset hook so each test case starts from a
+ * clean process-wide adapter.                                             */
 int vdog_sd_idf_card_quarantine_count(void);
 void vdog_sd_idf_host_reset_quarantine(void);
 #endif

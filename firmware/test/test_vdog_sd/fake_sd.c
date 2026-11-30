@@ -13,6 +13,8 @@
 
 #include <string.h>
 
+static vdog_sd_t *s_qcore; /* handle whose pad token the hook drops (R4-3) */
+
 fsd_t FAKE_SD;
 uint64_t FAKE_NOW;
 uint64_t FAKE_STEP_US = 1000u;
@@ -623,6 +625,9 @@ void fake_sd_reset(void)
     FAKE_STEP_US = 1000u;
     FAKE_SD.now_fail_after_rel = -1; /* clock always answers unless armed    */
     FAKE_SD.write_committed_override = -1; /* silent by default (R3-6)         */
+    FAKE_SD.quiesce_release = 1; /* hook releases the pad token by default     */
+    /* s_qcore SURVIVES reset: the suite handle's identity is stable across
+     * scripted cases, and scripts reset knobs without re-initing.        */
 
     FAKE_SD.present = 1u;
     FAKE_SD.ocr = 0x40FF8000u;
@@ -836,7 +841,7 @@ static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     (void)ctx;
     FAKE_SD.file_write_calls++;
     FAKE_SD.file_op_total++;
-    if (committed_out != NULL) {
+    if (committed_out != NULL && FAKE_SD.write_silent_oos == 0) {
         *committed_out = 0u; /* the driver's word: what ACTUALLY landed     */
     }
     if (fsd_media_gone()) {
@@ -847,6 +852,12 @@ static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     }
     if (FAKE_SD.file_write_rc != 0) {
         return FAKE_SD.file_write_rc;
+    }
+    if (FAKE_SD.write_silent_oos > 0) {
+        /* Media-full WITHOUT a word: nothing lands and committed_out is
+         * left exactly as the core pre-filled it (the sentinel) — the
+         * R4-5 face: silence must never be answered with a size guess.  */
+        return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (FAKE_SD.write_partial_commit > 0 &&
         (int)len > FAKE_SD.write_partial_commit) {
@@ -957,18 +968,30 @@ static int fv_file_remove(void *ctx, const char *path)
 
 /* R3-4 observability: the core must hand the session to the driver
  * BEFORE closing any handle. Open slots at hook time prove the order. */
+void fake_sd_bind_core(vdog_sd_t *sd)
+{
+    s_qcore = sd;
+}
+
+/* Contract mirror of the adapter's hook (review 1.4 R4-3): called LAST,
+ * after every close/unmount/card_deinit, it brings the pad token down
+ * (unless the keep-reservation face is armed). Observability for the
+ * ordering asserts: slot count + close counter AT hook time.          */
 static void fv_session_quiesce(void *ctx)
 {
-    unsigned i, open = 0u;
     (void)ctx;
-    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
-        if (FAKE_SD.files[i].exists) {
-            open++;
-        }
-    }
     FAKE_SD.quiesce_calls++;
     FAKE_SD.closes_before_quiesce = FAKE_SD.file_close_calls;
-    FAKE_SD.quiesce_open_handles = (int)open;
+    FAKE_SD.quiesce_open_handles =
+        (s_qcore != NULL) ? (int)vdog_sd_open_count(s_qcore) : -1;
+    FAKE_SD.quiesce_pad_was_sd =
+        (s_qcore != NULL &&
+         vdog_sd_led_owner(&s_qcore->led) == VDOG_SD_LED_SD) ? 1 : 0;
+    if (FAKE_SD.quiesce_release != 0 && FAKE_SD.quiesce_pad_was_sd) {
+        (void)vdog_sd_led_release(&s_qcore->led, VDOG_SD_LED_SD,
+                                  s_qcore->led_token);
+        s_qcore->led_token = 0u;
+    }
 }
 
 static const vdog_sd_driver_t s_fake_driver = {
@@ -978,6 +1001,19 @@ static const vdog_sd_driver_t s_fake_driver = {
     fv_file_close, fv_file_remove,
     fv_session_quiesce,
 };
+
+static const vdog_sd_driver_t s_fake_driver_nq = {
+    NULL,        fv_probe,        fv_read_blocks,   fv_fs_mount,
+    fv_fs_unmount, fv_card_deinit, fv_file_open,    fv_file_read,
+    fv_file_write, fv_file_size,   fv_file_sync,    fv_file_truncate,
+    fv_file_close, fv_file_remove,
+    NULL, /* no session_quiesce: core-side plain-release fallback (R4-3)  */
+};
+
+const vdog_sd_driver_t *fake_sd_driver_no_quiesce(void)
+{
+    return &s_fake_driver_nq;
+}
 
 const vdog_sd_driver_t *fake_sd_driver(void)
 {

@@ -29,6 +29,14 @@
 #include "diskio.h"        /* ff_diskio_get_drive: THIS attempt's drive (R3-2)*/
 #include "diskio_impl.h"    /* ff_diskio_unregister = ff_diskio_register(x,0)*/
 
+/* The pinned RAM-only card-binding counter (diskio_sdmmc.c:148) is
+ * declared in the fatfs component's PRIVATE header, which an application
+ * include path does not carry — declare the exact pinned prototype here
+ * so the board build never relies on an implicit declaration (the host
+ * stub header repeats the same line; duplicate compatible declarations
+ * are legal).  */
+extern BYTE ff_diskio_get_pdrv_cnt_card(const sdmmc_card_t *card);
+
 /* One physical SD socket on this board: one process-wide driver context
  * (mirrors the single frame-source precedent from 1.3). */
 typedef struct {
@@ -459,85 +467,179 @@ static int fat_path(const char *path, char *out, size_t n)
 
 /* ---- vtable: filesystem half (mount only after classification) ---------- */
 
-/* Card quarantine (review 1.4 R3-2). The pinned diskio layer NEVER clears
- * its s_cards[] binding (ff_diskio_unregister frees only the callback
- * table), so a rolled-back mount leaves a registration naming THIS card
- * address forever. If the buffer were freed, the next card allocation
- * could land on the same address and the pinned card-pointer scans would
- * then answer for a FOREIGN drive on a fresh card (or miscount the live
- * registrations and skip the host release). The adapter therefore never
- * frees a card whose registration it could not fully take down: the
- * buffer is retired instead, so no future allocation can alias a stale
- * binding. Bounded: the pathological rollbacks that create stale
- * bindings stop when the small pool is exhausted (mounts then refuse
- * with NO_MEM until reboot, loudly — never a silent alias). */
-#define VDOG_SD_IDF_CARD_POISON_MAX 8u
-static sdmmc_card_t *s_card_poison[VDOG_SD_IDF_CARD_POISON_MAX];
-static unsigned s_card_poison_n;
+/* Registration ledger (reviews 1.4 R3-2 + R4-1 + R4-2).
+ * The pinned diskio layer (diskio_sdmmc.c) writes s_cards[] ONLY from
+ * ff_diskio_register_sdmmc and clears it NEVER: not ff_diskio_unregister
+ * (which frees only the callback table), not the pinned mount self-clean,
+ * not the pinned normal unmount (which additionally frees the card itself
+ * for a lone registration). A freed card buffer therefore stays named by a
+ * stale binding forever — and when the heap hands that address to the NEXT
+ * card, the pinned card-pointer scans answer for the stale (lower) drive:
+ * the next esp_vfs_fat_sdcard_unmount decrements the wrong count, skips
+ * the host + card release, and leaves the real callbacks live.
+ *
+ * The ledger keeps the adapter's OWN record, in RAM and independent of the
+ * medium: which drive the pinned ff_diskio_get_drive handed each attempt
+ * (an exclusive hand-off while the pad lock is held), and which card
+ * buffers must stay pinned because a stale binding could still alias the
+ * address. A pinned buffer is freed the moment the last binding naming it
+ * provably vanishes (the RAM scan ff_diskio_get_pdrv_cnt_card answers 0),
+ * so transient failures RECYCLE slots — there is no lifetime quota that
+ * can disable mounting until reboot. A buffer that must be pinned with no
+ * slot left is leaked on purpose: an honest bounded leak beats freeing a
+ * buffer a live binding still names.                                    */
+#define VDOG_SD_IDF_REG_MAX 8u
+typedef struct {
+    sdmmc_card_t *card; /* pinned buffer kept away from the heap            */
+    BYTE pdrv;          /* drive the binding named this buffer under        */
+    uint8_t pinned;     /* buffer alive on purpose: stale binding possible  */
+} vdog_sd_reg_t;
+static vdog_sd_reg_t s_reg[VDOG_SD_IDF_REG_MAX];
+static BYTE s_live_pdrv = 0xFFu; /* drive of the CURRENT live mount         */
+static BYTE s_mine[16];          /* drives ever handed to THIS adapter only */
+static unsigned s_mine_n;
+
+static int reg_drive_is_mine(BYTE d)
+{
+    unsigned i;
+    for (i = 0u; i < s_mine_n; ++i) {
+        if (s_mine[i] == d) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void reg_mark_mine(BYTE d)
+{
+    if (!reg_drive_is_mine(d) &&
+        s_mine_n < (sizeof(s_mine) / sizeof(s_mine[0]))) {
+        s_mine[s_mine_n++] = d;
+    }
+}
+
+/* Return pinned buffers to the heap once NO s_cards[] binding names the
+ * address anymore (pure RAM scan): by pinned scan semantics nothing can
+ * ever answer for that address again, so reuse aliases nothing.          */
+static void reg_sweep(void)
+{
+    unsigned i;
+    for (i = 0u; i < VDOG_SD_IDF_REG_MAX; ++i) {
+        if (s_reg[i].pinned && s_reg[i].card != NULL &&
+            ff_diskio_get_pdrv_cnt_card(s_reg[i].card) == 0u) {
+            free(s_reg[i].card);
+            s_reg[i].card = NULL;
+            s_reg[i].pinned = 0u;
+            s_reg[i].pdrv = 0xFFu;
+        }
+    }
+}
+
+static int reg_park(sdmmc_card_t *card, BYTE pdrv)
+{
+    unsigned i;
+    if (card == NULL) {
+        return 0;
+    }
+    reg_sweep();
+    for (i = 0u; i < VDOG_SD_IDF_REG_MAX; ++i) {
+        if (s_reg[i].card == NULL) {
+            s_reg[i].card = card;
+            s_reg[i].pdrv = pdrv;
+            s_reg[i].pinned = 1u;
+            return 0;
+        }
+    }
+    return -1; /* caller LEAKS the buffer rather than free an aliased one   */
+}
 
 int vdog_sd_idf_card_quarantine_count(void)
 {
-    return (int)s_card_poison_n;
+    unsigned i;
+    int n = 0;
+    for (i = 0u; i < VDOG_SD_IDF_REG_MAX; ++i) {
+        if (s_reg[i].pinned && s_reg[i].card != NULL) {
+            n++;
+        }
+    }
+    return n;
 }
 
 #ifndef ESP_PLATFORM
 void vdog_sd_idf_host_reset_quarantine(void)
 {
-    s_card_poison_n = 0u; /* host suites own the process; drop stale marks  */
+    /* Host suites share one process: drop the ledger wholesale (the cases
+     * own the buffers' fates; never free from here).                     */
+    memset(s_reg, 0, sizeof(s_reg));
+    s_live_pdrv = 0xFFu;
+    s_mine_n = 0u;
 }
 #endif
 
-static int fs_quarantine_card(void)
+/* Take down the registration THIS attempt left on OUR drive (review 1.4
+ * R4-2): volume down, VFS path out, callback table out — AND the one
+ * piece the pinned layer never clears, the s_cards[] binding. The pinned
+ * ff_diskio_register_sdmmc(pdrv, NULL) blanks the binding (its write is
+ * unconditional, diskio_sdmmc.c:133) and installs the sdmmc callback,
+ * which the immediately-following ff_diskio_unregister blanks again.
+ * Every step is RAM bookkeeping — none of it can fail or be fooled by a
+ * dead or removed medium (the review 1.4 R4-1 requirement) — and the
+ * whole take-down only ever runs on a drive ff_diskio_get_drive handed to
+ * THIS adapter: a foreign drive's tables are never touched.              */
+static void fs_take_down_registration(BYTE pdrv)
 {
-    if (s_hw.card == NULL) {
-        return 0;
+    char drv[3];
+    if (pdrv == 0xFFu || !reg_drive_is_mine(pdrv)) {
+        return;
     }
-    if (s_card_poison_n >= VDOG_SD_IDF_CARD_POISON_MAX) {
-        return -1; /* pool full: caller refuses rather than free+alias     */
-    }
-    s_card_poison[s_card_poison_n++] = s_hw.card;
-    s_hw.card = NULL; /* the release paths must NOT free it: address is hot */
-    return 0;
+    drv[0] = (char)('0' + (int)pdrv);
+    drv[1] = ':';
+    drv[2] = 0;
+    (void)f_mount(NULL, drv, 0u);         /* the pinned cleanup's own call   */
+    (void)esp_vfs_fat_unregister_path(VDOG_SD_IDF_BASE_PATH);
+    (void)ff_diskio_unregister(pdrv);     /* callback table (not s_cards)    */
+    ff_diskio_register_sdmmc(pdrv, NULL); /* blanks the s_cards[] binding    */
+    (void)ff_diskio_unregister(pdrv);     /* ... and the callback again      */
 }
 
-/* Roll back a HALF-registered volume (reviews 1.4 R1-6 + R2-1 + R3-2).
- * The drive is the one THIS mount attempt acquired — captured BEFORE the
- * call with the very ff_diskio_get_drive the pinned mount_prepare_mem
- * uses, and CONFIRMED after the call by f_getfree on that drive: it was
- * FREE when get_drive handed it over, so a live volume on it can only be
- * the registration THIS attempt left behind (the pinned late face:
- * esp_vfs_fat_save_ctx OOM, whose cleanup frees dup_path alone). Card-
- * pointer scans are never consulted: ff_diskio_get_pdrv_card /
- * ff_diskio_get_pdrv_cnt_card answer for STALE s_cards[] bindings too
- * (the pinned unregister never clears them), so after an address alias
- * either can name a drive another filesystem now owns, or shadow the
- * live one. "acquired == 0" is the early/mid face: the pinned code
- * registered nothing (or fully self-cleaned), so NOTHING is touched and
- * an unrelated lower-numbered healthy volume stays mounted.
- * "acquired == 1" unwinds exactly `want`: volume down, VFS path out, the
- * callback entry out (ff_diskio_unregister) — then QUARANTINES the card,
- * because the stale s_cards[] binding outlives us by pinned design and a
- * freed buffer at that address would poison every future card-pointer
- * lookup (including the pinned unmount's own registration count). */
-static void fs_rollback_partial_volume(BYTE want, int acquired)
+/* Roll back a HALF-registered mount (reviews 1.4 R1-6 + R2-1 + R3-2 +
+ * R4-1). Attribution is pure RAM: does the drive ff_diskio_get_drive
+ * handed THIS attempt still hold callbacks (re-ask get_drive: it must NOT
+ * answer `want` again), and does any s_cards[] binding name our card (the
+ * RAM scan ff_diskio_get_pdrv_cnt_card)? The medium is NEVER consulted:
+ * the pinned f_getfree checks card status inside find_volume and can even
+ * scan the FAT, so on a removed or failing card it reports failure for a
+ * volume that IS registered — gating the take-down on it (round-4 design)
+ * left live callbacks plus a mounted-volume flag naming a card the core
+ * had already freed (the Reviewer's FR_NOT_READY injection).
+ * Nothing registered and nothing bound — the early/mid face: nothing is
+ * touched, and an unrelated lower-numbered healthy volume stays exactly
+ * as it was. The buffer may only return to the heap when NO binding names
+ * it; otherwise it is PINNED (registry) and recycled by reg_sweep once
+ * the binding provably vanishes.                                         */
+static void fs_rollback_partial_volume(BYTE want, int ours)
 {
-    if (acquired && want != 0xFFu) {
-        char drv[3];
-        drv[0] = (char)('0' + (int)want);
-        drv[1] = ':';
-        drv[2] = 0;
-        (void)f_mount(NULL, drv, 0u); /* the pinned cleanup's own call     */
-        (void)esp_vfs_fat_unregister_path(VDOG_SD_IDF_BASE_PATH);
-        (void)ff_diskio_unregister(want); /* callback table (not s_cards)  */
-        (void)fs_quarantine_card();
-    } else if (acquired) {
-        /* registered but unattributable (drive vanished): retire the card
-         * rather than free it into a live stale binding                */
-        (void)fs_quarantine_card();
+    BYTE again = 0xFFu;
+    int impl_held;
+    int bindings;
+
+    if (ours && want != 0xFFu) {
+        impl_held = (ff_diskio_get_drive(&again) != ESP_OK) || (again != want);
+        bindings = (s_hw.card != NULL)
+                       ? (int)ff_diskio_get_pdrv_cnt_card(s_hw.card)
+                       : 0;
+        if (impl_held || bindings > 0) {
+            fs_take_down_registration(want);
+        }
     }
-    /* acquired == 0 is the early/mid face: NOTHING was registered by this
-     * attempt (or the pinned self-clean already released it), so the card
-     * keeps a clean address and the ordinary release path may free it. */
+    if (s_hw.card != NULL &&
+        ff_diskio_get_pdrv_cnt_card(s_hw.card) != 0u) {
+        if (reg_park(s_hw.card, want) == 0) {
+            s_hw.card = NULL; /* pinned: the release path must not free it   */
+        } else {
+            s_hw.card = NULL; /* pool full: leak rather than alias (R4-2)    */
+        }
+    }
     s_hw.mounted = 0u; /* nothing survives for the core's rollback to free  */
 }
 
@@ -568,53 +670,46 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
 
     {
         esp_err_t err;
-        int acquired;
 
-        if (s_card_poison_n >= VDOG_SD_IDF_CARD_POISON_MAX) {
+        reg_sweep(); /* recycle buffers whose bindings provably vanished    */
+        /* Review 1.4 R4-2: a card buffer a LEAKED binding still names is
+         * radioactive — the pinned card-pointer scans would answer for the
+         * stale drive over ours. Refuse THIS attempt; transient by nature
+         * (the next attempt gets a fresh address, slots recycle), never a
+         * lockout-until-reboot.                                            */
+        if (s_hw.card != NULL &&
+            ff_diskio_get_pdrv_cnt_card(s_hw.card) != 0u) {
             s_diag.last_mount_err = (int)ESP_ERR_NO_MEM;
-            return VDOG_SD_DRV_NO_MEM; /* quarantine pool exhausted          */
+            return VDOG_SD_DRV_NO_MEM; /* aliased address: refuse, retry ok */
         }
         /* Which drive will THIS attempt take — the pinned mount_prepare_mem
-         * picks via this very call, so the answer is attributable (R3-2). */
+         * picks via this very call, so the answer is attributable (R3-2).
+         * The hand-off is exclusive while the pad lock is held.           */
         if (ff_diskio_get_drive(&want) != ESP_OK) {
             want = 0xFFu; /* no free drive: early-failure face             */
+        } else {
+            reg_mark_mine(want);
         }
         err = esp_vfs_fat_mount_initialized(s_hw.card,
                                             VDOG_SD_IDF_BASE_PATH,
                                             &mc);
         s_diag.last_mount_err = (int)err;
-        /* Did THIS attempt leave a registration behind? Only the pinned
-         * late face (save_ctx OOM — its cleanup frees dup_path alone)
-         * does; the early face registers nothing and the mid face
-         * self-cleans at the pinned fail label. The question is asked
-         * with f_getfree on `want` — the drive get_drive just handed us
-         * as FREE, so no other filesystem can hold a volume there (a
-         * foreign registration would have made get_drive skip it, and
-         * this runs in one task with no concurrent FatFs mounts). A
-         * healthy answer therefore names OUR half-built volume; a dead
-         * answer proves nothing was left to unwind.                     */
-        acquired = 0;
-        if (want != 0xFFu) {
-            char drv[3];
-            FATFS *probe_fs = NULL;
-            DWORD nclst = 0u;
-            drv[0] = (char)('0' + (int)want);
-            drv[1] = ':';
-            drv[2] = 0;
-            acquired = (f_getfree(drv, &nclst, &probe_fs) == FR_OK) ? 1 : 0;
-        }
         if (err != ESP_OK) {
             /* A failed mount must never have formatted anything: the flag
              * above is false and no format helper exists in this file.
              * The raw classification already refused unformatted media,
              * so a mount failure here reads as transport, not corruption.
-             * Reviews 1.4 R1-6/R2-1/R3-2: the pinned mount_initialized can
-             * fail AFTER registration (late save_ctx face), so unwind ONLY
-             * what THIS attempt acquired — see fs_rollback_partial_volume. */
-            fs_rollback_partial_volume(want, acquired);
+             * Reviews 1.4 R1-6/R2-1/R3-2/R4-1: the pinned mount_initialized
+             * can fail AFTER registration (late save_ctx face), so unwind
+             * ONLY what THIS attempt left behind — attributed in RAM,
+             * never by touching the medium.                              */
+            fs_rollback_partial_volume(want, 1);
             return (err == ESP_ERR_NO_MEM) ? VDOG_SD_DRV_NO_MEM
                                            : VDOG_SD_DRV_IO;
         }
+        /* Success: the volume is mounted and registered on `want`. Record
+         * the live registration for the unmount take-down (RAM only).   */
+        s_live_pdrv = want;
     }
     s_hw.mounted = 1u;
 
@@ -636,17 +731,7 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
          * acquired (drive `want`, confirmed by f_getfree on the drive
          * get_drive handed us). */
         s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
-        {
-            char drv[3];
-            FATFS *probe_fs = NULL;
-            DWORD nclst = 0u;
-            drv[0] = (char)('0' + (int)want);
-            drv[1] = ':';
-            drv[2] = 0;
-            fs_rollback_partial_volume(
-                want, (want != 0xFFu) &&
-                      (f_getfree(drv, &nclst, &probe_fs) == FR_OK));
-        }
+        fs_rollback_partial_volume(want, 1); /* RAM-attributed take-down     */
         return VDOG_SD_DRV_IO;
     }
     /* Review 1.4 R2-4: FatFs picked its volume by its own rules —
@@ -659,10 +744,10 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
      * is alive: R3-3) before a single file op. */
     if ((uint64_t)c->fs->volbase != expect_volbase) {
         s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
-        (void)esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
-        s_hw.card = NULL;    /* the pinned unmount owns the card now       */
-        s_hw.slot_inited = 0u;
-        s_hw.mounted = 0u;
+        /* The ctx is alive: the COMPLETE mounted teardown, including the
+         * post-unmount s_cards[] take-down the pinned layer never does
+         * (R4-2) — one code path with drv_fs_unmount, review 1.4 R3-3.  */
+        (void)drv_fs_unmount(NULL);
         return VDOG_SD_DRV_CORRUPT_FS;
     }
     /* The FatFs fs_type cross-check comes from the mounted volume object
@@ -696,15 +781,52 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
 
 static int drv_fs_unmount(void *ctx)
 {
+    BYTE pdrv = s_live_pdrv; /* the drive recorded at mount success          */
+    BYTE cnt_pre;
+    esp_err_t uret;
     (void)ctx;
     if (!s_hw.mounted) {
         return VDOG_SD_DRV_OK; /* idempotent                                 */
     }
+    cnt_pre = (s_hw.card != NULL)
+                  ? ff_diskio_get_pdrv_cnt_card(s_hw.card)
+                  : 0u;
     /* Owns FatFs unmount, diskio unregister, host device release and the
-     * card free for the mounted case (pinned vfs unmount contract). */
-    (void)esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
+     * card free for the LONE registration (pinned vfs unmount contract:
+     * unmount_card_core counts s_cards[] entries and frees the card only
+     * at count 1 — and clears NOTHING from s_cards[] itself).           */
+    uret = esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
     s_hw.mounted = 0u;
-    s_hw.card = NULL;
+    s_live_pdrv = 0xFFu;
+    if (uret == ESP_OK && cnt_pre == 1u) {
+        /* The pinned unmount freed the card. Its s_cards[] binding still
+         * names the now-free address — blank it (RAM only) so the next
+         * allocation at that address cannot be mistaken for a mounted
+         * card by the pinned scans (review 1.4 R4-2).                   */
+        if (pdrv != 0xFFu && reg_drive_is_mine(pdrv)) {
+            ff_diskio_register_sdmmc(pdrv, NULL);
+            (void)ff_diskio_unregister(pdrv);
+        }
+        s_hw.card = NULL;
+    } else if (s_hw.card != NULL) {
+        /* Unmount refused (dead ctx / INVALID_ARG) or the aliased-binding
+         * face (cnt != 1: a stale entry stole the count, so the pinned
+         * path skipped the card + host release). Blank OUR drive's
+         * binding first (it is ours to clean), then decide by what
+         * REMAINS named: a foreign binding still naming the buffer means
+         * PIN (leak over alias — reg_sweep recycles when it provably
+         * vanishes); nothing naming it means the buffer is freeable.    */
+        if (pdrv != 0xFFu && reg_drive_is_mine(pdrv)) {
+            ff_diskio_register_sdmmc(pdrv, NULL);
+            (void)ff_diskio_unregister(pdrv);
+        }
+        if (ff_diskio_get_pdrv_cnt_card(s_hw.card) != 0u) {
+            (void)reg_park(s_hw.card, pdrv); /* pool full: leak by design   */
+        } else {
+            free(s_hw.card);               /* provably unbound: safe        */
+        }
+        s_hw.card = NULL;
+    }
     s_hw.slot_inited = 0u; /* released by the unmount path                   */
     return VDOG_SD_DRV_OK;
 }
@@ -1095,15 +1217,18 @@ static int drv_file_remove(void *ctx, const char *path)
     return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
 }
 
-/* Session quiesce (review 1.4 R3-4): the core calls this FIRST on every
- * session teardown — fatal I/O included — before closing any handle or
- * releasing the volume/card. The SD pad token comes down INSIDE the pad
- * mutex: file closes below may block on driver-internal locks, and a
- * reservation dropped between them could hand GPIO21 to an LED effect
- * mid-close (or race led_effect_begin's ownership/token assignments).
- * Recursive lock: a teardown already running under the pad (shutdown)
- * re-enters safely. The plain core-side release stays as fallback for
- * drivers without this hook. */
+/* Session quiesce (reviews 1.4 R3-4 + R4-3): the core calls this LAST on
+ * every session teardown — after every handle close (each may flush dirty
+ * bytes to the medium), after the filesystem unmount, and after the card
+ * de-init. SD pad ownership is retained THROUGH the final hardware
+ * operation, so an LED effect can never be granted the pad while the SDK
+ * still reports the card mounted or mid-sync (begin refuses THROUGH the
+ * write gate while the token is ours). The token comes down INSIDE the
+ * pad mutex, serialized against led_effect_begin/end. Recursive lock: a
+ * teardown already running under the pad (shutdown) re-enters safely. If
+ * the lock cannot be taken the reservation is KEPT (fail-closed: the next
+ * lifecycle step retries) — never dropped unsynchronized, and the core
+ * does not release over a live hook. */
 static void drv_session_quiesce(void *ctx)
 {
     vdog_sd_t *sd;

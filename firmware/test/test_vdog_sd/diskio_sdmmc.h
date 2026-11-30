@@ -13,6 +13,7 @@
 extern "C" {
 #endif
 
+void ff_diskio_register_sdmmc(unsigned char pdrv, sdmmc_card_t *card);
 BYTE ff_diskio_get_pdrv_card(const sdmmc_card_t *card);
 BYTE ff_diskio_get_pdrv_cnt_card(const sdmmc_card_t *card);
 

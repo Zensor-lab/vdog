@@ -65,6 +65,13 @@ int esp_sd_stub_impl_alive(int drv);  /* diskio callback table entry         */
 /* Plant a stale s_cards[] binding (a leaked registration from a previous
  * session aliasing a card address): the adapter must not act on it.       */
 void esp_sd_stub_plant_stale_card(int drv, const sdmmc_card_t *p);
+/* Drop a planted binding (models the owner finally releasing, R4-2). */
+void esp_sd_stub_clear_planted(int drv);
+/* How often the adapter blanked a live binding on THIS drive (R4-2). */
+int esp_sd_stub_binding_clear_calls(int drv);
+/* R4-3 window probes: run inside the pinned cleanup ops. */
+extern void (*esp_sd_stub_f_sync_cb)(void);
+extern void (*esp_sd_stub_host_deinit_cb)(void);
 int esp_sd_stub_registered_pdrv(void);
 int esp_sd_stub_vol_alive(int drv);
 int esp_sd_stub_drv_alive(int drv);  /* pinned diskio impls[] entry alive  */

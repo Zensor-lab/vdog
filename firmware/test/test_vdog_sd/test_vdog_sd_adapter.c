@@ -288,9 +288,22 @@ void test_adapter_mount_uses_drive_prefixed_paths(void)
     adapter_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
-    TEST_ASSERT_EQUAL_STRING("0:/vdog_sd_qual.tmp", FAKE_SD.sdk_last_open_full);
-    TEST_ASSERT_EQUAL_STRING("0:/vdog_sd_qual.tmp",
-                             FAKE_SD.sdk_last_unlink_full);
+    { /* R4-4: candidate family name "<drive>:/<qualify>.NNN", same file
+       * opened and removed; the tag is exactly three digits.             */
+        const char *pre = "0:/vdog_sd_qual.tmp.";
+        size_t pl = strlen(pre);
+        TEST_ASSERT_EQUAL_INT(0, strncmp(FAKE_SD.sdk_last_open_full, pre, pl));
+        TEST_ASSERT_EQUAL_INT((int)(pl + 3u),
+                              (int)strlen(FAKE_SD.sdk_last_open_full));
+        TEST_ASSERT_TRUE(FAKE_SD.sdk_last_open_full[pl] >= '0' &&
+                         FAKE_SD.sdk_last_open_full[pl] <= '9');
+        TEST_ASSERT_TRUE(FAKE_SD.sdk_last_open_full[pl + 1u] >= '0' &&
+                         FAKE_SD.sdk_last_open_full[pl + 1u] <= '9');
+        TEST_ASSERT_TRUE(FAKE_SD.sdk_last_open_full[pl + 2u] >= '0' &&
+                         FAKE_SD.sdk_last_open_full[pl + 2u] <= '9');
+        TEST_ASSERT_EQUAL_STRING(FAKE_SD.sdk_last_open_full,
+                                 FAKE_SD.sdk_last_unlink_full);
+    }
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
 }
 
@@ -1124,66 +1137,54 @@ static void trap_volbase_mismatch(void)
 
 void test_adapter_rollback_attributes_current_registration_only(void)
 {
-    sdmmc_card_t *aliased;
+    sdmmc_card_t *hot;
     int fu0;
     int vf0;
     int q0;
+    int bc0;
 
     adapter_up();
     esp_sd_stub_mount_foreign_volume(); /* healthy FATFS owns drive 0      */
 
-    /* Baseline: our registration lands on drive 1 and comes down clean. */
+    /* Baseline (review 1.4 R4-2): our registration lands on drive 1, and
+     * the CLEAN unmount now blanks the s_cards[] binding the pinned layer
+     * leaves behind — the freed card address comes back cold, so the next
+     * allocation cannot alias a stale scan.                              */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
-    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_drv_cnt_card(s_hw.card));
+    hot = s_hw.card;
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_drv_cnt_card(hot));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_ctx_count());
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_cnt_card(hot));
+    TEST_ASSERT_TRUE(esp_sd_stub_binding_clear_calls(1) >= 1);
 
-    /* Face A — THE REVIEWER'S ALIAS: a foreign-style leaked teardown
-     * (esp_vfs_fat_unregister_path + ff_diskio_unregister never clear
-     * s_cards[]) leaves drive 1 naming our card address after a CLEAN
-     * unmount. The very next allocation lands on that hot address, so
-     * the pinned card scan answers 1 for our FRESH card — and a late
-     * (save_ctx OOM) failure must roll back by the drive THIS attempt
-     * acquired, not by the stale scan; the card then QUARANTINES (never
-     * freed back into the hot binding). Drive 3 carries a FOREIGN live
-     * registration on the same address, so the naive scan answer is 3:
-     * a drive whose callbacks must survive our unwind.                  */
-    esp_sd_stub_leak_registration = 1;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
-    aliased = s_hw.card;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
-    esp_sd_stub_leak_registration = 0;
-    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_drv_cnt_card(aliased));
-    esp_sd_stub_set_stale_impl(3, aliased); /* foreign + same hot address   */
-    TEST_ASSERT_EQUAL_UINT(2u, (unsigned)esp_sd_stub_drv_cnt_card(aliased));
-    esp_sd_stub_mount_fail_after_reg = 1;
+    /* Face A — THE REVIEWER'S ALIAS (foreign side): a leaked foreign
+     * teardown leaves drive 3's binding naming the card address. A mount
+     * whose fresh allocation lands there is radioactive — the pinned
+     * card-pointer scans would answer for drive 3 over ours — so the
+     * attempt is REFUSED before registering anything (transient, never a
+     * lockout: once the foreign binding vanishes the very next mount
+     * works). Drive 3's live callbacks are never touched.               */
+    esp_sd_stub_set_stale_impl(3, hot); /* foreign + hot address           */
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_drv_cnt_card(hot));
     TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_idf_mount(&A));
-    esp_sd_stub_mount_fail_after_reg = 0;
-    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_impl_alive(3)); /* live  */
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_impl_alive(3)); /* live */
     TEST_ASSERT_EQUAL_INT(1, esp_sd_stub_foreign_alive());
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_force_unmount_calls(3));
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_diskio_unreg_calls(3));
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_force_unmount_calls(0));
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)FAKE_SD.fs_force_unmount_foreign_calls);
-    /* (the baseline clean unmount already unregistered drive 1 once: >=1) */
-    TEST_ASSERT_TRUE(esp_sd_stub_diskio_unreg_calls(1) >= 1);
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_alive(1));
-    TEST_ASSERT_EQUAL_INT(1, vdog_sd_idf_card_quarantine_count()); /* hot   */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
-
-    /* Face B — RETRY under the same storm succeeds: fresh card, fresh
-     * address; the stale bindings (drives 1 and 3) misdirect nothing.   */
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    esp_sd_stub_clear_planted(3);       /* the owner finally releases       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A)); /* reusable (R4-2) */
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
-    TEST_ASSERT_EQUAL_INT(1, esp_sd_stub_foreign_alive());
-    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)esp_sd_stub_impl_alive(3));
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_force_unmount_calls(3));
-    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_force_unmount_calls(0));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
 
-    /* Face C — EARLY failure (mount_prepare face, nothing registered):
+    /* Face B — EARLY failure (mount_prepare face, nothing registered):
      * no drive is touched at all, and the card keeps a CLEAN address —
-     * released normally (device removed), never quarantined.            */
+     * released normally (device removed), never pinned.                 */
     fu0 = esp_sd_stub_force_unmount_calls(1);
     q0 = vdog_sd_idf_card_quarantine_count();
     esp_sd_stub_mount_fail_early = 1;
@@ -1193,30 +1194,134 @@ void test_adapter_rollback_attributes_current_registration_only(void)
                            (unsigned)esp_sd_stub_force_unmount_calls(1));
     TEST_ASSERT_EQUAL_INT(q0, vdog_sd_idf_card_quarantine_count()); /* none */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
-    /* Nothing was registered, nothing was quarantined, and the card is
-     * fully released: the socket is clean for the next mount (the exact
-     * device-release count is pinned by test_adapter_no_card_rollback). */
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_alive(1));
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_ctx_count());
 
-    /* Face D — the late ctx-NULL face (success reported, ctx absent):
-     * the SAME attributed unwind runs, quarantine grows once more.     */
+    /* Face C — THE ROUND-5 BLOCKER (reviewer's injection): the late
+     * save_ctx-OOM face with the medium UNREADABLE (f_getfree answers
+     * FR_NOT_READY, exactly what pinned find_volume does to a dead or
+     * removed card). Attribution is pure RAM, so the take-down still
+     * runs to completion: callbacks dead, volume forced down, binding
+     * blanked — and nothing is left live naming a freed card. The FULL
+     * mounted teardown must NOT run (no ctx ever landed).               */
     fu0 = esp_sd_stub_force_unmount_calls(1);
     vf0 = FAKE_SD.sdk_vfs_unmount_calls;
     q0 = vdog_sd_idf_card_quarantine_count();
+    bc0 = esp_sd_stub_binding_clear_calls(1);
+    esp_sd_stub_getfree_rc = 0x13; /* FR_NOT_READY: probe lies on a live reg */
     esp_sd_stub_mount_fail_after_reg = 1;
     TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_idf_mount(&A));
     esp_sd_stub_mount_fail_after_reg = 0;
-    TEST_ASSERT_EQUAL_INT(q0 + 1, vdog_sd_idf_card_quarantine_count());
-    /* The attributed unwind took the volume down (at least the rollback's
-     * own f_mount) while the FULL mounted teardown was NOT run (no ctx
-     * ever landed: the pinned unmount has nothing to route through).  */
+    esp_sd_stub_getfree_rc = 0;
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_alive(1));
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_impl_alive(1));
     TEST_ASSERT_TRUE(esp_sd_stub_force_unmount_calls(1) >= fu0 + 1);
+    TEST_ASSERT_TRUE(esp_sd_stub_binding_clear_calls(1) >= bc0 + 1);
     TEST_ASSERT_EQUAL_UINT((unsigned)vf0,
                            (unsigned)FAKE_SD.sdk_vfs_unmount_calls);
-    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_alive(1));
+    /* Clean take-down: no binding survives, so NO pin is needed (R4-2
+     * pins only what is still named).                                    */
+    TEST_ASSERT_EQUAL_INT(q0, vdog_sd_idf_card_quarantine_count());
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
 }
+
+/* Review 1.4 R4-2: the ALIASED-UNMOUNT face. Two bindings name the live
+ * card (ours on drive 1 + a foreign stale one on drive 2): the pinned
+ * unmount sees count 2, skips the card free AND the host release, and our
+ * own take-down must not free the still-named buffer. It is PINNED (never
+ * freed under a live binding) and RECYCLED by the sweep once the foreign
+ * binding provably vanishes — no lifetime quota, no lockout.            */
+/* R4-3 (the Reviewer's reproduction): the pad must stay SD-owned through
+ * the LAST hardware operation of a fatal teardown. Probes grab the pad
+ * from INSIDE the cleanup's f_sync (dirty bytes still flushing) and from
+ * inside the host release (the final hardware step): while the SDK can
+ * still move the medium, the LED side must be refused — no valid token
+ * may mint mid-flush. Only after the final op does the quiesce hook take
+ * the token down, and only then may an effect begin.                    */
+static int s_wp_rc_sync;
+static int s_wp_rc_host;
+static unsigned s_wp_hits;
+static vdog_sd_led_token_t s_wp_tok;
+
+static void wp_cb_sync(void)
+{
+    s_wp_tok = 0u;
+    s_wp_rc_sync = vdog_sd_idf_led_effect_begin(&A, VDOG_SD_LED_EFFECT_BLINK,
+                                                &s_wp_tok);
+    s_wp_hits++;
+}
+
+static void wp_cb_host(void)
+{
+    s_wp_tok = 0u;
+    s_wp_rc_host = vdog_sd_idf_led_effect_begin(&A, VDOG_SD_LED_EFFECT_BLINK,
+                                                &s_wp_tok);
+    s_wp_hits++;
+}
+
+void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void)
+{
+    vdog_sd_handle_t *h;
+    static uint8_t buf[1024];
+    uint32_t written = 0u;
+    vdog_sd_led_token_t tok = 0u;
+    unsigned i;
+    for (i = 0u; i < sizeof(buf); ++i) { buf[i] = (uint8_t)(i + 1u); }
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_sd_idf_mount(&A), "f3 mount");
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_SD, (int)vdog_sd_led_owner(&A.core.led));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/fatalpad.bin", 1, 1, (h = fake_sd_hcell())));
+    s_wp_rc_sync = s_wp_rc_host = 999;
+    s_wp_hits = 0u;
+    esp_sd_stub_f_sync_cb = wp_cb_sync;    /* pad probe mid-flush          */
+    esp_sd_stub_host_deinit_cb = wp_cb_host; /* pad probe at hw release    */
+    esp_sd_stub_f_write_rc = 1;            /* FR_DISK_ERR: fatal transport */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO,
+        vdog_sd_write(&A.core, h, buf, (uint32_t)sizeof(buf), &written));
+    esp_sd_stub_f_sync_cb = NULL;
+    esp_sd_stub_host_deinit_cb = NULL;
+    /* Both windows really ran — and NEITHER could get the pad: the
+     * reservation held through the flush and the hardware release.      */
+    TEST_ASSERT_EQUAL_UINT(2u, s_wp_hits);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_REFUSE, s_wp_rc_sync);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_REFUSE, s_wp_rc_host);
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)s_wp_tok); /* nothing ever minted */
+    /* Teardown completed: session down, card released, token finally
+     * down INSIDE the quiesce hook — the LED side can now take the pad. */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, (int)vdog_sd_led_owner(&A.core.led));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_idf_led_effect_begin(&A, VDOG_SD_LED_EFFECT_BLINK, &tok));
+    TEST_ASSERT_NOT_EQUAL(0u, (unsigned)tok);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_led_effect_end(&A, tok));
+}
+
+void test_adapter_aliased_unmount_pins_and_recycles_card(void)
+{
+    sdmmc_card_t *card;
+    int q0;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    card = s_hw.card;
+    esp_sd_stub_set_stale_impl(2, card); /* second binding, same address   */
+    TEST_ASSERT_EQUAL_UINT(2u, (unsigned)esp_sd_stub_drv_cnt_card(card));
+    q0 = vdog_sd_idf_card_quarantine_count();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    /* The pinned path skipped the free (cnt != 1): the buffer is still
+     * named by drive 2's binding — it must be PINNED, not freed.        */
+    TEST_ASSERT_EQUAL_INT(q0 + 1, vdog_sd_idf_card_quarantine_count());
+    /* Recovery: the foreign owner releases its stale binding ...         */
+    esp_sd_stub_clear_planted(2);
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_drv_cnt_card(card));
+    /* ... the next mount sweep frees the pinned buffer and proceeds.     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(q0, vdog_sd_idf_card_quarantine_count());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
 
 
 
@@ -1318,6 +1423,8 @@ void test_adapter_scratch_denied_is_io_not_readonly(void) {}
 
 void test_adapter_unconfigured_handle_cannot_reserve_pad(void) {}
 void test_adapter_rollback_attributes_current_registration_only(void) {}
+void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void) {}
+void test_adapter_aliased_unmount_pins_and_recycles_card(void) {}
 void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void) {}
 
 #endif /* ESP_PLATFORM */

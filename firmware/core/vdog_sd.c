@@ -197,21 +197,13 @@ static void teardown_resources(vdog_sd_t *sd)
 {
     unsigned i;
 
-    /* Review 1.4 R3-4: hand the session to the driver FIRST. The adapter
-     * releases the SD pad token inside its own pad-locked window before
-     * any handle close (each of which may block on driver-internal file
-     * locks) — a fatal I/O teardown can then never drop the reservation
-     * mid-close, and the release can never race the LED reservation
-     * pair's ownership/token assignments. Without the hook the plain
-     * release below still runs (host drivers, partial bring-up).       */
-    if (sd->cfg.drv != NULL && sd->cfg.drv->session_quiesce != NULL) {
-        sd->cfg.drv->session_quiesce(sd->cfg.drv->ctx);
-    }
-    if (vdog_sd_led_owner(&sd->led) == VDOG_SD_LED_SD) {
-        (void)vdog_sd_led_release(&sd->led, VDOG_SD_LED_SD, sd->led_token);
-    }
-    sd->led_token = 0u;
-
+    /* Review 1.4 R4-3: SD pad ownership is retained THROUGH the last
+     * hardware operation. Every handle close (each may flush dirty bytes
+     * to the medium), the filesystem unmount, and the card de-init run
+     * while the session still owns the shared CS/LED pad, so an LED
+     * effect can never be granted the pad mid-flush and toggle CS under
+     * an in-flight transfer. Only then does the token come down — and
+     * only inside the driver's serialized window (the hook).        */
     for (i = 0u; i < VDOG_SD_MAX_HANDLES; ++i) {
         if (sd->slots[i].used) {
             const vdog_sd_file_id_t fid = sd->slots[i].fid;
@@ -233,6 +225,18 @@ static void teardown_resources(vdog_sd_t *sd)
         (void)sd->cfg.drv->card_deinit(sd->cfg.drv->ctx);
     }
     sd->probed = 0u;
+    /* Review 1.4 R4-3 (cont.): after the final hardware op, the pad token
+     * drops inside the driver's own pad mutex (the session_quiesce hook,
+     * called LAST). A driver without the hook gets the plain release.
+     * If the hook cannot take its lock it KEEPS the reservation (fail-
+     * closed: the next lifecycle step retries) rather than dropping it
+     * unsynchronized — the core never releases over a live hook.       */
+    if (sd->cfg.drv != NULL && sd->cfg.drv->session_quiesce != NULL) {
+        sd->cfg.drv->session_quiesce(sd->cfg.drv->ctx);
+    } else if (vdog_sd_led_owner(&sd->led) == VDOG_SD_LED_SD) {
+        (void)vdog_sd_led_release(&sd->led, VDOG_SD_LED_SD, sd->led_token);
+        sd->led_token = 0u;
+    }
     sd->cap.valid = 0u;
     sd->cap.total_bytes = 0u;
     sd->cap.free_bytes = 0u;
@@ -651,110 +655,76 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
 }
 
 /* The qualification pattern, defined ONCE: chunk at logical position
- * `pos` holds qualify_byte(pos). The scratch-ownership evidence read
- * (review 1.4 R2-3) compares against this same generator, so sweep and
- * qualification can never drift apart. */
+ * `pos` holds qualify_byte(pos). Qualification writes and read-backs use
+ * this generator exclusively. It establishes CONTENT of our own fresh
+ * file only — never ownership of files we did not create (review 1.4
+ * R4-4: ownership is exclusive creation, not pattern matching).       */
 static uint8_t qualify_byte(uint32_t pos)
 {
     return (uint8_t)((pos * 31u) + 7u);
 }
 
-/* Review 1.4 R2-3 — evidence of ownership for a colliding qualification
- * scratch. The NAME is not evidence: an unrelated file at the scratch
- * path must survive qualification untouched. The incumbent is "ours" only
- * when its measured size equals the qualification pattern AND every byte
- * reads back equal to it — exactly what an interrupted qualification of
- * this core leaves behind. Any doubt (open fails, size differs, short
- * read, byte differs) says "stranger": preserve. Read-only traffic only;
- * this function never writes, removes or truncates. */
-/* Legacy sweep proof for the FIXED qualification path (review 1.4 R3-5):
- * an incumbent may be removed only when it provably carries at least
- * VDOG_SD_SCRATCH_PROOF_BYTES bytes of the qualification pattern, byte
- * for byte, and nothing beyond the pattern's length. An EMPTY (or short)
- * incumbent is NOT provably ours: zero bytes carry no ownership signal
- * at all — any unrelated empty file would match the old "every byte
- * that exists is ours" rule (the Reviewer's reproduction). Preserving it
- * and refusing stays the honest answer; candidate paths bypass it.   */
-#define VDOG_SD_SCRATCH_PROOF_BYTES 64u
-
-static int scratch_is_ours(vdog_sd_t *sd, const char *path)
-{
-    vdog_sd_file_id_t fid = 0u;
-    static uint8_t buf[VDOG_SD_CHUNK_MAX];
-    uint64_t sz = 0ull;
-    uint32_t off;
-    int rc;
-
-    if (path == NULL) {
-        return 0;
-    }
-
-    if (sd->cfg.drv->file_open(sd->cfg.drv->ctx, path, VDOG_SD_OF_READ,
-                               &fid) != VDOG_SD_DRV_OK) {
-        return 0;
-    }
-    if (sd->cfg.drv->file_size(sd->cfg.drv->ctx, fid, &sz) !=
-            VDOG_SD_DRV_OK ||
-        sz < (uint64_t)VDOG_SD_SCRATCH_PROOF_BYTES ||
-        sz > (uint64_t)VDOG_SD_QUALIFY_BYTES) {
-        (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
-        return 0; /* empty/short: unprovable (and strangers stay untouched) */
-    }
-    /* An interrupted qualification can leave any PREFIX of the pattern:
-     * zero bytes (killed right after the exclusive create), a few chunks,
-     * or the full 1024 (killed between write completion and removal).
-     * Every byte that exists must equal qualify_byte(pos); a stranger is
-     * caught at its first byte (1/256 per byte to fool, and it must fool
-     * ALL of them). Anything larger than the pattern is not ours.       */
-    for (off = 0u; off < (uint32_t)sz; ) {
-        const uint32_t want =
-            (uint32_t)(((uint64_t)sd->cfg.chunk_max >
-                        ((uint32_t)sz - off))
-                           ? ((uint32_t)sz - off)
-                           : sd->cfg.chunk_max);
-        uint32_t got = 0u, i;
-        rc = sd->cfg.drv->file_read(sd->cfg.drv->ctx, fid, (uint64_t)off,
-                                    buf, want, &got);
-        if (rc != VDOG_SD_DRV_OK || got != want) {
-            (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
-            return 0;
-        }
-        for (i = 0u; i < want; ++i) {
-            if (buf[i] != qualify_byte(off + i)) {
-                (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
-                return 0;
-            }
-        }
-        off += want;
-    }
-    (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
-    return 1;
-}
-
-/* Candidate scratch name i: the configured path itself, then the same
- * path with a bounded suffix (dot + digit): distinct names, same volume,
- * no traversal (path_is_clean's element rules still hold). */
+/* Candidate scratch names (review 1.4 R4-4): the configured path with a
+ * fixed-width session tag, "<qualify_path>.NNN" where NNN =
+ * (session + candidate) % 1000. Every name is a DISTINCT file we can
+ * exclusively create; a stranger at one name moves us to the next, and
+ * only the file THIS attempt created is ever unlinked. The session start
+ * rotates the window so power-loss leftovers from earlier sessions are
+ * left exactly as found, and mount survives any bounded number of them
+ * (there is no content-based sweep anymore). All names stay within the
+ * path-is-clean element rules (plain basename, single extension).    */
 static void scratch_candidate(const vdog_sd_t *sd, unsigned i,
                               char *out, size_t cap)
 {
     size_t n;
-    if (i == 0u || cap < 8u) {
-        n = strlen(sd->cfg.qualify_path);
-        if (n >= cap) {
-            n = cap - 1u;
-        }
-        memcpy(out, sd->cfg.qualify_path, n);
-        out[n] = '\0';
+    unsigned v;
+    if (cap < 5u) {
+        out[0] = '\0';
         return;
     }
     n = strlen(sd->cfg.qualify_path);
-    if (n + 3u >= cap) {
-        n = cap - 4u;
+    if (n + 5u > cap) {
+        n = cap - 5u; /* keep room for ".NNN\0" even for a long base    */
     }
     memcpy(out, sd->cfg.qualify_path, n);
+    v = (unsigned)(((unsigned long)sd->session + (unsigned long)i) % 1000ul);
     out[n] = '.';
-    out[n + 1u] = (char)('0' + (char)(i % 10u));
-    out[n + 2u] = '\0';
+    out[n + 1u] = (char)('0' + (char)(v / 100u));
+    out[n + 2u] = (char)('0' + (char)((v / 10u) % 10u));
+    out[n + 3u] = (char)('0' + (char)(v % 10u));
+    out[n + 4u] = '\0';
+}
+
+/* Case-insensitive "is this the scratch family?" test: "<base>.NNN" with
+ * exactly three digits (the qualification path itself matches separately
+ * via exact compare). Recording opens refuse the WHOLE family, so no
+ * session's scratch can ever be opened as a recording target.         */
+static int scratch_family_match(const char *path, const char *base)
+{
+    size_t k = 0u;
+    char a, b;
+    if (path == NULL || base == NULL) {
+        return 0;
+    }
+    for (; base[k] != '\0'; ++k) {
+        a = path[k];
+        b = base[k];
+        if (a >= 'A' && a <= 'Z') { a = (char)(a + 32); }
+        if (b >= 'A' && b <= 'Z') { b = (char)(b + 32); }
+        if (a != b) {
+            return 0;
+        }
+    }
+    if (path[k] != '.') {
+        return 0;
+    }
+    ++k;
+    if (path[k] < '0' || path[k] > '9' ||
+        path[k + 1u] < '0' || path[k + 1u] > '9' ||
+        path[k + 2u] < '0' || path[k + 2u] > '9') {
+        return 0;
+    }
+    return path[k + 3u] == '\0';
 }
 
 /* ---- path hygiene (plan v2 F4) ------------------------------------------ */
@@ -798,8 +768,10 @@ static int path_is_clean(const vdog_sd_t *sd, const char *path)
             elem_start = i + 1u;
         }
     }
-    /* The qualification scratch file is never a recording target. */
-    if (sd_str_ieq(path, sd->cfg.qualify_path)) {
+    /* The qualification scratch file — and its whole candidate family
+     * (review 1.4 R4-4) — is never a recording target. */
+    if (sd_str_ieq(path, sd->cfg.qualify_path) ||
+        scratch_family_match(path, sd->cfg.qualify_path)) {
         return 0;
     }
     return 1;
@@ -1121,9 +1093,9 @@ int vdog_sd_mount(vdog_sd_t *sd)
      * scratch is created EXCLUSIVELY (review 1.4 R1-4): FA_CREATE_ALWAYS
      * semantics could clobber a pre-existing file at that path, so the
      * driver must answer exclusive-create here. Collision semantics are
-     * clean and bounded: a stale scratch from an interrupted session is
-     * the only incumbent we accept — remove it once and retry the
-     * exclusive open once; a second collision is an honest fault. */
+     * clean and bounded (review 1.4 R4-4): ANY incumbent at a candidate
+     * name is a stranger — we move to the next candidate untouched and
+     * never remove what we did not create. */
     {
         const uint32_t qopts = VDOG_SD_OF_READ | VDOG_SD_OF_WRITE |
                                VDOG_SD_OF_CREATE;
@@ -1131,15 +1103,13 @@ int vdog_sd_mount(vdog_sd_t *sd)
         if (clock_now(sd, &t0) != VDOG_OK) {
             return fail_state(sd, VDOG_ERR_DRIVER, VDOG_SD_IO_FAULT);
         }
-        /* Review 1.4 R3-5: a scratch is OURS exactly when we exclusively
-         * created it THIS mount — never by content-guessing ownership of
-         * a file we did not create. Walk bounded candidate names; a
-         * collision with ANY incumbent (empty, foreign, half-written)
-         * moves to the next candidate untouched. The fixed configured
-         * path additionally gets the legacy sweep, but only with the
-         * byte-for-byte >= 64-byte pattern proof (a stale leftover from
-         * an interrupted qualification must not brick the mount). The
-         * only file ever unlinked is the one we created below.       */
+        /* Review 1.4 R3-5 + R4-4: a scratch is OURS exactly when we
+         * exclusively created it THIS mount — never by content-guessing
+         * ownership of a file we did not create. Walk bounded candidate
+         * names; a collision with ANY incumbent (empty, foreign,
+         * half-written, or a perfect lookalike of the public qualify
+         * pattern) moves to the next candidate untouched. NO sweep: the
+         * only file ever unlinked is the one we created below.        */
         sd->scratch_n = 0u;
         sd->scratch_mine = -1;
         rc = VDOG_SD_DRV_EXISTS;
@@ -1156,24 +1126,14 @@ int vdog_sd_mount(vdog_sd_t *sd)
             if (rc != VDOG_SD_DRV_EXISTS) {
                 break; /* genuine fault: honest session failure below     */
             }
-            if (cand == 0u) {
-                /* Legacy sweep of the fixed path ONLY: provable pattern
-                 * prefix (>= 64 bytes) or nothing happens. A stranger —
-                 * empty file included — survives untouched, and the
-                 * candidate walk continues to a name we can own.       */
-                if (scratch_is_ours(sd, sd->scratch[0]) &&
-                    sd->cfg.drv->file_remove(sd->cfg.drv->ctx,
-                                             sd->scratch[0]) ==
-                        VDOG_SD_DRV_OK) {
-                    rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx,
-                                                sd->scratch[0],
-                                                qopts, &qfid);
-                    if (rc == VDOG_SD_DRV_OK) {
-                        sd->scratch_mine = 0; /* created by THIS attempt   */
-                        break;
-                    }
-                }
-            }
+            /* Review 1.4 R4-4: NO content-based sweep anywhere. An
+             * incumbent at ANY candidate — empty, foreign, or a perfect
+             * byte-for-byte lookalike of the public qualification
+             * pattern — is a STRANGER: a fixed pattern establishes
+             * content, never ownership. We move to the next candidate
+             * untouched; the only file ever unlinked is the one THIS
+             * attempt exclusively created (removed at the end of
+             * qualification below).                                    */
         }
         if (rc == VDOG_SD_DRV_OK) {
             qfid_valid = 1u; /* registered before the second clock sample   */
@@ -1531,24 +1491,27 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
              * 0 after bytes landed or trails the medium's own end.       */
             const uint64_t room = (uint64_t)len - (uint64_t)done;
             uint64_t landed;
-            if (committed != VDOG_SD_COMMIT_UNKNOWN) {
-                /* The driver SPOKE (review 1.4 R3-6): its word — even
-                 * zero — outranks any estimate, capped at this chunk.  */
-                landed = (uint64_t)committed;
-                if (landed > (uint64_t)n) {
-                    landed = (uint64_t)n;
+            if (committed == VDOG_SD_COMMIT_UNKNOWN) {
+                /* Review 1.4 R4-5: a SILENT portable driver gets no
+                 * size-based guess. An overwrite never moves the file
+                 * size, so the old size fallback could report a whole
+                 * existing file as written when the driver admitted
+                 * nothing. The honest bounded answer: progress stops
+                 * where certainty ends — the stream offset does NOT
+                 * advance past this chunk, the caller already-completed
+                 * bytes stand, and the chunk outcome surfaces as
+                 * unverified. Not fatal: media-full stays recoverable. */
+                sd->slots[h->slot].offset = off; /* chunk start           */
+                if (written_out != NULL) {
+                    *written_out = done;
                 }
-            } else {
-                /* Driver could not say: size-delta fallback, still never
-                 * claiming 0 after bytes landed on an overwrite.      */
-                uint64_t sz = 0ull;
-                landed = 0ull;
-                if (sd->cfg.drv->file_size(sd->cfg.drv->ctx,
-                                           sd->slots[h->slot].fid,
-                                           &sz) == VDOG_SD_DRV_OK &&
-                    sz > off) {
-                    landed = sz - off;
-                }
+                return VDOG_ERR_SD_WRITE_UNKNOWN;
+            }
+            /* The driver SPOKE (review 1.4 R3-6): its word — even zero —
+             * outranks any estimate, capped at this chunk.              */
+            landed = (uint64_t)committed;
+            if (landed > (uint64_t)n) {
+                landed = (uint64_t)n;
             }
             if (landed > room) {
                 landed = room;

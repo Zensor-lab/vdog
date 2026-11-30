@@ -79,8 +79,15 @@ typedef struct {
     int remove_mid_file_ops;   /* nth file op "removes" the card (0 = off)  */
     int corrupt_writes;      /* writes are silently dropped (media lie)   */
     int quiesce_calls;         /* session_quiesce hook invocations (R3-4)  */
-    int quiesce_open_handles;  /* fake files still open at quiesce time     */
-    int closes_before_quiesce; /* file_closes the core ran BEFORE quiesce   */
+    int quiesce_release;       /* 1 (default): the hook releases the SD pad
+                                * token like the real adapter's does; 0:
+                                * keep the reservation (fail-closed face)  */
+    int quiesce_pad_was_sd;    /* 1 if the pad was SD-owned at LAST hook    */
+    int quiesce_open_handles;  /* core handle slots checked out at hook time */
+    int closes_before_quiesce; /* file_closes the core ran BEFORE quiesce    */
+    int write_silent_oos;      /* >0: vtable f_write reports media-full and
+                                * says NOTHING (committed_out untouched —
+                                * the driver-refuses-to-speak face, R4-5)  */
     int write_committed_override; /* >=0: OUT_OF_SPACE reports THIS as the
                                    * committed count (0 = nothing landed),
                                    * whatever actually hit the fake medium  */
@@ -165,6 +172,12 @@ void fake_sd_fill_config(vdog_sd_config_t *cfg, uint16_t chunk_max);
  * rotating arena. */
 vdog_sd_handle_t *fake_sd_hcell(void);
 const vdog_sd_driver_t *fake_sd_driver(void);
+/* Same driver minus the session_quiesce hook (review 1.4 R4-3): exercises
+ * the core's plain-release fallback and proves the hook is load-bearing. */
+const vdog_sd_driver_t *fake_sd_driver_no_quiesce(void);
+/* Bind the handle whose pad token the hook releases (mirrors the real
+ * adapter's ownership of its core handle). */
+void fake_sd_bind_core(vdog_sd_t *sd);
 int fake_sd_now_us(void *ctx, uint64_t *out_us);
 
 /* ---- scenario builders ---- */

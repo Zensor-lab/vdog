@@ -211,10 +211,13 @@ typedef struct vdog_sd_driver {
      * landed. The core pre-fills the out-param with VDOG_SD_COMMIT_
      * UNKNOWN; a driver that writes any other value (even 0) has SPOKEN,
      * and the core consumes that verdict as-is, capped at the request
-     * size. Only a driver that leaves the sentinel untouched could not
-     * say — and only then does the core fall back to a size-confirmed
-     * measurement. (Treating 0 as "unknown" was the round-3 defect: a
-     * truthful zero-commit overwrite reported the whole file as written.)*/
+     * size. (Treating 0 as "unknown" was the round-3 defect: a truthful
+     * zero-commit overwrite reported the whole file as written.) A
+     * driver that leaves the sentinel untouched on OUT_OF_SPACE has NOT
+     * spoken: the core does NOT guess from the file size (an overwrite
+     * never moves the size — the round-4 defect), and instead returns
+     * the bounded VDOG_ERR_SD_WRITE_UNKNOWN with the offset unadvanced
+     * past the chunk (review 1.4 R4-5). */
     int (*file_write)(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
                       const uint8_t *src, uint32_t len,
                       uint32_t *committed_out);
@@ -236,13 +239,23 @@ typedef struct vdog_sd_driver {
     void (*session_quiesce)(void *ctx);
 } vdog_sd_driver_t;
 
-/* Scratch ownership (review 1.4 R3-5): qualification walks a small list
- * of candidate paths starting at qualify_path. A file is OURS only if we
- * exclusively created it THIS mount; only that file is ever unlinked.
- * The fixed configured path additionally gets a legacy sweep, but only
- * with a byte-for-byte proof of a >= 64-byte qualification-pattern
- * prefix (see the mount code). */
-#define VDOG_SD_SCRATCH_CANDIDATES 4u
+/* The committed-byte verdict could not be established: the driver left
+ * the VDOG_SD_COMMIT_UNKNOWN sentinel in place while reporting
+ * OUT_OF_SPACE. The core then stops progress at the last verified byte,
+ * does NOT advance the stream offset over the unverified chunk, and
+ * reports this bounded (non-fatal) outcome — it never guesses from the
+ * file size (review 1.4 R4-5). */
+#define VDOG_ERR_SD_WRITE_UNKNOWN (-81)
+
+/* Scratch ownership (reviews 1.4 R3-5 + R4-4): qualification walks a
+ * bounded list of candidate paths — "<qualify_path>.NNN" with a
+ * session-rotated 3-digit tag — starting near the configured path. A
+ * file is OURS only if we exclusively created it THIS mount, and only
+ * that file is ever unlinked. There is NO content-based sweep: an
+ * incumbent at any candidate (empty, foreign, or byte-for-byte matching
+ * the public qualification pattern) is preserved untouched and the walk
+ * moves on. Recording opens refuse the whole family. */
+#define VDOG_SD_SCRATCH_CANDIDATES 8u
 
 /* file_write committed_out pre-fill (review 1.4 R3-6, see the vtable
  * contract): a driver that leaves this value untouched did not speak. */

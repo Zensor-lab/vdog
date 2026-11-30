@@ -26,6 +26,7 @@ static void to_ready(void)
     fake_sd_reset();
     fake_sd_fill_config(&CFG, 1024u);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    fake_sd_bind_core(&SD); /* the fake's quiesce hook owns this pad token  */
     TEST_ASSERT_EQUAL_INT(VDOG_SD_READY, vdog_sd_state(&SD));
 }
 
