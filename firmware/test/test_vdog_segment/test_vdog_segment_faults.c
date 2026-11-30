@@ -330,10 +330,259 @@ void test_f_writer_refused_while_sd_degraded(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(seg_sd()));
     ffs_counters_snapshot(snap);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE, app1(400u, 1000000ull, &cut));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(seg_writer()));
-    /* (nothing was ever published, so there is nothing on the card to
-     * ack: sync is honest-OK, append is refused on STATE)               */
+    /* [R1-H3] The frame-0 attempt BURNED its clip_id: the writer left
+     * ACTIVE, so every later call is a lifecycle refusal — sync included
+     * (the S-battery contract: sync answers STATE outside ACTIVE).      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE, vdog_segment_sync(seg_writer()));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
     TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap));
+}
+
+/* ==================== [R1] review-round regressions ===================== */
+
+void test_f_frame0_anchor_retry_burns_id(void)
+{
+    /* [R1-B1] active.json anchors THIS clip at the frame-0 t_us. A frame-0
+     * failure that cleanly repaired leaves that anchor published with NO
+     * durable frame: a retry at the SAME anchor is honest (v2 B1), a retry
+     * at a DIFFERENT t_us would falsify the published record — so the
+     * clip is disposed, the writer goes IDLE, and the burned ID is never
+     * reused.                                                            */
+    char id1[VDOG_SEG_ID_CHARS + 1u];
+    char id2[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    char act[VDOG_SD_PATH_MAX + 32u];
+    uint8_t cut;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), id1, dir));
+    seg_path(act, sizeof(act), "active.json");
+    ffs_rebase_scripts();
+    FFS_write_short_at = 2; /* frame 0's payload write (1 = active.json)  */
+    FFS_write_short_n = 5;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_WRITE, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+    /* same-anchor retry stays allowed (the v2 B1 promise, pinned)        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    /* Now the OTHER branch: a fresh writer, frame 0 fails at t=A, and the
+     * retry arrives at t=B != A — that would falsify the published
+     * anchor, so the clip is disposed and the ID is burned.              */
+    {
+        vdog_segment_config_t c;
+        seg_default_cfg(&c);
+        strcpy(c.boot_id, "33333333333333333333333333333333");
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_init(seg_writer(), seg_sd(), &c));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    ffs_rebase_scripts();
+    FFS_write_short_at = 2;
+    FFS_write_short_n = 5;
+    seg_path(act, sizeof(act), "active.json"); /* THIS attempt's record   */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_WRITE, app1(400u, 5000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+    /* retry at a DIFFERENT t_us: refused, clip disposed, IDLE            */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE, app1(400u, 6000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_IDLE, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_NULL(ffs_find(act));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), id2, dir));
+    TEST_ASSERT_TRUE(strcmp(id1, id2) != 0); /* burned ID, never reused   */
+}
+
+void test_f_index_write_failure_keeps_pairing(void)
+{
+    /* [R1-B1 index leg] The index line names bytes: when the INDEX write
+     * of frame 1 fails, both files roll back to the frame-0 boundary, the
+     * digests never saw the ghost bytes, and the same-anchor retry lands
+     * the frame exactly once.                                            */
+    vdog_segment_final_t fin;
+    char pay[VDOG_SD_PATH_MAX + 32u];
+    char idx[VDOG_SD_PATH_MAX + 32u];
+    uint8_t cut;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    seg_path(pay, sizeof(pay), "video.mjpg.part");
+    seg_path(idx, sizeof(idx), "frames.jsonl.part");
+    ffs_rebase_scripts();
+    FFS_write_short_at = 2; /* frame 1: write 1 = payload, 2 = index      */
+    FFS_write_short_n = 3;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_WRITE, app1(410u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_UINT32(400u, node_size(pay)); /* frame 0 only       */
+    {
+        uint8_t buf[512];
+        int n = ffs_read_back(idx, buf, sizeof(buf) - 1u);
+        int lines = 0;
+        int i;
+        buf[n > 0 ? n : 0] = '\0';
+        for (i = 0; i < n; ++i) {
+            if (buf[i] == '\n') { lines++; }
+        }
+        TEST_ASSERT_EQUAL_INT(1, lines); /* the failed line never landed  */
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(410u, 1066667ull, &cut)); /* retry */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT64(810ull, fin.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT32(2u, fin.frame_count);
+    {
+        uint8_t buf[2048];
+        char sha[VDOG_SHA256_HEX_CHARS + 1u];
+        int n = ffs_read_back(pay, buf, sizeof(buf));
+        TEST_ASSERT_EQUAL_INT(810, n);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, seg_sha_hex(buf, (size_t)n, sha));
+        TEST_ASSERT_EQUAL_STRING(sha, fin.payload_sha256); /* clean digest */
+    }
+}
+
+void test_f_repair_truncate_failure_faults(void)
+{
+    /* [R1-B1 repair leg] If the rollback itself fails the pairing cannot
+     * be guaranteed: FAULT, never a same-segment retry.                  */
+    uint8_t cut;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    ffs_rebase_scripts();
+    FFS_write_short_at = 2; /* frame 0 payload lands 5 of 400             */
+    FFS_write_short_n = 5;
+    FFS_fail_at[FFS_OP_TRUNC] = 1; /* the rollback truncate fails         */
+    FFS_fail_rc[FFS_OP_TRUNC] = VDOG_SD_DRV_IO;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED,
+                          vdog_segment_close(seg_writer(),
+                                             VDOG_SEG_CLOSE_SHUTDOWN));
+}
+
+void test_f_sync_after_card_gone_faults(void)
+{
+    /* [R1-H1] A published segment whose session dies: the sync can never
+     * complete, so it is FATAL immediately — not a retryable pass while
+     * the writer pretends to be ACTIVE.                                  */
+    unsigned snap[FFS_OP_COUNT];
+    uint8_t cut;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* published */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(seg_sd()));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, vdog_segment_sync(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED,
+                          vdog_segment_close(seg_writer(),
+                                             VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED, app1(400u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap)); /* silence        */
+}
+
+void test_f_clock_failure_preserves_persisted(void)
+{
+    /* [R1-H2] An unstampable sync pass must not burn sync_passes, must
+     * not reset the retry streak, and must NEVER wipe the previously
+     * acknowledged persisted_frames watermark (the old code zeroed it:
+     * a lying clock made durable bytes look undurable).                  */
+    vdog_segment_metrics_t m;
+    vdog_segment_config_t c;
+    uint8_t cut;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;        /* the SCRIPTABLE writer clock        */
+    c.sync_period_us = 1000000000ull; /* only the FIRST pass is due        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* due  */
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(410u, 1500000ull, &cut)); /* not  */
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    {
+        uint64_t passes = 0u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+        passes = m.sync_passes;
+        ffs_rebase_scripts();
+        FFS_wfail_at = 1; /* the sync pass cannot be stamped               */
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, vdog_segment_sync(seg_writer()));
+        TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+        TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+        TEST_ASSERT_TRUE(m.sync_passes == passes); /* NOT burned            */
+        TEST_ASSERT_TRUE(m.clock_failures >= 1u);
+        TEST_ASSERT_TRUE(m.sync_failures >= 1u);
+    }
+    /* A healthy pass afterwards acks both frames and clears the streak.  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(seg_writer()));
+    TEST_ASSERT_EQUAL_UINT32(2u, vdog_segment_persisted_frames(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+}
+
+void test_f_finalize_failure_keeps_prior_record(void)
+{
+    /* [R1-B2] A finalize that fails halfway must never clobber the still
+     * UNCONSUMED record of the previous segment: the record is published
+     * only after every flush, close and digest answered OK.              */
+    vdog_segment_final_t a;
+    vdog_segment_final_t b;
+    uint8_t cut;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(410u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &a));
+    TEST_ASSERT_EQUAL_UINT32(2u, a.frame_count);
+    /* The record is deliberately NOT consumed: it is still owed.          */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(300u, 2000000ull, &cut));
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_SYNC] = 1; /* finalize's payload flush fails        */
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_IO;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    /* The harvest still answers the PREVIOUS complete record, byte for
+     * byte — never a half-frozen identity block with zero digests.        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &b));
+    TEST_ASSERT_EQUAL_UINT32(2u, b.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(810ull, b.payload_bytes);
+    TEST_ASSERT_EQUAL_STRING(a.payload_sha256, b.payload_sha256);
+    TEST_ASSERT_EQUAL_STRING(a.index_sha256, b.index_sha256);
+    TEST_ASSERT_EQUAL_STRING(a.clip_id, b.clip_id);
+}
+
+void test_f_cutover_cut_flag_when_republish_fails(void)
+{
+    /* [R1-M5] *cut means "a record froze inside this call — harvest it",
+     * even when the NEXT segment then fails to publish.                  */
+    vdog_segment_final_t fin;
+    uint8_t cut = 0u;
+    vdog_segment_config_t c;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.duration_target_us = 1000000ull; /* cut over once rel crosses 1 s    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_MKDIR] = 1; /* the fresh segment cannot publish     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_ACTIVE_PUBLISH,
+                          app1(400u, 2500000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(1u, cut); /* the frozen record IS owed         */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_DURATION, (int)fin.close_reason);
 }

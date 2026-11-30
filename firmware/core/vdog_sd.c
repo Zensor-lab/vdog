@@ -1982,23 +1982,28 @@ int vdog_sd_ensure_prefix(vdog_sd_t *sd)
         return VDOG_ERR_INVALID_ARG;
     }
     pfx = sd->cfg.record_prefix;
-    if (pfx == NULL) {
+    if (pfx == NULL || pfx[0] == '\0') {
         return VDOG_ERR_INVALID_ARG; /* unconfigured: nothing to ensure   */
     }
-    if (sd->state != VDOG_SD_QUALIFIED) {
-        sd->stats.refused_prequal += 1u;
-        return VDOG_ERR_SD_NOT_QUALIFIED;
+    /* [R1-M1] The ENTIRE prefix is validated in a pure pass FIRST —
+     * before the QUALIFIED gate and before a single dir_make: a
+     * malformed config refuses with the same code and ZERO side
+     * effects whether or not the session is live. A backslash is never
+     * a path separator on this volume and is refused outright.       */
+    {
+        size_t k;
+        if (pfx[0] != '/') {
+            return VDOG_ERR_INVALID_ARG; /* must be absolute            */
+        }
+        for (k = 0u; pfx[k] != '\0'; ++k) {
+            if (pfx[k] == '\\') {
+                return VDOG_ERR_INVALID_ARG; /* no backslash faces       */
+            }
+        }
     }
-    if (sd->cfg.drv->dir_make == NULL) {
-        return VDOG_ERR_SD_NO_ENTRY;
-    }
-    /* Walk the configured prefix component by component. A trailing
-     * separator terminates the walk cleanly (the shipped prefixes end
-     * with one); an empty or dot element is a malformed config. EXISTS
-     * at any step means the component is already there — OK, not an
-     * error [v2 B3].                                                  */
     while (pfx[n] != '\0') {
         size_t start;
+        size_t elen;
         if (pfx[n] != '/') {
             return VDOG_ERR_INVALID_ARG; /* must be absolute            */
         }
@@ -2012,24 +2017,53 @@ int vdog_sd_ensure_prefix(vdog_sd_t *sd)
         while (pfx[n + 1u] != '\0' && pfx[n + 1u] != '/') {
             n++;
         }
-        {
-            const size_t elen = (n + 1u) - start;
-            if (elen == 0u || (elen == 1u && pfx[start] == '.') ||
-                (elen == 2u && pfx[start] == '.' &&
-                 pfx[start + 1u] == '.') ||
-                w + 1u + elen > VDOG_SD_PATH_MAX) {
-                return VDOG_ERR_INVALID_ARG; /* traversal / overflow      */
-            }
-            walk[w] = '/';
-            memcpy(walk + w + 1u, pfx + start, elen);
-            w += 1u + elen;
-            walk[w] = '\0';
+        elen = (n + 1u) - start;
+        if (elen == 0u || (elen == 1u && pfx[start] == '.') ||
+            (elen == 2u && pfx[start] == '.' &&
+             pfx[start + 1u] == '.') ||
+            w + 1u + elen > VDOG_SD_PATH_MAX) {
+            return VDOG_ERR_INVALID_ARG; /* traversal / overflow          */
         }
-        n++; /* step over the separator (or finish) */
+        walk[w] = '/';
+        memcpy(walk + w + 1u, pfx + start, elen);
+        w += 1u + elen;
+        walk[w] = '\0';
         if (sd_str_ieq(walk, sd->cfg.qualify_path) ||
             scratch_family_match(walk, sd->cfg.qualify_path)) {
             return VDOG_ERR_INVALID_ARG; /* scratch collision refused    */
         }
+        n++; /* step over the separator (or finish) */
+    }
+
+    /* Validated: only now the session gates (same verdicts as before). */
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->dir_make == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    /* Execution walk: every component already passed the pure pass.
+     * EXISTS at any step means the component is already there — OK,
+     * not an error [v2 B3].                                            */
+    n = 0u;
+    w = 0u;
+    while (pfx[n] != '\0') {
+        size_t start;
+        size_t elen;
+        if (pfx[n + 1u] == '\0') {
+            break;
+        }
+        start = n + 1u;
+        while (pfx[n + 1u] != '\0' && pfx[n + 1u] != '/') {
+            n++;
+        }
+        elen = (n + 1u) - start;
+        walk[w] = '/';
+        memcpy(walk + w + 1u, pfx + start, elen);
+        w += 1u + elen;
+        walk[w] = '\0';
+        n++;
         rc = sd->cfg.drv->dir_make(sd->cfg.drv->ctx, walk);
         if (rc != VDOG_SD_DRV_OK && rc != VDOG_SD_DRV_EXISTS) {
             sd->last_error = (uint8_t)rc;

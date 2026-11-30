@@ -185,8 +185,10 @@ static void sha256_feed_blocks(vdog_sha256_t *s, const uint8_t *data,
 
 int vdog_sha256_update(vdog_sha256_t *s, const uint8_t *data, size_t len)
 {
+    /* [R1-L1] The bound must be on LEN itself: (uint64_t)len << 3 could
+     * itself wrap on a 64-bit host before ever being compared. */
     if (s == NULL || s->sealed != 0u || data == NULL ||
-        (len != 0u && s->len_bits > (UINT64_MAX - ((uint64_t)len << 3)))) {
+        (uint64_t)len > ((UINT64_MAX - s->len_bits) >> 3)) {
         return VDOG_ERR_INVALID_ARG;
     }
     s->len_bits += (uint64_t)len << 3;

@@ -41,6 +41,15 @@ void test_s_id_validators(void);
 void test_s_label_clock_validators(void);
 void test_s_final_path_builder(void);
 void test_f_partial_write_repaired(void);
+void test_f_sync_failures_retryable_before_budget(void);
+void test_f_frame0_anchor_retry_burns_id(void);
+void test_f_index_write_failure_keeps_pairing(void);
+void test_f_repair_truncate_failure_faults(void);
+void test_f_sync_after_card_gone_faults(void);
+void test_f_clock_failure_preserves_persisted(void);
+void test_f_finalize_failure_keeps_prior_record(void);
+void test_f_cutover_cut_flag_when_republish_fails(void);
+void test_cutover_oversized_frame_drops_size(void);
 void test_f_silent_drop_not_finalized(void);
 void test_f_rename_fault_keeps_tmp(void);
 void test_f_sync_budget_storage_fault(void);
@@ -342,12 +351,18 @@ void test_seg_frame0_failure_advances_seq(void)
 
     seg_ready();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id1, dir));
     /* First payload write lands nothing (media lie) -> append fails.   */
     FFS_write_silent = 1;
     seg_mkframe(FRAME, 420u, 0u);
     TEST_ASSERT_NOT_EQUAL(VDOG_OK, app(&W, FRAME, 420u, FFS_clock, &cut));
     TEST_ASSERT_NOT_EQUAL(VDOG_SEGMENT_FAULT, vdog_segment_state(&W));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id1, dir));
+    /* [R1-H3] The frame-0 attempt BURNED this clip_id: the writer left
+     * ACTIVE — a later append cannot reuse it, only begin() can.        */
+    if (vdog_segment_state(&W) == VDOG_SEGMENT_ACTIVE) {
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                              app(&W, FRAME, 420u, FFS_clock, &cut));
+    }
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_abort(&W));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id2, dir));
@@ -481,6 +496,7 @@ void test_t_uint53_hook_order(void)
     X(test_cutover_hard_cap)                                                  \
     X(test_cutover_payload_limit)                                             \
     X(test_cutover_frame_limit)                                               \
+    X(test_cutover_oversized_frame_drops_size)                                \
     X(test_cutover_index_limit)                                               \
     X(test_cutover_reason_codes_begin_again)                                  \
     X(test_s_frame_size_gate)                                                 \
@@ -492,6 +508,14 @@ void test_t_uint53_hook_order(void)
     X(test_s_label_clock_validators)                                          \
     X(test_s_final_path_builder)                                              \
     X(test_f_partial_write_repaired)                                          \
+    X(test_f_sync_failures_retryable_before_budget)                           \
+    X(test_f_frame0_anchor_retry_burns_id)                                    \
+    X(test_f_index_write_failure_keeps_pairing)                               \
+    X(test_f_repair_truncate_failure_faults)                                  \
+    X(test_f_sync_after_card_gone_faults)                                     \
+    X(test_f_clock_failure_preserves_persisted)                               \
+    X(test_f_finalize_failure_keeps_prior_record)                             \
+    X(test_f_cutover_cut_flag_when_republish_fails)                           \
     X(test_f_silent_drop_not_finalized)                                       \
     X(test_f_rename_fault_keeps_tmp)                                          \
     X(test_f_sync_budget_storage_fault)                                       \

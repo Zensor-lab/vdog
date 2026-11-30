@@ -2,7 +2,8 @@
  * vdog portable indexed segment writer (package 1.5 —
  * docs/plans/1.5-assignment.md). Pure C11, host-tested; the identical
  * sources build in the host `native` test environment and for the
- * target through components/vdog_segment. The card is reached ONLY
+ * target through the components/vdog_sd registration (plan v2 §11
+ * D-15.1). The card is reached ONLY
  * through an already-QUALIFIED vdog_sd_t (package 1.4): the QUALIFIED
  * gate, path hygiene, chunking, handle ownership and latency truth
  * stay single-owner in that module — this writer adds clip identity,
@@ -174,7 +175,11 @@ typedef struct {
     uint32_t jpeg_quality;       /* driver quality parameter, >=0 (schema)   */
     vdog_seg_clock_t clock;      /* static mapping when map_clock == NULL    */
     const char *firmware_version;   /* 1..4096, charset [0-9A-Za-z._+-]      */
-    const char *hardware_revision;  /* same rule                              */
+    const char *hardware_revision;  /* same rule; BOTH strings are borrowed
+                                     * from init onward: the writer stores
+                                     * the pointers and re-reads them at
+                                     * every active.json publish, so they
+                                     * must outlive the vdog_segment_t      */
     uint32_t clip_seq_start;     /* default 0; seq never reused in a boot    */
     uint64_t capture_order_start;/* <= UINT53_MAX (sequential fallback seed) */
     /* 0 in any limit/period field below selects the documented default. */
@@ -269,7 +274,6 @@ typedef struct {
  * line buffer and the bookkeeping below (plan §1.5 "no whole-segment
  * buffer"). */
 typedef struct {
-    const vdog_segment_config_t *cfg_ro; /* stored copy below              */
     vdog_segment_config_t cfg;
     vdog_sd_t *sd;
     vdog_segment_state_t state;
@@ -343,15 +347,20 @@ int vdog_segment_begin(vdog_segment_t *w);
 /* The hot path (never buffers; caller keeps ownership of data and of
  * the 1.3 capture-buffer release). t_us is the ABSOLUTE capture time;
  * the writer stores base on frame 0 and emits relative values.
- * *cut (optional) is set 1 exactly when an auto-cutover happened
- * inside this call and the frame landed in the NEW segment (H4).
+ * *cut (optional) is set 1 whenever a finalize_segment() inside this
+ * call SUCCEEDED — i.e. a record is ready to harvest via
+ * vdog_segment_finalized() [R1-M5] — even if the fresh begin() or the
+ * frame-0 publish afterwards failed. It does NOT by itself claim the
+ * triggering frame landed (on VDOG_OK after a cutover it did).
  * Returns VDOG_OK, a distinct drop return (L2), or one of
  * VDOG_ERR_SEG_* — see the code comments above. */
 int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
                         uint64_t t_us, uint8_t *cut);
 
 /* Force one payload-then-index sync pass now (same rules as the
- * cadence). VDOG_OK / VDOG_ERR_SEG_SYNC / VDOG_ERR_SEG_STATE. */
+ * cadence, durability budget enforced afterwards [R1-H1]).
+ * VDOG_OK / VDOG_ERR_SEG_SYNC / VDOG_ERR_SEG_STATE /
+ * VDOG_ERR_SEG_FAULTED. */
 int vdog_segment_sync(vdog_segment_t *w);
 
 /* Close the ACTIVE segment. 0 frames => dispose (no record); >=1

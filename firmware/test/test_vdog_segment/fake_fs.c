@@ -472,8 +472,9 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         memset(n->data + n->size, 0, (size_t)(size - n->size));
     }
     n->size = (uint32_t)size;
-    n->synced = n->size; /* metadata shrink lands immediately (FatFs)    */
-    n->ever_flushed = 1u;
+    /* [R1-L6] A truncate is NOT a durability event: real FatFs answers
+     * f_truncate without landing anything. The shrink only becomes
+     * visible-durable at the next f_sync/f_close — never claim it here. */
     return VDOG_SD_DRV_OK;
 }
 

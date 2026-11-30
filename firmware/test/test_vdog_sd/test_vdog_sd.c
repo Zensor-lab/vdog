@@ -89,6 +89,11 @@ extern void test_dirs_mkdir_verdicts(void);
 extern void test_dirs_rename_contract(void);
 extern void test_dirs_rename_gates_zero_calls(void);
 extern void test_dirs_remove_model(void);
+extern void test_dirs_ensure_prefix_bad_config_zero_side_effects(void);
+extern void test_dirs_ensure_prefix_prequalified_refuses(void);
+extern void test_dirs_ensure_prefix_exists_ok(void);
+extern void test_dirs_ensure_prefix_missing_vtable(void);
+extern void test_dirs_sdk_face_drive_scoped(void);
 extern void test_dirs_parent_required_for_create(void);
 
 static vdog_sd_t SD;
@@ -2568,6 +2573,11 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_dirs_rename_contract);                                            \
     RUN_TEST(test_dirs_rename_gates_zero_calls);                                    \
     RUN_TEST(test_dirs_remove_model);                                               \
+    RUN_TEST(test_dirs_ensure_prefix_bad_config_zero_side_effects);                 \
+    RUN_TEST(test_dirs_ensure_prefix_prequalified_refuses);                         \
+    RUN_TEST(test_dirs_ensure_prefix_exists_ok);                                    \
+    RUN_TEST(test_dirs_ensure_prefix_missing_vtable);                               \
+    RUN_TEST(test_dirs_sdk_face_drive_scoped);                                      \
     RUN_TEST(test_dirs_parent_required_for_create);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3

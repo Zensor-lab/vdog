@@ -2,7 +2,7 @@
  * vdog portable incremental integrity primitives (package 1.5 —
  * docs/plans/1.5-assignment.md §4.1). Pure C11, host-tested; the same
  * sources build in the host `native` test environment and for the
- * target (components/vdog_segment registers them).
+ * target (the components/vdog_sd registration, plan v2 §11 D-15.1).
  *
  * Why this module exists: media-format.md §2 pins per-frame CRC-32 and
  * per-file SHA-256, firmware.md §4 demands INCREMENTAL media/index

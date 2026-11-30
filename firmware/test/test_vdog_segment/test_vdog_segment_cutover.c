@@ -149,6 +149,38 @@ static void mut_frames2(vdog_segment_config_t *c)
     c->frame_limit = 2u;
 }
 
+/* [R1-M2] A frame that could never fit even an EMPTY segment is a SIZE
+ * drop, never a cutover into a segment where it still cannot fit.        */
+static void mut_payload500(vdog_segment_config_t *c)
+{
+    c->payload_limit = 500ull;
+}
+
+void test_cutover_oversized_frame_drops_size(void)
+{
+    vdog_segment_metrics_t m;
+    unsigned snap[FFS_OP_COUNT];
+    uint8_t cut = 9u;
+
+    seg_ready_with(mut_payload500);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    ffs_counters_snapshot(snap);
+    /* 600 B > the WHOLE payload_limit: honest size drop, no finalize,
+     * no cutover, zero driver traffic for the doomed frame.              */
+    TEST_ASSERT_EQUAL_INT(VDOG_SEG_DROPPED_SIZE, app1(600u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+    /* the healthy frame after it still lands in the same segment          */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(100u, 1133334ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_EQUAL_UINT64(1u, m.frames_dropped_size);
+    TEST_ASSERT_EQUAL_UINT64(0u, m.cutovers);
+    TEST_ASSERT_EQUAL_UINT64(2u, m.frames_retained);
+}
+
 void test_cutover_frame_limit(void)
 {
     vdog_segment_final_t fin;
@@ -191,6 +223,11 @@ static void mut_pay_over(vdog_segment_config_t *c)
     c->payload_limit = VDOG_SEG_PAYLOAD_MAX + 1ull;
 }
 static void mut_dim_over(vdog_segment_config_t *c) { c->height = 1601u; }
+/* [R1-M2] Minimal viability: a limit under which NO legal frame (>=4 B
+ * SOI..EOI) or no shortest index line could ever fit is a CONFIG error at
+ * init, never a runtime drop storm (0 stays the "use default" sentinel). */
+static void mut_pay_tiny(vdog_segment_config_t *c) { c->payload_limit = 3ull; }
+static void mut_index_tiny(vdog_segment_config_t *c) { c->index_limit = 63ull; }
 
 void test_cutover_index_limit(void)
 {
@@ -319,6 +356,8 @@ void test_s_limits_gate(void)
     REJECT(mut_frames_over);
     REJECT(mut_index_over);
     REJECT(mut_dim_over);
+    REJECT(mut_pay_tiny);   /* [R1-M2] no frame could ever fit            */
+    REJECT(mut_index_tiny); /* [R1-M2] no index line could ever fit       */
 #undef REJECT
     /* bounds themselves are inclusive */
     seg_default_cfg(&c);
@@ -433,6 +472,24 @@ void test_s_label_clock_validators(void)
         TEST_ASSERT_TRUE(vdog_segment_valid_label(big));
     }
     TEST_ASSERT_TRUE(vdog_segment_valid_clock_utc("2026-01-02T03:04:05.678Z"));
+    /* [R1-M1 calendar] the REAL Gregorian rules, boundary years included */
+    TEST_ASSERT_TRUE(vdog_segment_valid_clock_utc("2000-02-29T00:00:00.000Z"));
+    TEST_ASSERT_TRUE(vdog_segment_valid_clock_utc("2024-02-29T23:59:59.999Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2025-02-29T00:00:00.000Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2100-02-29T00:00:00.000Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2024-02-30T00:00:00.000Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2024-13-01T00:00:00.000Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2024-01-01T24:00:00.000Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2024-01-01T00:60:00.000Z"));
+    TEST_ASSERT_EQUAL_INT(0,
+        vdog_segment_valid_clock_utc("2024-01-01T00:00:60.000Z"));
+    TEST_ASSERT_EQUAL_INT(0, vdog_segment_valid_clock_utc(NULL));
     TEST_ASSERT_EQUAL_INT(0,
         vdog_segment_valid_clock_utc("2026-01-02 03:04:05.678Z"));
     TEST_ASSERT_EQUAL_INT(0,
@@ -486,4 +543,29 @@ void test_s_final_path_builder(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_segment_final_path(NULL, "video.mjpg", path,
                                                   sizeof(path)));
+    /* [R1-L4] The builder is 1.6's only path source: separators, dot
+     * components and a non-absolute/empty clip_dir never compose.        */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_segment_final_path(&fin, "a/b", path,
+                                                  sizeof(path)));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_segment_final_path(&fin, "a\\b", path,
+                                                  sizeof(path)));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_segment_final_path(&fin, ".", path,
+                                                  sizeof(path)));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_segment_final_path(&fin, "..", path,
+                                                  sizeof(path)));
+    {
+        vdog_segment_final_t bad = fin;
+        bad.clip_dir[0] = '\0';
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              vdog_segment_final_path(&bad, "video.mjpg", path,
+                                                      sizeof(path)));
+        strcpy(bad.clip_dir, "vdog/v1/clips/x"); /* relative: refused     */
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              vdog_segment_final_path(&bad, "video.mjpg", path,
+                                                      sizeof(path)));
+    }
 }

@@ -231,6 +231,13 @@ static int seg_limits_valid(vdog_segment_config_t *c)
         c->index_limit > VDOG_SEG_INDEX_MAX) {
         return 0;
     }
+    /* [R1-M2] Minimal viability: a config under which NO legal frame
+     * (>=4 B SOI..EOI) or no shortest-possible index line could ever
+     * fit is a config error at init, not a runtime drop storm. */
+    if (c->payload_limit < 4u || c->index_limit < 64u ||
+        c->frame_limit < 1u) {
+        return 0;
+    }
     if (c->capture_order_start > VDOG_SEG_UINT53_MAX) {
         return 0;
     }
@@ -713,7 +720,11 @@ static uint64_t active_record_max_len(const vdog_segment_t *w)
     } else {
         worst = w->cfg.clock;
     }
-    act_emit_active(&out, w, w->next_order, UINT64_MAX, &worst);
+    /* [R1-L3] Emitted integers are capped at UINT53_MAX (frames above
+     * it are refused): measuring with 20 digits would understate the
+     * bound the writer can actually emit. */
+    act_emit_active(&out, w, w->next_order, (uint64_t)VDOG_SEG_UINT53_MAX,
+                    &worst);
     return out.total;
 }
 
@@ -803,16 +814,30 @@ int vdog_segment_begin(vdog_segment_t *w)
         }
         order = w->next_order;
     }
-    if (!make_ids(w, seq)) {
-        return VDOG_ERR_SEG_CONFIG; /* cannot happen: ids are internal     */
-    }
-    /* [v2 M1] The 16 KiB active invariant is decided HERE, before any
-     * disk involvement, using the widest digits still unknown (the
-     * frame-0 t_us and a hook-supplied clock): a record that could
-     * never be legal denies begin with ZERO driver calls — never
-     * truncated, never partially written. */
-    if (active_record_max_len(w) > (uint64_t)VDOG_SEG_ACTIVE_MAX) {
-        return VDOG_ERR_SEG_CONFIG;
+    {
+        /* [R1-L7] A failed begin() must not perturb what a prior
+         * ACTIVE/FINALIZED segment reports through
+         * vdog_segment_current_id(): measure with the candidate IDs,
+         * but restore the previous ones on every refusal. */
+        char keep_id[VDOG_SEG_ID_CHARS + 1u];
+        char keep_dir[VDOG_SD_PATH_MAX + 1u];
+        memcpy(keep_id, w->clip_id, sizeof(keep_id));
+        memcpy(keep_dir, w->clip_dir, sizeof(keep_dir));
+        if (!make_ids(w, seq)) {
+            memcpy(w->clip_id, keep_id, sizeof(w->clip_id));
+            memcpy(w->clip_dir, keep_dir, sizeof(w->clip_dir));
+            return VDOG_ERR_SEG_CONFIG; /* cannot happen: ids are internal     */
+        }
+        /* [v2 M1] The 16 KiB active invariant is decided HERE, before any
+         * disk involvement, using the widest digits still unknown (the
+         * frame-0 t_us and a hook-supplied clock): a record that could
+         * never be legal denies begin with ZERO driver calls — never
+         * truncated, never partially written. */
+        if (active_record_max_len(w) > (uint64_t)VDOG_SEG_ACTIVE_MAX) {
+            memcpy(w->clip_id, keep_id, sizeof(w->clip_id));
+            memcpy(w->clip_dir, keep_dir, sizeof(w->clip_dir));
+            return VDOG_ERR_SEG_CONFIG;
+        }
     }
     w->capture_order = order;
     w->next_order = order + 1u;
@@ -848,12 +873,29 @@ int vdog_segment_begin(vdog_segment_t *w)
 
 /* One payload-then-index sync pass (plan v2 M4/B2 ordering: payload
  * bytes are durable before the index line that names them). Returns
- * VDOG_OK or VDOG_ERR_SEG_SYNC; never changes state. */
+ * VDOG_OK or VDOG_ERR_SEG_SYNC. [R1-H1] A session that left QUALIFIED
+ * under us is an immediate fatal breach, never a retryable pass.
+ * [R1-H2] The clock is sampled BEFORE any bookkeeping mutates: an
+ * unstampable pass must not burn sync_passes, must not reset the retry
+ * streak, and must not wipe previously acknowledged persisted_frames. */
 static int do_sync_pass(vdog_segment_t *w)
 {
     int rc1 = VDOG_OK;
     int rc2 = VDOG_OK;
+    uint64_t now = 0u;
 
+    if (vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED) {
+        w->m.sync_failures += 1u;
+        w->sync_fail_streak += 1u;
+        enter_fault(w);
+        return VDOG_ERR_SEG_SYNC;
+    }
+    if (w->cfg.now_us(w->cfg.now_ctx, &now) != VDOG_OK) {
+        w->m.clock_failures += 1u;
+        w->m.sync_failures += 1u;
+        w->sync_fail_streak += 1u;
+        return VDOG_ERR_SEG_SYNC;
+    }
     if (w->ph_open) {
         rc1 = vdog_sd_flush(w->sd, &w->ph);
     }
@@ -869,28 +911,19 @@ static int do_sync_pass(vdog_segment_t *w)
     w->sync_fail_streak = 0u;
     w->persisted_frames = w->seq; /* frames 0..N-1 acknowledged           */
     w->have_unpersisted = 0u;
-    {
-        uint64_t now = 0u;
-        if (w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
-            w->last_sync_us = now;
-            w->have_last_sync = 1u;
-        } else {
-            /* The bytes landed, but the pass could not be STAMPED: an
-             * unstampable pass is never a completed one (plan v2 M4 —
-             * durability never depends on a clock that lied). It stays
-             * un-persisted for the durability budget and the next
-             * append retries the stamp.                                 */
-            w->m.clock_failures += 1u;
-            w->have_unpersisted = 1u;
-            w->persisted_frames = 0u;
-            return VDOG_ERR_SEG_SYNC;
-        }
-    }
+    w->last_sync_us = now;
+    w->have_last_sync = 1u;
     return VDOG_OK;
 }
 
+static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
+                            uint8_t have_close_us, uint64_t close_us);
+static int durability_check(vdog_segment_t *w);
+
 int vdog_segment_sync(vdog_segment_t *w)
 {
+    int rc;
+
     if (w == NULL || w->inited == 0u) {
         return VDOG_ERR_INVALID_ARG;
     }
@@ -898,16 +931,26 @@ int vdog_segment_sync(vdog_segment_t *w)
         return VDOG_ERR_SEG_FAULTED;
     }
     if (w->state != VDOG_SEGMENT_ACTIVE) {
-        return VDOG_ERR_SEG_STATE;
+        return VDOG_ERR_SEG_STATE; /* the S-battery lifecycle contract    */
     }
     if (!w->published) {
         return VDOG_OK; /* nothing on the card yet: nothing to ack        */
     }
-    return do_sync_pass(w);
+    rc = do_sync_pass(w);
+    if (w->state == VDOG_SEGMENT_FAULT) {
+        return rc; /* session died under the pass [R1-H1]                    */
+    }
+    /* [R1-H1] A manual sync pays the SAME durability enforcement the
+     * cadence path owes: stall budget and retry limit stay armed.          */
+    {
+        const int drc = durability_check(w);
+        return (rc != VDOG_OK) ? rc : drc;
+    }
 }
 
 static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
                             uint8_t have_close_us, uint64_t close_us);
+static int durability_check(vdog_segment_t *w);
 
 /* Durability budgets (plan v2 M4): too many consecutive sync failures,
  * or unpersisted appends older than the stall bound, FAULT-CLOSE the
@@ -919,6 +962,12 @@ static int durability_check(vdog_segment_t *w)
     uint64_t now = 0u;
     int breach = 0;
 
+    if (vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED) {
+        /* [R1-H1] The session died under us: no budget arithmetic can
+         * make durability true — fatal immediately, never swallowed.    */
+        enter_fault(w);
+        return VDOG_ERR_SEG_FAULTED;
+    }
     if (w->sync_fail_streak > w->cfg.sync_retry_limit) {
         breach = 1;
     }
@@ -956,10 +1005,14 @@ static uint64_t seg_ceil_div(uint64_t a, uint64_t b)
  * segment FINALIZED. Digests come from the INCREMENTAL states — the
  * clip is never re-read (firmware.md §4). close_us: the triggering
  * frame's t_us for auto-cutovers, now_us() for an explicit close
- * [v2 M3]; have_close_us=0 falls back to now_us() internally. */
+ * [v2 M3]; have_close_us=0 falls back to now_us() internally.
+ * [R1-B2] The record is built in a LOCAL and copied into w->last ONLY
+ * after every flush, close and digest succeeded: a failed finalize can
+ * never half-zero a still-unconsumed prior record. */
 static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
                             uint8_t have_close_us, uint64_t close_us)
 {
+    vdog_segment_final_t rec;
     uint8_t dig[VDOG_SHA256_DIGEST_BYTES];
     uint64_t last_t;
     uint64_t measured = 0u;
@@ -967,22 +1020,22 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
 
     /* The handoff identity block: every fact 1.6 needs, straight from
      * the live segment (plan v2 H4). */
-    memset(&w->last, 0, sizeof(w->last));
-    memcpy(w->last.clip_id, w->clip_id, sizeof(w->last.clip_id));
-    memcpy(w->last.clip_dir, w->clip_dir, sizeof(w->last.clip_dir));
-    memcpy(w->last.boot_id, w->cfg.boot_id, sizeof(w->last.boot_id));
-    memcpy(w->last.device_id, w->cfg.device_id, sizeof(w->last.device_id));
-    w->last.capture_order = w->capture_order;
-    w->last.start_boot_us = w->start_boot_us;
-    w->last.clock = w->clock_snap;
-    w->last.payload_bytes = w->payload_bytes;
-    w->last.index_bytes = w->index_bytes;
-    w->last.dropped_frames =
+    memset(&rec, 0, sizeof(rec));
+    memcpy(rec.clip_id, w->clip_id, sizeof(rec.clip_id));
+    memcpy(rec.clip_dir, w->clip_dir, sizeof(rec.clip_dir));
+    memcpy(rec.boot_id, w->cfg.boot_id, sizeof(rec.boot_id));
+    memcpy(rec.device_id, w->cfg.device_id, sizeof(rec.device_id));
+    rec.capture_order = w->capture_order;
+    rec.start_boot_us = w->start_boot_us;
+    rec.clock = w->clock_snap;
+    rec.payload_bytes = w->payload_bytes;
+    rec.index_bytes = w->index_bytes;
+    rec.dropped_frames =
         w->seg_dropped_ts + w->seg_dropped_size + w->seg_dropped_bad;
-    w->last.width = w->cfg.width;
-    w->last.height = w->cfg.height;
-    w->last.nominal_fps = w->cfg.nominal_fps;
-    w->last.jpeg_quality = w->cfg.jpeg_quality;
+    rec.width = w->cfg.width;
+    rec.height = w->cfg.height;
+    rec.nominal_fps = w->cfg.nominal_fps;
+    rec.jpeg_quality = w->cfg.jpeg_quality;
 
     /* B2 order: every handle flushed+synced and CLOSED before any
      * later stage may rename or remove anything. */
@@ -1007,8 +1060,14 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     /* Duration (plan v2 Q4 + M3): measured close span when the clock
      * is honest and ahead, else the non-inflating fallback from the
      * last real t plus one nominal frame period. Always STRICTLY
-     * above last_t and never above the 120 s hard bound. */
-    last_t = w->last_abs_t_us - w->base_abs_t_us;
+     * above last_t and never above the 120 s hard bound.
+     * [R1-B1 guard] The subtraction is guarded: last_abs_t_us can only
+     * ever be >= base_abs_t_us (both set together on accepted frames,
+     * monotonic-checked before), but the writer never underflows on a
+     * state it cannot prove. */
+    last_t = (w->last_abs_t_us >= w->base_abs_t_us)
+                 ? (w->last_abs_t_us - w->base_abs_t_us)
+                 : 0u;
     if (have_close_us == 0u) {
         if (w->cfg.now_us(w->cfg.now_ctx, &close_us) != VDOG_OK) {
             close_us = 0u; /* frozen clock: measured falls back below    */
@@ -1023,28 +1082,32 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
      * fallback (stale/frozen clock) adds ONE nominal frame period,
      * never more, and the hard bound always holds. */
     if (measured > last_t) {
-        w->last.duration_us =
-            (measured > VDOG_SEG_DURATION_HARD_MAX)
-                ? VDOG_SEG_DURATION_HARD_MAX
-                : measured;
+        rec.duration_us = (measured > VDOG_SEG_DURATION_HARD_MAX)
+                              ? VDOG_SEG_DURATION_HARD_MAX
+                              : measured;
     } else {
         uint64_t fb = last_t + frame_us;
-        w->last.duration_us = (fb > VDOG_SEG_DURATION_HARD_MAX)
-                                  ? VDOG_SEG_DURATION_HARD_MAX
-                                  : fb;
+        rec.duration_us = (fb > VDOG_SEG_DURATION_HARD_MAX)
+                              ? VDOG_SEG_DURATION_HARD_MAX
+                              : fb;
     }
     if (vdog_sha256_finish(&w->payload_sha, dig) != VDOG_OK ||
-        vdog_sha256_to_hex(dig, w->last.payload_sha256) != VDOG_OK ||
+        vdog_sha256_to_hex(dig, rec.payload_sha256) != VDOG_OK ||
         vdog_sha256_finish(&w->index_sha, dig) != VDOG_OK ||
-        vdog_sha256_to_hex(dig, w->last.index_sha256) != VDOG_OK) {
-        /* Cannot happen on live contexts; honesty over hope. */
+        vdog_sha256_to_hex(dig, rec.index_sha256) != VDOG_OK) {
+        /* Cannot happen on live contexts; honesty over hope. The prior
+         * record (if any) is untouched [R1-B2].                         */
         w->state = VDOG_SEGMENT_FAULT;
         return VDOG_ERR_SEG_WRITE;
     }
-    w->last.frame_count = w->seq;
-    w->last.last_t_us = last_t;
-    w->last.close_reason = reason;
-    w->last.recovered = 0u;
+    rec.frame_count = w->seq;
+    rec.last_t_us = last_t;
+    rec.close_reason = reason;
+    rec.recovered = 0u;
+
+    /* Every durable step above answered OK: the record becomes visible
+     * atomically from here — never a half-written one [R1-B2]. */
+    w->last = rec;
     w->has_final = 1u;
     w->m.payload_bytes_total += w->payload_bytes;
     w->m.index_bytes_total += w->index_bytes;
@@ -1067,8 +1130,11 @@ int vdog_segment_close(vdog_segment_t *w, vdog_seg_close_reason_t reason)
     }
     /* Plan v2 H3: recovery is a Stage 1.7 reconstruction verdict, never
      * something a live writer can claim (the schema couples
-     * recovered===(close_reason=="recovery")). */
-    if (reason == VDOG_SEG_CLOSE_RECOVERY || reason > VDOG_SEG_CLOSE_OTA) {
+     * recovered===(close_reason=="recovery")). [R1-L2] The enum bound
+     * is checked UNSIGNED so a negative (or widened) reason can never
+     * slip through a signed comparison. */
+    if (reason == VDOG_SEG_CLOSE_RECOVERY ||
+        (unsigned)reason > (unsigned)VDOG_SEG_CLOSE_OTA) {
         return VDOG_ERR_INVALID_ARG;
     }
     if (w->state == VDOG_SEGMENT_FAULT) {
@@ -1212,18 +1278,22 @@ static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
 }
 
 /* One internal cutover: freeze the current segment with REASON, then
- * allocate the next. Returns VDOG_OK and leaves ACTIVE ready for the
- * triggering frame. */
+ * allocate the next. [R1-M5] *cut (when given) is set as soon as
+ * finalize_segment SUCCEEDS — even if begin() or the frame-0 publish
+ * afterwards fails — so callers reliably know to harvest the frozen
+ * record via vdog_segment_finalized(). */
 static int cutover_to(vdog_segment_t *w, vdog_seg_close_reason_t reason,
-                      uint64_t trigger_t_us)
+                      uint64_t trigger_t_us, uint8_t *cut)
 {
     int rc = finalize_segment(w, reason, 1u, trigger_t_us);
     if (rc != VDOG_OK) {
         return rc;
     }
     w->m.cutovers += 1u;
-    rc = vdog_segment_begin(w);
-    return rc;
+    if (cut != NULL) {
+        *cut = 1u;
+    }
+    return vdog_segment_begin(w);
 }
 
 int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
@@ -1286,15 +1356,22 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
         if (n == 0u) {
             return VDOG_ERR_SEG_CONFIG; /* unrepresentable line         */
         }
+        if ((uint64_t)len > w->cfg.payload_limit ||
+            (uint64_t)n > w->cfg.index_limit) {
+            /* [R1-M2] A frame that could NEVER fit even an EMPTY
+             * segment: honest SIZE drop decided BEFORE any cutover —
+             * never a finalize into a segment where it still cannot
+             * fit. */
+            w->m.frames_dropped_size += 1u;
+            w->seg_dropped_size += 1u;
+            return VDOG_SEG_DROPPED_SIZE;
+        }
         if (w->have_ts != 0u &&
             (rel >= w->cfg.duration_target_us ||
              rel >= VDOG_SEG_DURATION_HARD_MAX)) {
-            rc = cutover_to(w, VDOG_SEG_CLOSE_DURATION, t_us);
+            rc = cutover_to(w, VDOG_SEG_CLOSE_DURATION, t_us, cut);
             if (rc != VDOG_OK) {
                 return rc;
-            }
-            if (cut != NULL) {
-                *cut = 1u;
             }
             continue;
         }
@@ -1302,12 +1379,9 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
             (w->seq >= w->cfg.frame_limit ||
              w->payload_bytes + (uint64_t)len > w->cfg.payload_limit ||
              w->index_bytes + (uint64_t)n > w->cfg.index_limit)) {
-            rc = cutover_to(w, VDOG_SEG_CLOSE_SIZE, t_us);
+            rc = cutover_to(w, VDOG_SEG_CLOSE_SIZE, t_us, cut);
             if (rc != VDOG_OK) {
                 return rc;
-            }
-            if (cut != NULL) {
-                *cut = 1u;
             }
             continue;
         }
@@ -1333,6 +1407,13 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
         rc = publish_active(w, t_us);
         if (rc != VDOG_OK) {
             dispose_created(w);
+            /* [R1-H3] The publish failed: this clip_id is BURNED (it
+             * touched, or could have touched, the card). The writer
+             * leaves ACTIVE so a later append can never reuse it — the
+             * caller must begin() a fresh ID. Nothing was ever durable
+             * here, so this is not FAULT territory: the sd QUALIFIED
+             * gate keeps refusing every later call meanwhile.            */
+            w->state = VDOG_SEGMENT_IDLE;
             /* Keep the typed verdict: STATE = the card left QUALIFIED,
              * ID_EXISTS = the name is taken, else the publish itself
              * was refused. Never flatten the distinction.              */
@@ -1341,13 +1422,31 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
         rc = open_parts(w);
         if (rc != VDOG_OK) {
             dispose_created(w);
+            w->state = VDOG_SEGMENT_IDLE; /* [R1-H3] fresh ID needed     */
             return (rc == VDOG_ERR_SEG_ID_EXISTS) ? rc
                                                   : VDOG_ERR_SEG_ACTIVE_PUBLISH;
         }
+    } else if (w->seq == 0u && w->have_ts == 0u &&
+               t_us != w->base_abs_t_us) {
+        /* [R1-B1] active.json is published (anchored at base_abs_t_us)
+         * but NO frame is durable: a retry at the SAME anchor is the
+         * only honest continuation (v2 B1). A different t_us would be
+         * written under a record that does not describe it — and a
+         * smaller one would underflow the relative clock. Burn the clip
+         * and require a fresh begin(). (A failed repair that left the
+         * session dead already FAULTED inside repair_frame.)            */
+        dispose_created(w);
+        w->state = VDOG_SEGMENT_IDLE;
+        return VDOG_ERR_SEG_STATE;
     }
     rc = write_frame(w, data, (uint32_t)len, line, n);
     if (rc != VDOG_OK) {
-        return rc; /* repaired: same segment, retry the frame            */
+        /* Clean repair (v2 B1): both files sit back at the pre-frame
+         * boundary, the digests never saw the ghost bytes, state stays
+         * ACTIVE — and a retry at a DIFFERENT anchor than the published
+         * active.json is refused above [R1-B1]. A failed repair or a
+         * dead session already FAULTED inside repair_frame.             */
+        return rc;
     }
     w->last_abs_t_us = t_us;
     w->have_ts = 1u;
@@ -1356,7 +1455,10 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
      * THEN index. Clock faces are handled explicitly [v2 M4]: a
      * regression or a now_us() failure is NEVER silently treated as
      * "not yet due" — both force the pass (durability never depends on
-     * a clock that lied). */
+     * a clock that lied). [R1-H1] A fatal sync (session died) is
+     * propagated, never discarded; and the durability budget is
+     * checked on EVERY append that still has unpersisted frames — not
+     * only when the cadence pass fired. */
     {
         uint64_t now = 0u;
         int due = 1;
@@ -1372,7 +1474,12 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
             w->m.clock_failures += 1u; /* failed clock: sync anyway    */
         }
         if (due != 0) {
-            (void)do_sync_pass(w);
+            rc = do_sync_pass(w);
+            if (w->state == VDOG_SEGMENT_FAULT) {
+                return rc; /* card gone mid-append: say so, immediately  */
+            }
+        }
+        if (due != 0 || w->have_unpersisted != 0u) {
             return durability_check(w);
         }
     }
@@ -1451,6 +1558,7 @@ int vdog_segment_final_path(const vdog_segment_final_t *f, const char *name,
 {
     size_t dl;
     size_t nl;
+    size_t i;
 
     if (f == NULL || name == NULL || out == NULL || cap == 0u) {
         return VDOG_ERR_INVALID_ARG;
@@ -1458,6 +1566,22 @@ int vdog_segment_final_path(const vdog_segment_final_t *f, const char *name,
     dl = seg_strlen(f->clip_dir);
     nl = seg_strlen(name);
     if (name[0] == '\0' || dl + 1u + nl + 1u > cap) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    /* [R1-L4] The builder is 1.6's only path source: reject an empty or
+     * relative clip_dir and any name that is not a bare single component
+     * (no separators, no traversal) before a byte is composed. */
+    if (f->clip_dir[0] != '/') {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    for (i = 0u; i < nl; ++i) {
+        const char c = name[i];
+        if (c == '/' || c == '\\') {
+            return VDOG_ERR_INVALID_ARG;
+        }
+    }
+    if ((nl == 1u && name[0] == '.') ||
+        (nl == 2u && name[0] == '.' && name[1] == '.')) {
         return VDOG_ERR_INVALID_ARG;
     }
     memcpy(out, f->clip_dir, dl);

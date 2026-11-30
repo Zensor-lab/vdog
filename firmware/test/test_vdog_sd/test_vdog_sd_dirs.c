@@ -9,6 +9,10 @@
 #include "unity.h"
 #include "vdog_sd.h"
 #include "fake_sd.h"
+#ifndef ESP_PLATFORM
+#include "esp_sd_stub.h" /* the SDK-emulation face is a HOST model          */
+#include "ff.h"          /* FRESULT spellings for the R1-M3 drive cases     */
+#endif
 
 static vdog_sd_t D_SD;
 static vdog_sd_config_t D_CFG;
@@ -191,6 +195,156 @@ void test_dirs_remove_model(void)
     TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.remove_open_violations);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&D_SD, h));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}
+
+/* ==================== ensure_prefix (plan 1.5 B3, R1-M1) ================ */
+
+static vdog_sd_driver_t D_DRV_COPY; /* for the missing-vtable-entry case    */
+
+static void dup_mount_cfg(const char *pfx, const char *qual,
+                          const vdog_sd_driver_t *drv)
+{
+    memset(&D_SD, 0, sizeof(D_SD));
+    memset(&D_CFG, 0, sizeof(D_CFG));
+    fake_sd_fill_config(&D_CFG, 1024u);
+    D_CFG.record_prefix = pfx;
+    D_CFG.qualify_path = qual;
+    if (drv != NULL) {
+        D_CFG.drv = drv;
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&D_SD, &D_CFG));
+    fake_sd_bind_core(&D_SD);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&D_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&D_SD));
+}
+
+void test_dirs_ensure_prefix_bad_config_zero_side_effects(void)
+{
+    /* [R1-M1] Every malformed prefix refuses with INVALID_ARG and ZERO
+     * driver calls WHILE QUALIFIED: the whole prefix is validated in a
+     * pure pass before the QUALIFIED gate and before a single dir_make,
+     * so a bad config can never half-create a prefix tree (a retry at
+     * a fixed t_us or a later boot would otherwise see stray dirs).     */
+    static const char *const bad[] = {
+        "vdog/v1/",        /* relative                                   */
+        "/vdog//v1/",      /* empty element                              */
+        "/vdog/./v1/",     /* dot element                                */
+        "/vdog/../evil/",  /* traversal                                  */
+        "/vdog\\v1\\",     /* backslash is NOT a separator here          */
+        "/vdog_sd_qual.tmp/", /* collides with the qualify path          */
+        "/vdog_sd_qual.tmp.000/" /* scratch-family collision             */
+    };
+    unsigned i;
+    for (i = 0u; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        unsigned before;
+        dup_mount_cfg(bad[i], NULL, NULL);
+        before = FAKE_SD.dir_make_calls;
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_sd_ensure_prefix(&D_SD));
+        TEST_ASSERT_EQUAL_UINT(before, FAKE_SD.dir_make_calls);
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&D_SD));
+        /* nothing half-made: the walk never even started                 */
+        TEST_ASSERT_FALSE(fake_sd_dir_exists("/vdog"));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+    }
+}
+
+void test_dirs_ensure_prefix_prequalified_refuses(void)
+{
+    /* The gate stays: a READY (never qualified) session refuses with
+     * the §1.4 verdict and zero driver traffic — validation purity
+     * never means "go make directories on a dead session".              */
+    unsigned before;
+    memset(&D_SD, 0, sizeof(D_SD));
+    memset(&D_CFG, 0, sizeof(D_CFG));
+    fake_sd_fill_config(&D_CFG, 1024u);
+    D_CFG.record_prefix = DIR_ROOT "/";
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&D_SD, &D_CFG));
+    before = FAKE_SD.dir_make_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NOT_QUALIFIED, vdog_sd_ensure_prefix(&D_SD));
+    TEST_ASSERT_EQUAL_UINT(before, FAKE_SD.dir_make_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}
+
+void test_dirs_ensure_prefix_exists_ok(void)
+{
+    /* [v2 B3] An already-present component answers EXISTS: the walk
+     * treats that as success, end to end.                               */
+    dup_mount(); /* prefix DIR_ROOT "/" — tree absent below the mount    */
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir(DIR_ROOT));
+    /* both components already exist: OK, not EXISTS-as-error            */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_ensure_prefix(&D_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&D_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_ensure_prefix(&D_SD)); /* twice */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}
+
+void test_dirs_ensure_prefix_missing_vtable(void)
+{
+    /* A driver face without the optional directory seam: bounded
+     * NO_ENTRY, never a crash and never a silent OK.                    */
+    D_DRV_COPY = *fake_sd_driver();
+    D_DRV_COPY.dir_make = NULL;
+    dup_mount_cfg(DIR_ROOT "/", NULL, &D_DRV_COPY);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_ENTRY, vdog_sd_ensure_prefix(&D_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&D_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}
+
+/* ================= SDK-face drive honesty (R1-M3) =======================
+ * f_mkdir/f_rename/f_unlink are the SAME emulation the IDF adapter calls:
+ * every one of them must resolve ONLY drive-prefixed paths on OUR volume
+ * (f_unlink always did — the review caught the new pair not doing it).  */
+
+void test_dirs_sdk_face_drive_scoped(void)
+{
+#ifdef ESP_PLATFORM
+    /* The f_* SDK-emulation face exists on the host only; the embedded
+     * build qualifies this case at compile/link, it never runs.          */
+    TEST_ASSERT_TRUE(1);
+#else
+    uint8_t payload[4] = {1u, 2u, 3u, 4u};
+    vdog_sd_handle_t *h;
+    unsigned ren_before, rem_before;
+    dup_mount();
+    seed_clips();
+    esp_sd_stub_reset(); /* the SDK face answers on drive 0 (unregistered)  */
+    ren_before = FAKE_SD.rename_open_violations;
+    rem_before = FAKE_SD.remove_open_violations;
+
+    /* unresolvable spellings never touch the model (R1-M3)              */
+    TEST_ASSERT_EQUAL_INT(FR_NO_PATH, f_mkdir("/vdog/nope"));
+    TEST_ASSERT_FALSE(fake_sd_dir_exists("/vdog/nope"));
+    TEST_ASSERT_EQUAL_INT(FR_NO_PATH,
+                          f_rename("/vdog/v1/a", "/vdog/v1/b"));
+    TEST_ASSERT_EQUAL_INT(FR_NO_PATH, f_unlink("/vdog/v1/x"));
+
+    /* drive-prefixed works exactly like the core's stripped paths        */
+    TEST_ASSERT_EQUAL_INT(FR_OK, f_mkdir("0:/vdog/v1/sdkdir"));
+    TEST_ASSERT_TRUE(fake_sd_dir_exists(DIR_ROOT "/sdkdir"));
+
+    /* rename of an OPEN file reaching the SDK face is a structural
+     * violation: counted, and refused by the model like a real volume.  */
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir(DIR_C1));
+    seed(DIR_C1 "/live.bin", payload, 4u);
+    h = fake_sd_hcell();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&D_SD, DIR_C1 "/live.bin",
+                                                           0u, 1u, h));
+    TEST_ASSERT_EQUAL_UINT(ren_before, FAKE_SD.rename_open_violations);
+    TEST_ASSERT_EQUAL_INT(FR_DENIED, f_rename("0:" DIR_C1 "/live.bin",
+                                              "0:" DIR_C1 "/gone.bin"));
+    TEST_ASSERT_EQUAL_UINT(ren_before + 1u, FAKE_SD.rename_open_violations);
+    /* ... and the file really did not move                              */
+    TEST_ASSERT_TRUE(fake_sd_file_exists(DIR_C1 "/live.bin"));
+    TEST_ASSERT_FALSE(fake_sd_file_exists(DIR_C1 "/gone.bin"));
+
+    /* same honesty for remove of an open file through the SDK face      */
+    TEST_ASSERT_EQUAL_UINT(rem_before, FAKE_SD.remove_open_violations);
+    TEST_ASSERT_EQUAL_INT(FR_DENIED, f_unlink("0:" DIR_C1 "/live.bin"));
+    TEST_ASSERT_EQUAL_UINT(rem_before + 1u, FAKE_SD.remove_open_violations);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&D_SD, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+#endif /* ESP_PLATFORM */
 }
 
 /* ==================== parent-directory enforcement ===================== */

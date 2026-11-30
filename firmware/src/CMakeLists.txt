@@ -10,10 +10,7 @@
 # vdog_sd component's SRCS (see components/vdog_sd/CMakeLists.txt rationale:
 # a separate component's archive perturbed IDF link order enough to break the
 # byte-identical release-image gate; the writer members are never extracted
-# because main.c has ZERO writer call sites). main.c itself still contains
-# ZERO camera, SD or segment-writer call sites: link-only, exactly the 0.2
-# esp32-camera precedent — Part A initializes no pin, runs no capture and no
-# storage I/O (plan §6/§8).
+# because main.c has ZERO writer call sites).
 # main.c itself still contains ZERO camera and ZERO SD call sites:
 # link-only, exactly the 0.2 esp32-camera precedent — Part A initializes
 # no pin, runs no capture and no storage I/O (plan §6/§8).
