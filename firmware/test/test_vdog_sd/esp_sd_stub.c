@@ -49,34 +49,82 @@ static FATFS s_volume;
 static FATFS s_foreign_volume;   /* an UNRELATED healthy volume (R2-1)      */
 static int s_registered_pdrv = -1;
 static int s_ctx_alive;          /* save_ctx step landed (get_sd_ctx truth) */
+static sdmmc_card_t *s_ctx_card; /* the card the live ctx belongs to         */
+static int s_ctx_count;          /* live SD contexts (R3-3 leak evidence)    */
+static int s_ctx_overflow;       /* save_ctx hit the bounded ctx array       */
 static int s_path_alive;         /* the /sdcard vfs registration is up       */
+#define STUB_CTX_MAX 4           /* pinned s_ctx[] is bounded by FF_VOLUMES  */
 
-/* ---- pinned ff_diskio registry model (review 1.4 R2-1) ------------------ *
- * s_diskio_card[d] mirrors diskio_sdmmc.c's s_cards[d]: the card pointer a
- * drive's disk I/O is bound to. ff_diskio_get_pdrv_card(card) answers with
- * the EXACT drive bound to a card (0xff = none) — the adapter's rollback
- * tracks through this instead of scanning f_getfree and force-unmounting
- * whoever happens to be healthy (the R2-1 blocker). */
+/* ---- pinned ff_diskio registry model (reviews 1.4 R2-1 + R3-2) ---------- *
+ * TWO tables, exactly as pinned: diskio_sdmmc.c keeps s_cards[] (the card
+ * pointer ff_diskio_get_pdrv_card scans), diskio.c keeps the callback
+ * impls[] that ff_diskio_register(d, NULL) frees. The pinned unregister
+ * clears ONLY the impls entry — s_cards[] is NEVER cleared, so a stale
+ * card binding can outlive its registration and alias a future card
+ * allocation. The model reproduces that (clearing it here masked the two
+ * ownership defects the Reviewer found): a stale match makes
+ * ff_diskio_get_pdrv_card unsafe alone, so the adapter must tie cleanup to
+ * the registration ACQUIRED BY THE CURRENT MOUNT ATTEMPT (drive from
+ * ff_diskio_get_drive + a registration count delta), which is what the
+ * tests below pin. */
 #define STUB_FF_VOLUMES 16
-static sdmmc_card_t *s_diskio_card[STUB_FF_VOLUMES];
+static sdmmc_card_t *s_diskio_card[STUB_FF_VOLUMES]; /* pinned s_cards[]     */
+static int s_impl_alive[STUB_FF_VOLUMES];            /* pinned diskio impls[]*/
 static int s_vol_alive[STUB_FF_VOLUMES];     /* FatFs volume registered     */
 static int s_force_unmount[STUB_FF_VOLUMES]; /* f_mount(NULL,"d:",.) calls  */
 static int s_diskio_unreg[STUB_FF_VOLUMES];  /* ff_diskio_register(d,NULL)  */
 static int s_foreign_drv = -1;               /* drive of the unrelated vol  */
 
 int esp_sd_stub_mount_fail_mid;   /* mount_internal-style self-clean fail   */
+int esp_sd_stub_leak_registration; /* 1: the unmount leaves the pinned stale
+                                    * s_cards[] binding in place (R3-2 face:
+                                    * a leaked registration aliasing a card
+                                    * address that gets reallocated)        */
 int esp_sd_stub_mount_fail_early; /* mount_prepare fail: NOTHING registered */
+
+/* pinned diskio.c ff_diskio_get_drive: the LOWEST drive with no callback
+ * impl — the exact algorithm mount_prepare_mem uses to choose the drive,
+ * so an adapter that asks here learns which drive THIS attempt will take. */
+int esp_sd_stub_registered_pdrv(void) { return s_registered_pdrv; }
+int esp_sd_stub_vol_alive(int drv)
+{
+    return (drv >= 0 && drv < STUB_FF_VOLUMES) ? s_vol_alive[drv] : 0;
+}
+
+int esp_sd_stub_drv_alive(int drv) /* pinned: does drive d hold callbacks?  */
+{
+    return (drv >= 0 && drv < STUB_FF_VOLUMES) ? s_impl_alive[drv] : 0;
+}
+
+esp_err_t ff_diskio_get_drive(BYTE *out_pdrv)
+{
+    int d;
+    if (out_pdrv == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (d = 0; d < STUB_FF_VOLUMES; ++d) {
+        if (!s_impl_alive[d]) {
+            *out_pdrv = (BYTE)d;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND; /* FF_DRV_NOT_USED: mount_prepare fails      */
+}
 
 static int stub_first_free_drv(void)
 {
-    int d;
-    for (d = 0; d < STUB_FF_VOLUMES; ++d) {
-        if (s_diskio_card[d] == NULL && s_vol_alive[d] == 0 &&
-            d != s_foreign_drv) {
-            return d;
-        }
+    BYTE d = 0xFFu;
+    return (ff_diskio_get_drive(&d) == ESP_OK) ? (int)d : -1;
+}
+
+/* pinned ff_diskio_register_sdmmc: binds the card pointer AND the impls
+ * entry together (diskio_sdmmc.c:124-136). */
+static void stub_register_sdmmc(int d, sdmmc_card_t *card)
+{
+    if (d >= 0 && d < STUB_FF_VOLUMES) {
+        s_diskio_card[d] = card;   /* never cleared again — pinned          */
+        s_impl_alive[d] = 1;
     }
-    return -1; /* FF_DRV_NOT_USED: mount_prepare fails (pinned behavior)   */
 }
 
 BYTE ff_diskio_get_pdrv_card(const sdmmc_card_t *card)
@@ -108,19 +156,57 @@ BYTE ff_diskio_get_pdrv_cnt_card(const sdmmc_card_t *card)
 
 void ff_diskio_register(BYTE pdrv, const void *impl)
 {
-    /* Pinned diskio_impl.h: ff_diskio_unregister(d) == register(d, NULL). */
+    /* Pinned diskio.c:67 + diskio_impl.h: unregistering frees ONLY the
+     * callback impls[] entry; s_cards[] keeps the (now stale) card pointer
+     * forever — the pinned behavior the adapter must be robust against. */
     if (pdrv >= STUB_FF_VOLUMES) {
         return;
     }
     if (impl == NULL) {
-        if (s_diskio_card[pdrv] != NULL) {
+        if (s_impl_alive[pdrv]) {
             s_diskio_unreg[pdrv]++;
             FAKE_SD.sdk_diskio_unreg_calls++;
         }
-        s_diskio_card[pdrv] = NULL;
+        s_impl_alive[pdrv] = 0;
         return;
     }
-    /* registration with a card binding happens only from the mount path */
+    /* registration with a card binding happens only via the mount path */
+}
+
+/* ---- R3-2 / R3-3 test surfaces ---------------------------------------- */
+int esp_sd_stub_ctx_count(void)      { return s_ctx_count; }
+int esp_sd_stub_ctx_overflow(void)   { return s_ctx_overflow; }
+int esp_sd_stub_impl_alive(int drv)
+{
+    return (drv >= 0 && drv < STUB_FF_VOLUMES) ? s_impl_alive[drv] : 0;
+}
+/* Plant a stale s_cards[] binding (simulates a previous session's leaked
+ * registration aliasing a card address; the adapter must ignore it). */
+void esp_sd_stub_plant_stale_card(int drv, const sdmmc_card_t *p)
+{
+    if (drv >= 0 && drv < STUB_FF_VOLUMES) {
+        s_diskio_card[drv] = (sdmmc_card_t *)p;
+    }
+}
+
+/* Drive count for a card pointer — the RAW pinned s_cards[] scan answer
+ * (it counts stale bindings too; tests use it to prove what the scan
+ * would have said). */
+unsigned char esp_sd_stub_drv_cnt_card(const sdmmc_card_t *card)
+{
+    return (unsigned char)ff_diskio_get_pdrv_cnt_card(card);
+}
+
+/* Give a drive live callback impls whose card binding is `p` — simulates
+ * a FOREIGN filesystem that owns the drive while a stale binding (or no
+ * binding) sits in s_cards[], so drive assignment shifts and the stale
+ * scan answer points at a live neighbor (R3-2). */
+void esp_sd_stub_set_stale_impl(int drv, const sdmmc_card_t *p)
+{
+    if (drv >= 0 && drv < STUB_FF_VOLUMES) {
+        s_impl_alive[drv] = (p != NULL) ? 1 : 0;
+        s_diskio_card[drv] = (sdmmc_card_t *)p;
+    }
 }
 
 /* Drive whose f_mount(NULL, ...) calls the tests must watch (R2-1). */
@@ -158,6 +244,7 @@ void esp_sd_stub_mount_foreign_volume(void)
 {
     s_foreign_drv = 0;
     s_vol_alive[0] = 1;
+    s_impl_alive[0] = 1; /* its callbacks are live: get_drive skips drive 0 */
     s_foreign_volume.fs_type = 3;
     s_foreign_volume.volbase = 0u;
 }
@@ -185,6 +272,7 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_mount_fail_after_reg = 0;
     esp_sd_stub_mount_fail_mid = 0;
     esp_sd_stub_mount_fail_early = 0;
+    esp_sd_stub_leak_registration = 0;
     s_now = 0ull;
     memset(s_open_slots, 0xFF, sizeof(s_open_slots));
     s_volume.fs_type = FAKE_SD.sdk_fs_type;
@@ -192,8 +280,12 @@ void esp_sd_stub_reset(void)
     /* the whole registration world resets with the socket (R2-1)          */
     s_registered_pdrv = -1;
     s_ctx_alive = 0;
+    s_ctx_card = NULL;
+    s_ctx_count = 0;
+    s_ctx_overflow = 0;
     s_path_alive = 0;
     s_foreign_drv = -1;
+    memset(s_impl_alive, 0, sizeof(s_impl_alive));
     memset(s_diskio_card, 0, sizeof(s_diskio_card));
     memset(s_vol_alive, 0, sizeof(s_vol_alive));
     memset(s_force_unmount, 0, sizeof(s_force_unmount));
@@ -522,7 +614,7 @@ static int stub_fat_geometry(const uint8_t *w)
          * cluster, and the FAT must cover its entry table (szbfat).    */
         uint32_t rootclus = st_le32(w + 44u);
         uint64_t need = (((uint64_t)nclst + 2ull) * 4ull + 511ull) / 512ull;
-        if (st_le16(w + 64u) != 0u) {
+        if (st_le16(w + 42u) != 0u) { /* BPB_FSVer32 (ff.c:121), not 64    */
             return 0;
         }
         if (root != 0u) {
@@ -623,21 +715,23 @@ esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
     if (pdrv < 0) {
         return ESP_ERR_NO_MEM;
     }
-    /* esp_vfs_fat_mount_internal step 1: bind the disk I/O to THIS card. */
-    s_diskio_card[pdrv] = card;
+    /* esp_vfs_fat_mount_internal step 1: bind the disk I/O to THIS card
+     * (pinned ff_diskio_register_sdmmc: card table + callback table).    */
+    stub_register_sdmmc(pdrv, card);
     /* The mount DECISION from the installed bytes (R2-4). */
     v = stub_find_volume();
     if (!v.found) {
-        /* ff.c f_mount FR_NO_FILESYSTEM -> pinned s_f_mount returns
-         * ESP_FAIL after esp_vfs_fat_mount_internal's self-cleanup: the
-         * diskio binding is released right here (early-ish face).        */
-        s_diskio_card[pdrv] = NULL;
+        /* ff.c f_mount FR_NO_FILESYSTEM -> pinned mount_internal's fail
+         * label calls ff_diskio_unregister(pdrv): the CALLBACK entry dies,
+         * but s_cards[] keeps the pointer forever (pinned) — a stale
+         * alias the adapter must not trust (R3-2).                        */
+        (void)ff_diskio_register((BYTE)pdrv, NULL);
         return ESP_FAIL;
     }
     if (esp_sd_stub_mount_fail_mid != 0) {
         /* esp_vfs_fat_mount_internal failure (vfs register / f_mount):
-         * the pinned fail label unwinds EVERYTHING it took.              */
-        s_diskio_card[pdrv] = NULL;
+         * same pinned self-clean — impl dropped, card table entry stale. */
+        (void)ff_diskio_register((BYTE)pdrv, NULL);
         return ESP_FAIL;
     }
     s_vol_alive[pdrv] = 1;
@@ -657,16 +751,29 @@ esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
         s_ctx_alive = 0;
         return ESP_FAIL;
     }
+    /* esp_vfs_fat_save_ctx: the ctx lives in its OWN bounded array
+     * (vfs_fat_sdmmc.c:195-221), independent of the volume/path/diskio
+     * registrations — unregistering the path must never drop it (R3-3). */
+    if (s_ctx_count >= STUB_CTX_MAX) {
+        s_ctx_overflow = 1; /* pinned assert(ctx_id != FF_VOLUMES) face    */
+        FAKE_SD.sdk_ctx_registered = 0;
+        s_ctx_alive = 0;
+        s_ctx_card = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     FAKE_SD.sdk_ctx_registered = 1;
     s_ctx_alive = 1;
+    s_ctx_card = card;
+    s_ctx_count++;
     return ESP_OK;
 }
 
 vfs_fat_sd_ctx_t *get_vfs_fat_get_sd_ctx(const sdmmc_card_t *card)
 {
     static vfs_fat_sd_ctx_t s_ctx;
-    if (s_registered_pdrv < 0 || card == NULL || !s_ctx_alive) {
-        return NULL; /* never mounted, or the save_ctx entry is gone        */
+    if (s_registered_pdrv < 0 || card == NULL || !s_ctx_alive ||
+        s_ctx_card != card) {
+        return NULL; /* never mounted, ctx gone, or the ctx is another card */
     }
     s_ctx.pdrv = (uint8_t)s_registered_pdrv;
     s_ctx.fs = &s_volume;
@@ -711,18 +818,33 @@ esp_err_t esp_vfs_fat_unregister_path(const char *base_path)
         s_vol_alive[s_registered_pdrv] = 0;
         s_registered_pdrv = -1;
     }
-    FAKE_SD.sdk_ctx_registered = 0;
-    s_ctx_alive = 0;
+    /* The SD context (vfs_fat_sdmmc.c's own s_ctx[] array) is NOT dropped
+     * here: pinned esp_vfs_fat_unregister_path never touches it (R3-3). */
     return ESP_OK;
 }
 
 esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
 {
-    /* Pinned unmount_card_core routes through ff_diskio_get_pdrv_card:
-     * exactly our card's drive comes down — never a neighbor's.          */
+    /* Pinned esp_vfs_fat_sdcard_unmount (vfs_fat_sdmmc.c:477): the CTX is
+     * checked and freed FIRST (get_context_id_by_card; a stranger card or
+     * a dead ctx answers INVALID_ARG and nothing comes down), then
+     * unmount_card_core takes the volume + callback entry (never the
+     * s_cards[] binding — pinned) and, for a lone registration, the host
+     * device and the card itself. */
     BYTE pdrv;
+    BYTE cnt;
     (void)base_path;
-    if (card == NULL || ff_diskio_get_pdrv_card(card) == (BYTE)0xff) {
+    if (card == NULL || !s_ctx_alive || s_ctx_card != card) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_ctx_alive = 0;
+    s_ctx_card = NULL;
+    if (s_ctx_count > 0) {
+        s_ctx_count--;
+    }
+    FAKE_SD.sdk_ctx_registered = 0;
+    cnt = ff_diskio_get_pdrv_cnt_card(card);
+    if (cnt == 0u) {
         return ESP_ERR_INVALID_ARG;
     }
     pdrv = ff_diskio_get_pdrv_card(card);
@@ -733,14 +855,18 @@ esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
         s_registered_pdrv = -1;
     }
     s_vol_alive[pdrv] = 0;
-    FAKE_SD.sdk_ctx_registered = 0;
-    s_ctx_alive = 0;
     s_path_alive = 0;
-    s_diskio_card[pdrv] = NULL;
-    s_diskio_unreg[pdrv]++;
-    FAKE_SD.sdk_diskio_unreg_calls++;
-    if (card != NULL) {
-        /* mirrors the pinned unmount path: device release + card free      */
+    FAKE_SD.sdk_fatfs_unmount_calls++;
+    FAKE_SD.fs_force_unmount_calls++; /* pinned calls f_mount(0, drv, 0)    */
+    s_force_unmount[pdrv]++;
+    (void)ff_diskio_register(pdrv, NULL); /* callback table only (pinned)   */
+    if (!esp_sd_stub_leak_registration) {
+        s_diskio_card[pdrv] = NULL; /* healthy teardown releases the binding;
+                                     * the leak knob models a foreign driver
+                                     * that never released (R3-2)           */
+    }
+    if (cnt == 1u) {
+        /* pinned: call_host_deinit + free(card) for a lone registration    */
         FAKE_SD.sdk_dev_remove_calls++;
         free(card);
     }

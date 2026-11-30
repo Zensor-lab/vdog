@@ -197,6 +197,21 @@ static void teardown_resources(vdog_sd_t *sd)
 {
     unsigned i;
 
+    /* Review 1.4 R3-4: hand the session to the driver FIRST. The adapter
+     * releases the SD pad token inside its own pad-locked window before
+     * any handle close (each of which may block on driver-internal file
+     * locks) — a fatal I/O teardown can then never drop the reservation
+     * mid-close, and the release can never race the LED reservation
+     * pair's ownership/token assignments. Without the hook the plain
+     * release below still runs (host drivers, partial bring-up).       */
+    if (sd->cfg.drv != NULL && sd->cfg.drv->session_quiesce != NULL) {
+        sd->cfg.drv->session_quiesce(sd->cfg.drv->ctx);
+    }
+    if (vdog_sd_led_owner(&sd->led) == VDOG_SD_LED_SD) {
+        (void)vdog_sd_led_release(&sd->led, VDOG_SD_LED_SD, sd->led_token);
+    }
+    sd->led_token = 0u;
+
     for (i = 0u; i < VDOG_SD_MAX_HANDLES; ++i) {
         if (sd->slots[i].used) {
             const vdog_sd_file_id_t fid = sd->slots[i].fid;
@@ -218,10 +233,6 @@ static void teardown_resources(vdog_sd_t *sd)
         (void)sd->cfg.drv->card_deinit(sd->cfg.drv->ctx);
     }
     sd->probed = 0u;
-    if (vdog_sd_led_owner(&sd->led) == VDOG_SD_LED_SD) {
-        (void)vdog_sd_led_release(&sd->led, VDOG_SD_LED_SD, sd->led_token);
-    }
-    sd->led_token = 0u;
     sd->cap.valid = 0u;
     sd->cap.total_bytes = 0u;
     sd->cap.free_bytes = 0u;
@@ -477,7 +488,11 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
     if (sd_le32(sec + 44u) < 2u || sd_le32(sec + 44u) >= clusters + 2u) {
         return VDOG_ERR_SD_CORRUPT;    /* root cluster not a real cluster  */
     }
-    if (sd_le16(sec + 64u) != 0u) {
+    /* Pinned ff.c:119/3639: BPB_FSVer32 is the WORD at 42 (Must be FAT32
+     * revision 0.0). Byte 64 is BS_DrvNum32 — the BIOS drive number
+     * (ordinarily 0x80 on real media); reading IT as the version rejects
+     * every healthy card (review 1.4 R3-1) and is never consulted.      */
+    if (sd_le16(sec + 42u) != 0u) {
         return VDOG_ERR_SD_CORRUPT;            /* BPB_FSVer32 must be 0.0  */
     }
     if ((uint64_t)fat_sz < (((clusters + 2u) * 4u) + 511u) / 512u) {
@@ -652,6 +667,16 @@ static uint8_t qualify_byte(uint32_t pos)
  * this core leaves behind. Any doubt (open fails, size differs, short
  * read, byte differs) says "stranger": preserve. Read-only traffic only;
  * this function never writes, removes or truncates. */
+/* Legacy sweep proof for the FIXED qualification path (review 1.4 R3-5):
+ * an incumbent may be removed only when it provably carries at least
+ * VDOG_SD_SCRATCH_PROOF_BYTES bytes of the qualification pattern, byte
+ * for byte, and nothing beyond the pattern's length. An EMPTY (or short)
+ * incumbent is NOT provably ours: zero bytes carry no ownership signal
+ * at all — any unrelated empty file would match the old "every byte
+ * that exists is ours" rule (the Reviewer's reproduction). Preserving it
+ * and refusing stays the honest answer; candidate paths bypass it.   */
+#define VDOG_SD_SCRATCH_PROOF_BYTES 64u
+
 static int scratch_is_ours(vdog_sd_t *sd, const char *path)
 {
     vdog_sd_file_id_t fid = 0u;
@@ -660,15 +685,20 @@ static int scratch_is_ours(vdog_sd_t *sd, const char *path)
     uint32_t off;
     int rc;
 
+    if (path == NULL) {
+        return 0;
+    }
+
     if (sd->cfg.drv->file_open(sd->cfg.drv->ctx, path, VDOG_SD_OF_READ,
                                &fid) != VDOG_SD_DRV_OK) {
         return 0;
     }
     if (sd->cfg.drv->file_size(sd->cfg.drv->ctx, fid, &sz) !=
             VDOG_SD_DRV_OK ||
+        sz < (uint64_t)VDOG_SD_SCRATCH_PROOF_BYTES ||
         sz > (uint64_t)VDOG_SD_QUALIFY_BYTES) {
         (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
-        return 0;
+        return 0; /* empty/short: unprovable (and strangers stay untouched) */
     }
     /* An interrupted qualification can leave any PREFIX of the pattern:
      * zero bytes (killed right after the exclusive create), a few chunks,
@@ -699,6 +729,32 @@ static int scratch_is_ours(vdog_sd_t *sd, const char *path)
     }
     (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
     return 1;
+}
+
+/* Candidate scratch name i: the configured path itself, then the same
+ * path with a bounded suffix (dot + digit): distinct names, same volume,
+ * no traversal (path_is_clean's element rules still hold). */
+static void scratch_candidate(const vdog_sd_t *sd, unsigned i,
+                              char *out, size_t cap)
+{
+    size_t n;
+    if (i == 0u || cap < 8u) {
+        n = strlen(sd->cfg.qualify_path);
+        if (n >= cap) {
+            n = cap - 1u;
+        }
+        memcpy(out, sd->cfg.qualify_path, n);
+        out[n] = '\0';
+        return;
+    }
+    n = strlen(sd->cfg.qualify_path);
+    if (n + 3u >= cap) {
+        n = cap - 4u;
+    }
+    memcpy(out, sd->cfg.qualify_path, n);
+    out[n] = '.';
+    out[n + 1u] = (char)('0' + (char)(i % 10u));
+    out[n + 2u] = '\0';
 }
 
 /* ---- path hygiene (plan v2 F4) ------------------------------------------ */
@@ -1071,26 +1127,52 @@ int vdog_sd_mount(vdog_sd_t *sd)
     {
         const uint32_t qopts = VDOG_SD_OF_READ | VDOG_SD_OF_WRITE |
                                VDOG_SD_OF_CREATE;
+        unsigned cand;
         if (clock_now(sd, &t0) != VDOG_OK) {
             return fail_state(sd, VDOG_ERR_DRIVER, VDOG_SD_IO_FAULT);
         }
-        rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx, sd->cfg.qualify_path,
-                                    qopts, &qfid);
-        if (rc == VDOG_SD_DRV_EXISTS) {
-            /* Review 1.4 R2-3: a collision means an incumbent FILE, not
-             * a stale scratch. Remove only a provable leftover of OUR
-             * qualification (exact size + byte-for-byte pattern); any
-             * other stranger is preserved untouched and the mount is
-             * refused — an unrelated file at this path never dies here. */
-            if (!scratch_is_ours(sd, sd->cfg.qualify_path)) {
-                return fail_session(sd, VDOG_SD_DRV_IO);
+        /* Review 1.4 R3-5: a scratch is OURS exactly when we exclusively
+         * created it THIS mount — never by content-guessing ownership of
+         * a file we did not create. Walk bounded candidate names; a
+         * collision with ANY incumbent (empty, foreign, half-written)
+         * moves to the next candidate untouched. The fixed configured
+         * path additionally gets the legacy sweep, but only with the
+         * byte-for-byte >= 64-byte pattern proof (a stale leftover from
+         * an interrupted qualification must not brick the mount). The
+         * only file ever unlinked is the one we created below.       */
+        sd->scratch_n = 0u;
+        sd->scratch_mine = -1;
+        rc = VDOG_SD_DRV_EXISTS;
+        for (cand = 0u; cand < VDOG_SD_SCRATCH_CANDIDATES; ++cand) {
+            scratch_candidate(sd, cand, sd->scratch[cand],
+                              sizeof(sd->scratch[cand]));
+            sd->scratch_n = cand + 1u;
+            rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx,
+                                        sd->scratch[cand], qopts, &qfid);
+            if (rc == VDOG_SD_DRV_OK) {
+                sd->scratch_mine = (int)cand; /* ownership = creation      */
+                break;
             }
-            if (sd->cfg.drv->file_remove(sd->cfg.drv->ctx,
-                                         sd->cfg.qualify_path) ==
-                    VDOG_SD_DRV_OK) {
-                rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx,
-                                            sd->cfg.qualify_path,
-                                            qopts, &qfid);
+            if (rc != VDOG_SD_DRV_EXISTS) {
+                break; /* genuine fault: honest session failure below     */
+            }
+            if (cand == 0u) {
+                /* Legacy sweep of the fixed path ONLY: provable pattern
+                 * prefix (>= 64 bytes) or nothing happens. A stranger —
+                 * empty file included — survives untouched, and the
+                 * candidate walk continues to a name we can own.       */
+                if (scratch_is_ours(sd, sd->scratch[0]) &&
+                    sd->cfg.drv->file_remove(sd->cfg.drv->ctx,
+                                             sd->scratch[0]) ==
+                        VDOG_SD_DRV_OK) {
+                    rc = sd->cfg.drv->file_open(sd->cfg.drv->ctx,
+                                                sd->scratch[0],
+                                                qopts, &qfid);
+                    if (rc == VDOG_SD_DRV_OK) {
+                        sd->scratch_mine = 0; /* created by THIS attempt   */
+                        break;
+                    }
+                }
             }
         }
         if (rc == VDOG_SD_DRV_OK) {
@@ -1237,11 +1319,16 @@ int vdog_sd_mount(vdog_sd_t *sd)
         return fail_session(sd, rc);
     }
     (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, qfid);
-    if (sd->cfg.drv->file_remove(sd->cfg.drv->ctx, sd->cfg.qualify_path) !=
-        VDOG_SD_DRV_OK) {
+    /* Remove exactly the scratch THIS mount created (R3-5) — never a
+     * path we merely probed and never owned. */
+    if (sd->scratch_mine < 0 ||
+        sd->cfg.drv->file_remove(sd->cfg.drv->ctx,
+                                 sd->scratch[sd->scratch_mine]) !=
+            VDOG_SD_DRV_OK) {
         /* "scratch removed cleanly" is part of qualification. */
         return fail_state(sd, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT);
     }
+    sd->scratch_mine = -1;
 
     sd->state = VDOG_SD_QUALIFIED;
     sd->stats.mounts_ok += 1u;
@@ -1412,7 +1499,7 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
                            : sd->cfg.chunk_max);
         uint64_t t0 = 0u;
         uint64_t t1 = 0u;
-        uint32_t committed = 0u;
+        uint32_t committed = VDOG_SD_COMMIT_UNKNOWN;
         int timed;
         if (clock_now(sd, &t0) != VDOG_OK) {
             /* telemetry died BEFORE the driver ran: nothing new landed    */
@@ -1443,9 +1530,19 @@ int vdog_sd_write(vdog_sd_t *sd, const vdog_sd_handle_t *h,
              * when the driver could not say, and even then never claims
              * 0 after bytes landed or trails the medium's own end.       */
             const uint64_t room = (uint64_t)len - (uint64_t)done;
-            uint64_t landed = (uint64_t)committed;
-            if (landed == 0ull) {
+            uint64_t landed;
+            if (committed != VDOG_SD_COMMIT_UNKNOWN) {
+                /* The driver SPOKE (review 1.4 R3-6): its word — even
+                 * zero — outranks any estimate, capped at this chunk.  */
+                landed = (uint64_t)committed;
+                if (landed > (uint64_t)n) {
+                    landed = (uint64_t)n;
+                }
+            } else {
+                /* Driver could not say: size-delta fallback, still never
+                 * claiming 0 after bytes landed on an overwrite.      */
                 uint64_t sz = 0ull;
+                landed = 0ull;
                 if (sd->cfg.drv->file_size(sd->cfg.drv->ctx,
                                            sd->slots[h->slot].fid,
                                            &sz) == VDOG_SD_DRV_OK &&

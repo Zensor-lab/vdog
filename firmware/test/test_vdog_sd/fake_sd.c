@@ -230,6 +230,11 @@ void fake_sd_bpb(uint8_t *sec, uint32_t byts_per_sec, uint8_t sec_per_clus,
          * RootClus32 must be 2; FSInfo/BkBootSec honest only inside the
          * reserved region (healthy SD-Association geometry).            */
         put32(sec + 44u, 2u);                 /* BPB_RootClus32             */
+        put16(sec + 42u, 0u);                 /* BPB_FSVer32: rev 0.0        */
+        sec[64u] = 0x80u;                     /* BS_DrvNum32: the ORDINARY
+                                               * BIOS drive number real media
+                                               * carry — a classifier that
+                                               * rejects it fails R3-1      */
         if (rsvd > 6u) {
             put16(sec + 48u, 1u);             /* BPB_FSInfo32               */
             put16(sec + 50u, 6u);             /* BPB_BkBootSec32            */
@@ -346,6 +351,102 @@ static void mbr_bootstrap(uint8_t *sec)
     memset(sec + 200u, 0xC3u, 100u);          /* "boot code" noise          */
     sec[510] = 0x55u;
     sec[511] = 0xAAu;
+}
+
+/* ---- independently-generated FAT32 fixtures (review 1.4 R3-1) ----------
+ * Every field is written LITERALLY here (no shared encoder), so a field
+ * offset bug can never hide as agreement between fixture and classifier.
+ * Carries BS_DrvNum32 = 0x80 (the ordinary BIOS drive number real media
+ * ship with) and BPB_FSVer32 = 0.0 at 42 — the healthy shapes a
+ * byte-64-as-version classifier rejected. Returns nothing: install and
+ * script the card image completely. */
+static void indep_bpb(uint8_t *sec, uint32_t tot_sec, uint32_t hidd,
+                      uint8_t drvnum)
+{
+    uint32_t fat_sz = 1u;
+    unsigned pass;
+    for (pass = 0u; pass < 8u; ++pass) {
+        const uint64_t data = (uint64_t)tot_sec - 32ull - (2ull * fat_sz);
+        const uint64_t clusters = data / 8ull;
+        const uint64_t need = ((clusters + 2ull) * 4ull + 511ull) / 512ull;
+        if (need <= fat_sz) {
+            break;
+        }
+        fat_sz = (uint32_t)need;
+    }
+    memset(sec, 0, 512u);
+    sec[0] = 0xEBu; sec[1] = 0x3Cu; sec[2] = 0x90u;   /* jmp boot           */
+    memcpy(sec + 3u, "MSDOS5.1", 8u);                  /* OEM (cosmetic)     */
+    sec[11] = 0x00u; sec[12] = 0x02u;                  /* BytesPerSec 512    */
+    sec[13] = 8u;                                      /* SecPerClus 8       */
+    sec[14] = 0x20u; sec[15] = 0x00u;                  /* RsvdSecCnt 32      */
+    sec[16] = 2u;                                      /* NumFats 2          */
+    sec[17] = 0u;  sec[18] = 0u;                       /* RootEntCnt 0       */
+    sec[19] = 0u;  sec[20] = 0u;                       /* TotSec16 0         */
+    sec[21] = 0xF8u;                                   /* Media              */
+    sec[22] = 0u;  sec[23] = 0u;                       /* FATSz16 0          */
+    sec[24] = 63u; sec[25] = 0u;                       /* SecPerTrk 63       */
+    sec[26] = 0xFFu; sec[27] = 0u;                     /* NumHeads 255       */
+    sec[28] = (uint8_t)(hidd & 0xFFu);                 /* HiddenSectors      */
+    sec[29] = (uint8_t)((hidd >> 8) & 0xFFu);
+    sec[30] = (uint8_t)((hidd >> 16) & 0xFFu);
+    sec[31] = (uint8_t)((hidd >> 24) & 0xFFu);
+    sec[32] = (uint8_t)(tot_sec & 0xFFu);              /* TotalSectors32     */
+    sec[33] = (uint8_t)((tot_sec >> 8) & 0xFFu);
+    sec[34] = (uint8_t)((tot_sec >> 16) & 0xFFu);
+    sec[35] = (uint8_t)((tot_sec >> 24) & 0xFFu);
+    sec[36] = (uint8_t)(fat_sz & 0xFFu);               /* FATSz32 (covers    */
+    sec[37] = (uint8_t)((fat_sz >> 8) & 0xFFu);        /*  clusters+2 at     */
+    sec[38] = (uint8_t)((fat_sz >> 16) & 0xFFu);       /*  4B/entry)         */
+    sec[39] = (uint8_t)((fat_sz >> 24) & 0xFFu);
+    sec[40] = 0u; sec[41] = 0u;                        /* ExtFlags 0         */
+    sec[42] = 0u; sec[43] = 0u;                        /* FSVer32 = 0.0      */
+    sec[44] = 2u; sec[45] = 0u; sec[46] = 0u; sec[47] = 0u; /* RootClus 2    */
+    sec[48] = 1u; sec[49] = 0u;                        /* FSInfo 1           */
+    sec[50] = 6u; sec[51] = 0u;                        /* BKBootSec 6        */
+    sec[64] = drvnum;                                  /* BS_DrvNum32 (NEVER */
+    sec[66] = 0x29u;                                   /*  a version check)  */
+    memcpy(sec + 82u, "FAT32   ", 8u);                 /* BS_FilSysType32    */
+    sec[510] = 0x55u; sec[511] = 0xAAu;
+}
+
+void fake_sd_fixture_indep_mbr_fat32(uint32_t tot_sec, uint32_t part_lba,
+                                     uint8_t drvnum)
+{
+    uint8_t mbr[512];
+    uint8_t vbr[512];
+    fake_sd_reset();
+    FAKE_SD.image = FSD_IMG_MBR;
+    FAKE_SD.part_lba = part_lba;
+    FAKE_SD.vbr_valid = 0u; /* served from the installed-sector table only */
+    memset(mbr, 0, 512u);
+    memset(mbr + 200u, 0xC3u, 100u);
+    mbr[446u] = 0x80u;                        /* bootable                   */
+    mbr[446u + 4u] = 0x0Cu;                   /* 0x0C: LBA FAT32            */
+    mbr[446u + 8u] = (uint8_t)(part_lba & 0xFFu);
+    mbr[446u + 9u] = (uint8_t)((part_lba >> 8) & 0xFFu);
+    mbr[446u + 10u] = (uint8_t)((part_lba >> 16) & 0xFFu);
+    mbr[446u + 11u] = (uint8_t)((part_lba >> 24) & 0xFFu);
+    {
+        const uint32_t sects = (uint32_t)((uint64_t)FAKE_SD.total_sectors -
+                                          (uint64_t)part_lba);
+        mbr[446u + 12u] = (uint8_t)(sects & 0xFFu);
+        mbr[446u + 13u] = (uint8_t)((sects >> 8) & 0xFFu);
+        mbr[446u + 14u] = (uint8_t)((sects >> 16) & 0xFFu);
+        mbr[446u + 15u] = (uint8_t)((sects >> 24) & 0xFFu);
+    }
+    mbr[510] = 0x55u; mbr[511] = 0xAAu;
+    indep_bpb(vbr, tot_sec, part_lba, drvnum); /* HiddSec = partition start */
+    memcpy(FAKE_SD.lba0, mbr, 512u);
+    fake_sd_install_sector((uint64_t)part_lba, vbr);
+}
+
+void fake_sd_fixture_indep_superfloppy_fat32(uint32_t tot_sec, uint8_t drvnum)
+{
+    fake_sd_reset();
+    FAKE_SD.image = FSD_IMG_SUPERFLOPPY;
+    FAKE_SD.vbr_valid = 0u;
+    indep_bpb(FAKE_SD.lba0, tot_sec, 0u, drvnum); /* no partition to hide   */
 }
 
 void fake_sd_scenario_superfloppy_fat32(uint32_t tot_sec, const char *oem8)
@@ -521,6 +622,7 @@ void fake_sd_reset(void)
     FAKE_NOW = 0u;
     FAKE_STEP_US = 1000u;
     FAKE_SD.now_fail_after_rel = -1; /* clock always answers unless armed    */
+    FAKE_SD.write_committed_override = -1; /* silent by default (R3-6)         */
 
     FAKE_SD.present = 1u;
     FAKE_SD.ocr = 0x40FF8000u;
@@ -757,7 +859,9 @@ static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
             return VDOG_SD_DRV_IO;
         }
         if (committed_out != NULL) {
-            *committed_out = land; /* the honest committed count (R2-5)     */
+            *committed_out = (FAKE_SD.write_committed_override >= 0)
+                                 ? (uint32_t)FAKE_SD.write_committed_override
+                                 : land; /* the driver's own word (R2-5/R3-6)*/
         }
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
@@ -851,11 +955,28 @@ static int fv_file_remove(void *ctx, const char *path)
     return (fsd_file_remove(path) == 0) ? VDOG_SD_DRV_OK : VDOG_SD_DRV_IO;
 }
 
+/* R3-4 observability: the core must hand the session to the driver
+ * BEFORE closing any handle. Open slots at hook time prove the order. */
+static void fv_session_quiesce(void *ctx)
+{
+    unsigned i, open = 0u;
+    (void)ctx;
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        if (FAKE_SD.files[i].exists) {
+            open++;
+        }
+    }
+    FAKE_SD.quiesce_calls++;
+    FAKE_SD.closes_before_quiesce = FAKE_SD.file_close_calls;
+    FAKE_SD.quiesce_open_handles = (int)open;
+}
+
 static const vdog_sd_driver_t s_fake_driver = {
     NULL,        fv_probe,        fv_read_blocks,   fv_fs_mount,
     fv_fs_unmount, fv_card_deinit, fv_file_open,    fv_file_read,
     fv_file_write, fv_file_size,   fv_file_sync,    fv_file_truncate,
     fv_file_close, fv_file_remove,
+    fv_session_quiesce,
 };
 
 const vdog_sd_driver_t *fake_sd_driver(void)

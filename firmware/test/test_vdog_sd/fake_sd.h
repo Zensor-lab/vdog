@@ -78,6 +78,12 @@ typedef struct {
         file_truncate_rc, file_close_rc, file_remove_rc;
     int remove_mid_file_ops;   /* nth file op "removes" the card (0 = off)  */
     int corrupt_writes;      /* writes are silently dropped (media lie)   */
+    int quiesce_calls;         /* session_quiesce hook invocations (R3-4)  */
+    int quiesce_open_handles;  /* fake files still open at quiesce time     */
+    int closes_before_quiesce; /* file_closes the core ran BEFORE quiesce   */
+    int write_committed_override; /* >=0: OUT_OF_SPACE reports THIS as the
+                                   * committed count (0 = nothing landed),
+                                   * whatever actually hit the fake medium  */
     int write_partial_commit;  /* >0 && len > value: vtable f_write commits
                                 * exactly this many bytes then answers
                                 * OUT_OF_SPACE (media-full mid-chunk, R1-8) */
@@ -181,6 +187,13 @@ void fake_sd_set_hiddsec(uint32_t hidd);
  * surfaces (fv_read_blocks and sdmmc_read_sectors) answer from it.      */
 void fake_sd_clock_mark(void); /* reset the RELATIVE clock-fault baseline */
 void fake_sd_install_sector(uint64_t lba, const uint8_t *sec);
+/* Independently-generated FAT32 fixtures (R3-1): every boot-sector field
+ * written literally, BS_DrvNum32 (byte 64) settable — healthy media that a
+ * byte-64-as-version parser would refuse. */
+void fake_sd_fixture_indep_mbr_fat32(uint32_t tot_sec, uint32_t part_lba,
+                                     uint8_t drvnum);
+void fake_sd_fixture_indep_superfloppy_fat32(uint32_t tot_sec,
+                                             uint8_t drvnum);
 int fake_sd_lookup_sector(uint64_t lba, uint8_t *out); /* 1 = served     */
 
 void fake_sd_scenario_superfloppy_fat32(uint32_t tot_sec, const char *oem8);

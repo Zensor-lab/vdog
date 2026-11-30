@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "ff.h"
+#include "sdmmc_cmd.h" /* sdmmc_card_t for the R3-2 stale-binding knob */
 
 /* Scripted FRESULT outcomes for the file surface (0 = FR_OK). */
 extern int esp_sd_stub_f_open_rc;
@@ -47,6 +48,7 @@ extern int esp_sd_stub_mount_fail_after_reg;
  * pinned fail label unwinds diskio+volume+path) — nothing stays claimed. */
 extern int esp_sd_stub_mount_fail_mid;
 /* >0: fail like mount_prepare_mem (BEFORE any registration).            */
+extern int esp_sd_stub_leak_registration; /* unmount keeps stale s_cards */
 extern int esp_sd_stub_mount_fail_early;
 
 /* Unrelated healthy FatFs volume on drive 0 (R2-1 counterexample): the
@@ -54,6 +56,20 @@ extern int esp_sd_stub_mount_fail_early;
 void esp_sd_stub_mount_foreign_volume(void);
 int esp_sd_stub_foreign_alive(void);
 int esp_sd_stub_force_unmount_calls(int drv); /* f_mount(NULL,"d:",..)     */
+int esp_sd_stub_open_slots_in_use(void);  /* FIL slots still checked out   */
+
+/* ---- R3-2 / R3-3 model surfaces ---------------------------------------- */
+int esp_sd_stub_ctx_count(void);      /* live SD contexts (vfs ctx array)    */
+int esp_sd_stub_ctx_overflow(void);   /* save_ctx exceeded its bounded array */
+int esp_sd_stub_impl_alive(int drv);  /* diskio callback table entry         */
+/* Plant a stale s_cards[] binding (a leaked registration from a previous
+ * session aliasing a card address): the adapter must not act on it.       */
+void esp_sd_stub_plant_stale_card(int drv, const sdmmc_card_t *p);
+int esp_sd_stub_registered_pdrv(void);
+int esp_sd_stub_vol_alive(int drv);
+int esp_sd_stub_drv_alive(int drv);  /* pinned diskio impls[] entry alive  */
+unsigned char esp_sd_stub_drv_cnt_card(const sdmmc_card_t *card);
+void esp_sd_stub_set_stale_impl(int drv, const sdmmc_card_t *p);
 int esp_sd_stub_open_slots_in_use(void);  /* FIL slots still checked out   */
 int esp_sd_stub_diskio_unreg_calls(int drv);  /* ff_diskio_unregister(d)   */
 

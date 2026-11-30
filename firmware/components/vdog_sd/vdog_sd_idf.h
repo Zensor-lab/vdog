@@ -129,6 +129,10 @@ int vdog_sd_idf_led_effect_end(vdog_sd_idf_t *a, vdog_sd_led_token_t token);
 #ifndef ESP_PLATFORM
 /* Host-only: pad mutex observability (held flag + take/give counters).   */
 void vdog_sd_idf_pad_lock_stats(int *held, int *takes, int *gives);
+/* Host-only: retired-card pool occupancy (review 1.4 R3-2) and a reset
+ * hook so each test case starts from a clean process-wide adapter.       */
+int vdog_sd_idf_card_quarantine_count(void);
+void vdog_sd_idf_host_reset_quarantine(void);
 #endif
 
 const vdog_sd_idf_diag_t *vdog_sd_idf_diag(void);

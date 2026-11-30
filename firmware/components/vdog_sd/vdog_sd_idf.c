@@ -26,6 +26,7 @@
 #include "sdmmc_cmd.h"
 #include "vfs_fat_internal.h" /* pinned IDF 6.1 split: mount on a probed card */
 #include "diskio_sdmmc.h"   /* ff_diskio_get_pdrv_card (review 1.4 R2-1)     */
+#include "diskio.h"        /* ff_diskio_get_drive: THIS attempt's drive (R3-2)*/
 #include "diskio_impl.h"    /* ff_diskio_unregister = ff_diskio_register(x,0)*/
 
 /* One physical SD socket on this board: one process-wide driver context
@@ -458,36 +459,85 @@ static int fat_path(const char *path, char *out, size_t n)
 
 /* ---- vtable: filesystem half (mount only after classification) ---------- */
 
-/* Roll back a HALF-registered volume (reviews 1.4 R1-6 + R2-1). The drive
- * number is TRACKED, never probed-and-guessed: the pinned
- * ff_diskio_get_pdrv_card(card) (diskio_sdmmc.h) answers with the exact
- * drive whose diskio slot holds OUR card pointer, or 0xFF when our card
- * owns no registration at all. That distinction is the whole fix:
- *  - early failure (mount_prepare_mem: no free drive / strdup OOM) and
- *    mid failure (esp_vfs_fat_mount_internal fully unwinds itself —
- *    pinned vfs_fat_sdmmc.c fail label) both land here as NO registration:
- *    nothing is touched, and an unrelated lower-numbered healthy volume
- *    (flash FATFS, second card) is left mounted, exactly as it must be;
- *  - late failure (esp_vfs_fat_save_ctx calloc OOM: the pinned cleanup
- *    only frees dup_path) leaves volume + VFS path + diskio registration
- *    ALIVE and pointing at the card the core is about to free. Exactly
- *    that drive is unwound — volume down, VFS path out, and the DISKIO
- *    BINDING OUT TOO (ff_diskio_unregister), so no registered disk I/O
- *    can ever dereference the freed card. The old scan unmounted the
- *    first f_getfree-healthy drive it found: someone else's filesystem. */
-static void fs_rollback_partial_volume(void)
-{
-    char drv[3];
-    BYTE pdrv = ff_diskio_get_pdrv_card(s_hw.card);
+/* Card quarantine (review 1.4 R3-2). The pinned diskio layer NEVER clears
+ * its s_cards[] binding (ff_diskio_unregister frees only the callback
+ * table), so a rolled-back mount leaves a registration naming THIS card
+ * address forever. If the buffer were freed, the next card allocation
+ * could land on the same address and the pinned card-pointer scans would
+ * then answer for a FOREIGN drive on a fresh card (or miscount the live
+ * registrations and skip the host release). The adapter therefore never
+ * frees a card whose registration it could not fully take down: the
+ * buffer is retired instead, so no future allocation can alias a stale
+ * binding. Bounded: the pathological rollbacks that create stale
+ * bindings stop when the small pool is exhausted (mounts then refuse
+ * with NO_MEM until reboot, loudly — never a silent alias). */
+#define VDOG_SD_IDF_CARD_POISON_MAX 8u
+static sdmmc_card_t *s_card_poison[VDOG_SD_IDF_CARD_POISON_MAX];
+static unsigned s_card_poison_n;
 
-    if (pdrv != 0xFFu) {
-        drv[0] = (char)('0' + (int)pdrv);
+int vdog_sd_idf_card_quarantine_count(void)
+{
+    return (int)s_card_poison_n;
+}
+
+#ifndef ESP_PLATFORM
+void vdog_sd_idf_host_reset_quarantine(void)
+{
+    s_card_poison_n = 0u; /* host suites own the process; drop stale marks  */
+}
+#endif
+
+static int fs_quarantine_card(void)
+{
+    if (s_hw.card == NULL) {
+        return 0;
+    }
+    if (s_card_poison_n >= VDOG_SD_IDF_CARD_POISON_MAX) {
+        return -1; /* pool full: caller refuses rather than free+alias     */
+    }
+    s_card_poison[s_card_poison_n++] = s_hw.card;
+    s_hw.card = NULL; /* the release paths must NOT free it: address is hot */
+    return 0;
+}
+
+/* Roll back a HALF-registered volume (reviews 1.4 R1-6 + R2-1 + R3-2).
+ * The drive is the one THIS mount attempt acquired — captured BEFORE the
+ * call with the very ff_diskio_get_drive the pinned mount_prepare_mem
+ * uses, and CONFIRMED after the call by f_getfree on that drive: it was
+ * FREE when get_drive handed it over, so a live volume on it can only be
+ * the registration THIS attempt left behind (the pinned late face:
+ * esp_vfs_fat_save_ctx OOM, whose cleanup frees dup_path alone). Card-
+ * pointer scans are never consulted: ff_diskio_get_pdrv_card /
+ * ff_diskio_get_pdrv_cnt_card answer for STALE s_cards[] bindings too
+ * (the pinned unregister never clears them), so after an address alias
+ * either can name a drive another filesystem now owns, or shadow the
+ * live one. "acquired == 0" is the early/mid face: the pinned code
+ * registered nothing (or fully self-cleaned), so NOTHING is touched and
+ * an unrelated lower-numbered healthy volume stays mounted.
+ * "acquired == 1" unwinds exactly `want`: volume down, VFS path out, the
+ * callback entry out (ff_diskio_unregister) — then QUARANTINES the card,
+ * because the stale s_cards[] binding outlives us by pinned design and a
+ * freed buffer at that address would poison every future card-pointer
+ * lookup (including the pinned unmount's own registration count). */
+static void fs_rollback_partial_volume(BYTE want, int acquired)
+{
+    if (acquired && want != 0xFFu) {
+        char drv[3];
+        drv[0] = (char)('0' + (int)want);
         drv[1] = ':';
         drv[2] = 0;
         (void)f_mount(NULL, drv, 0u); /* the pinned cleanup's own call     */
         (void)esp_vfs_fat_unregister_path(VDOG_SD_IDF_BASE_PATH);
-        (void)ff_diskio_unregister(pdrv); /* card pointer released         */
+        (void)ff_diskio_unregister(want); /* callback table (not s_cards)  */
+        (void)fs_quarantine_card();
+    } else if (acquired) {
+        /* registered but unattributable (drive vanished): retire the card
+         * rather than free it into a live stale binding                */
+        (void)fs_quarantine_card();
     }
+    /* acquired == 0 is the early/mid face: NOTHING was registered by this
+     * attempt (or the pinned self-clean already released it), so the card
+     * keeps a clean address and the ordinary release path may free it. */
     s_hw.mounted = 0u; /* nothing survives for the core's rollback to free  */
 }
 
@@ -495,6 +545,8 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
                         uint64_t expect_volbase)
 {
     esp_vfs_fat_mount_config_t mc;
+    vfs_fat_sd_ctx_t *c;
+    BYTE want = 0xFFu;  /* the drive THIS attempt takes (R3-2)              */
 
     (void)ctx;
     if (out == NULL || s_hw.card == NULL || s_hw.mounted) {
@@ -515,84 +567,129 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
         mc.disk_status_check_enable ? 1 : 0;
 
     {
-        esp_err_t err = esp_vfs_fat_mount_initialized(s_hw.card,
-                                                      VDOG_SD_IDF_BASE_PATH,
-                                                      &mc);
+        esp_err_t err;
+        int acquired;
+
+        if (s_card_poison_n >= VDOG_SD_IDF_CARD_POISON_MAX) {
+            s_diag.last_mount_err = (int)ESP_ERR_NO_MEM;
+            return VDOG_SD_DRV_NO_MEM; /* quarantine pool exhausted          */
+        }
+        /* Which drive will THIS attempt take — the pinned mount_prepare_mem
+         * picks via this very call, so the answer is attributable (R3-2). */
+        if (ff_diskio_get_drive(&want) != ESP_OK) {
+            want = 0xFFu; /* no free drive: early-failure face             */
+        }
+        err = esp_vfs_fat_mount_initialized(s_hw.card,
+                                            VDOG_SD_IDF_BASE_PATH,
+                                            &mc);
         s_diag.last_mount_err = (int)err;
+        /* Did THIS attempt leave a registration behind? Only the pinned
+         * late face (save_ctx OOM — its cleanup frees dup_path alone)
+         * does; the early face registers nothing and the mid face
+         * self-cleans at the pinned fail label. The question is asked
+         * with f_getfree on `want` — the drive get_drive just handed us
+         * as FREE, so no other filesystem can hold a volume there (a
+         * foreign registration would have made get_drive skip it, and
+         * this runs in one task with no concurrent FatFs mounts). A
+         * healthy answer therefore names OUR half-built volume; a dead
+         * answer proves nothing was left to unwind.                     */
+        acquired = 0;
+        if (want != 0xFFu) {
+            char drv[3];
+            FATFS *probe_fs = NULL;
+            DWORD nclst = 0u;
+            drv[0] = (char)('0' + (int)want);
+            drv[1] = ':';
+            drv[2] = 0;
+            acquired = (f_getfree(drv, &nclst, &probe_fs) == FR_OK) ? 1 : 0;
+        }
         if (err != ESP_OK) {
             /* A failed mount must never have formatted anything: the flag
              * above is false and no format helper exists in this file.
              * The raw classification already refused unformatted media,
              * so a mount failure here reads as transport, not corruption.
-             * Review 1.4 R1-6: the pinned esp_vfs_fat_mount_initialized
-             * can fail AFTER ff_diskio_register + ctx alloc (vfs map,
-             * critical lock), leaving the FatFs volume CLAIMED even
-             * though the call returned an error. Roll the partial volume
-             * back here or the next mount registers a SECOND volume on
-             * the same physical socket. */
-            fs_rollback_partial_volume();
+             * Reviews 1.4 R1-6/R2-1/R3-2: the pinned mount_initialized can
+             * fail AFTER registration (late save_ctx face), so unwind ONLY
+             * what THIS attempt acquired — see fs_rollback_partial_volume. */
+            fs_rollback_partial_volume(want, acquired);
             return (err == ESP_ERR_NO_MEM) ? VDOG_SD_DRV_NO_MEM
                                            : VDOG_SD_DRV_IO;
         }
     }
     s_hw.mounted = 1u;
 
-    /* MEASURED volume facts. esp_vfs_fat_info gives 64-bit totals; the
-     * FatFs fs_type cross-check comes from the mounted volume object. */
+    /* Review 1.4 R3-3: the SD context (pinned vfs_fat_sdmmc.c's own
+     * bounded s_ctx[] array, allocated by save_ctx) must be CHECKED AND
+     * RELEASED CORRECTLY before anything else runs — and once a context
+     * exists, only the COMPLETE mounted teardown (esp_vfs_fat_sdcard_
+     * unmount: ctx freed, volume down, path out, callbacks out, host +
+     * card released when the card owns the lone registration) may take
+     * the mount down. The partial trio leaves the ctx alive holding the
+     * card the core is about to free; repeated refusals would then
+     * exhaust the ctx array and hit the SDK allocation assert. Capacity
+     * is queried LAST, only after the mount is known trustworthy. */
+    c = get_vfs_fat_get_sd_ctx(s_hw.card);
+    if (c == NULL || c->fs == NULL) {
+        /* Late ctx failure AFTER mount reported success (reviews 1.4
+         * R1-6 + R3-2): no ctx ever landed, so the ordinary unmount
+         * cannot route through it — unwind exactly what THIS attempt
+         * acquired (drive `want`, confirmed by f_getfree on the drive
+         * get_drive handed us). */
+        s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
+        {
+            char drv[3];
+            FATFS *probe_fs = NULL;
+            DWORD nclst = 0u;
+            drv[0] = (char)('0' + (int)want);
+            drv[1] = ':';
+            drv[2] = 0;
+            fs_rollback_partial_volume(
+                want, (want != 0xFFu) &&
+                      (f_getfree(drv, &nclst, &probe_fs) == FR_OK));
+        }
+        return VDOG_SD_DRV_IO;
+    }
+    /* Review 1.4 R2-4: FatFs picked its volume by its own rules —
+     * check_fs(LBA 0) first, then a raw scan of the four partition
+     * STARTS in table order, with no boot-flag and no type filter
+     * (pinned ff.c find_volume). A crafted or rotten MBR can land it
+     * on a volume the raw classifier never validated. fs->volbase is
+     * the LBA ff.c actually mounted; a mismatch means those bytes were
+     * never classified — refuse with the FULL mounted teardown (the ctx
+     * is alive: R3-3) before a single file op. */
+    if ((uint64_t)c->fs->volbase != expect_volbase) {
+        s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
+        (void)esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
+        s_hw.card = NULL;    /* the pinned unmount owns the card now       */
+        s_hw.slot_inited = 0u;
+        s_hw.mounted = 0u;
+        return VDOG_SD_DRV_CORRUPT_FS;
+    }
+    /* The FatFs fs_type cross-check comes from the mounted volume object
+     * itself — never from a hard-coded drive string (a second FatFs volume
+     * registered first would move ours elsewhere). */
+    out->fs_hint = VDOG_SD_FS_UNKNOWN;
+    switch (c->fs->fs_type) {
+        case FS_FAT32: out->fs_hint = VDOG_SD_FS_FAT32; break;
+        case FS_FAT16: out->fs_hint = VDOG_SD_FS_FAT16; break;
+        case FS_FAT12: out->fs_hint = VDOG_SD_FS_FAT12; break;
+        default:       out->fs_hint = VDOG_SD_FS_UNKNOWN; break;
+    }
+    /* MEASURED volume facts (esp_vfs_fat_info: 64-bit totals) — last. */
     {
         uint64_t total = 0u;
         uint64_t freeb = 0u;
-        vfs_fat_sd_ctx_t *c;
         esp_err_t err = esp_vfs_fat_info(VDOG_SD_IDF_BASE_PATH, &total, &freeb);
         if (err != ESP_OK) {
             s_diag.last_mount_err = (int)err;
-            /* Roll the mount back HERE or the volume, VFS registration,
-             * SPI bus and card would leak until reboot: the core only
-             * unmounts what it SAW succeed, and it never sees this step. */
+            /* The ctx EXISTS here: complete mounted teardown, or the
+             * context, volume, VFS registration, SPI bus and card leak
+             * until reboot (the core never saw this step). */
             (void)drv_fs_unmount(NULL);
             return VDOG_SD_DRV_IO;
         }
         out->total_bytes = total;
         out->free_bytes = freeb;
-        /* The FatFs fs_type cross-check comes from the mounted volume
-         * object itself — never from a hard-coded drive string (a second
-         * FatFs volume registered first would move ours elsewhere). */
-        out->fs_hint = VDOG_SD_FS_UNKNOWN;
-        c = get_vfs_fat_get_sd_ctx(s_hw.card);
-        if (c == NULL || c->fs == NULL) {
-            /* Late ctx failure AFTER mount reported success (review 1.4
-             * R1-6): the volume and VFS path are registered but the
-             * card->ctx association is gone, and the ordinary unmount
-             * routes THROUGH that ctx, so it can no longer be trusted to
-             * release the half-registered volume. Roll it back HERE —
-             * otherwise the next mount would register a SECOND FatFs
-             * volume over the same physical socket. mounted stays 0: the
-             * core never saw this step succeed, and nothing is left for
-             * its rollback to double-free. */
-            s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
-            fs_rollback_partial_volume();
-            return VDOG_SD_DRV_IO;
-        }
-        switch (c->fs->fs_type) {
-            case FS_FAT32: out->fs_hint = VDOG_SD_FS_FAT32; break;
-            case FS_FAT16: out->fs_hint = VDOG_SD_FS_FAT16; break;
-            case FS_FAT12: out->fs_hint = VDOG_SD_FS_FAT12; break;
-            default:       out->fs_hint = VDOG_SD_FS_UNKNOWN; break;
-        }
-        /* Review 1.4 R2-4: FatFs picked its volume by its own rules —
-         * check_fs(LBA 0) first, then a raw scan of the four partition
-         * STARTS in table order, with no boot-flag and no type filter
-         * (pinned ff.c find_volume). A crafted or rotten MBR can land it
-         * on a volume the raw classifier never validated (e.g. it skips
-         * an entry the core ignored for a malformed boot flag). fs->volbase
-         * is the LBA ff.c actually mounted; a mismatch means the bytes
-         * about to receive scratch I/O were never classified — refuse and
-         * unwind fully, before a single file op. */
-        if ((uint64_t)c->fs->volbase != expect_volbase) {
-            s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
-            fs_rollback_partial_volume();
-            return VDOG_SD_DRV_CORRUPT_FS;
-        }
     }
     return VDOG_SD_DRV_OK;
 }
@@ -998,6 +1095,31 @@ static int drv_file_remove(void *ctx, const char *path)
     return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
 }
 
+/* Session quiesce (review 1.4 R3-4): the core calls this FIRST on every
+ * session teardown — fatal I/O included — before closing any handle or
+ * releasing the volume/card. The SD pad token comes down INSIDE the pad
+ * mutex: file closes below may block on driver-internal locks, and a
+ * reservation dropped between them could hand GPIO21 to an LED effect
+ * mid-close (or race led_effect_begin's ownership/token assignments).
+ * Recursive lock: a teardown already running under the pad (shutdown)
+ * re-enters safely. The plain core-side release stays as fallback for
+ * drivers without this hook. */
+static void drv_session_quiesce(void *ctx)
+{
+    vdog_sd_t *sd;
+    (void)ctx;
+    if (pad_lock() != 0) {
+        return; /* cannot serialize: leave the token to the core's release */
+    }
+    sd = (s_owner != NULL) ? &s_owner->core : NULL;
+    if (sd != NULL && vdog_sd_led_owner(&sd->led) == VDOG_SD_LED_SD) {
+        (void)vdog_sd_led_release(&sd->led, VDOG_SD_LED_SD,
+                                  sd->led_token);
+        sd->led_token = 0u;
+    }
+    pad_unlock();
+}
+
 /* ---- vtable object + thin forwards -------------------------------------- */
 
 static const vdog_sd_driver_t s_driver = {
@@ -1015,6 +1137,7 @@ static const vdog_sd_driver_t s_driver = {
     drv_file_truncate,
     drv_file_close,
     drv_file_remove,
+    drv_session_quiesce,
 };
 
 const vdog_sd_driver_t *vdog_sd_idf_driver(void)
@@ -1147,11 +1270,17 @@ int vdog_sd_idf_led_effect_begin(vdog_sd_idf_t *a,
     if (a == NULL || out_token == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (s_owner != NULL && s_owner != a) {
-        return VDOG_ERR_SD_STATE; /* not the socket owner: no pad claims    */
-    }
     if (pad_lock() != 0) {
         return VDOG_ERR_SD_LOCK; /* no serialized window: refuse (R2-2)    */
+    }
+    /* Review 1.4 R3-4: the LIVE adapter owner only — INSIDE the pad
+     * window (an owner hand-off cannot slip between check and claim).
+     * A memset-fresh handle (never setup, or already shut down) is
+     * refused even while no owner exists: it has no configured core to
+     * carry the reservation. */
+    if (s_owner == NULL || s_owner != a || a->setup_done == 0u) {
+        pad_unlock();
+        return VDOG_ERR_SD_STATE;
     }
     rc = vdog_sd_led_begin_effect(&a->core.led, effect, out_token);
     pad_unlock();
@@ -1164,11 +1293,14 @@ int vdog_sd_idf_led_effect_end(vdog_sd_idf_t *a, vdog_sd_led_token_t token)
     if (a == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (s_owner != NULL && s_owner != a) {
-        return VDOG_ERR_SD_STATE;
-    }
     if (pad_lock() != 0) {
-        return VDOG_ERR_SD_LOCK; /* no serialized window: refuse (R2-2)    */
+        return VDOG_ERR_SD_LOCK; /* release must be serialized too (R2-2)  */
+    }
+    /* Same live-owner gate as begin (review 1.4 R3-4): a stranger or an
+     * unconfigured handle never reaches the token check. */
+    if (s_owner == NULL || s_owner != a || a->setup_done == 0u) {
+        pad_unlock();
+        return VDOG_ERR_SD_STATE;
     }
     rc = vdog_sd_led_end_effect(&a->core.led, token);
     pad_unlock();

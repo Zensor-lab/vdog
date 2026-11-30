@@ -204,12 +204,17 @@ typedef struct vdog_sd_driver {
                      vdog_sd_file_id_t *out);
     int (*file_read)(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
                      uint8_t *dst, uint32_t want, uint32_t *got);
-    /* committed_out (review 1.4 R2-5): the driver reports the byte count
-     * it ACTUALLY committed — the pinned ff.c *bw, never an estimate.
-     * Required whenever the op does not complete: OUT_OF_SPACE must carry
-     * the real short count (0 only when truly nothing landed). On DRV_OK
-     * the contract is *committed_out == len. NULL: driver could not say
-     * (the core then falls back to a size-confirmed measurement).       */
+    /* committed_out (reviews 1.4 R2-5 + R3-6): the driver reports the
+     * byte count it ACTUALLY committed — the pinned ff.c *bw, never an
+     * estimate. Required whenever the op does not complete: OUT_OF_SPACE
+     * must carry the real short count, INCLUDING 0 when truly nothing
+     * landed. The core pre-fills the out-param with VDOG_SD_COMMIT_
+     * UNKNOWN; a driver that writes any other value (even 0) has SPOKEN,
+     * and the core consumes that verdict as-is, capped at the request
+     * size. Only a driver that leaves the sentinel untouched could not
+     * say — and only then does the core fall back to a size-confirmed
+     * measurement. (Treating 0 as "unknown" was the round-3 defect: a
+     * truthful zero-commit overwrite reported the whole file as written.)*/
     int (*file_write)(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
                       const uint8_t *src, uint32_t len,
                       uint32_t *committed_out);
@@ -219,7 +224,29 @@ typedef struct vdog_sd_driver {
     int (*file_close)(void *ctx, vdog_sd_file_id_t id);
     /* Remove the qualification scratch file after qualification. */
     int (*file_remove)(void *ctx, const char *path);
+    /* Session quiesce (review 1.4 R3-4): called by the core BEFORE any
+     * file handle is closed or the volume/card is released, on EVERY
+     * session teardown path (fatal I/O included). The adapter takes its
+     * pad mutex here and releases the SD pad token INSIDE that window,
+     * so a reservation can never be dropped underneath the pad while a
+     * driver task still holds internal file locks — and never races the
+     * LED reservation pair's ownership/token assignments. Optional: a
+     * driver without a shared pad leaves it NULL and the core's plain
+     * token release (below the hook) stays the fallback.                */
+    void (*session_quiesce)(void *ctx);
 } vdog_sd_driver_t;
+
+/* Scratch ownership (review 1.4 R3-5): qualification walks a small list
+ * of candidate paths starting at qualify_path. A file is OURS only if we
+ * exclusively created it THIS mount; only that file is ever unlinked.
+ * The fixed configured path additionally gets a legacy sweep, but only
+ * with a byte-for-byte proof of a >= 64-byte qualification-pattern
+ * prefix (see the mount code). */
+#define VDOG_SD_SCRATCH_CANDIDATES 4u
+
+/* file_write committed_out pre-fill (review 1.4 R3-6, see the vtable
+ * contract): a driver that leaves this value untouched did not speak. */
+#define VDOG_SD_COMMIT_UNKNOWN 0xFFFFFFFFu
 
 /* file_open options. CREATE is EXCLUSIVE-NEW (the driver must map it to
  * FatFs FA_CREATE_NEW, never FA_CREATE_ALWAYS): opening with CREATE on a
@@ -352,6 +379,9 @@ typedef struct {
     uint8_t mounted;                   /* fs_mount outstanding             */
     uint64_t vol_base;                 /* classifier-validated volume-start
                                         * LBA handed to fs_mount (R2-4)    */
+    char scratch[VDOG_SD_SCRATCH_CANDIDATES][VDOG_SD_PATH_MAX + 1];
+    unsigned scratch_n;                /* candidates probed THIS mount     */
+    int scratch_mine;                  /* index we exclusively created     */
     uint8_t last_error;                /* last vdog_sd_drv_t seen          */
     uint32_t session;                  /* monotonic id from init (see the
                                         * handle stamp in vdog_sd_handle_t) */
