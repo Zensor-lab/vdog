@@ -8,5 +8,5 @@
   "platforms": "*",
   "headers": ["vdog_core.h", "vdog_board.h", "vdog_mem.h", "vdog_recovery.h",
               "vdog_straps.h", "vdog_sensor.h", "vdog_capture.h",
-              "vdog_sd.h", "vdog_sd_led.h"]
+              "vdog_sd.h", "vdog_sd_led.h", "vdog_hash.h", "vdog_segment.h"]
 }

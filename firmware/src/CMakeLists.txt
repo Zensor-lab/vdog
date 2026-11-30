@@ -6,6 +6,14 @@
 # Stage 1.3 adds the vdog_camera component to REQUIRES so the adapter and
 # the portable capture core actually compile and link (plan v2 finding 4);
 # Stage 1.4 adds the vdog_sd component to REQUIRES the same way (plan A3).
+# Stage 1.5 folds the portable segment writer + hash sources into the
+# vdog_sd component's SRCS (see components/vdog_sd/CMakeLists.txt rationale:
+# a separate component's archive perturbed IDF link order enough to break the
+# byte-identical release-image gate; the writer members are never extracted
+# because main.c has ZERO writer call sites). main.c itself still contains
+# ZERO camera, SD or segment-writer call sites: link-only, exactly the 0.2
+# esp32-camera precedent — Part A initializes no pin, runs no capture and no
+# storage I/O (plan §6/§8).
 # main.c itself still contains ZERO camera and ZERO SD call sites:
 # link-only, exactly the 0.2 esp32-camera precedent — Part A initializes
 # no pin, runs no capture and no storage I/O (plan §6/§8).

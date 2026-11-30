@@ -93,6 +93,12 @@ extern "C" {
                                                  * running unprotected
                                                  * (review 1.4 R2-2)       */
 
+/* Stage 1.5 (plan 1.5 D1): an OPTIONAL directory/rename driver entry
+ * was asked for but the injected driver does not provide it. Bounded,
+ * zero driver calls: the core never fakes a filesystem primitive the
+ * driver did not supply. */
+#define VDOG_ERR_SD_NO_ENTRY (-83)
+
 /* FAT32 single-file limit: every offset/size beyond this is refused
  * cleanly with VDOG_ERR_SD_RANGE, never narrowed to 32 bits (plan v2 F3). */
 #define VDOG_SD_FAT32_MAX_BYTES 0xFFFFFFFFull /* 4 GiB - 1                   */
@@ -245,6 +251,24 @@ typedef struct vdog_sd_driver {
      * driver without a shared pad leaves it NULL and the core's plain
      * token release (below the hook) stays the fallback.                */
     void (*session_quiesce)(void *ctx);
+    /* ---- Stage 1.5 additive primitives (plan 1.5 D1) ------------------
+     * Both OPTIONAL (NULL allowed): a driver that predates package 1.5
+     * leaves them zero-initialised and the core wrappers below answer
+     * VDOG_ERR_SD_NO_ENTRY with ZERO driver calls — no existing
+     * behaviour changes. Like every other path-taking entry they get
+     * volume-qualified paths only after the core's hygiene + QUALIFIED
+     * gates have passed; case-insensitive collisions follow the volume
+     * rules. dir_make creates ONE directory (the pinned target's
+     * primitive is NOT recursive: a missing parent must fail bounded
+     * with NOT_FOUND, and an existing path must fail with EXISTS — the
+     * core never silently proceeds past either). file_rename moves
+     * path_old to path_new on the same volume and must fail bounded
+     * with EXISTS when path_new already exists; renaming or removing
+     * an OPEN file is driver contract corruption the core refuses
+     * before the call (flush + close first — the pinned target builds
+     * with no file-lock enforcement). */
+    int (*dir_make)(void *ctx, const char *path);
+    int (*file_rename)(void *ctx, const char *path_old, const char *path_new);
 } vdog_sd_driver_t;
 
 /* The committed-byte verdict could not be established: the driver left
@@ -413,6 +437,11 @@ typedef struct {
         vdog_sd_file_id_t fid;
         uint64_t offset;
         uint8_t writable;
+        /* Stage 1.5 (plan 1.5 B2): the path this slot has OPEN, so the
+         * core can refuse rename/remove of a live-open file BEFORE any
+         * driver call (the pinned target has no file-lock enforcement;
+         * flush + close first is the contract). Empty while unused.    */
+        char path[VDOG_SD_PATH_MAX + 1u];
     } slots[VDOG_SD_MAX_HANDLES];
 } vdog_sd_t;
 
@@ -493,6 +522,39 @@ int vdog_sd_flush(vdog_sd_t *sd, const vdog_sd_handle_t *h);
 int vdog_sd_truncate(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t size);
 int vdog_sd_size(vdog_sd_t *sd, const vdog_sd_handle_t *h, uint64_t *out);
 int vdog_sd_close(vdog_sd_t *sd, const vdog_sd_handle_t *h);
+
+/* ---- Stage 1.5 additive directory/rename/remove (plan 1.5 D1) ----------
+ * Same discipline as vdog_sd_open_recording: path hygiene FIRST (zero
+ * driver calls from ANY state), then the QUALIFIED gate (refused
+ * operations count toward the measured refused_prequal counter), then
+ * exactly one driver entry. All refuse VDOG_ERR_SD_NO_ENTRY (zero
+ * driver calls) when the injected driver lacks the OPTIONAL entry. */
+
+/* Create ONE directory under the recording prefix (the pinned target
+ * primitive is non-recursive and must fail EXISTS on an existing
+ * path; the wrapper maps both onto the bounded core answers). */
+int vdog_sd_mkdir(vdog_sd_t *sd, const char *path);
+
+/* Same-volume rename: BOTH paths pass full hygiene, and a
+ * case-insensitive self-rename is refused up front (a volume treats
+ * them as the same file — a "rename" to it is caller confusion).
+ * Renaming a path any live handle has OPEN is refused (flush + close
+ * first). The driver must refuse an existing destination bounded. */
+int vdog_sd_rename(vdog_sd_t *sd, const char *path_old, const char *path_new);
+
+/* Remove a file (or empty directory) under the recording prefix.
+ * Removal of the qualification scratch family is refused, as for
+ * opens; removing a path any live handle has OPEN is refused. NOT_FOUND
+ * is the ordinary bounded answer for an absent path. */
+int vdog_sd_remove(vdog_sd_t *sd, const char *path);
+
+/* Walk the CONFIGURED recording prefix component-by-component and
+ * create each directory once (each step's EXISTS answer is OK, every
+ * other answer maps through the same bounded/fatal rules as mkdir).
+ * Lets the clip writer live above a non-recursive driver primitive.
+ * The prefix may never collide with the qualification scratch family
+ * (refused before any driver call). Requires QUALIFIED. */
+int vdog_sd_ensure_prefix(vdog_sd_t *sd);
 
 /* ---- queries ------------------------------------------------------------ */
 

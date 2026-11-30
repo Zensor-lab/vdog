@@ -38,7 +38,29 @@ typedef struct {
     uint32_t open_opts;     /* VDOG_SD_OF_* of the last open (for f_lseek
                              * clipping semantics, like FA_WRITE in FatFs)  */
     char name[128];
+    /* Stage 1.5 additions (dirs + rename over the SAME table): */
+    uint8_t is_dir;         /* directory node: no data, path key            */
+    uint8_t open_cnt;       /* live driver-side opens (rename/remove guard) */
 } fsd_file_t;
+
+/* Directory/rename primitives shared by the vtable fake and the SDK
+ * emulation (stage 1.5, plan v2 D1): one model, both surfaces. */
+typedef enum {
+    FSD_OP_OK = 0,
+    FSD_OP_EXISTS,   /* name already taken (mkdir / rename-onto)            */
+    FSD_OP_NOENT,    /* source name absent                                   */
+    FSD_OP_NOPATH,   /* parent directory missing (mkdir is NOT recursive)   */
+    FSD_OP_DENIED    /* non-empty dir remove, dir rename, open-file rename  */
+} fsd_op_r;
+
+fsd_op_r fsd_dir_make(const char *path);
+fsd_op_r fsd_rename(const char *from, const char *to);
+fsd_op_r fsd_remove_entry(const char *path);
+int fake_sd_seed_dir(const char *path);
+int fake_sd_dir_exists(const char *path);
+unsigned fake_sd_count_under(const char *dir_prefix);/* entries under dir   */
+int fake_sd_file_is_open_test(const char *path); /* open_cnt>0 observability */
+int fake_sd_file_exists(const char *path);   /* file node present           */
 
 typedef struct {
     /* ---- card geometry / presence ---- */
@@ -76,6 +98,11 @@ typedef struct {
     uint64_t fs_total, fs_free;
     int file_open_rc, file_write_rc, file_read_rc, file_sync_rc,
         file_truncate_rc, file_close_rc, file_remove_rc;
+    int dir_make_rc, file_rename_rc; /* scripted 1.5 faces (0 = OK)         */
+    int require_dirs;      /* 1: CREATE under a missing parent refuses      */
+    unsigned rename_open_violations; /* rename-of-OPEN reached the driver:
+                                      * structural [v2 B2] — must stay 0    */
+    unsigned remove_open_violations; /* remove-of-OPEN reached the driver   */
     int remove_mid_file_ops;   /* nth file op "removes" the card (0 = off)  */
     int corrupt_writes;      /* writes are silently dropped (media lie)   */
     int quiesce_calls;         /* session_quiesce hook invocations (R3-4)  */
@@ -105,7 +132,8 @@ typedef struct {
     unsigned probe_calls, read_blocks_calls, fs_mount_calls,
              fs_unmount_calls, card_deinit_calls, file_open_calls,
              file_write_calls, file_read_calls, file_sync_calls,
-             file_truncate_calls, file_close_calls, file_remove_calls;
+             file_truncate_calls, file_close_calls, file_remove_calls,
+             dir_make_calls, file_rename_calls;
     unsigned file_op_total;    /* running count of file ops                 */
     unsigned file_exist_hits;  /* exclusive CREATE met an incumbent (R1-4)  */
     unsigned getfree_calls;    /* f_getfree probes (rollback drive hunt)    */

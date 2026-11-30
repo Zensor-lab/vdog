@@ -1,0 +1,1467 @@
+/*
+ * vdog portable indexed segment writer implementation (package 1.5,
+ * plan §4 — docs/plans/1.5-assignment.md). Pure C11: includes only
+ * <string.h> plus its own headers; the card is reached exclusively
+ * through the package 1.4 vdog_sd core (QUALIFIED gate, hygiene,
+ * chunking, handles all stay single-owner there). No allocation, no
+ * threads: calls mutating one context are externally serialized, the
+ * same contract the capture core documents.
+ */
+#include "vdog_segment.h"
+
+#include <string.h>
+
+/* ---- tiny local helpers -------------------------------------------------- */
+
+static int seg_ieq(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        char ca = *a;
+        char cb = *b;
+        if (ca >= 'A' && ca <= 'Z') { ca = (char)(ca - 'A' + 'a'); }
+        if (cb >= 'A' && cb <= 'Z') { cb = (char)(cb - 'A' + 'a'); }
+        if (ca != cb) { return 0; }
+        ++a; ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static size_t seg_strlen(const char *s)
+{
+    return strlen(s);
+}
+
+static void seg_itoa_u64(uint64_t v, char *out /* >= 21 bytes */)
+{
+    char tmp[21];
+    uint32_t n = 0u;
+    do {
+        tmp[n++] = (char)('0' + (char)(v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    while (n != 0u) {
+        *out++ = tmp[--n];
+    }
+    *out = '\0';
+}
+
+static void seg_hex32_lower(uint32_t v, char out[9])
+{
+    static const char digits[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 8; ++i) {
+        out[i] = digits[(int)((v >> (28 - (4 * i))) & 0xFu)];
+    }
+    out[8] = '\0';
+}
+
+/* ---- exposed validators (plan v2 M1 / L1 / P-series) --------------------- */
+
+int vdog_segment_valid_hex_id(const char *s, size_t n)
+{
+    size_t i;
+    if (s == NULL) {
+        return 0;
+    }
+    for (i = 0u; i < n; ++i) {
+        const char c = s[i];
+        const int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) {
+            return 0;
+        }
+    }
+    return s[n] == '\0';
+}
+
+int vdog_segment_valid_label(const char *s)
+{
+    size_t i;
+    if (s == NULL) {
+        return 0;
+    }
+    for (i = 0u; s[i] != '\0'; ++i) {
+        if (i >= VDOG_SEG_VERSION_STR_MAX) {
+            return 0;
+        }
+        const char c = s[i];
+        const int ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                       (c >= 'a' && c <= 'z') || c == '.' || c == '_' ||
+                       c == '+' || c == '-';
+        if (!ok) {
+            return 0;
+        }
+    }
+    return i >= 1u;
+}
+
+static int seg_days_in_month(unsigned m, unsigned y)
+{
+    static const uint8_t days[12] = {31u, 28u, 31u, 30u, 31u, 30u,
+                                     31u, 31u, 30u, 31u, 30u, 31u};
+    if (m == 2u) {
+        const uint8_t leap = (uint8_t)(((y % 4u == 0u) && (y % 100u != 0u)) ||
+                                       (y % 400u == 0u));
+        return (int)(28u + leap);
+    }
+    if (m < 1u || m > 12u) {
+        return 0;
+    }
+    return (int)days[m - 1u];
+}
+
+static int seg_digits(const char *s, size_t pos, size_t count, unsigned *out)
+{
+    unsigned v = 0u;
+    size_t i;
+    for (i = 0u; i < count; ++i) {
+        const char c = s[pos + i];
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        v = (v * 10u) + (unsigned)(c - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+int vdog_segment_valid_clock_utc(const char *s)
+{
+    unsigned y, mo, d, h, mi, sec, ms;
+
+    if (s == NULL || seg_strlen(s) != VDOG_SEG_CLOCK_UTC_CHARS) {
+        return 0;
+    }
+    /* YYYY-MM-DDTHH:MM:SS.mmmZ — fixed layout, REAL calendar (M1):
+     * Feb 30, month 13, 60th second all refused. */
+    if (s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' ||
+        s[16] != ':' || s[19] != '.' || s[23] != 'Z') {
+        return 0;
+    }
+    if (!seg_digits(s, 0, 4, &y) || !seg_digits(s, 5, 2, &mo) ||
+        !seg_digits(s, 8, 2, &d) || !seg_digits(s, 11, 2, &h) ||
+        !seg_digits(s, 14, 2, &mi) || !seg_digits(s, 17, 2, &sec) ||
+        !seg_digits(s, 20, 3, &ms)) {
+        return 0;
+    }
+    if (y < 1970u || mo < 1u || mo > 12u) {
+        return 0;
+    }
+    if (d < 1u || d > (unsigned)seg_days_in_month(mo, y)) {
+        return 0;
+    }
+    if (h > 23u || mi > 59u || sec > 59u || ms > 999u) {
+        return 0;
+    }
+    return 1;
+}
+
+int vdog_segment_validate_clock(const vdog_seg_clock_t *clock)
+{
+    if (clock == NULL) {
+        return VDOG_ERR_SEG_CLOCK;
+    }
+    switch (clock->source) {
+        case VDOG_SEG_CLOCK_UNKNOWN:
+            /* strict nullity pairing: BOTH absent */
+            if (clock->has_utc != 0u || clock->has_uncertainty != 0u) {
+                return VDOG_ERR_SEG_CLOCK;
+            }
+            return VDOG_OK;
+        case VDOG_SEG_CLOCK_PHONE:
+        case VDOG_SEG_CLOCK_SNTP:
+            /* strict nullity pairing: BOTH present */
+            if (clock->has_utc == 0u || clock->has_uncertainty == 0u) {
+                return VDOG_ERR_SEG_CLOCK;
+            }
+            if (!vdog_segment_valid_clock_utc(clock->start_utc)) {
+                return VDOG_ERR_SEG_CLOCK;
+            }
+            if (clock->uncertainty_ms > VDOG_SEG_UINT53_MAX) {                return VDOG_ERR_SEG_CLOCK;
+            }
+            return VDOG_OK;
+        default:
+            return VDOG_ERR_SEG_CLOCK;
+    }
+}
+
+/* ---- config defaults + validation ---------------------------------------- */
+
+void vdog_segment_config_default(vdog_segment_config_t *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->width = 640u;
+    cfg->height = 480u;
+    cfg->nominal_fps = 15u;
+    cfg->jpeg_quality = 12u;
+    cfg->clock.source = VDOG_SEG_CLOCK_UNKNOWN;
+    /* 0-limit fields select the documented defaults at init. */
+}
+
+static int seg_limits_valid(vdog_segment_config_t *c)
+{
+    if (c->duration_target_us == 0u) {
+        c->duration_target_us = VDOG_SEG_DURATION_TARGET_D;
+    }
+    if (c->payload_limit == 0u) {
+        c->payload_limit = VDOG_SEG_PAYLOAD_MAX;
+    }
+    if (c->frame_limit == 0u) {
+        c->frame_limit = VDOG_SEG_FRAMES_MAX;
+    }
+    if (c->index_limit == 0u) {
+        c->index_limit = VDOG_SEG_INDEX_MAX;
+    }
+    if (c->sync_period_us == 0u) {
+        c->sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_D;
+    }
+    if (c->sync_retry_limit == 0u) {
+        c->sync_retry_limit = VDOG_SEG_SYNC_RETRY_D;
+    }
+    if (c->duration_target_us > VDOG_SEG_DURATION_HARD_MAX) {
+        return 0;
+    }
+    if (c->payload_limit > VDOG_SEG_PAYLOAD_MAX ||
+        c->frame_limit > VDOG_SEG_FRAMES_MAX ||
+        c->index_limit > VDOG_SEG_INDEX_MAX) {
+        return 0;
+    }
+    if (c->capture_order_start > VDOG_SEG_UINT53_MAX) {
+        return 0;
+    }
+    return 1;
+}
+
+int vdog_segment_init(vdog_segment_t *w, vdog_sd_t *sd,
+                      const vdog_segment_config_t *cfg)
+{
+    if (w == NULL || sd == NULL || cfg == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    /* The sd core must be configured (prefix readable) before the
+     * writer can prove it will only ever emit media-v1 paths; the
+     * QUALIFIED gate itself is enforced by vdog_sd on every call. */
+    if (vdog_sd_state(sd) == VDOG_SD_UNINIT || sd->cfg.record_prefix == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!seg_ieq(sd->cfg.record_prefix, VDOG_SEG_CLIP_PREFIX)) {
+        return VDOG_ERR_SEG_CONFIG; /* foreign prefix: not a media tree   */
+    }
+    if (cfg->now_us == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!vdog_segment_valid_hex_id(cfg->device_id, VDOG_SEG_ID_HEX_CHARS) ||
+        !vdog_segment_valid_hex_id(cfg->boot_id, VDOG_SEG_ID_HEX_CHARS)) {
+        return VDOG_ERR_SEG_CONFIG;
+    }
+    if (cfg->width < 1u || cfg->width > VDOG_SEG_DIM_MAX ||
+        cfg->height < 1u || cfg->height > VDOG_SEG_DIM_MAX ||
+        cfg->nominal_fps < 1u || cfg->nominal_fps > VDOG_SEG_FPS_MAX) {
+        return VDOG_ERR_SEG_CONFIG; /* DIRECT bound (plan v2 L1)           */
+    }
+    if (!vdog_segment_valid_label(cfg->firmware_version) ||
+        !vdog_segment_valid_label(cfg->hardware_revision)) {
+        return VDOG_ERR_SEG_CONFIG;
+    }
+    if (cfg->map_clock == NULL &&
+        vdog_segment_validate_clock(&cfg->clock) != VDOG_OK) {
+        return VDOG_ERR_SEG_CONFIG; /* the static mapping is what ships    */
+    }
+    memset(w, 0, sizeof(*w));
+    w->cfg = *cfg;
+    if (!seg_limits_valid(&w->cfg)) {
+        memset(w, 0, sizeof(*w));
+        return VDOG_ERR_SEG_CONFIG;
+    }
+    w->sd = sd;
+    w->state = VDOG_SEGMENT_IDLE;
+    w->inited = 1u;
+    return VDOG_OK;
+}
+
+/* ---- path + serialization helpers ---------------------------------------- */
+
+static int seg_child(const vdog_segment_t *w, const char *name, char *out,
+                     size_t cap)
+{
+    const size_t dl = seg_strlen(w->clip_dir);
+    const size_t nl = seg_strlen(name);
+    if (dl + 1u + nl + 1u > cap) {
+        return 0;
+    }
+    memcpy(out, w->clip_dir, dl);
+    out[dl] = '/';
+    memcpy(out + dl + 1u, name, nl + 1u);
+    return 1;
+}
+
+#define ACTIVE_NAME      "active.json"
+#define ACTIVE_TMP_NAME  "active.json.tmp"
+#define PAYLOAD_NAME     "video.mjpg.part"
+#define INDEX_NAME       "frames.jsonl.part"
+
+/* The active.json serializer: streams the byte-exact record through a
+ * fixed 512-byte accumulator (plan v2 M1: NO multi-KiB stack buffer on
+ * the target) into either an open handle or a measure-only sink. Key
+ * order is the frozen fixture order; the record is compact single-line
+ * JSON with one trailing newline. */
+typedef struct {
+    const vdog_segment_t *w;
+    const vdog_sd_handle_t *h; /* NULL => measure only */
+    char acc[VDOG_SEG_LINE_MAX];
+    uint32_t n;
+    uint64_t total;
+    int err;
+} act_t;
+
+static void act_flush(act_t *o)
+{
+    if (o->err != 0 || o->n == 0u) {
+        return;
+    }
+    if (o->h == NULL) {
+        o->n = 0u; /* measure mode */
+        return;
+    }
+    {
+        uint32_t written = 0u;
+        const int rc = vdog_sd_write(o->w->sd, o->h, (const uint8_t *)o->acc,
+                                     o->n, &written);
+        if (rc != VDOG_OK || written != o->n) {
+            o->err = VDOG_ERR_SEG_ACTIVE_PUBLISH;
+        }
+        o->n = 0u;
+    }
+}
+
+static void act_put(act_t *o, const char *s, size_t len)
+{
+    if (o->err != 0) {
+        return;
+    }
+    while (len != 0u) {
+        const size_t room = (size_t)(VDOG_SEG_LINE_MAX - o->n);
+        const size_t take = (room > len) ? len : room;
+        memcpy(o->acc + o->n, s, take);
+        o->n += (uint32_t)take;
+        o->total += take;
+        s += take;
+        len -= take;
+        if (o->n == VDOG_SEG_LINE_MAX) {
+            act_flush(o);
+        }
+    }
+}
+
+static void act_str(act_t *o, const char *s)
+{
+    act_put(o, s, seg_strlen(s));
+}
+
+static void act_u64(act_t *o, uint64_t v)
+{
+    char tmp[21];
+    seg_itoa_u64(v, tmp);
+    act_str(o, tmp);
+}
+
+static const char *seg_clock_source_name(vdog_seg_clock_src_t src)
+{
+    switch (src) {
+        case VDOG_SEG_CLOCK_PHONE: return "phone";
+        case VDOG_SEG_CLOCK_SNTP:  return "sntp";
+        default:                   return "unknown";
+    }
+}
+
+static void act_emit_active(act_t *o, const vdog_segment_t *w,
+                            uint64_t capture_order, uint64_t start_boot_us,
+                            const vdog_seg_clock_t *clk)
+{
+    act_str(o, "{\"v\":1,\"device_id\":\"");
+    act_str(o, w->cfg.device_id);
+    act_str(o, "\",\"boot_id\":\"");
+    act_str(o, w->cfg.boot_id);
+    act_str(o, "\",\"clip_id\":\"");
+    act_str(o, w->clip_id);
+    act_str(o, "\",\"capture_order\":");
+    act_u64(o, capture_order);
+    act_str(o, ",\"firmware_version\":\"");
+    act_str(o, w->cfg.firmware_version);
+    act_str(o, "\",\"hardware_revision\":\"");
+    act_str(o, w->cfg.hardware_revision);
+    act_str(o, "\",\"profile\":{\"width\":");
+    act_u64(o, (uint64_t)w->cfg.width);
+    act_str(o, ",\"height\":");
+    act_u64(o, (uint64_t)w->cfg.height);
+    act_str(o, ",\"nominal_fps\":");
+    act_u64(o, (uint64_t)w->cfg.nominal_fps);
+    act_str(o, ",\"jpeg_quality\":");
+    act_u64(o, (uint64_t)w->cfg.jpeg_quality);
+    act_str(o, "},\"clock\":{\"source\":\"");
+    act_str(o, seg_clock_source_name(clk->source));
+    act_str(o, "\",\"start_utc\":");
+    if (clk->has_utc != 0u) {
+        act_str(o, "\"");
+        act_str(o, clk->start_utc);
+        act_str(o, "\"");
+    } else {
+        act_str(o, "null");
+    }
+    act_str(o, ",\"uncertainty_ms\":");
+    if (clk->has_uncertainty != 0u) {
+        act_u64(o, clk->uncertainty_ms);
+    } else {
+        act_str(o, "null");
+    }
+    act_str(o, "},\"start_boot_us\":");
+    act_u64(o, start_boot_us);
+    act_str(o, "}\n");
+}
+
+/* The frame index line, media §3 byte-exact compact form. Returns the
+ * line length (incl. newline) or 0 if even the worst case overflowed
+ * the 512-byte contract bound (checked by the caller BEFORE any
+ * append — the boundary then triggers the index-size cutover). */
+static uint32_t build_index_line(char *buf, uint32_t cap, uint32_t seq,
+                                 uint64_t offset, uint32_t size,
+                                 uint64_t t_us, uint32_t crc)
+{
+    /* {"v":1,"seq":N,"offset":N,"size":N,"t_us":N,"crc32":"8hex"}\n */
+    uint32_t need = 8u /* {"v":1,  */ + 8u /* "seq": */ + 10u + 1u +
+                    10u /* "offset": */ + 20u + 1u + 8u /* "size": */ + 10u +
+                    1u + 8u /* "t_us": */ + 20u + 1u + 10u /* "crc32":" */ +
+                    8u + 2u /* "} */ + 1u /* \n */ + 2u;
+    uint32_t n = 0u;
+    char num[21];
+    char hex[9];
+    if (need > cap) {
+        return 0u;
+    }
+#define LINE_PUT(s)                                                             \
+    do {                                                                        \
+        const char *sp_ = (s);                                                  \
+        const uint32_t sl_ = (uint32_t)seg_strlen(sp_);                         \
+        memcpy(buf + n, sp_, sl_);                                              \
+        n += sl_;                                                               \
+    } while (0)
+    LINE_PUT("{\"v\":1,\"seq\":");
+    seg_itoa_u64((uint64_t)seq, num);
+    LINE_PUT(num);
+    LINE_PUT(",\"offset\":");
+    seg_itoa_u64(offset, num);
+    LINE_PUT(num);
+    LINE_PUT(",\"size\":");
+    seg_itoa_u64((uint64_t)size, num);
+    LINE_PUT(num);
+    LINE_PUT(",\"t_us\":");
+    seg_itoa_u64(t_us, num);
+    LINE_PUT(num);
+    LINE_PUT(",\"crc32\":\"");
+    seg_hex32_lower(crc, hex);
+    LINE_PUT(hex);
+    LINE_PUT("\"}\n");
+#undef LINE_PUT
+    return (n <= cap) ? n : 0u;
+}
+
+/* Resolve THIS segment's clock snapshot (plan v2 H2). */
+static int resolve_clock(vdog_segment_t *w, uint64_t start_boot_us)
+{
+    if (w->cfg.map_clock != NULL) {
+        vdog_seg_clock_t fresh;
+        memset(&fresh, 0, sizeof(fresh));
+        if (w->cfg.map_clock(w->cfg.map_clock_ctx, start_boot_us, &fresh) !=
+            VDOG_OK) {
+            return VDOG_ERR_SEG_CLOCK;
+        }
+        if (vdog_segment_validate_clock(&fresh) != VDOG_OK) {
+            return VDOG_ERR_SEG_CLOCK;
+        }
+        w->clock_snap = fresh;
+        return VDOG_OK;
+    }
+    /* No hook: a phone/sntp mapping is NEVER reused beyond its first
+     * segment (stale UTC across an auto-cutover is a lie — plan v2
+     * H2). Unknown stays legal indefinitely. */
+    if (w->segments_published > 0u &&
+        w->cfg.clock.source != VDOG_SEG_CLOCK_UNKNOWN) {
+        return VDOG_ERR_SEG_CLOCK;
+    }
+    w->clock_snap = w->cfg.clock;
+    return VDOG_OK;
+}
+
+/* ---- artifact disposal + fault plumbing ----------------------------------- */
+
+/* Close the segment's open handles (flushed only when asked — the
+ * plan v2 B2 order is flush, CLOSE, then any remove/rename). */
+static void close_handles(vdog_segment_t *w, uint8_t flush_first)
+{
+    if (w->ph_open) {
+        if (flush_first) {
+            (void)vdog_sd_flush(w->sd, &w->ph);
+        }
+        (void)vdog_sd_close(w->sd, &w->ph);
+        w->ph_open = 0u;
+    }
+    if (w->ih_open) {
+        if (flush_first) {
+            (void)vdog_sd_flush(w->sd, &w->ih);
+        }
+        (void)vdog_sd_close(w->sd, &w->ih);
+        w->ih_open = 0u;
+    }
+}
+
+static void remove_one(vdog_segment_t *w, const char *path)
+{
+    unsigned attempt;
+    int rc = VDOG_ERR_INVALID_ARG;
+    for (attempt = 0u; attempt < 2u; ++attempt) {
+        rc = vdog_sd_remove(w->sd, path);
+        if (rc == VDOG_OK || rc == VDOG_ERR_SD_NOT_FOUND) {
+            return; /* gone (or never landed): both are clean           */
+        }
+    }
+    w->m.stray_artifacts += 1u; /* 1.7 owns the residue; state stays honest       */
+    (void)rc;
+}
+
+/* Remove ONLY what THIS segment created, in the safe order: close
+ * first (B2), files before the directory (a non-empty directory
+ * refuses and is recorded as a stray). */
+static void dispose_created(vdog_segment_t *w)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    close_handles(w, 0u);
+    if (w->made_payload && seg_child(w, PAYLOAD_NAME, path, sizeof(path))) {
+        remove_one(w, path);
+    }
+    if (w->made_index && seg_child(w, INDEX_NAME, path, sizeof(path))) {
+        remove_one(w, path);
+    }
+    if (w->made_active && seg_child(w, ACTIVE_NAME, path, sizeof(path))) {
+        remove_one(w, path);
+    }
+    if (w->made_tmp && seg_child(w, ACTIVE_TMP_NAME, path, sizeof(path))) {
+        remove_one(w, path);
+    }
+    if (w->made_dir) {
+        remove_one(w, w->clip_dir);
+    }
+    w->made_dir = 0u;
+    w->made_tmp = 0u;
+    w->made_active = 0u;
+    w->made_payload = 0u;
+    w->made_index = 0u;
+    w->published = 0u;
+}
+
+static void enter_fault(vdog_segment_t *w)
+{
+    close_handles(w, 0u);
+    /* Conservative: after a fault the next publish re-walks the prefix
+     * (EXISTS is OK), so a remount in between cannot be missed. */
+    w->prefix_ready = 0u;
+    w->state = VDOG_SEGMENT_FAULT;
+}
+
+/* Open the two .part files (exclusive-new: an existing name means the
+ * ID was NOT free and is refused, never truncated over). */
+static int open_parts(vdog_segment_t *w)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    char ipath[VDOG_SD_PATH_MAX + 1u];
+    int rc;
+
+    if (!seg_child(w, PAYLOAD_NAME, path, sizeof(path)) ||
+        !seg_child(w, INDEX_NAME, ipath, sizeof(ipath))) {
+        return VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    rc = vdog_sd_open_recording(w->sd, path, 1u, 1u, &w->ph);
+    if (rc != VDOG_OK) {
+        return (rc == VDOG_ERR_SD_EXISTS) ? VDOG_ERR_SEG_ID_EXISTS : rc;
+    }
+    w->made_payload = 1u;
+    w->ph_open = 1u;
+    rc = vdog_sd_open_recording(w->sd, ipath, 1u, 1u, &w->ih);
+    if (rc != VDOG_OK) {
+        return (rc == VDOG_ERR_SD_EXISTS) ? VDOG_ERR_SEG_ID_EXISTS : rc;
+    }
+    w->made_index = 1u;
+    w->ih_open = 1u;
+    return VDOG_OK;
+}
+
+/* ---- frame-0 publication (plan v2 M2: begin() itself is disk-free) ------ */
+
+/* Publish active.json atomically: ensure the prefix tree once, mkdir
+ * the clip dir (fail closed on EXISTS — media §5.1 "reject existing
+ * IDs"), stream the record into <dir>/active.json.tmp in fixed
+ * ≤512-byte chunks (NO multi-KiB stack buffer on the ESP32-S3 [v2
+ * M1]), SYNC + CLOSE the tmp handle FIRST (plan v2 B2 — the pinned
+ * target has FF_FS_LOCK=0: renaming an OPEN file is silent
+ * corruption), then rename it into place. The exact record length is
+ * computed BEFORE the first open [v2 M1]: over 16 384 B is refused
+ * with ZERO tmp driver calls — never truncated, never partial. */
+static int publish_active(vdog_segment_t *w, uint64_t start_boot_us)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    char final[VDOG_SD_PATH_MAX + 1u];
+    act_t out;
+    vdog_sd_handle_t th;
+    int rc;
+
+    if (!seg_child(w, ACTIVE_TMP_NAME, path, sizeof(path)) ||
+        !seg_child(w, ACTIVE_NAME, final, sizeof(final))) {
+        return VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    if (w->prefix_ready == 0u) {
+        rc = vdog_sd_ensure_prefix(w->sd);
+        if (rc != VDOG_OK) {
+            return (rc == VDOG_ERR_SD_NOT_QUALIFIED) ? VDOG_ERR_SEG_STATE
+                                                      : VDOG_ERR_SEG_ACTIVE_PUBLISH;
+        }
+        w->prefix_ready = 1u;
+    }
+    /* Measure the exact record first (h == NULL sink): zero tmp/dir
+     * driver calls on an oversized record [v2 M1]. */
+    memset(&out, 0, sizeof(out));
+    out.w = w;
+    out.h = NULL;
+    act_emit_active(&out, w, w->capture_order, start_boot_us, &w->clock_snap);
+    if (out.err != 0 || out.total == 0u || out.total > VDOG_SEG_ACTIVE_MAX) {
+        return VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    if (!w->made_dir) {
+        rc = vdog_sd_mkdir(w->sd, w->clip_dir);
+        if (rc == VDOG_ERR_SD_EXISTS) {
+            return VDOG_ERR_SEG_ID_EXISTS; /* never adopt an existing ID  */
+        }
+        if (rc != VDOG_OK) {
+            return (rc == VDOG_ERR_SD_NOT_QUALIFIED) ? VDOG_ERR_SEG_STATE
+                                                      : VDOG_ERR_SEG_ACTIVE_PUBLISH;
+        }
+        w->made_dir = 1u;
+    }
+    rc = vdog_sd_open_recording(w->sd, path, 1u, 1u, &th);
+    if (rc != VDOG_OK) {
+        return (rc == VDOG_ERR_SD_EXISTS) ? VDOG_ERR_SEG_ID_EXISTS
+              : ((rc == VDOG_ERR_SD_NOT_QUALIFIED) ? VDOG_ERR_SEG_STATE
+                                                   : VDOG_ERR_SEG_ACTIVE_PUBLISH);
+    }
+    w->made_tmp = 1u;
+    memset(&out, 0, sizeof(out));
+    out.w = w;
+    out.h = &th;
+    act_emit_active(&out, w, w->capture_order, start_boot_us, &w->clock_snap);
+    act_flush(&out);
+    if (out.err != 0 || out.total > VDOG_SEG_ACTIVE_MAX) {
+        (void)vdog_sd_close(w->sd, &th);
+        return VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    rc = vdog_sd_flush(w->sd, &th);
+    if (rc != VDOG_OK) {
+        (void)vdog_sd_close(w->sd, &th);
+        return VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    rc = vdog_sd_close(w->sd, &th);
+    if (rc != VDOG_OK) {
+        return VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    /* Rename AFTER the tmp handle is fully closed (B2): the stub and
+     * the core both refuse rename of an OPEN path, so reaching the
+     * driver here while th is live is structurally impossible. */
+    rc = vdog_sd_rename(w->sd, path, final);
+    if (rc != VDOG_OK) {
+        return (rc == VDOG_ERR_SD_EXISTS) ? VDOG_ERR_SEG_ID_EXISTS
+                                          : VDOG_ERR_SEG_ACTIVE_PUBLISH;
+    }
+    w->made_tmp = 0u; /* renamed: it is the active record now             */
+    w->made_active = 1u;
+    w->published = 1u;
+    return VDOG_OK;
+}
+
+/* Worst-case serialized length of the active record with the digits
+ * that are still UNKNOWN at begin (start_boot_us: 20; hook-resolved
+ * clock: a phone/sntp shape with UINT53_MAX uncertainty). [v2 M1]:
+ * begin refuses when even the narrowest legal record exceeds 16 KiB —
+ * deterministically, with ZERO driver calls. */
+static uint64_t active_record_max_len(const vdog_segment_t *w)
+{
+    act_t out;
+    vdog_seg_clock_t worst;
+
+    memset(&out, 0, sizeof(out));
+    out.w = w;
+    out.h = NULL; /* measure-only sink */
+    memset(&worst, 0, sizeof(worst));
+    if (w->cfg.map_clock != NULL) {
+        worst.source = VDOG_SEG_CLOCK_PHONE; /* widest name+fields        */
+        worst.has_utc = 1u;
+        memcpy(worst.start_utc, "2000-01-01T00:00:00.000Z",
+               VDOG_SEG_CLOCK_UTC_CHARS + 1u);
+        worst.has_uncertainty = 1u;
+        worst.uncertainty_ms = VDOG_SEG_UINT53_MAX; /* 16 digits          */
+    } else {
+        worst = w->cfg.clock;
+    }
+    act_emit_active(&out, w, w->next_order, UINT64_MAX, &worst);
+    return out.total;
+}
+
+/* ---- lifecycle ------------------------------------------------------------ */
+
+/* Fill the id/dir for a freshly consumed seq (pure, no I/O). */
+static int hex_prefix_ok(const char *s, size_t n)
+{
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        const char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int make_ids(vdog_segment_t *w, uint32_t seq)
+{
+    size_t plen;
+
+    memcpy(w->clip_id, w->cfg.boot_id, VDOG_SEG_ID_HEX_CHARS);
+    w->clip_id[VDOG_SEG_ID_HEX_CHARS] = '-';
+    seg_hex32_lower(seq, &w->clip_id[VDOG_SEG_ID_HEX_CHARS + 1u]);
+    plen = seg_strlen(VDOG_SEG_CLIP_PREFIX);
+    if (plen + seg_strlen(w->clip_id) + 1u > sizeof(w->clip_dir)) {
+        return 0;
+    }
+    memcpy(w->clip_dir, VDOG_SEG_CLIP_PREFIX, plen);
+    memcpy(w->clip_dir + plen, w->clip_id, seg_strlen(w->clip_id) + 1u);
+    /* Re-validate the WHOLE constructed id before anything sees it (a
+     * corrupted boot_id can never leak into a path). */
+    return seg_strlen(w->clip_id) == VDOG_SEG_ID_CHARS &&
+           w->clip_id[VDOG_SEG_ID_HEX_CHARS] == '-' &&
+           hex_prefix_ok(w->clip_id, VDOG_SEG_ID_HEX_CHARS) &&
+           hex_prefix_ok(w->clip_id + VDOG_SEG_ID_HEX_CHARS + 1u, 8u);
+}
+
+int vdog_segment_begin(vdog_segment_t *w)
+{
+    uint32_t seq;
+    uint64_t order;
+
+    if (w == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (w->state == VDOG_SEGMENT_ACTIVE) {
+        return VDOG_ERR_SEG_STATE; /* one segment at a time                */
+    }
+    if (w->state == VDOG_SEGMENT_FAULT) {
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    /* Stage 1.8 policy seam: denial happens BEFORE any consumption. */
+    if (w->cfg.headroom_ok != NULL &&
+        w->cfg.headroom_ok(w->cfg.headroom_ctx) != VDOG_OK) {
+        return VDOG_ERR_SEG_NO_HEADROOM;
+    }
+    /* Seq cursor: consumed by EVERY begin attempt, failure included
+     * (plan v2 Q2: an ID is never handed out twice). */
+    if (!w->have_seq) {
+        w->next_seq = w->cfg.clip_seq_start;
+        w->have_seq = 1u;
+    } else {
+        if (w->next_seq == 0xFFFFFFFFu) {
+            return VDOG_ERR_SEG_SEQ_EXHAUSTED; /* fresh boot_id required  */
+        }
+        w->next_seq += 1u;
+    }
+    seq = w->next_seq;
+    if (!w->have_order) {
+        w->next_order = w->cfg.capture_order_start;
+        w->have_order = 1u;
+    }
+    if (w->cfg.reserve_order != NULL) {
+        if (w->cfg.reserve_order(w->cfg.reserve_ctx, &order) != VDOG_OK ||
+            order > VDOG_SEG_UINT53_MAX) {
+            /* seq stays consumed: reservation failure is a begin attempt */
+            return VDOG_ERR_SEG_ORDER;
+        }
+        w->next_order = order; /* the durable hook owns the cursor        */
+    } else {
+        /* Approved Part A fallback (plan v2 Q5): strictly sequential.
+         * UINT53_MAX is checked on THIS path too. */
+        if (w->next_order > VDOG_SEG_UINT53_MAX) {
+            return VDOG_ERR_SEG_ORDER;
+        }
+        order = w->next_order;
+    }
+    if (!make_ids(w, seq)) {
+        return VDOG_ERR_SEG_CONFIG; /* cannot happen: ids are internal     */
+    }
+    /* [v2 M1] The 16 KiB active invariant is decided HERE, before any
+     * disk involvement, using the widest digits still unknown (the
+     * frame-0 t_us and a hook-supplied clock): a record that could
+     * never be legal denies begin with ZERO driver calls — never
+     * truncated, never partially written. */
+    if (active_record_max_len(w) > (uint64_t)VDOG_SEG_ACTIVE_MAX) {
+        return VDOG_ERR_SEG_CONFIG;
+    }
+    w->capture_order = order;
+    w->next_order = order + 1u;
+    w->start_boot_us = 0u; /* latched by the FIRST accepted frame (H4)    */
+    w->base_abs_t_us = 0u;
+    w->have_ts = 0u;
+    w->seq = 0u;
+    w->payload_bytes = 0u;
+    w->index_bytes = 0u;
+    w->persisted_frames = 0u;
+    w->sync_fail_streak = 0u;
+    w->have_last_sync = 0u;
+    w->have_unpersisted = 0u;
+    w->published = 0u;
+    w->ph_open = 0u;
+    w->ih_open = 0u;
+    w->made_dir = 0u;
+    w->made_tmp = 0u;
+    w->made_active = 0u;
+    w->made_payload = 0u;
+    w->made_index = 0u;
+    w->seg_dropped_ts = 0u;
+    w->seg_dropped_size = 0u;
+    w->seg_dropped_bad = 0u;
+    vdog_sha256_init(&w->payload_sha);
+    vdog_sha256_init(&w->index_sha);
+    w->m.begins += 1u;
+    w->state = VDOG_SEGMENT_ACTIVE; /* ZERO disk writes until frame 0     */
+    return VDOG_OK;
+}
+
+/* ---- sync pass ------------------------------------------------------------ */
+
+/* One payload-then-index sync pass (plan v2 M4/B2 ordering: payload
+ * bytes are durable before the index line that names them). Returns
+ * VDOG_OK or VDOG_ERR_SEG_SYNC; never changes state. */
+static int do_sync_pass(vdog_segment_t *w)
+{
+    int rc1 = VDOG_OK;
+    int rc2 = VDOG_OK;
+
+    if (w->ph_open) {
+        rc1 = vdog_sd_flush(w->sd, &w->ph);
+    }
+    if (w->ih_open) {
+        rc2 = vdog_sd_flush(w->sd, &w->ih);
+    }
+    if (rc1 != VDOG_OK || rc2 != VDOG_OK) {
+        w->m.sync_failures += 1u;
+        w->sync_fail_streak += 1u;
+        return VDOG_ERR_SEG_SYNC;
+    }
+    w->m.sync_passes += 1u;
+    w->sync_fail_streak = 0u;
+    w->persisted_frames = w->seq; /* frames 0..N-1 acknowledged           */
+    w->have_unpersisted = 0u;
+    {
+        uint64_t now = 0u;
+        if (w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
+            w->last_sync_us = now;
+            w->have_last_sync = 1u;
+        } else {
+            /* The bytes landed, but the pass could not be STAMPED: an
+             * unstampable pass is never a completed one (plan v2 M4 —
+             * durability never depends on a clock that lied). It stays
+             * un-persisted for the durability budget and the next
+             * append retries the stamp.                                 */
+            w->m.clock_failures += 1u;
+            w->have_unpersisted = 1u;
+            w->persisted_frames = 0u;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    return VDOG_OK;
+}
+
+int vdog_segment_sync(vdog_segment_t *w)
+{
+    if (w == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (w->state == VDOG_SEGMENT_FAULT) {
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    if (w->state != VDOG_SEGMENT_ACTIVE) {
+        return VDOG_ERR_SEG_STATE;
+    }
+    if (!w->published) {
+        return VDOG_OK; /* nothing on the card yet: nothing to ack        */
+    }
+    return do_sync_pass(w);
+}
+
+static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
+                            uint8_t have_close_us, uint64_t close_us);
+
+/* Durability budgets (plan v2 M4): too many consecutive sync failures,
+ * or unpersisted appends older than the stall bound, FAULT-CLOSE the
+ * segment with close_reason storage_fault (the plan's "slow writes
+ * stay bounded" enforced ACTIVELY). 0 frames => dispose instead (media
+ * §4: never finalize empty), but the verdict (FAULT) is the same. */
+static int durability_check(vdog_segment_t *w)
+{
+    uint64_t now = 0u;
+    int breach = 0;
+
+    if (w->sync_fail_streak > w->cfg.sync_retry_limit) {
+        breach = 1;
+    }
+    if (!breach && w->cfg.max_unpersisted_us != 0u &&
+        w->have_unpersisted != 0u &&
+        w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
+        if (now >= w->unpersisted_since_us &&
+            (now - w->unpersisted_since_us) >= w->cfg.max_unpersisted_us) {
+            breach = 1;
+        }
+    }
+    if (!breach) {
+        return VDOG_OK;
+    }
+    if (w->seq == 0u) {
+        dispose_created(w);
+        w->state = VDOG_SEGMENT_FAULT;
+        return VDOG_ERR_SEG_SYNC;
+    }
+    (void)finalize_segment(w, VDOG_SEG_CLOSE_STORAGE_FAULT, 0u, 0u);
+    /* finalize already syncs; if THAT failed it entered FAULT itself.
+     * Either way the caller's next call sees the faulted writer.      */
+    w->state = VDOG_SEGMENT_FAULT;
+    return VDOG_ERR_SEG_SYNC;
+}
+
+/* ---- finalize + close ------------------------------------------------------ */
+
+static uint64_t seg_ceil_div(uint64_t a, uint64_t b)
+{
+    return (b == 0u) ? 0u : ((a + b - 1u) / b);
+}
+
+/* Freeze the streaming state into the 1.6 handoff record and leave the
+ * segment FINALIZED. Digests come from the INCREMENTAL states — the
+ * clip is never re-read (firmware.md §4). close_us: the triggering
+ * frame's t_us for auto-cutovers, now_us() for an explicit close
+ * [v2 M3]; have_close_us=0 falls back to now_us() internally. */
+static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
+                            uint8_t have_close_us, uint64_t close_us)
+{
+    uint8_t dig[VDOG_SHA256_DIGEST_BYTES];
+    uint64_t last_t;
+    uint64_t measured = 0u;
+    uint64_t frame_us;
+
+    /* The handoff identity block: every fact 1.6 needs, straight from
+     * the live segment (plan v2 H4). */
+    memset(&w->last, 0, sizeof(w->last));
+    memcpy(w->last.clip_id, w->clip_id, sizeof(w->last.clip_id));
+    memcpy(w->last.clip_dir, w->clip_dir, sizeof(w->last.clip_dir));
+    memcpy(w->last.boot_id, w->cfg.boot_id, sizeof(w->last.boot_id));
+    memcpy(w->last.device_id, w->cfg.device_id, sizeof(w->last.device_id));
+    w->last.capture_order = w->capture_order;
+    w->last.start_boot_us = w->start_boot_us;
+    w->last.clock = w->clock_snap;
+    w->last.payload_bytes = w->payload_bytes;
+    w->last.index_bytes = w->index_bytes;
+    w->last.dropped_frames =
+        w->seg_dropped_ts + w->seg_dropped_size + w->seg_dropped_bad;
+    w->last.width = w->cfg.width;
+    w->last.height = w->cfg.height;
+    w->last.nominal_fps = w->cfg.nominal_fps;
+    w->last.jpeg_quality = w->cfg.jpeg_quality;
+
+    /* B2 order: every handle flushed+synced and CLOSED before any
+     * later stage may rename or remove anything. */
+    if (w->ph_open) {
+        if (vdog_sd_flush(w->sd, &w->ph) != VDOG_OK) {
+            close_handles(w, 0u);
+            w->m.sync_failures += 1u;
+            w->state = VDOG_SEGMENT_FAULT;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    if (w->ih_open) {
+        if (vdog_sd_flush(w->sd, &w->ih) != VDOG_OK) {
+            close_handles(w, 0u);
+            w->m.sync_failures += 1u;
+            w->state = VDOG_SEGMENT_FAULT;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    close_handles(w, 0u);
+
+    /* Duration (plan v2 Q4 + M3): measured close span when the clock
+     * is honest and ahead, else the non-inflating fallback from the
+     * last real t plus one nominal frame period. Always STRICTLY
+     * above last_t and never above the 120 s hard bound. */
+    last_t = w->last_abs_t_us - w->base_abs_t_us;
+    if (have_close_us == 0u) {
+        if (w->cfg.now_us(w->cfg.now_ctx, &close_us) != VDOG_OK) {
+            close_us = 0u; /* frozen clock: measured falls back below    */
+            w->m.clock_failures += 1u;
+        }
+    }
+    if (close_us > w->start_boot_us) {
+        measured = close_us - w->start_boot_us;
+    }
+    frame_us = seg_ceil_div(1000000ull, (uint64_t)w->cfg.nominal_fps);
+    /* A legitimate EARLY measured close is never inflated [v2 M3]; the
+     * fallback (stale/frozen clock) adds ONE nominal frame period,
+     * never more, and the hard bound always holds. */
+    if (measured > last_t) {
+        w->last.duration_us =
+            (measured > VDOG_SEG_DURATION_HARD_MAX)
+                ? VDOG_SEG_DURATION_HARD_MAX
+                : measured;
+    } else {
+        uint64_t fb = last_t + frame_us;
+        w->last.duration_us = (fb > VDOG_SEG_DURATION_HARD_MAX)
+                                  ? VDOG_SEG_DURATION_HARD_MAX
+                                  : fb;
+    }
+    if (vdog_sha256_finish(&w->payload_sha, dig) != VDOG_OK ||
+        vdog_sha256_to_hex(dig, w->last.payload_sha256) != VDOG_OK ||
+        vdog_sha256_finish(&w->index_sha, dig) != VDOG_OK ||
+        vdog_sha256_to_hex(dig, w->last.index_sha256) != VDOG_OK) {
+        /* Cannot happen on live contexts; honesty over hope. */
+        w->state = VDOG_SEGMENT_FAULT;
+        return VDOG_ERR_SEG_WRITE;
+    }
+    w->last.frame_count = w->seq;
+    w->last.last_t_us = last_t;
+    w->last.close_reason = reason;
+    w->last.recovered = 0u;
+    w->has_final = 1u;
+    w->m.payload_bytes_total += w->payload_bytes;
+    w->m.index_bytes_total += w->index_bytes;
+    w->segments_published += 1u; /* stale-clock gate (H2)                  */
+    /* The artifacts STAY where they are: payload/index rename, active
+     * removal and the manifest belong to Stage 1.6 (plan §5). */
+    w->made_dir = 0u;
+    w->made_active = 0u;
+    w->made_payload = 0u;
+    w->made_index = 0u;
+    w->made_tmp = 0u;
+    w->state = VDOG_SEGMENT_FINALIZED;
+    return VDOG_OK;
+}
+
+int vdog_segment_close(vdog_segment_t *w, vdog_seg_close_reason_t reason)
+{
+    if (w == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    /* Plan v2 H3: recovery is a Stage 1.7 reconstruction verdict, never
+     * something a live writer can claim (the schema couples
+     * recovered===(close_reason=="recovery")). */
+    if (reason == VDOG_SEG_CLOSE_RECOVERY || reason > VDOG_SEG_CLOSE_OTA) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (w->state == VDOG_SEGMENT_FAULT) {
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    if (w->state == VDOG_SEGMENT_IDLE || w->state == VDOG_SEGMENT_FINALIZED) {
+        return VDOG_OK; /* idempotent: nothing open, nothing to freeze     */
+    }
+    if (w->seq == 0u) {
+        /* 0-frame segments are DISPOSED, never finalized (media §4):
+         * this segment's artifacts (frame-0 pending => none) and the
+         * empty directory go; the consumed ID stays burned (Q2). */
+        dispose_created(w);
+        w->state = VDOG_SEGMENT_IDLE;
+        return VDOG_OK;
+    }
+    return finalize_segment(w, reason, 0u, 0u);
+}
+
+int vdog_segment_abort(vdog_segment_t *w)
+{
+    if (w == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (w->state == VDOG_SEGMENT_FAULT) {
+        return VDOG_OK; /* idempotent                                       */
+    }
+    if (w->state != VDOG_SEGMENT_ACTIVE) {
+        return VDOG_OK; /* IDLE/FINALIZED hold nothing open; the last
+                         * finalized record stays readable until consume    */
+    }
+    if (w->seq == 0u) {
+        /* Nothing ever became durable (frame-0 pending or never
+         * published): DISPOSE this segment's artifacts like an empty
+         * close and stay usable — the consumed ID stays burned [v2 Q2]. */
+        close_handles(w, 0u);
+        dispose_created(w);
+        w->made_dir = 0u;
+        w->made_tmp = 0u;
+        w->made_active = 0u;
+        w->made_payload = 0u;
+        w->made_index = 0u;
+        w->state = VDOG_SEGMENT_IDLE;
+        return VDOG_OK;
+    }
+    /* Fault path: frames ARE durable; dropping them now would break the
+     * payload/index pairing. Close WITHOUT another sync pass (the
+     * caller already holds a storage verdict; never pay a second
+     * stall), keep the last finalized record. */
+    close_handles(w, 0u);
+    w->made_dir = 0u; /* residue is 1.7 territory, not ours to chase      */
+    w->made_tmp = 0u;
+    w->made_active = 0u;
+    w->made_payload = 0u;
+    w->made_index = 0u;
+    w->state = VDOG_SEGMENT_FAULT;
+    return VDOG_OK;
+}
+
+/* ---- the hot path ---------------------------------------------------------- */
+
+/* Repair a failed append-path frame (plan v2 B1): truncate+seek BOTH
+ * files back to the pre-frame boundaries and restore both streaming
+ * digest states, so payload length always equals the sum of committed
+ * index lines and the digests never saw the failed attempt. If the
+ * repair itself fails, or the sd has left QUALIFIED (the session died
+ * under us), that is FAULT territory. */
+static int repair_frame(vdog_segment_t *w, uint64_t pay_before,
+                        uint64_t idx_before, const vdog_sha256_t *p_save,
+                        const vdog_sha256_t *i_save, int failed_rc)
+{
+    int t1, t2, t3, t4;
+
+    t1 = vdog_sd_truncate(w->sd, &w->ih, idx_before);
+    t2 = vdog_sd_seek(w->sd, &w->ih, idx_before);
+    t3 = vdog_sd_truncate(w->sd, &w->ph, pay_before);
+    t4 = vdog_sd_seek(w->sd, &w->ph, pay_before);
+    w->payload_bytes = pay_before;
+    w->index_bytes = idx_before;
+    w->payload_sha = *p_save;
+    w->index_sha = *i_save;
+    w->m.write_repairs += 1u;
+    if (t1 != VDOG_OK || t2 != VDOG_OK || t3 != VDOG_OK || t4 != VDOG_OK ||
+        vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED ||
+        failed_rc == VDOG_ERR_SD_HANDLE ||
+        failed_rc == VDOG_ERR_SD_NOT_QUALIFIED) {
+        /* The sd left QUALIFIED or the repair could not complete: the
+         * writer cannot guarantee the payload/index pairing — fault. */
+        enter_fault(w);
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    return VDOG_ERR_SEG_WRITE;
+}
+
+/* Commit one validated frame into the CURRENT published segment. The
+ * streaming digests see the bytes ONLY after the write that carries
+ * them has answered OK; any append-path failure truncates BOTH files
+ * back to their pre-frame boundaries and restores both digest states,
+ * so a repaired frame leaves no trace in the media, the index, or the
+ * digests (plan v2 B1). The caller keeps buffer ownership throughout. */
+static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
+                       const char *line, uint32_t line_len)
+{
+    vdog_sha256_t p_save;
+    vdog_sha256_t i_save;
+    const uint64_t pay_before = w->payload_bytes;
+    const uint64_t idx_before = w->index_bytes;
+    uint32_t wr = 0u;
+    int rc;
+
+    p_save = w->payload_sha; /* struct-copy snapshot: O(1), tiny          */
+    i_save = w->index_sha;
+
+    rc = vdog_sd_write(w->sd, &w->ph, data, len, &wr);
+    if (rc != VDOG_OK || wr != len) {
+        return repair_frame(w, pay_before, idx_before, &p_save, &i_save, rc);
+    }
+    vdog_sha256_update(&w->payload_sha, data, len); /* ONLY after OK     */
+    w->payload_bytes = pay_before + (uint64_t)len;
+
+    rc = vdog_sd_write(w->sd, &w->ih, (const uint8_t *)line, line_len, &wr);
+    if (rc != VDOG_OK || wr != line_len) {
+        /* The index line names bytes that must never exist without it:
+         * roll BOTH files back to the pre-frame boundary (B1).        */
+        return repair_frame(w, pay_before, idx_before, &p_save, &i_save, rc);
+    }
+    vdog_sha256_update(&w->index_sha, (const uint8_t *)line, line_len);
+    w->index_bytes = idx_before + (uint64_t)line_len;
+    w->seq += 1u;
+    w->m.frames_retained += 1u;
+    if (w->persisted_frames < w->seq && w->have_unpersisted == 0u) {
+        uint64_t now = 0u;
+        if (w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
+            w->unpersisted_since_us = now;
+            w->have_unpersisted = 1u;
+        } else {
+            w->m.clock_failures += 1u;
+        }
+    }
+    return VDOG_OK;
+}
+
+/* One internal cutover: freeze the current segment with REASON, then
+ * allocate the next. Returns VDOG_OK and leaves ACTIVE ready for the
+ * triggering frame. */
+static int cutover_to(vdog_segment_t *w, vdog_seg_close_reason_t reason,
+                      uint64_t trigger_t_us)
+{
+    int rc = finalize_segment(w, reason, 1u, trigger_t_us);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    w->m.cutovers += 1u;
+    rc = vdog_segment_begin(w);
+    return rc;
+}
+
+int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
+                        uint64_t t_us, uint8_t *cut)
+{
+    uint32_t crc;
+    uint32_t n;
+    char line[VDOG_SEG_LINE_MAX];
+    int guard;
+    int rc;
+
+    if (w == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (cut != NULL) {
+        *cut = 0u;
+    }
+    if (w->state == VDOG_SEGMENT_FAULT) {
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    if (w->state != VDOG_SEGMENT_ACTIVE) {
+        return VDOG_ERR_SEG_STATE;
+    }
+    if (data == NULL || len == 0u || len > (size_t)VDOG_SEG_FRAME_MAX_BYTES) {
+        w->m.frames_dropped_size += 1u;
+        w->seg_dropped_size += 1u;
+        return VDOG_SEG_DROPPED_SIZE; /* DISTINCT from any storage error  */
+    }
+    /* O(1) SOI/EOI sanity (plan v2 L2): a cheap second opinion, not a
+     * re-parse — the 1.3 validator is the source of truth. */
+    if (len < 4u || data[0] != 0xFFu || data[1] != 0xD8u ||
+        data[len - 2u] != 0xFFu || data[len - 1u] != 0xD9u) {
+        w->m.frames_dropped_bad += 1u;
+        w->seg_dropped_bad += 1u;
+        return VDOG_SEG_DROPPED_MALFORMED;
+    }
+    if (w->have_ts != 0u && t_us <= w->last_abs_t_us) {
+        w->m.frames_dropped_ts += 1u;
+        w->seg_dropped_ts += 1u;
+        return VDOG_SEG_DROPPED_TS; /* capture time is never falsified   */
+    }
+    if (t_us > VDOG_SEG_UINT53_MAX) {
+        /* Emitted integers stay <= UINT53_MAX [v2 M1]: this frame could
+         * never appear in a schema-valid record. */
+        w->m.frames_dropped_ts += 1u;
+        w->seg_dropped_ts += 1u;
+        return VDOG_SEG_DROPPED_TS;
+    }
+    crc = vdog_crc32_buf(data, len);
+
+    /* Close-before-cross: every bound is checked BEFORE the crossing
+     * frame lands, and the crossing frame starts the next segment
+     * (media §2/§5.4). At most two cutovers can trigger (duration
+     * then size); the guard bounds the loop regardless. */
+    for (guard = 0; guard < 3; ++guard) {
+        const uint64_t rel = (w->have_ts != 0u) ? (t_us - w->base_abs_t_us)
+                                                : 0u;
+        n = build_index_line(line, (uint32_t)sizeof(line), w->seq,
+                             w->payload_bytes, (uint32_t)len, rel, crc);
+        if (n == 0u) {
+            return VDOG_ERR_SEG_CONFIG; /* unrepresentable line         */
+        }
+        if (w->have_ts != 0u &&
+            (rel >= w->cfg.duration_target_us ||
+             rel >= VDOG_SEG_DURATION_HARD_MAX)) {
+            rc = cutover_to(w, VDOG_SEG_CLOSE_DURATION, t_us);
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            if (cut != NULL) {
+                *cut = 1u;
+            }
+            continue;
+        }
+        if (w->seq >= 1u &&
+            (w->seq >= w->cfg.frame_limit ||
+             w->payload_bytes + (uint64_t)len > w->cfg.payload_limit ||
+             w->index_bytes + (uint64_t)n > w->cfg.index_limit)) {
+            rc = cutover_to(w, VDOG_SEG_CLOSE_SIZE, t_us);
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            if (cut != NULL) {
+                *cut = 1u;
+            }
+            continue;
+        }
+        break;
+    }
+    if (guard >= 3) {
+        return VDOG_ERR_SEG_STATE; /* cannot happen: guard bound          */
+    }
+
+    /* Lazy frame 0 (plan v2 M2): nothing touches the card until the
+     * FIRST accepted frame — begin() alone writes zero bytes, so a
+     * begin->close(0 frames) cycle leaves no directory behind. */
+    if (w->published == 0u) {
+        if (w->seq != 0u) {
+            return VDOG_ERR_SEG_STATE; /* cannot happen                   */
+        }
+        rc = resolve_clock(w, t_us);
+        if (rc != VDOG_OK) {
+            return rc; /* stale-clock refusal before any disk write (H2)  */
+        }
+        w->start_boot_us = t_us; /* FIRST accepted frame defines t=0     */
+        w->base_abs_t_us = t_us;
+        rc = publish_active(w, t_us);
+        if (rc != VDOG_OK) {
+            dispose_created(w);
+            /* Keep the typed verdict: STATE = the card left QUALIFIED,
+             * ID_EXISTS = the name is taken, else the publish itself
+             * was refused. Never flatten the distinction.              */
+            return rc;
+        }
+        rc = open_parts(w);
+        if (rc != VDOG_OK) {
+            dispose_created(w);
+            return (rc == VDOG_ERR_SEG_ID_EXISTS) ? rc
+                                                  : VDOG_ERR_SEG_ACTIVE_PUBLISH;
+        }
+    }
+    rc = write_frame(w, data, (uint32_t)len, line, n);
+    if (rc != VDOG_OK) {
+        return rc; /* repaired: same segment, retry the frame            */
+    }
+    w->last_abs_t_us = t_us;
+    w->have_ts = 1u;
+
+    /* Sync cadence (media §5.3): at most every sync_period, payload
+     * THEN index. Clock faces are handled explicitly [v2 M4]: a
+     * regression or a now_us() failure is NEVER silently treated as
+     * "not yet due" — both force the pass (durability never depends on
+     * a clock that lied). */
+    {
+        uint64_t now = 0u;
+        int due = 1;
+
+        if (w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
+            if (w->have_last_sync != 0u && now >= w->last_sync_us) {
+                due = ((now - w->last_sync_us) >=
+                       (uint64_t)w->cfg.sync_period_us)
+                          ? 1
+                          : 0;
+            }
+        } else {
+            w->m.clock_failures += 1u; /* failed clock: sync anyway    */
+        }
+        if (due != 0) {
+            (void)do_sync_pass(w);
+            return durability_check(w);
+        }
+    }
+    return VDOG_OK;
+}
+
+/* ---- queries --------------------------------------------------------------- */
+
+vdog_segment_state_t vdog_segment_state(const vdog_segment_t *w)
+{
+    return (w == NULL || w->inited == 0u) ? VDOG_SEGMENT_IDLE : w->state;
+}
+
+int vdog_segment_finalized(const vdog_segment_t *w, vdog_segment_final_t *out)
+{
+    if (w == NULL || out == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (w->has_final == 0u) {
+        return VDOG_ERR_SEG_STATE;
+    }
+    *out = w->last;
+    return VDOG_OK;
+}
+
+void vdog_segment_finalized_consume(vdog_segment_t *w)
+{
+    if (w != NULL) {
+        w->has_final = 0u;
+        memset(&w->last, 0, sizeof(w->last));
+    }
+}
+
+int vdog_segment_metrics(const vdog_segment_t *w, vdog_segment_metrics_t *out)
+{
+    if (w == NULL || out == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    *out = w->m;
+    return VDOG_OK;
+}
+
+uint32_t vdog_segment_persisted_frames(const vdog_segment_t *w)
+{
+    return (w == NULL || w->inited == 0u) ? 0u : w->persisted_frames;
+}
+
+int vdog_segment_current_id(const vdog_segment_t *w,
+                            char clip_id_out[VDOG_SEG_ID_CHARS + 1u],
+                            char clip_dir_out[VDOG_SD_PATH_MAX + 1u])
+{
+    if (w == NULL || w->inited == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (w->state != VDOG_SEGMENT_ACTIVE &&
+        w->state != VDOG_SEGMENT_FINALIZED) {
+        return VDOG_ERR_SEG_STATE;
+    }
+    if (clip_id_out != NULL) {
+        memcpy(clip_id_out, w->clip_id, sizeof(w->clip_id));
+    }
+    if (clip_dir_out != NULL) {
+        memcpy(clip_dir_out, w->clip_dir, sizeof(w->clip_dir));
+    }
+    return VDOG_OK;
+}
+
+/* Final-name path builder for the 1.6 handoff (plan v2 H4): 1.6
+ * renames video.mjpg.part -> video.mjpg and frames.jsonl.part ->
+ * frames.jsonl and publishes manifest.json beside the still-present
+ * active.json — every final path comes from THIS builder over the
+ * record's clip_dir, never from string guessing. out must hold
+ * VDOG_SD_PATH_MAX + 1 bytes. */
+int vdog_segment_final_path(const vdog_segment_final_t *f, const char *name,
+                            char *out, size_t cap)
+{
+    size_t dl;
+    size_t nl;
+
+    if (f == NULL || name == NULL || out == NULL || cap == 0u) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    dl = seg_strlen(f->clip_dir);
+    nl = seg_strlen(name);
+    if (name[0] == '\0' || dl + 1u + nl + 1u > cap) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memcpy(out, f->clip_dir, dl);
+    out[dl] = '/';
+    memcpy(out + dl + 1u, name, nl + 1u);
+    return VDOG_OK;
+}

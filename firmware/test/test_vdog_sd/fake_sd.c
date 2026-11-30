@@ -63,7 +63,23 @@ int fsd_file_lookup(const char *name)
         return -1;
     }
     for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
-        if (FAKE_SD.files[i].exists && strcmp(FAKE_SD.files[i].name, name) == 0) {
+        if (FAKE_SD.files[i].exists && !FAKE_SD.files[i].is_dir &&
+            strcmp(FAKE_SD.files[i].name, name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int fsd_dir_lookup(const char *name)
+{
+    unsigned i;
+    if (name == NULL) {
+        return -1;
+    }
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        if (FAKE_SD.files[i].exists && FAKE_SD.files[i].is_dir &&
+            strcmp(FAKE_SD.files[i].name, name) == 0) {
             return (int)i;
         }
     }
@@ -75,6 +91,10 @@ int fsd_file_open(const char *name, uint32_t opts)
     int slot = fsd_file_lookup(name);
     unsigned i;
 
+    if (fsd_dir_lookup(name) >= 0) {
+        /* a directory owns that name: FatFs answers DENIED, never a file */
+        return FSFD_EXISTS;
+    }
     if (slot >= 0) {
         if ((opts & VDOG_SD_OF_CREATE) != 0u) {
             /* EXCLUSIVE NEW (review 1.4 R1-4): CREATE never truncates the
@@ -86,6 +106,7 @@ int fsd_file_open(const char *name, uint32_t opts)
             return FSFD_EXISTS;
         }
         FAKE_SD.open_count++;
+        FAKE_SD.files[slot].open_cnt++;
         return slot;
     }
     if ((opts & VDOG_SD_OF_CREATE) == 0u) {
@@ -104,6 +125,7 @@ int fsd_file_open(const char *name, uint32_t opts)
     FAKE_SD.files[i].was_created = 1u;
     strncpy(FAKE_SD.files[i].name, name, sizeof(FAKE_SD.files[i].name) - 1u);
     FAKE_SD.open_count++;
+    FAKE_SD.files[i].open_cnt++;
     return (int)i;
 }
 
@@ -580,6 +602,178 @@ void fake_sd_remove_mid_file_ops(int nth)
     FAKE_SD.file_op_total = 0u;
 }
 
+/* ---- stage 1.5: directory + rename model (shared by both faces) --------- */
+
+static int fsd_parent_dir_exists(const char *path)
+{
+    char buf[128];
+    size_t n = 0u, i;
+    if (path == NULL || path[0] != '/') {
+        return 0;
+    }
+    for (i = 1u; path[i] != '\0'; ++i) {
+        if (path[i] == '/') {
+            n = i; /* last separator seen so far */
+        }
+    }
+    if (n == 0u) {
+        return 1; /* lives at the root: always exists                       */
+    }
+    if (n >= sizeof(buf)) {
+        return 0;
+    }
+    memcpy(buf, path, n);
+    buf[n] = '\0';
+    return fsd_dir_lookup(buf) >= 0;
+}
+
+static int fsd_file_is_open(const char *path)
+{
+    int s = fsd_file_lookup(path);
+    return (s >= 0 && FAKE_SD.files[s].open_cnt > 0u) ? 1 : 0;
+}
+
+static int fsd_dir_nonempty(const char *path)
+{
+    size_t n;
+    unsigned i;
+    if (path == NULL) {
+        return 0;
+    }
+    n = strlen(path);
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        if (!FAKE_SD.files[i].exists) {
+            continue;
+        }
+        if (strncmp(FAKE_SD.files[i].name, path, n) == 0 &&
+            FAKE_SD.files[i].name[n] == '/' &&
+            FAKE_SD.files[i].name[n + 1u] != '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fsd_op_r fsd_dir_make(const char *path)
+{
+    unsigned i;
+    if (path == NULL || path[0] != '/') {
+        return FSD_OP_DENIED;
+    }
+    if (fsd_file_lookup(path) >= 0 || fsd_dir_lookup(path) >= 0) {
+        return FSD_OP_EXISTS;
+    }
+    if (!fsd_parent_dir_exists(path)) {
+        return FSD_OP_NOPATH; /* FatFs f_mkdir is NOT recursive              */
+    }
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        if (!FAKE_SD.files[i].exists) {
+            break;
+        }
+    }
+    if (i == FAKE_SD_MAX_FILES) {
+        return FSD_OP_DENIED;
+    }
+    memset(&FAKE_SD.files[i], 0, sizeof(FAKE_SD.files[i]));
+    FAKE_SD.files[i].exists = 1u;
+    FAKE_SD.files[i].is_dir = 1u;
+    strncpy(FAKE_SD.files[i].name, path, sizeof(FAKE_SD.files[i].name) - 1u);
+    return FSD_OP_OK;
+}
+
+fsd_op_r fsd_rename(const char *from, const char *to)
+{
+    int src, dst;
+    unsigned i;
+    if (from == NULL || to == NULL) {
+        return FSD_OP_DENIED;
+    }
+    src = fsd_file_lookup(from);
+    if (src < 0) {
+        return FSD_OP_NOENT;
+    }
+    if (FAKE_SD.files[src].open_cnt > 0u) {
+        return FSD_OP_DENIED; /* FatFs FR_DENIED on an open object           */
+    }
+    dst = fsd_file_lookup(to);
+    if (dst >= 0 || fsd_dir_lookup(to) >= 0) {
+        return FSD_OP_EXISTS; /* never clobbers the incumbent                */
+    }
+    if (!fsd_parent_dir_exists(to)) {
+        return FSD_OP_NOPATH;
+    }
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        if (!FAKE_SD.files[i].exists) {
+            FAKE_SD.files[i] = FAKE_SD.files[src];
+            memset(&FAKE_SD.files[src], 0, sizeof(FAKE_SD.files[src]));
+            strncpy(FAKE_SD.files[i].name, to,
+                    sizeof(FAKE_SD.files[i].name) - 1u);
+            return FSD_OP_OK;
+        }
+    }
+    return FSD_OP_DENIED;
+}
+
+fsd_op_r fsd_remove_entry(const char *path)
+{
+    int slot = fsd_file_lookup(path);
+    int dir;
+    if (slot >= 0) {
+        if (FAKE_SD.files[slot].open_cnt > 0u) {
+            return FSD_OP_DENIED;
+        }
+        memset(&FAKE_SD.files[slot], 0, sizeof(FAKE_SD.files[slot]));
+        return FSD_OP_OK;
+    }
+    dir = fsd_dir_lookup(path);
+    if (dir >= 0) {
+        if (fsd_dir_nonempty(path)) {
+            return FSD_OP_DENIED; /* FatFs refuses: files first              */
+        }
+        memset(&FAKE_SD.files[dir], 0, sizeof(FAKE_SD.files[dir]));
+        return FSD_OP_OK;
+    }
+    return FSD_OP_NOENT;
+}
+
+int fake_sd_file_is_open_test(const char *path)
+{
+    return fsd_file_is_open(path);
+}
+
+int fake_sd_seed_dir(const char *path)
+{
+    return (fsd_dir_make(path) == FSD_OP_OK) ? 0 : -1;
+}
+
+int fake_sd_file_exists(const char *path)
+{
+    return fsd_file_lookup(path) >= 0;
+}
+
+int fake_sd_dir_exists(const char *path)
+{
+    return fsd_dir_lookup(path) >= 0;
+}
+
+unsigned fake_sd_count_under(const char *dir_prefix)
+{
+    size_t n;
+    unsigned i, cnt = 0u;
+    if (dir_prefix == NULL) {
+        return 0u;
+    }
+    n = strlen(dir_prefix);
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        if (FAKE_SD.files[i].exists &&
+            strncmp(FAKE_SD.files[i].name, dir_prefix, n) == 0 &&
+            FAKE_SD.files[i].name[n] == '/') {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
 int fake_sd_seed_file(const char *name, const uint8_t *data, uint32_t len)
 {
     int slot;
@@ -595,6 +789,9 @@ int fake_sd_seed_file(const char *name, const uint8_t *data, uint32_t len)
         }
     }
     FAKE_SD.open_count--; /* seeding is not a driver open                   */
+    if (FAKE_SD.files[slot].open_cnt > 0u) {
+        FAKE_SD.files[slot].open_cnt--; /* nor is it a live-handle open      */
+    }
     return slot;
 }
 
@@ -787,6 +984,13 @@ static int fv_file_open(void *ctx, const char *path, uint32_t opts,
     if (out == NULL) {
         return VDOG_SD_DRV_STATE;
     }
+    if (fsd_dir_lookup(path) >= 0) {
+        return VDOG_SD_DRV_DENIED; /* a directory owns that name            */
+    }
+    if (FAKE_SD.require_dirs && (opts & VDOG_SD_OF_CREATE) != 0u &&
+        !fsd_parent_dir_exists(path)) {
+        return VDOG_SD_DRV_NOT_FOUND; /* FatFs FR_NO_PATH face               */
+    }
     if (fsd_media_gone()) {
         return VDOG_SD_DRV_NO_CARD;
     }
@@ -942,6 +1146,10 @@ static int fv_file_close(void *ctx, vdog_sd_file_id_t id)
     (void)ctx;
     FAKE_SD.file_close_calls++;
     FAKE_SD.file_op_total++;
+    if (FSD_SLOT(id) >= 0 && FAKE_SD.files[FSD_SLOT(id)].exists &&
+        FAKE_SD.files[FSD_SLOT(id)].open_cnt > 0u) {
+        FAKE_SD.files[FSD_SLOT(id)].open_cnt--;
+    }
     if (FAKE_SD.file_close_rc != 0) {
         return FAKE_SD.file_close_rc;
     }
@@ -954,6 +1162,7 @@ static int fv_file_close(void *ctx, vdog_sd_file_id_t id)
 
 static int fv_file_remove(void *ctx, const char *path)
 {
+    fsd_op_r r;
     (void)ctx;
     FAKE_SD.file_remove_calls++;
     FAKE_SD.file_op_total++;
@@ -963,7 +1172,80 @@ static int fv_file_remove(void *ctx, const char *path)
     if (path == NULL) {
         return VDOG_SD_DRV_STATE;
     }
-    return (fsd_file_remove(path) == 0) ? VDOG_SD_DRV_OK : VDOG_SD_DRV_IO;
+    /* 1.5 model checks gate BEFORE the SDK face: remove-of-open and a
+     * non-empty directory refuse like a real volume would.                  */
+    r = fsd_remove_entry(path);
+    if (r == FSD_OP_DENIED) {
+        if (fsd_file_is_open(path)) {
+            FAKE_SD.remove_open_violations++;
+        }
+        return VDOG_SD_DRV_DENIED;
+    }
+    if (r == FSD_OP_NOENT) {
+        return VDOG_SD_DRV_NOT_FOUND;
+    }
+    return VDOG_SD_DRV_OK; /* fsd_remove_entry already dropped the node    */
+}
+
+/* ---- stage 1.5 driver entries: mkdir + rename ---------------------------- */
+
+static int fv_dir_make(void *ctx, const char *path)
+{
+    fsd_op_r r;
+    (void)ctx;
+    FAKE_SD.dir_make_calls++;
+    FAKE_SD.file_op_total++;
+    if (fsd_media_gone()) {
+        return VDOG_SD_DRV_NO_CARD;
+    }
+    if (FAKE_SD.read_only) {
+        return VDOG_SD_DRV_READ_ONLY;
+    }
+    if (FAKE_SD.dir_make_rc != 0) {
+        return FAKE_SD.dir_make_rc;
+    }
+    if (path == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    r = fsd_dir_make(path);
+    switch (r) {
+        case FSD_OP_OK:     return VDOG_SD_DRV_OK;
+        case FSD_OP_EXISTS: return VDOG_SD_DRV_EXISTS;
+        case FSD_OP_NOPATH: return VDOG_SD_DRV_NOT_FOUND;
+        case FSD_OP_DENIED: return VDOG_SD_DRV_DENIED;
+        default:            return VDOG_SD_DRV_IO;
+    }
+}
+
+static int fv_file_rename(void *ctx, const char *path_old, const char *path_new)
+{
+    fsd_op_r r;
+    (void)ctx;
+    FAKE_SD.file_rename_calls++;
+    FAKE_SD.file_op_total++;
+    if (fsd_media_gone()) {
+        return VDOG_SD_DRV_NO_CARD;
+    }
+    if (FAKE_SD.read_only) {
+        return VDOG_SD_DRV_READ_ONLY;
+    }
+    if (FAKE_SD.file_rename_rc != 0) {
+        return FAKE_SD.file_rename_rc;
+    }
+    if (path_old == NULL || path_new == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    if (fsd_file_is_open(path_old)) {
+        FAKE_SD.rename_open_violations++; /* structural: the core must refuse */
+    }
+    r = fsd_rename(path_old, path_new);
+    switch (r) {
+        case FSD_OP_OK:     return VDOG_SD_DRV_OK;
+        case FSD_OP_EXISTS: return VDOG_SD_DRV_EXISTS;
+        case FSD_OP_NOENT:  return VDOG_SD_DRV_NOT_FOUND;
+        case FSD_OP_DENIED: return VDOG_SD_DRV_DENIED;
+        default:            return VDOG_SD_DRV_IO;
+    }
 }
 
 /* R3-4 observability: the core must hand the session to the driver
@@ -1000,6 +1282,8 @@ static const vdog_sd_driver_t s_fake_driver = {
     fv_file_write, fv_file_size,   fv_file_sync,    fv_file_truncate,
     fv_file_close, fv_file_remove,
     fv_session_quiesce,
+    /* stage 1.5 (designated: they trail session_quiesce in the vtable) */
+    .dir_make = fv_dir_make, .file_rename = fv_file_rename,
 };
 
 static const vdog_sd_driver_t s_fake_driver_nq = {
@@ -1008,6 +1292,7 @@ static const vdog_sd_driver_t s_fake_driver_nq = {
     fv_file_write, fv_file_size,   fv_file_sync,    fv_file_truncate,
     fv_file_close, fv_file_remove,
     NULL, /* no session_quiesce: core-side plain-release fallback (R4-3)  */
+    .dir_make = fv_dir_make, .file_rename = fv_file_rename,
 };
 
 const vdog_sd_driver_t *fake_sd_driver_no_quiesce(void)

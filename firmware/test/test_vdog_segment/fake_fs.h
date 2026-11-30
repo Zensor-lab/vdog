@@ -1,0 +1,124 @@
+/*
+ * In-memory filesystem world for the package 1.5 segment-writer suite
+ * (docs/plans/1.5-assignment.md §4.5). ONE model backs the whole
+ * vdog_sd_driver_t vtable, including the two OPTIONAL stage-1.5
+ * entries, so the tests drive the REAL vdog_sd core (QUALIFIED gate,
+ * path hygiene, handle ownership, stats) plus the REAL writer over a
+ * scripted medium — the 1.4 suite's "real module, fake world" style.
+ *
+ * Faithfulness rules the writer's guarantees are pinned against:
+ *   - dirs + files share one path table; dirs need their PARENT
+ *     (dir_make is NOT recursive — missing parent = bounded NOT_FOUND,
+ *     existing path = bounded EXISTS [v2 B3]);
+ *   - CREATE is exclusive-new (EXISTS keeps every incumbent byte);
+ *   - rename refuses an existing target (EXISTS) and remove refuses a
+ *     NON-EMPTY directory (DENIED), like the pinned FatFs;
+ *   - rename/remove of an OPEN file is driver contract corruption
+ *     (FF_FS_LOCK=0): fake_fs REFUSES, counts the violation, and the
+ *     suites assert the violation counter stays ZERO [v2 B2] — a
+ *     writer that forgets flush→close is caught structurally;
+ *   - file_write honours the committed_out truth contract [R2-5/R4-5]:
+ *     short commits report the real count (including a truthful 0) and
+ *     a scripted "silent" face leaves the sentinel untouched;
+ *   - sync/close commit dirty bytes; power_loss() drops unflushed
+ *     state (never-flushed files vanish entirely).
+ */
+#ifndef FAKE_FS_H
+#define FAKE_FS_H
+
+#include <stdint.h>
+
+#include "vdog_sd.h"
+
+#define FFS_MAX_NODES 28u /* peak live nodes across the battery is ~24;
+                            * kept lean so the embedded (xtensa) test-app
+                            * link fits 320 KB internal DRAM [nodes carry
+                            * a FFS_FILE_CAP data[] each]               */
+#define FFS_FILE_CAP  8192u /* test payload sizes stay far below this  */
+#define FFS_PATH_MAX  128u
+#define FFS_LOG_N     160u
+
+typedef enum {
+    FFS_OP_PROBE = 0, FFS_OP_READBLK, FFS_OP_MOUNT, FFS_OP_UMOUNT,
+    FFS_OP_DEINIT, FFS_OP_OPEN, FFS_OP_READ, FFS_OP_WRITE, FFS_OP_SIZE,
+    FFS_OP_SYNC, FFS_OP_TRUNC, FFS_OP_CLOSE, FFS_OP_REMOVE, FFS_OP_MKDIR,
+    FFS_OP_RENAME, FFS_OP_COUNT
+} ffs_op_t;
+
+typedef struct {
+    char path[FFS_PATH_MAX];
+    uint8_t data[FFS_FILE_CAP];
+    uint32_t size;    /* current bytes including unflushed ones       */
+    uint32_t synced;  /* bytes committed by the last sync/close       */
+    uint8_t exists;
+    uint8_t is_dir;
+    uint8_t ever_flushed; /* synced or closed at least once             */
+    unsigned open_count;  /* live driver-side opens                     */
+} ffs_node_t;
+
+typedef struct {
+    ffs_op_t op;
+    char path[FFS_PATH_MAX]; /* second path for rename: "->new"        */
+} ffs_log_rec_t;
+
+/* The world (extern so tests can assert content/counters directly). */
+extern ffs_node_t FFS_nodes[FFS_MAX_NODES];
+extern unsigned FFS_calls[FFS_OP_COUNT];
+extern ffs_log_rec_t FFS_log[FFS_LOG_N];
+extern unsigned FFS_log_n;
+
+/* scripted outcomes (0/off = healthy) --------------------------------- */
+extern int FFS_fail_at[FFS_OP_COUNT]; /* Nth call of the class returns  */
+extern int FFS_fail_rc[FFS_OP_COUNT]; /*   FFS_fail_rc instead          */
+extern int FFS_fail_from[FFS_OP_COUNT]; /* >=N: EVERY call fails        */
+extern int FFS_write_short;      /* >=0: next write commits exactly this
+                                  * many bytes then OUT_OF_SPACE (a
+                                  * truthful short count, incl. 0)      */
+extern int FFS_write_short_at;   /* Nth file_write call commits only
+                                  * FFS_write_short_n bytes (one-shot)   */
+extern int FFS_write_short_n;
+extern int FFS_write_silent;     /* >0: the media-full SILENT face —
+                                  * OUT_OF_SPACE with committed_out left
+                                  * untouched (the 1.4 R4-5 lie)        */
+extern int FFS_write_silent_at;  /* >0: the Nth file_write call goes
+                                  * silent (one-shot)                   */
+extern int FFS_quiesce_calls;
+extern uint64_t FFS_clock;       /* the injected now_us() value         */
+extern int FFS_now_fail_at;      /* >0: the Nth clock call returns err  */
+extern unsigned FFS_now_calls;
+extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
+extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
+                                    * memory / chunking assertion)      */
+
+const vdog_sd_driver_t *fake_fs_driver(void);
+int ffs_now_us(void *ctx, uint64_t *out_us);
+/* Writer-side clock (SCFG.now_us): its OWN counter so suites can script
+ * "the writer's clock dies on call N" without disturbing the sd core's
+ * telemetry clock (CFG.now_us). */
+int ffs_wclock_us(void *ctx, uint64_t *out_us);
+extern unsigned FFS_wnow_calls;
+extern int FFS_wfail_at; /* >0: the Nth writer-clock call errors         */
+
+void ffs_reset(void);                       /* wipe world + scripts      */
+void ffs_scenario_fat32(uint32_t total_sectors); /* superfloppy FAT32    */
+
+/* seeding / inspection (paths compared CASE-INSENSITIVELY, as the
+ * volume does) */
+ffs_node_t *ffs_find(const char *path);
+int ffs_seed_dir(const char *path);
+int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len);
+int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 */
+unsigned ffs_node_count(void);              /* every surviving node     */
+unsigned ffs_call_count(ffs_op_t op);
+void ffs_counters_snapshot(unsigned snap[FFS_OP_COUNT]);
+int ffs_any_call_since(const unsigned snap[FFS_OP_COUNT]); /* driver used? */
+/* log inspection: first index of (op, path) at-or-after from, or -1    */
+int ffs_log_find(ffs_op_t op, const char *path, unsigned from);
+int ffs_log_path_used(const char *path);    /* any op touched path?     */
+
+void ffs_power_loss(void);                  /* drop unflushed state     */
+/* Zero the per-op counters so fail_at/short_at/silent_at count from
+ * THIS point (post-mount: the qualification scratch's calls excluded). */
+void ffs_rebase_scripts(void);
+
+#endif /* FAKE_FS_H */

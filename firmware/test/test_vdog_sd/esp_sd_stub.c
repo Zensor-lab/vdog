@@ -28,6 +28,8 @@
 int esp_sd_stub_f_open_rc, esp_sd_stub_f_write_rc, esp_sd_stub_f_read_rc,
     esp_sd_stub_f_sync_rc, esp_sd_stub_f_truncate_rc, esp_sd_stub_f_close_rc,
     esp_sd_stub_f_unlink_rc, esp_sd_stub_f_lseek_rc, esp_sd_stub_getfree_rc;
+int esp_sd_stub_f_mkdir_rc;  /* stage 1.5 scripted faces (0 = off)           */
+int esp_sd_stub_f_rename_rc;
 int esp_sd_stub_fat_info_rc;      /* esp_vfs_fat_info outcome post-mount    */
 int esp_sd_stub_f_write_short;    /* >0: FR_OK + short *bw (pinned ff.c)    */
 int esp_sd_stub_f_lseek_clip;     /* >0: read-only handles clip at EOF      */
@@ -354,6 +356,8 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_f_sync_rc = 0;
     esp_sd_stub_f_truncate_rc = 0;
     esp_sd_stub_f_close_rc = 0;
+    esp_sd_stub_f_mkdir_rc = 0;
+    esp_sd_stub_f_rename_rc = 0;
     esp_sd_stub_f_unlink_rc = 0;
     esp_sd_stub_f_lseek_rc = 0;
     esp_sd_stub_getfree_rc = 0;
@@ -1397,6 +1401,63 @@ int64_t esp_timer_get_time(void)
     uint64_t v = s_now;
     s_now += FAKE_STEP_US;
     return (int64_t)v;
+}
+
+
+/* ---- stage 1.5 SDK-emulation additions (NEW symbols only: the frozen
+ * f_open/f_read/f_write/f_sync/f_truncate/f_close/f_unlink above are the
+ * 1.4 suite's, byte for byte) --------------------------------------------- */
+
+FRESULT f_mkdir(const char *path)
+{
+    fsd_op_r r;
+    FAKE_SD.dir_make_calls++;
+    if (path == NULL) {
+        return FR_INT_ERR;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    if (FAKE_SD.read_only) {
+        return FR_WRITE_PROTECTED;
+    }
+    if (esp_sd_stub_f_mkdir_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_mkdir_rc;
+    }
+    r = fsd_dir_make(path);
+    switch (r) {
+        case FSD_OP_OK:     return FR_OK;
+        case FSD_OP_EXISTS: return FR_EXIST;
+        case FSD_OP_NOPATH: return FR_NO_PATH;
+        case FSD_OP_DENIED: return FR_DENIED;
+        default:            return FR_DISK_ERR;
+    }
+}
+
+FRESULT f_rename(const char *path_old, const char *path_new)
+{
+    fsd_op_r r;
+    FAKE_SD.file_rename_calls++;
+    if (path_old == NULL || path_new == NULL) {
+        return FR_INT_ERR;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    if (FAKE_SD.read_only) {
+        return FR_WRITE_PROTECTED;
+    }
+    if (esp_sd_stub_f_rename_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_rename_rc;
+    }
+    r = fsd_rename(path_old, path_new);
+    switch (r) {
+        case FSD_OP_OK:     return FR_OK;
+        case FSD_OP_EXISTS: return FR_EXIST;
+        case FSD_OP_NOENT:  return FR_NO_FILE;
+        case FSD_OP_DENIED: return FR_DENIED;
+        default:            return FR_DISK_ERR;
+    }
 }
 
 #endif /* !ESP_PLATFORM */

@@ -21,8 +21,27 @@
 # NO new managed dependency, NO lockfile churn), esp_timer (the
 # monotonic microsecond clock), esp_hw_support (pad/host types) and
 # esp_driver_gpio (the explicit CS21 pull-up the reviewed map requires).
+#
+# Package 1.5: the portable segment writer + incremental integrity sources
+# (core/vdog_segment.c, core/vdog_hash.c) are registered HERE rather than in
+# a separate components/vdog_segment component. Two reasons, both verified
+# against the fb9ab99 baseline build:
+#   1. main.c has ZERO writer call sites, so the writer must contribute
+#      ZERO bytes to the release image. The writer reaches the card only
+#      through this component's own vdog_sd core members, and nothing in
+#      the app references the writer, so the linker extracts none of these
+#      members from libvdog_sd.a (nm on the release ELF shows zero
+#      vdog_segment_*/vdog_hash_* symbols).
+#   2. Registering them in a NEW component inserted a fresh archive into
+#      IDF's alphabetical component/link order between vdog_ota_confirm and
+#      vdog_sd; even with no sources registered, that perturbed the
+#      gc-sections placement enough to re-lay-out the whole image (175k
+#      bytes vs the byte-identical baseline gate, plan v2 verification).
+#      Folding into vdog_sd keeps the link order exactly baseline-identical.
 idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd_led.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_segment.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_hash.c"
                             "vdog_sd_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
                        REQUIRES vdog_core vdog_board fatfs sdmmc

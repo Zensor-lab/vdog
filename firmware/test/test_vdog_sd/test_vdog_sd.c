@@ -84,6 +84,12 @@ extern void test_adapter_led_authorization_and_handoff_model(void);
 extern void test_adapter_pad_lock_fail_closed_and_balanced(void);
 extern void test_adapter_truncate_pull_is_no_card(void);
 extern void test_adapter_scratch_denied_is_io_not_readonly(void);
+/* stage 1.5 directory/rename seam (test_vdog_sd_dirs.c) */
+extern void test_dirs_mkdir_verdicts(void);
+extern void test_dirs_rename_contract(void);
+extern void test_dirs_rename_gates_zero_calls(void);
+extern void test_dirs_remove_model(void);
+extern void test_dirs_parent_required_for_create(void);
 
 static vdog_sd_t SD;
 static vdog_sd_config_t CFG;
@@ -2557,7 +2563,12 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_aliased_unmount_lower_drive_alias);                                 \
     RUN_TEST(test_adapter_parked_rollback_releases_spi_device);                               \
     RUN_TEST(test_adapter_stub_catches_dangling_fatfs_unmount);                               \
-    RUN_TEST(test_adapter_source_has_no_format_path);
+    RUN_TEST(test_adapter_source_has_no_format_path);                             \
+    RUN_TEST(test_dirs_mkdir_verdicts);                                             \
+    RUN_TEST(test_dirs_rename_contract);                                            \
+    RUN_TEST(test_dirs_rename_gates_zero_calls);                                    \
+    RUN_TEST(test_dirs_remove_model);                                               \
+    RUN_TEST(test_dirs_parent_required_for_create);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in
