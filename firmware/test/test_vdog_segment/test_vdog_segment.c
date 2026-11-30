@@ -55,6 +55,16 @@ void test_f_rename_fault_keeps_tmp(void);
 void test_f_sync_budget_storage_fault(void);
 void test_f_power_loss_survives_reresolve(void);
 void test_f_writer_refused_while_sd_degraded(void);
+void test_f_active_publish_write_fault_terminates(void);
+void test_f_finalize_close_failure_keeps_prior_record(void);
+void test_f_finalize_index_close_failure_keeps_prior_record(void);
+void test_f_finalize_close_fatal_tears_down_session(void);
+void test_f_payload_sync_failure_defers_index_sync(void);
+void test_f_durable_pair_matches_durable_acks(void);
+void test_f_unpersisted_unknown_start_faults(void);
+void test_f_unpersisted_window_from_first_dirty_frame(void);
+void test_f_unpersisted_late_completion_faults(void);
+void test_cutover_index_cap_frame0_form(void);
 void test_g_baseline_payload_index_bytes(void);
 void test_g_index_line_exact(void);
 void test_g_active_json_unknown_clock_exact(void);
@@ -521,6 +531,16 @@ void test_t_uint53_hook_order(void)
     X(test_f_sync_budget_storage_fault)                                       \
     X(test_f_power_loss_survives_reresolve)                                   \
     X(test_f_writer_refused_while_sd_degraded)                                \
+    X(test_f_active_publish_write_fault_terminates)                           \
+    X(test_f_finalize_close_failure_keeps_prior_record)                       \
+    X(test_f_finalize_index_close_failure_keeps_prior_record)                 \
+    X(test_f_finalize_close_fatal_tears_down_session)                         \
+    X(test_f_payload_sync_failure_defers_index_sync)                          \
+    X(test_f_durable_pair_matches_durable_acks)                               \
+    X(test_f_unpersisted_unknown_start_faults)                                \
+    X(test_f_unpersisted_window_from_first_dirty_frame)                       \
+    X(test_f_unpersisted_late_completion_faults)                              \
+    X(test_cutover_index_cap_frame0_form)                                     \
     X(test_g_baseline_payload_index_bytes)                                    \
     X(test_g_index_line_exact)                                                \
     X(test_g_active_json_unknown_clock_exact)                                 \

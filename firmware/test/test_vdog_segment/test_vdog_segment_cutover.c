@@ -228,6 +228,14 @@ static void mut_dim_over(vdog_segment_config_t *c) { c->height = 1601u; }
  * init, never a runtime drop storm (0 stays the "use default" sentinel). */
 static void mut_pay_tiny(vdog_segment_config_t *c) { c->payload_limit = 3ull; }
 static void mut_index_tiny(vdog_segment_config_t *c) { c->index_limit = 63ull; }
+/* [R3-H3] Media v1 §5.3 "at least once a second" is a CEILING: a longer
+ * cadence would let unpersisted frames outlive the spec's durability window,
+ * so > 1 000 000 us is refused at init instead of silently becoming the
+ * append threshold (the old code defaulted 0 to 1 s but accepted larger). */
+static void mut_sync_over(vdog_segment_config_t *c)
+{
+    c->sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX + 1u;
+}
 
 void test_cutover_index_limit(void)
 {
@@ -243,6 +251,67 @@ void test_cutover_index_limit(void)
     TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
     TEST_ASSERT_TRUE(fin.index_bytes <= 100ull);
     TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_SIZE, (int)fin.close_reason);
+}
+
+/* [R3-M2] The impossible-fit guard must judge the FRAME-0 form of the index
+ * line (seq 0, offset 0, rel_t 0), not the current clip's line. With this
+ * 66-byte cap a 434-byte fixture frame is exactly 66 bytes as frame 0
+ * ({"v":1,"seq":0,"offset":0,"size":434,"t_us":0,"crc32":"xxxxxxxx"}\n), so
+ * the frame CAN fit a segment — but the next frame's current-clip line is
+ * 72 bytes (seq 1, offset 434, rel_t 66667) and the old early guard dropped
+ * it with SIZE even though it fits as frame 0 of the next clip. */
+static void mut_index66(vdog_segment_config_t *c)
+{
+    c->index_limit = 66ull;
+}
+
+void test_cutover_index_cap_frame0_form(void)
+{
+    vdog_segment_final_t fin;
+    vdog_segment_metrics_t m;
+    unsigned snap[FFS_OP_COUNT];
+    uint8_t cut = 9u;
+
+    seg_ready_with(mut_index66);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    /* frame 0: its frame-0 line is exactly the cap -> lands                */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(434u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    /* frame 1: the CURRENT-clip line (72 B) busts the cap, but the frame is
+     * representable in a fresh segment -> CUTOVER, never a size drop.      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(435u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(1u, cut);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count); /* only frame 0          */
+    TEST_ASSERT_EQUAL_UINT64(434ull, fin.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64(66ull, fin.index_bytes); /* exactly the cap    */
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_SIZE, (int)fin.close_reason);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_EQUAL_UINT64(1u, m.cutovers);
+    TEST_ASSERT_EQUAL_UINT64(0u, m.frames_dropped_size); /* THE regression   */
+    TEST_ASSERT_EQUAL_UINT64(2u, m.frames_retained);
+    /* the crossing frame now lives in the new clip as its frame 0          */
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(435ull, fin.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64(66ull, fin.index_bytes);
+    /* and a frame whose FRAME-0 line alone busts the cap is still an
+     * honest impossible-fit SIZE drop with zero driver traffic            */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_SEG_DROPPED_SIZE, app1(1000u, 2000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_EQUAL_UINT64(1u, m.frames_dropped_size);
+    TEST_ASSERT_EQUAL_UINT64(1u, m.cutovers); /* still the ONE cutover      */
+    TEST_ASSERT_EQUAL_UINT64(2u, m.frames_retained); /* the doomed frame
+                                                      * landed nowhere      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
 }
 
 void test_cutover_reason_codes_begin_again(void)
@@ -358,6 +427,7 @@ void test_s_limits_gate(void)
     REJECT(mut_dim_over);
     REJECT(mut_pay_tiny);   /* [R1-M2] no frame could ever fit            */
     REJECT(mut_index_tiny); /* [R1-M2] no index line could ever fit       */
+    REJECT(mut_sync_over);  /* [R3-H3] cadence ceiling is 1 s             */
 #undef REJECT
     /* bounds themselves are inclusive */
     seg_default_cfg(&c);
@@ -365,6 +435,11 @@ void test_s_limits_gate(void)
     c.payload_limit = VDOG_SEG_PAYLOAD_MAX;
     c.frame_limit = VDOG_SEG_FRAMES_MAX;
     c.height = VDOG_SEG_DIM_MAX;
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX; /* [R3-H3] the
+                                                            * ceiling fits  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    /* 0 still means "take the documented default" (never "no ceiling")    */
+    seg_default_cfg(&c);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
 }
 

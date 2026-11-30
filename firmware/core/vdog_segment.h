@@ -129,6 +129,9 @@ extern "C" {
 #define VDOG_SEG_DURATION_HARD_MAX  120000000ull
 #define VDOG_SEG_DURATION_TARGET_D  60000000ull /* default 60 s               */
 #define VDOG_SEG_SYNC_PERIOD_D      1000000ull  /* default <=1 s              */
+#define VDOG_SEG_SYNC_PERIOD_MAX    1000000ull  /* media §5.3 ceiling: a
+                                                 * LONGER cadence is a config
+                                                 * error, never a threshold  */
 #define VDOG_SEG_SYNC_RETRY_D       3u          /* default retry budget       */
 #define VDOG_SEG_VERSION_STR_MAX    4096u       /* schema per-field cap       */
 #define VDOG_SEG_CLOCK_UTC_CHARS    24u   /* YYYY-MM-DDTHH:MM:SS.mmmZ         */
@@ -187,12 +190,18 @@ typedef struct {
     uint64_t payload_limit;      /* default 268435456                        */
     uint32_t frame_limit;        /* default 3600                             */
     uint64_t index_limit;        /* default 1843200                          */
-    uint32_t sync_period_us;     /* default 1 000 000 (spec §5.3)            */
+    uint32_t sync_period_us;     /* default 1 000 000; 1..VDOG_SEG_SYNC_PERIOD_MAX
+                                  * (media §5.3 is a ceiling: a longer cadence
+                                  * is rejected at init [R3-H3])             */
     uint32_t sync_retry_limit;   /* default 3 consecutive sync failures      */
     uint64_t max_unpersisted_us; /* 0 = disabled; otherwise a completed sync
                                   * pass must land within this of the first
                                   * unpersisted append or the segment
-                                  * fault-closes storage_fault (plan v2 M4)  */
+                                  * fault-closes storage_fault (plan v2 M4).
+                                  * [R3-M1] The window is measured from the
+                                  * FIRST dirty frame (never re-stamped) to
+                                  * the COMPLETION of the pass that acks it;
+                                  * an unstampable start is a breach too.  */
     vdog_sd_now_us_fn now_us;    /* REQUIRED (same contract as the sd core)  */
     void *now_ctx;
     /* OPTIONAL durable reservation hook (Stage 1.6 card catalog): fills
@@ -311,7 +320,18 @@ typedef struct {
     uint64_t last_sync_us;
     uint8_t have_last_sync;
     uint64_t unpersisted_since_us;
-    uint8_t have_unpersisted;
+    uint8_t have_unpersisted;    /* the stamp above is valid                  */
+    /* [R3-M1] Unpersisted-age budget (durability_check). `have_dirty` says
+     * at least one retained frame is unacknowledged (set whether or not
+     * the clock answered, so a later append can never start the window
+     * late); `unpersisted_unknown` says the first dirty frame could not be
+     * stamped (an unprovable window is a breach, never a skipped one);
+     * `unpersisted_breach` latches a pass that COMPLETED past the deadline
+     * — do_sync_pass clears the pending bookkeeping itself, so both
+     * callers must be able to read the verdict afterwards. */
+    uint8_t have_dirty;
+    uint8_t unpersisted_unknown;
+    uint8_t unpersisted_breach;
     /* per-segment drop counters (merged into the final record) */
     uint64_t seg_dropped_ts, seg_dropped_size, seg_dropped_bad;
     /* last finalized record (survives begin until replaced/consumed —

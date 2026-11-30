@@ -497,7 +497,11 @@ void test_f_clock_failure_preserves_persisted(void)
     seg_up_card();
     seg_default_cfg(&c);
     c.now_us = ffs_wclock_us;        /* the SCRIPTABLE writer clock        */
-    c.sync_period_us = 1000000000ull; /* only the FIRST pass is due        */
+    /* [R3-H3] The supported ceiling is 1 000 000 us and init now refuses
+     * more; this regression needs "only the FIRST pass is due", which the
+     * ceiling itself provides (the old 1 000 000 000 us value was only
+     * reachable because the ceiling check was missing).                    */
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* due  */
@@ -530,7 +534,10 @@ void test_f_finalize_failure_keeps_prior_record(void)
 {
     /* [R1-B2] A finalize that fails halfway must never clobber the still
      * UNCONSUMED record of the previous segment: the record is published
-     * only after every flush, close and digest answered OK.              */
+     * only after every flush, close and digest answered OK.
+     * [R3-H1] Both CLOSE legs (payload, index) and the fatal-close teardown
+     * are pinned by the finalize_close_leg() siblings below — a discarded
+     * f_close verdict used to be exactly the hole this promise missed.   */
     vdog_segment_final_t a;
     vdog_segment_final_t b;
     uint8_t cut;
@@ -585,4 +592,387 @@ void test_f_cutover_cut_flag_when_republish_fails(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
     TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
     TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_DURATION, (int)fin.close_reason);
+}
+
+/* ==================== [R3] review-round-3 regressions ==================== */
+
+/* A version label at the schema cap (4096 chars) makes the active.json
+ * record ~4.3 KiB: it streams through the 512-byte accumulator in NINE
+ * chunks, so a write failure lands mid-record with the accumulator full.
+ * [R3-B1] That used to hang frame 0 forever: act_flush() set err and
+ * returned immediately while act_put() kept "copying" 0 bytes, so append
+ * never returned and publication rollback never ran. */
+static char s_big_label[VDOG_SEG_VERSION_STR_MAX + 1u];
+
+static void big_label_up(const char *boot)
+{
+    vdog_segment_config_t c;
+
+    memset(s_big_label, 'a', sizeof(s_big_label) - 1u);
+    s_big_label[sizeof(s_big_label) - 1u] = '\0';
+    seg_default_cfg(&c);
+    c.firmware_version = s_big_label;
+    strcpy(c.boot_id, boot);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+}
+
+void test_f_active_publish_write_fault_terminates(void)
+{
+    char id1[VDOG_SEG_ID_CHARS + 1u];
+    char id2[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    char tmp[VDOG_SD_PATH_MAX + 32u];
+    char act[VDOG_SD_PATH_MAX + 32u];
+    uint8_t cut = 9u;
+    int rc;
+
+    seg_up_card();
+    big_label_up("44444444444444444444444444444444");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), id1, dir));
+    seg_path(tmp, sizeof(tmp), "active.json.tmp");
+    seg_path(act, sizeof(act), "active.json");
+    ffs_rebase_scripts();
+    /* LEG 1: the very FIRST 512-byte chunk of the tmp record fails
+     * (transient and bounded: the card stays QUALIFIED).                  */
+    FFS_fail_from[FFS_OP_WRITE] = 1;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
+    rc = app1(400u, 1000000ull, &cut);
+    /* THE promise: append RETURNS with the publish verdict instead of
+     * spinning, and the publication rolled every artifact back.           */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_ACTIVE_PUBLISH, rc);
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_IDLE, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_UINT(1u, ffs_call_count(FFS_OP_WRITE)); /* no spin    */
+    TEST_ASSERT_NULL(ffs_find(tmp));  /* tmp disposed                      */
+    TEST_ASSERT_NULL(ffs_find(act));  /* never half-published              */
+    TEST_ASSERT_NULL(ffs_find(dir));  /* empty clip dir disposed           */
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_open_file_violations);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(seg_sd()));
+    /* [R1-H3] the ID stayed burned; a fresh begin records cleanly with the
+     * SAME oversized label once the medium recovers.                      */
+    FFS_fail_from[FFS_OP_WRITE] = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), id2, dir));
+    TEST_ASSERT_TRUE(strcmp(id1, id2) != 0);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    /* LEG 2: the failure lands MID-record (chunks 1..4 committed). The
+     * serializer stops at the failing chunk instead of walking the
+     * remaining ~3.8 KiB.                                                 */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    seg_path(tmp, sizeof(tmp), "active.json.tmp");
+    seg_path(act, sizeof(act), "active.json");
+    ffs_rebase_scripts();
+    FFS_fail_from[FFS_OP_WRITE] = 5;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_ACTIVE_PUBLISH, app1(400u, 2000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_IDLE, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_UINT(5u, ffs_call_count(FFS_OP_WRITE)); /* stopped AT
+                                                               * the fault   */
+    TEST_ASSERT_NULL(ffs_find(tmp));
+    TEST_ASSERT_NULL(ffs_find(act));
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_open_file_violations);
+    FFS_fail_from[FFS_OP_WRITE] = 0;
+}
+
+/* [R3-H1] Finalize must treat a FAILED CLOSE exactly like a failed flush:
+ * FatFs lands dirty bytes inside f_close, and a fatal close takes the whole
+ * SD session with it. The old close_handles() discarded both results, so
+ * finalize answered success and REPLACED the still-unconsumed record of the
+ * previous segment with a handoff for bytes the card never acknowledged.
+ * leg_at picks the leg: 1 = payload close, 2 = index close (finalize closes
+ * payload first). expect_qualified: 1 = bounded error (session alive),
+ * 0 = fatal error (session torn down). This is the Round-1 prior-record
+ * promise extended to both close legs. */
+static void finalize_close_leg(const char *boot, int leg_at, int leg_rc,
+                               int expect_qualified)
+{
+    vdog_segment_final_t a;
+    vdog_segment_final_t b;
+    vdog_segment_metrics_t m;
+    unsigned snap[FFS_OP_COUNT];
+    vdog_segment_config_t c;
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    strcpy(c.boot_id, boot);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    /* segment A: two frames, closed cleanly, record deliberately UNCONSUMED */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(410u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &a));
+    TEST_ASSERT_EQUAL_UINT32(2u, a.frame_count);
+    /* segment B: one frame, then the chosen close leg fails               */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(300u, 2000000ull, &cut));
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_CLOSE] = leg_at;
+    FFS_fail_rc[FFS_OP_CLOSE] = leg_rc;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    /* The harvest still answers the PREVIOUS complete record, byte for
+     * byte: the failed segment never published a handoff.                 */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &b));
+    TEST_ASSERT_EQUAL_UINT32(2u, b.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(810ull, b.payload_bytes);
+    TEST_ASSERT_EQUAL_STRING(a.payload_sha256, b.payload_sha256);
+    TEST_ASSERT_EQUAL_STRING(a.index_sha256, b.index_sha256);
+    TEST_ASSERT_EQUAL_STRING(a.clip_id, b.clip_id);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_TRUE(m.sync_failures >= 1u);
+    if (expect_qualified != 0) {
+        /* Bounded close error: the card is ALIVE, so only the writer's own
+         * refusal can keep this segment from being handed to 1.6.         */
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(seg_sd()));
+    } else {
+        /* Fatal close: the teardown reaches the writer, not just the card. */
+        TEST_ASSERT_NOT_EQUAL(VDOG_SD_QUALIFIED, vdog_sd_state(seg_sd()));
+    }
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED, app1(400u, 3000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap)); /* silence          */
+}
+
+void test_f_finalize_close_failure_keeps_prior_record(void)
+{
+    /* payload close fails, transiently (FatFs commit inside f_close lost) */
+    finalize_close_leg("55555555555555555555555555555555", 1, VDOG_SD_DRV_NO_MEM, 1);
+}
+
+void test_f_finalize_index_close_failure_keeps_prior_record(void)
+{
+    /* index close fails: the payload/index pair is not proven closed, so
+     * the segment is still never handed to 1.6                            */
+    finalize_close_leg("66666666666666666666666666666666", 2, VDOG_SD_DRV_NO_MEM, 1);
+}
+
+void test_f_finalize_close_fatal_tears_down_session(void)
+{
+    /* fatal close: the session dies under finalize — FAULT propagates,
+     * the prior record survives, zero further driver traffic              */
+    finalize_close_leg("77777777777777777777777777777777", 1, VDOG_SD_DRV_IO, 0);
+}
+
+/* [R3-H2] Media v1 §5.3 order is STRICT: "flush the media file and
+ * synchronize it, THEN flush and synchronize the index". The old
+ * do_sync_pass() flushed both handles and only then looked at the verdicts,
+ * so a retryable PAYLOAD sync failure on a still-QUALIFIED card was
+ * followed by a successful index sync — power loss in that window leaves a
+ * durable index record pointing at a JPEG the card never got. */
+void test_f_payload_sync_failure_defers_index_sync(void)
+{
+    char pay[VDOG_SD_PATH_MAX + 32u];
+    char idx[VDOG_SD_PATH_MAX + 32u];
+    char act[VDOG_SD_PATH_MAX + 32u];
+    ffs_node_t *pn;
+    ffs_node_t *in;
+    vdog_segment_metrics_t m;
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_SYNC] = 2; /* 1 = the publish's own tmp flush,
+                                   * 2 = frame 0's cadence PAYLOAD sync    */
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_NO_MEM; /* retryable, card alive */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    /* the failed payload sync ABORTS the pass: the index is never synced
+     * behind it (call #3 would be the index leg)                          */
+    TEST_ASSERT_EQUAL_UINT(2u, ffs_call_count(FFS_OP_SYNC));
+    seg_path(pay, sizeof(pay), "video.mjpg.part");
+    seg_path(idx, sizeof(idx), "frames.jsonl.part");
+    seg_path(act, sizeof(act), "active.json");
+    pn = ffs_find(pay);
+    in = ffs_find(idx);
+    TEST_ASSERT_NOT_NULL(pn);
+    TEST_ASSERT_NOT_NULL(in);
+    TEST_ASSERT_EQUAL_UINT32(400u, pn->size);  /* bytes were written ...    */
+    TEST_ASSERT_TRUE(in->size > 0u);           /* ... and the line too ...  */
+    TEST_ASSERT_EQUAL_UINT32(0u, pn->synced);  /* ... but NEITHER committed */
+    TEST_ASSERT_EQUAL_UINT32(0u, in->synced);  /* the index is never ahead  */
+    TEST_ASSERT_EQUAL_UINT32(0u, vdog_segment_persisted_frames(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+    /* retryable, not fatal: the card is still QUALIFIED                   */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(seg_sd()));
+    /* Power loss in exactly that window: the pair leaves NO index record
+     * naming bytes the medium never received (the old code left the line
+     * durable while the JPEG vanished entirely).                          */
+    ffs_power_loss();
+    TEST_ASSERT_NULL(ffs_find(pay));
+    TEST_ASSERT_NULL(ffs_find(idx));
+    TEST_ASSERT_NOT_NULL(ffs_find(act)); /* the declared clip is 1.7's job  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_TRUE(m.sync_failures >= 1u);
+}
+
+/* The other half of the same promise, read off the PERSISTED pair: after a
+ * sync pass acked frame 0 only, power loss may leave exactly frame 0's
+ * bytes plus exactly frame 0's line — never a line naming a later frame. */
+void test_f_durable_pair_matches_durable_acks(void)
+{
+    char pay[VDOG_SD_PATH_MAX + 32u];
+    char idx[VDOG_SD_PATH_MAX + 32u];
+    uint8_t buf[1024];
+    ffs_node_t *pn;
+    ffs_node_t *in;
+    int n;
+    int lines = 0;
+    int i;
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    ffs_rebase_scripts(); /* count syncs from HERE (qualification excluded) */
+    /* frame 0: the cadence pass fires and acks it (payload then index)     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    /* frames 1..2: inside the 1 s cadence, so they stay UNFLUSHED          */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(410u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(420u, 1133334ull, &cut));
+    TEST_ASSERT_EQUAL_UINT(3u, ffs_call_count(FFS_OP_SYNC)); /* tmp flush +
+                                                              * payload +
+                                                              * index only  */
+    seg_path(pay, sizeof(pay), "video.mjpg.part");
+    seg_path(idx, sizeof(idx), "frames.jsonl.part");
+    pn = ffs_find(pay);
+    in = ffs_find(idx);
+    TEST_ASSERT_EQUAL_UINT32(400u, pn->synced); /* acked payload committed  */
+    TEST_ASSERT_EQUAL_UINT32(66u, in->synced);  /* ONLY frame 0's line      */
+    TEST_ASSERT_TRUE(in->size > in->synced); /* frames 1..3 written, NOT
+                                              * synced: the pair never gets
+                                              * ahead of the acks         */
+    ffs_power_loss();
+    n = ffs_read_back(pay, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT(400, n); /* the two unsynced frames vanished      */
+    n = ffs_read_back(idx, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    for (i = 0; i < n; ++i) {
+        if (buf[i] == '\n') { lines++; }
+    }
+    TEST_ASSERT_EQUAL_INT(1, lines); /* exactly the acked frame             */
+    /* and that one line names bytes the durable payload actually holds     */
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf,
+                                "{\"v\":1,\"seq\":0,\"offset\":0,\"size\":400,"));
+    TEST_ASSERT_NULL(strstr((char *)buf, "\"seq\":1,"));
+}
+
+/* The unpersisted-age budget (plan v2 M4) had two silent-miss holes that
+ * [R3-M1] closes: the window's start was only recorded when the clock
+ * happened to answer, so a first dirty append with a dead clock left the
+ * budget disarmed (or started late on a later append); and a pass that
+ * COMPLETED past the deadline cleared the pending state before either
+ * caller looked at it, so the late sync looked like a clean one. */
+
+static void budget_up(const char *boot)
+{
+    vdog_segment_config_t c;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;                 /* scriptable writer clock    */
+    c.max_unpersisted_us = 500000ull;         /* a real budget              */
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX;
+    strcpy(c.boot_id, boot);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    ffs_rebase_scripts();
+}
+
+void test_f_unpersisted_unknown_start_faults(void)
+{
+    vdog_segment_final_t fin;
+    vdog_segment_metrics_t m;
+    uint8_t cut = 9u;
+
+    budget_up("88888888888888888888888888888888");
+    FFS_wfail_at = 1; /* frame 0 cannot be stamped: no start point exists   */
+    FFS_fail_at[FFS_OP_SYNC] = 2; /* and its cadence sync fails (retryable) */
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_NO_MEM;
+    /* The window has no provable start and the bytes are still unpersisted:
+     * the budget the caller asked for CANNOT be honoured, so the answer is
+     * an active fault-close, never a silently skipped budget.             */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_TRUE(m.clock_failures >= 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_STORAGE_FAULT, (int)fin.close_reason);
+}
+
+void test_f_unpersisted_window_from_first_dirty_frame(void)
+{
+    /* [R3-M1] The window opens at the FIRST frame that became unpersisted
+     * and is NEVER re-anchored by a later append. Here every cadence pass
+     * stays honest (no injection at all): frame 0 is acked, frames 1..3 are
+     * appended inside the 1 s cadence, and the budget is judged from frame
+     * 1's stamp — 600 ms later, not from the newest append's 300 ms. Had
+     * the timer been re-started by each dirty append, this append would
+     * have answered VDOG_OK and the budget would have been missed.       */
+    vdog_segment_final_t fin;
+    uint8_t cut = 9u;
+
+    budget_up("99999999999999999999999999999999");
+    /* frame 0: acked by the cadence pass (clock 1 000 000)                */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    /* frames 1..3: all inside the cadence, so they stay unpersisted. The
+     * window opens at frame 1 (clock 1 100 000) and stays there.          */
+    FFS_clock += 100000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(410u, 1066667ull, &cut));
+    FFS_clock += 200000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(420u, 1133334ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    /* +300 ms: 600 000 us since the FIRST dirty frame (only 300 000 since
+     * the newest one) — the breach is measured from the anchor.           */
+    FFS_clock += 300000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, app1(430u, 1200000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    /* the budget fault-closes ACTIVELY with the storage_fault reason      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(4u, fin.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_STORAGE_FAULT, (int)fin.close_reason);
+}
+
+void test_f_unpersisted_late_completion_faults(void)
+{
+    vdog_segment_final_t fin;
+    vdog_segment_metrics_t m;
+    uint64_t passes = 0u;
+    uint8_t cut = 9u;
+
+    budget_up("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    FFS_fail_at[FFS_OP_SYNC] = 2; /* frame 0's cadence sync fails           */
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_NO_MEM;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT32(0u, vdog_segment_persisted_frames(seg_writer()));
+    FFS_clock += 600000ull; /* the window is now long past the deadline     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    passes = m.sync_passes;
+    /* The manual sync COMPLETES — and that is exactly the point: the ack
+     * is legitimate (the bytes are durable now) but the window was blown,
+     * so the verdict must survive the pending-state clear inside the pass.
+     * The old code cleared first and checked after: VDOG_OK, still ACTIVE. */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, vdog_segment_sync(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_TRUE(m.sync_passes == passes + 1u); /* the pass DID complete */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_STORAGE_FAULT, (int)fin.close_reason);
 }

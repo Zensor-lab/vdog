@@ -226,6 +226,13 @@ static int seg_limits_valid(vdog_segment_config_t *c)
     if (c->duration_target_us > VDOG_SEG_DURATION_HARD_MAX) {
         return 0;
     }
+    /* [R3-H3] Media v1 §5.3 is a CEILING ("at least once a second"), not a
+     * suggestion: a longer cadence would let unpersisted frames accumulate
+     * past the spec's durability window, so anything above 1 000 000 us is
+     * a configuration error at init — never a runtime threshold. */
+    if (c->sync_period_us > (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX) {
+        return 0;
+    }
     if (c->payload_limit > VDOG_SEG_PAYLOAD_MAX ||
         c->frame_limit > VDOG_SEG_FRAMES_MAX ||
         c->index_limit > VDOG_SEG_INDEX_MAX) {
@@ -346,20 +353,31 @@ static void act_flush(act_t *o)
     }
 }
 
+/* [R3-B1] Every loop here is ERROR-CLOSED: once act_flush() has set err,
+ * serialization STOPS on the spot (the accumulator no longer drains, so a
+ * plain "copy until len is 0" would spin forever copying zero bytes and
+ * append would never return to run publication rollback). The zero-take
+ * case is additionally a hard fault of its own: the accumulator must never
+ * be full-and-not-flushed while healthy. */
 static void act_put(act_t *o, const char *s, size_t len)
 {
-    if (o->err != 0) {
-        return;
-    }
-    while (len != 0u) {
+    while (len != 0u && o->err == 0) {
         const size_t room = (size_t)(VDOG_SEG_LINE_MAX - o->n);
         const size_t take = (room > len) ? len : room;
+        if (take == 0u) {
+            act_flush(o); /* full accumulator: commit and keep going      */
+            if (o->n != 0u && o->err == 0) {
+                o->err = VDOG_ERR_SEG_ACTIVE_PUBLISH; /* never drained    */
+                return;
+            }
+            continue;
+        }
         memcpy(o->acc + o->n, s, take);
         o->n += (uint32_t)take;
         o->total += take;
         s += take;
         len -= take;
-        if (o->n == VDOG_SEG_LINE_MAX) {
+        if (o->n == (uint32_t)VDOG_SEG_LINE_MAX) {
             act_flush(o);
         }
     }
@@ -507,23 +525,43 @@ static int resolve_clock(vdog_segment_t *w, uint64_t start_boot_us)
 /* ---- artifact disposal + fault plumbing ----------------------------------- */
 
 /* Close the segment's open handles (flushed only when asked — the
- * plan v2 B2 order is flush, CLOSE, then any remove/rename). */
-static void close_handles(vdog_segment_t *w, uint8_t flush_first)
+ * plan v2 B2 order is flush, CLOSE, then any remove/rename).
+ * [R3-H1] Returns the FIRST failing vdog_sd verdict (VDOG_OK when both
+ * closes answered OK, including when nothing was open): a failed close is a
+ * durability verdict in its own right — the volume commits dirty bytes
+ * during the close — and a FATAL one takes the whole SD session with it.
+ * Discarding it would let finalize publish a handoff record for bytes the
+ * card never acknowledged. CALLERS THAT ARE ALREADY CLEANING UP (dispose,
+ * fault, abort) keep discarding it; finalize must not. */
+static int close_handles(vdog_segment_t *w, uint8_t flush_first)
 {
+    int rc = VDOG_OK;
+
     if (w->ph_open) {
         if (flush_first) {
             (void)vdog_sd_flush(w->sd, &w->ph);
         }
-        (void)vdog_sd_close(w->sd, &w->ph);
-        w->ph_open = 0u;
+        {
+            const int c = vdog_sd_close(w->sd, &w->ph);
+            if (c != VDOG_OK && rc == VDOG_OK) {
+                rc = c;
+            }
+        }
+        w->ph_open = 0u; /* the sd core always frees the slot              */
     }
     if (w->ih_open) {
         if (flush_first) {
             (void)vdog_sd_flush(w->sd, &w->ih);
         }
-        (void)vdog_sd_close(w->sd, &w->ih);
+        {
+            const int c = vdog_sd_close(w->sd, &w->ih);
+            if (c != VDOG_OK && rc == VDOG_OK) {
+                rc = c;
+            }
+        }
         w->ih_open = 0u;
     }
+    return rc;
 }
 
 static void remove_one(vdog_segment_t *w, const char *path)
@@ -546,7 +584,7 @@ static void remove_one(vdog_segment_t *w, const char *path)
 static void dispose_created(vdog_segment_t *w)
 {
     char path[VDOG_SD_PATH_MAX + 1u];
-    close_handles(w, 0u);
+    (void)close_handles(w, 0u);
     if (w->made_payload && seg_child(w, PAYLOAD_NAME, path, sizeof(path))) {
         remove_one(w, path);
     }
@@ -572,7 +610,7 @@ static void dispose_created(vdog_segment_t *w)
 
 static void enter_fault(vdog_segment_t *w)
 {
-    close_handles(w, 0u);
+    (void)close_handles(w, 0u);
     /* Conservative: after a fault the next publish re-walks the prefix
      * (EXISTS is OK), so a remount in between cannot be missed. */
     w->prefix_ready = 0u;
@@ -851,6 +889,9 @@ int vdog_segment_begin(vdog_segment_t *w)
     w->sync_fail_streak = 0u;
     w->have_last_sync = 0u;
     w->have_unpersisted = 0u;
+    w->have_dirty = 0u;          /* [R3-M1] fresh budget window per segment */
+    w->unpersisted_unknown = 0u;
+    w->unpersisted_breach = 0u;
     w->published = 0u;
     w->ph_open = 0u;
     w->ih_open = 0u;
@@ -877,11 +918,17 @@ int vdog_segment_begin(vdog_segment_t *w)
  * under us is an immediate fatal breach, never a retryable pass.
  * [R1-H2] The clock is sampled BEFORE any bookkeeping mutates: an
  * unstampable pass must not burn sync_passes, must not reset the retry
- * streak, and must not wipe previously acknowledged persisted_frames. */
+ * streak, and must not wipe previously acknowledged persisted_frames.
+ * [R3-H2] Media v1 §5.3 ordering is STRICT: "flush the media file and
+ * synchronize it, THEN flush and synchronize the index". A payload sync
+ * that fails (retryably, card still QUALIFIED) aborts the pass WITHOUT
+ * touching the index — syncing the index anyway would let power loss
+ * leave a durable index record naming a JPEG the card never got.
+ * [R3-M1] The unpersisted budget is judged THROUGH this pass: a pass that
+ * completes after the deadline is a breach even though it clears the
+ * pending state, so the verdict is latched before anything is cleared. */
 static int do_sync_pass(vdog_segment_t *w)
 {
-    int rc1 = VDOG_OK;
-    int rc2 = VDOG_OK;
     uint64_t now = 0u;
 
     if (vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED) {
@@ -890,27 +937,51 @@ static int do_sync_pass(vdog_segment_t *w)
         enter_fault(w);
         return VDOG_ERR_SEG_SYNC;
     }
+    /* [R3-A2] The MEDIA comes first and the clock is sampled LAST: an
+     * early now_us() failure used to skip both flushes entirely while
+     * append() still answered VDOG_OK — "no sync performed" masquerading
+     * as a pass. The payload is flushed (and only then the index, so the
+     * index can never name bytes the card never got [R3-H2]); the stamp
+     * is taken before any bookkeeping mutates [R1-H2]. */
+    if (w->ph_open) {
+        if (vdog_sd_flush(w->sd, &w->ph) != VDOG_OK) {
+            /* [R3-H2] The index is NOT synced on this leg: it still names
+             * bytes that are not durable, and the ack below must not
+             * advance. */
+            w->m.sync_failures += 1u;
+            w->sync_fail_streak += 1u;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    if (w->ih_open) {
+        if (vdog_sd_flush(w->sd, &w->ih) != VDOG_OK) {
+            w->m.sync_failures += 1u;
+            w->sync_fail_streak += 1u;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
     if (w->cfg.now_us(w->cfg.now_ctx, &now) != VDOG_OK) {
+        /* [R3-A2] The bytes DID land, but the pass cannot be stamped: it
+         * is not a completed pass. Count the failure and leave
+         * persisted_frames/have_unpersisted exactly as they were, so the
+         * durability window keeps running against the ORIGINAL start.    */
         w->m.clock_failures += 1u;
         w->m.sync_failures += 1u;
         w->sync_fail_streak += 1u;
         return VDOG_ERR_SEG_SYNC;
     }
-    if (w->ph_open) {
-        rc1 = vdog_sd_flush(w->sd, &w->ph);
-    }
-    if (w->ih_open) {
-        rc2 = vdog_sd_flush(w->sd, &w->ih);
-    }
-    if (rc1 != VDOG_OK || rc2 != VDOG_OK) {
-        w->m.sync_failures += 1u;
-        w->sync_fail_streak += 1u;
-        return VDOG_ERR_SEG_SYNC;
+    /* [R3-M1] Deadline check on the COMPLETION time, latched before the
+     * pending state is cleared: both callers read it in durability_check. */
+    if (w->cfg.max_unpersisted_us != 0u && w->have_unpersisted != 0u &&
+        now >= w->unpersisted_since_us &&
+        (now - w->unpersisted_since_us) >= w->cfg.max_unpersisted_us) {
+        w->unpersisted_breach = 1u;
     }
     w->m.sync_passes += 1u;
     w->sync_fail_streak = 0u;
     w->persisted_frames = w->seq; /* frames 0..N-1 acknowledged           */
     w->have_unpersisted = 0u;
+    w->have_dirty = 0u;
     w->last_sync_us = now;
     w->have_last_sync = 1u;
     return VDOG_OK;
@@ -971,12 +1042,29 @@ static int durability_check(vdog_segment_t *w)
     if (w->sync_fail_streak > w->cfg.sync_retry_limit) {
         breach = 1;
     }
-    if (!breach && w->cfg.max_unpersisted_us != 0u &&
-        w->have_unpersisted != 0u &&
-        w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
-        if (now >= w->unpersisted_since_us &&
-            (now - w->unpersisted_since_us) >= w->cfg.max_unpersisted_us) {
+    /* [R3-M1] Three distinct budget states are checked, and the pending
+     * state is never trusted to still be set here: a sync pass that
+     * COMPLETED past the deadline latched its verdict inside do_sync_pass()
+     * before clearing the pending bookkeeping (both callers read it only
+     * afterwards, so a late-but-successful sync can no longer slip
+     * through). */
+    if (w->unpersisted_breach != 0u) {
+        breach = 1;
+    }
+    if (!breach && w->cfg.max_unpersisted_us != 0u && w->have_dirty != 0u) {
+        if (w->unpersisted_unknown != 0u) {
+            /* The clock was unreadable when the FIRST dirty frame landed, so
+             * the window the caller asked for has no start point. Stamping
+             * it now would silently shorten that window (a later append
+             * would start the timer late), so an unknown start is handled
+             * explicitly: what cannot be proven did not happen in time. */
             breach = 1;
+        } else if (w->have_unpersisted != 0u &&
+                   w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
+            if (now >= w->unpersisted_since_us &&
+                (now - w->unpersisted_since_us) >= w->cfg.max_unpersisted_us) {
+                breach = 1;
+            }
         }
     }
     if (!breach) {
@@ -1041,7 +1129,7 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
      * later stage may rename or remove anything. */
     if (w->ph_open) {
         if (vdog_sd_flush(w->sd, &w->ph) != VDOG_OK) {
-            close_handles(w, 0u);
+            (void)close_handles(w, 0u);
             w->m.sync_failures += 1u;
             w->state = VDOG_SEGMENT_FAULT;
             return VDOG_ERR_SEG_SYNC;
@@ -1049,13 +1137,37 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     }
     if (w->ih_open) {
         if (vdog_sd_flush(w->sd, &w->ih) != VDOG_OK) {
-            close_handles(w, 0u);
+            (void)close_handles(w, 0u);
             w->m.sync_failures += 1u;
             w->state = VDOG_SEGMENT_FAULT;
             return VDOG_ERR_SEG_SYNC;
         }
     }
-    close_handles(w, 0u);
+    /* [R3-H1] A close that fails AFTER both flushes answered OK is still a
+     * durability verdict — the volume lands dirty bytes during the close,
+     * and a FATAL close takes the whole SD session with it. The handoff
+     * record is therefore NOT published (the still-unconsumed prior record
+     * survives [R1-B2]) and the segment faults: the payload/index pair may
+     * still be open on the volume, so nothing about it can be trusted for
+     * 1.6. */
+    {
+        const int crc = close_handles(w, 0u);
+        if (crc != VDOG_OK) {
+            w->m.sync_failures += 1u;
+            enter_fault(w); /* idempotent closes + prefix re-walk           */
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    /* [R3-A3] Both files flushed and closed OK: EVERY frame of this
+     * segment is now demonstrably on the card, so the acknowledgment
+     * must follow at once. Without this, a 2-frame clip whose second
+     * frame never met the cadence window reported persisted_frames == 1
+     * straight through finalization — a finalized segment reporting
+     * fewer durable frames than it wrote. */
+    w->persisted_frames = w->seq;
+    w->have_unpersisted = 0u;
+    w->have_dirty = 0u;
+    w->unpersisted_unknown = 0u;
 
     /* Duration (plan v2 Q4 + M3): measured close span when the clock
      * is honest and ahead, else the non-inflating fallback from the
@@ -1170,7 +1282,7 @@ int vdog_segment_abort(vdog_segment_t *w)
         /* Nothing ever became durable (frame-0 pending or never
          * published): DISPOSE this segment's artifacts like an empty
          * close and stay usable — the consumed ID stays burned [v2 Q2]. */
-        close_handles(w, 0u);
+        (void)close_handles(w, 0u);
         dispose_created(w);
         w->made_dir = 0u;
         w->made_tmp = 0u;
@@ -1184,7 +1296,7 @@ int vdog_segment_abort(vdog_segment_t *w)
      * payload/index pairing. Close WITHOUT another sync pass (the
      * caller already holds a storage verdict; never pay a second
      * stall), keep the last finalized record. */
-    close_handles(w, 0u);
+    (void)close_handles(w, 0u);
     w->made_dir = 0u; /* residue is 1.7 territory, not ours to chase      */
     w->made_tmp = 0u;
     w->made_active = 0u;
@@ -1229,12 +1341,39 @@ static int repair_frame(vdog_segment_t *w, uint64_t pay_before,
     return VDOG_ERR_SEG_WRITE;
 }
 
+/* [R3-A4] A FAILED frame-0 attempt never leaves a published-but-empty
+ * clip standing: close the pair WITHOUT a sync (the bytes are being
+ * thrown away), DISPOSE every artifact this segment created (payload,
+ * index, active.json/.tmp, and the clip dir + tmp dir while the segment
+ * is still uncommitted) and burn the clip_id — the next attempt needs a
+ * fresh begin(). Keeping ACTIVE for same-anchor retries was the v2 B1
+ * shape; it let a published anchor outlive every frame it described.
+ * Clean repair stays for seq >= 1, where committed frames exist whose
+ * payload/index pairing must survive. A failed close, a fatal write
+ * verdict or a session that left QUALIFIED is FAULT territory. The
+ * caller keeps ownership of the frame buffer. */
+static int frame0_attempt_failed(vdog_segment_t *w, int failed_rc)
+{
+    const int crc = close_handles(w, 0u);
+    dispose_created(w); /* idempotent close inside                        */
+    if (crc != VDOG_OK || failed_rc == VDOG_ERR_SD_HANDLE ||
+        failed_rc == VDOG_ERR_SD_NOT_QUALIFIED ||
+        vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED) {
+        enter_fault(w); /* residue is 1.7 territory; the writer is done   */
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    w->state = VDOG_SEGMENT_IDLE;
+    return VDOG_ERR_SEG_WRITE;
+}
+
 /* Commit one validated frame into the CURRENT published segment. The
  * streaming digests see the bytes ONLY after the write that carries
- * them has answered OK; any append-path failure truncates BOTH files
- * back to their pre-frame boundaries and restores both digest states,
- * so a repaired frame leaves no trace in the media, the index, or the
- * digests (plan v2 B1). The caller keeps buffer ownership throughout. */
+ * them has answered OK. A failed attempt beyond frame 0 truncates BOTH
+ * files back to their pre-frame boundaries and restores both digest
+ * states, so a repaired frame leaves no trace in the media, the index,
+ * or the digests (plan v2 B1). A failed FRAME-0 attempt instead
+ * DISPOSES the whole segment [R3-A4] — no empty published anchor ever
+ * stands. The caller keeps buffer ownership throughout. */
 static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
                        const char *line, uint32_t line_len)
 {
@@ -1250,6 +1389,9 @@ static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
 
     rc = vdog_sd_write(w->sd, &w->ph, data, len, &wr);
     if (rc != VDOG_OK || wr != len) {
+        if (w->seq == 0u) {
+            return frame0_attempt_failed(w, rc); /* [R3-A4] dispose       */
+        }
         return repair_frame(w, pay_before, idx_before, &p_save, &i_save, rc);
     }
     vdog_sha256_update(&w->payload_sha, data, len); /* ONLY after OK     */
@@ -1258,20 +1400,32 @@ static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
     rc = vdog_sd_write(w->sd, &w->ih, (const uint8_t *)line, line_len, &wr);
     if (rc != VDOG_OK || wr != line_len) {
         /* The index line names bytes that must never exist without it:
-         * roll BOTH files back to the pre-frame boundary (B1).        */
+         * frame 0 disposes the whole segment [R3-A4]; beyond frame 0 roll
+         * BOTH files back to the pre-frame boundary (B1).               */
+        if (w->seq == 0u) {
+            return frame0_attempt_failed(w, rc);
+        }
         return repair_frame(w, pay_before, idx_before, &p_save, &i_save, rc);
     }
     vdog_sha256_update(&w->index_sha, (const uint8_t *)line, line_len);
     w->index_bytes = idx_before + (uint64_t)line_len;
     w->seq += 1u;
     w->m.frames_retained += 1u;
-    if (w->persisted_frames < w->seq && w->have_unpersisted == 0u) {
+    if (w->persisted_frames < w->seq && w->have_dirty == 0u) {
         uint64_t now = 0u;
+        /* [R3-M1] The dirty state is recorded whether or not the clock
+         * answers: this frame is the window's start point and it is NEVER
+         * re-stamped by a later append (that would start the timer late).
+         * A failed stamp is latched as "unknown start" and durability_check
+         * handles it as a breach rather than a silently skipped budget. */
+        w->have_dirty = 1u;
         if (w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK) {
             w->unpersisted_since_us = now;
             w->have_unpersisted = 1u;
+            w->unpersisted_unknown = 0u;
         } else {
             w->m.clock_failures += 1u;
+            w->unpersisted_unknown = 1u;
         }
     }
     return VDOG_OK;
@@ -1347,17 +1501,22 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
     /* Close-before-cross: every bound is checked BEFORE the crossing
      * frame lands, and the crossing frame starts the next segment
      * (media §2/§5.4). At most two cutovers can trigger (duration
-     * then size); the guard bounds the loop regardless. */
-    for (guard = 0; guard < 3; ++guard) {
-        const uint64_t rel = (w->have_ts != 0u) ? (t_us - w->base_abs_t_us)
-                                                : 0u;
-        n = build_index_line(line, (uint32_t)sizeof(line), w->seq,
-                             w->payload_bytes, (uint32_t)len, rel, crc);
-        if (n == 0u) {
-            return VDOG_ERR_SEG_CONFIG; /* unrepresentable line         */
+     * then size); the guard bounds the loop regardless.
+     * [R3-M2] The "could this frame EVER fit" test is a property of the
+     * FRAME, so it is measured on the FRAME-0 form of the line (seq 0,
+     * offset 0, rel_t 0). Judging it on the current clip's line made a
+     * frame that fits a fresh segment drop with SIZE (e.g. a 66-byte index
+     * cap: frame 0 of clip N fits, the same JPEG's clip-N line does not).
+     * The CURRENT-clip line stays the cutover trigger below: it is the
+     * honest answer to "does it still fit HERE". */
+    {
+        const uint32_t n0 = build_index_line(line, (uint32_t)sizeof(line), 0u,
+                                             0ull, (uint32_t)len, 0ull, crc);
+        if (n0 == 0u) {
+            return VDOG_ERR_SEG_CONFIG; /* unrepresentable line             */
         }
         if ((uint64_t)len > w->cfg.payload_limit ||
-            (uint64_t)n > w->cfg.index_limit) {
+            (uint64_t)n0 > w->cfg.index_limit) {
             /* [R1-M2] A frame that could NEVER fit even an EMPTY
              * segment: honest SIZE drop decided BEFORE any cutover —
              * never a finalize into a segment where it still cannot
@@ -1365,6 +1524,15 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
             w->m.frames_dropped_size += 1u;
             w->seg_dropped_size += 1u;
             return VDOG_SEG_DROPPED_SIZE;
+        }
+    }
+    for (guard = 0; guard < 3; ++guard) {
+        const uint64_t rel = (w->have_ts != 0u) ? (t_us - w->base_abs_t_us)
+                                                : 0u;
+        n = build_index_line(line, (uint32_t)sizeof(line), w->seq,
+                             w->payload_bytes, (uint32_t)len, rel, crc);
+        if (n == 0u) {
+            return VDOG_ERR_SEG_CONFIG; /* unrepresentable line         */
         }
         if (w->have_ts != 0u &&
             (rel >= w->cfg.duration_target_us ||
@@ -1429,23 +1597,25 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
     } else if (w->seq == 0u && w->have_ts == 0u &&
                t_us != w->base_abs_t_us) {
         /* [R1-B1] active.json is published (anchored at base_abs_t_us)
-         * but NO frame is durable: a retry at the SAME anchor is the
-         * only honest continuation (v2 B1). A different t_us would be
-         * written under a record that does not describe it — and a
-         * smaller one would underflow the relative clock. Burn the clip
-         * and require a fresh begin(). (A failed repair that left the
-         * session dead already FAULTED inside repair_frame.)            */
+         * but NO frame is durable. UNREACHABLE since [R3-A4] (every
+         * failed frame-0 attempt disposes the segment inside
+         * write_frame, and a failed publish/open already left IDLE) —
+         * kept as belt-and-braces, exactly like the cutover guard
+         * bound below: should a future edit ever recreate this state,
+         * a retry at a DIFFERENT anchor than the published active.json
+         * is refused, the clip disposed and a fresh begin() required. */
         dispose_created(w);
         w->state = VDOG_SEGMENT_IDLE;
         return VDOG_ERR_SEG_STATE;
     }
     rc = write_frame(w, data, (uint32_t)len, line, n);
     if (rc != VDOG_OK) {
-        /* Clean repair (v2 B1): both files sit back at the pre-frame
-         * boundary, the digests never saw the ghost bytes, state stays
-         * ACTIVE — and a retry at a DIFFERENT anchor than the published
-         * active.json is refused above [R1-B1]. A failed repair or a
-         * dead session already FAULTED inside repair_frame.             */
+        /* Beyond frame 0 the clean repair (v2 B1) already ran inside
+         * write_frame: both files sit back at the pre-frame boundary,
+         * the digests never saw the ghost bytes, state stays ACTIVE.
+         * A frame-0 attempt failure disposed the clip and left IDLE
+         * [R3-A4]. A failed repair, a failed dispose or a dead session
+         * already FAULTED inside write_frame.                           */
         return rc;
     }
     w->last_abs_t_us = t_us;
