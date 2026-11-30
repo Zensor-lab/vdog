@@ -105,6 +105,22 @@ int vdog_sd_idf_notify_card_removed(vdog_sd_idf_t *a);
 int vdog_sd_idf_allow_led_effect(vdog_sd_idf_t *a,
                                  vdog_sd_led_effect_t effect);
 
+/* Reserve-through-write pair (review 1.4 R1-5): reserve the pad for an
+ * effect AND serialize it against driver pad operations on the pad
+ * mutex, so the effect's actual GPIO21 write can never have SD drop CS
+ * underneath it mid-write. begin hands out a token; end demands it
+ * (forged/stale tokens return VDOG_ERR_SD_LED_TOKEN). Only the live
+ * adapter owner may drive the shared pad. */
+int vdog_sd_idf_led_effect_begin(vdog_sd_idf_t *a,
+                                 vdog_sd_led_effect_t effect,
+                                 vdog_sd_led_token_t *out_token);
+int vdog_sd_idf_led_effect_end(vdog_sd_idf_t *a, vdog_sd_led_token_t token);
+
+#ifndef ESP_PLATFORM
+/* Host-only: pad mutex observability (held flag + take/give counters).   */
+void vdog_sd_idf_pad_lock_stats(int *held, int *takes, int *gives);
+#endif
+
 const vdog_sd_idf_diag_t *vdog_sd_idf_diag(void);
 
 #ifdef __cplusplus

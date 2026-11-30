@@ -96,9 +96,29 @@ int vdog_sd_led_release(vdog_sd_led_t *st, vdog_sd_led_owner_t who,
 /* THE pad-write gate: returns VDOG_OK only when the SD CS does not own
  * the pin. Every blink/heartbeat/PWM/direct path must pass through here
  * (and only here) before touching GPIO21; refusals increment the measured
- * led_refusals counter. effect must be a valid enumerator. */
+ * led_refusals counter. effect must be a valid enumerator.
+ *
+ * NOTE (review 1.4 R1-5): a bare allow-check does NOT reserve the pad —
+ * between the check and the actual GPIO write, the SD side can acquire
+ * the pad and start driving CS on the same wire. Anything that intends
+ * to WRITE the pad must use the reserve-through-write pair below, and on
+ * the target the adapter serializes the pair against SD mount/unmount
+ * with a mutex. */
 int vdog_sd_led_allow_effect(vdog_sd_led_t *st,
                              vdog_sd_led_effect_t effect);
+
+/* Reserve-through-write pair (review 1.4 R1-5). begin_effect performs the
+ * gate check AND the pad reservation as ONE state transition: it returns
+ * VDOG_OK only after the pad is held as the LED side, handing out a
+ * token; while that reservation is live, vdog_sd_led_acquire_sd() is
+ * refused, so the effect's actual GPIO21 write can never have SD drop CS
+ * underneath it mid-write. SD never preempts a held effect, and the
+ * effect must end before SD can mount. end_effect demands the live token
+ * (forged/stale tokens return VDOG_ERR_SD_LED_TOKEN). A refusal is
+ * counted in led_refusals and leaves the pad untouched. */
+int vdog_sd_led_begin_effect(vdog_sd_led_t *st, vdog_sd_led_effect_t effect,
+                             vdog_sd_led_token_t *out_token);
+int vdog_sd_led_end_effect(vdog_sd_led_t *st, vdog_sd_led_token_t token);
 
 /* Current owner for observers/tests. NULL reports FREE. */
 vdog_sd_led_owner_t vdog_sd_led_owner(const vdog_sd_led_t *st);

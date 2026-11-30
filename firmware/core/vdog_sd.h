@@ -68,6 +68,15 @@ extern "C" {
 #define VDOG_ERR_SD_NOT_FOUND     (-77) /* path not on the volume
                                                  * (bounded, not fatal)   */
 #define VDOG_ERR_DRIVER           (-77) /* driver misbehaved (contract)     */
+#define VDOG_ERR_SD_EXISTS        (-78) /* exclusive create hit an existing
+                                                 * file (bounded, never
+                                                 * truncates the incumbent) */
+#define VDOG_ERR_SD_DENIED        (-79) /* filesystem refused the operation
+                                                 * at file level (dir full,
+                                                 * target is a directory) —
+                                                 * bounded; distinct from a
+                                                 * confirmed write-protect
+                                                 * verdict (READ_ONLY)     */
 
 /* FAT32 single-file limit: every offset/size beyond this is refused
  * cleanly with VDOG_ERR_SD_RANGE, never narrowed to 32 bits (plan v2 F3). */
@@ -91,14 +100,23 @@ typedef enum {
     VDOG_SD_DRV_NO_CARD,        /* card gone / never answered              */
     VDOG_SD_DRV_UNSUPPORTED_FS, /* fs mount hint: not FAT32                */
     VDOG_SD_DRV_CORRUPT_FS,     /* no recognizable filesystem              */
-    VDOG_SD_DRV_READ_ONLY,      /* media refuses writes (write-protect)    */
+    VDOG_SD_DRV_READ_ONLY,      /* media refuses writes: the driver's OWN
+                                 * write-protect verdict (there is no WP pin
+                                 * on this board — only a driver that truly
+                                 * knows the medium refused writes may say
+                                 * so; a generic transport failure must
+                                 * report DRV_IO and stay classified as one) */
     VDOG_SD_DRV_IO,             /* transport / device error                */
     VDOG_SD_DRV_TIMEOUT,        /* device stalled past its own timeout     */
     VDOG_SD_DRV_OUT_OF_SPACE,   /* bounded media-full signal               */
-    VDOG_SD_DRV_DENIED,         /* file op refused by the medium           */
+    VDOG_SD_DRV_DENIED,         /* file-level refusal by the filesystem
+                                 * (FatFs FR_DENIED: directory full, file
+                                 * is a directory, permission) — distinct
+                                 * from a media write-protect verdict      */
     VDOG_SD_DRV_NO_MEM,         /* driver allocation failure               */
     VDOG_SD_DRV_STATE,          /* driver called out of contract order     */
-    VDOG_SD_DRV_NOT_FOUND       /* path not present on the mounted volume  */
+    VDOG_SD_DRV_NOT_FOUND,      /* path not present on the mounted volume  */
+    VDOG_SD_DRV_EXISTS          /* exclusive create hit an existing path   */
 } vdog_sd_drv_t;
 
 /* Filesystem type classification (plan v2 F1 — geometry, never OEM
@@ -180,8 +198,12 @@ typedef struct vdog_sd_driver {
     int (*file_remove)(void *ctx, const char *path);
 } vdog_sd_driver_t;
 
-/* file_open options. CREATE is reserved for the qualification scratch
- * file only; recording opens arrive when already QUALIFIED. */
+/* file_open options. CREATE is EXCLUSIVE-NEW (the driver must map it to
+ * FatFs FA_CREATE_NEW, never FA_CREATE_ALWAYS): opening with CREATE on a
+ * path that already exists fails bounded with VDOG_SD_DRV_EXISTS and the
+ * incumbent file keeps every byte. Qualification scratch creation and
+ * recording creation both rely on this: nothing this core opens can ever
+ * silently truncate someone else's file. */
 #define VDOG_SD_OF_READ   0x1u
 #define VDOG_SD_OF_WRITE  0x2u
 #define VDOG_SD_OF_CREATE 0x4u
@@ -196,9 +218,13 @@ typedef struct {
     uint8_t spi_mode;            /* CONFIGURED                             */
     uint8_t cs_pull_up;          /* CONFIGURED (reviewed CS pulls)         */
     uint16_t chunk_max;          /* VDOG_SD_CHUNK_MIN..VDOG_SD_CHUNK_MAX   */
-    uint32_t stall_timeout_us;   /* ops longer than this are COUNTED as
-                                 * stalls (0 = never stall); only a
-                                 * driver-reported timeout faults (STALL)  */
+    uint32_t stall_timeout_us;   /* planned state machine (plan §A2): a
+                                 * measured op whose elapsed EXCEEDS (not
+                                 * equals) this bound is counted AND faults
+                                 * the session to IO_STALL with the gate
+                                 * re-locked — same landing as a
+                                 * driver-reported timeout. 0 disables both
+                                 * counting and the transition             */
     const char *qualify_path;    /* NULL => VDOG_SD_QUALIFY_PATH           */
     const char *record_prefix;   /* NULL => VDOG_SD_RECORD_PREFIX          */
     vdog_sd_now_us_fn now_us;    /* required                               */
@@ -264,6 +290,12 @@ typedef struct {
 typedef struct {
     uint32_t magic;
     uint32_t gen;
+    /* Session stamp (review 1.4 R1-10): init() re-zeroes the slot table,
+     * so a slot+gen pair from a PREVIOUS session could otherwise collide
+     * with the first handles of a fresh init. The session id comes from a
+     * monotonic seed that is never reset, so a handle from any earlier
+     * session is refused against the live table with zero driver calls. */
+    uint32_t session;
     uint16_t slot;
     uint16_t _reserved;   /* always zero; part of the forged-copy net     */
 } vdog_sd_handle_t;
@@ -281,9 +313,12 @@ typedef struct {
     uint8_t probed;                    /* raw card bring-up outstanding    */
     uint8_t mounted;                   /* fs_mount outstanding             */
     uint8_t last_error;                /* last vdog_sd_drv_t seen          */
+    uint32_t session;                  /* monotonic id from init (see the
+                                        * handle stamp in vdog_sd_handle_t) */
     struct {
         uint8_t used;
         uint32_t gen;
+        uint32_t session;              /* session the slot was opened in   */
         vdog_sd_file_id_t fid;
         uint64_t offset;
         uint8_t writable;
@@ -377,6 +412,18 @@ int vdog_sd_stats(const vdog_sd_t *sd, vdog_sd_stats_t *out);
 /* Delegates to the pad gate: ONLY when the SD side does not own GPIO21
  * may any blink/heartbeat/PWM/direct LED effect proceed (plan A1). */
 int vdog_sd_allow_led_effect(vdog_sd_t *sd, vdog_sd_led_effect_t effect);
+
+/* Reserve-through-write pair (review 1.4 R1-5): begin reserves the pad
+ * for the LED side AND gates in ONE transition, handing out a token that
+ * keeps vdog_sd_led_acquire_sd() refused for the whole effect — so the
+ * caller's actual GPIO21 write can never have mount drop CS underneath
+ * it mid-write. end releases with the live token. On the target, go
+ * through the adapter pair (vdog_sd_idf_led_effect_begin/end), which
+ * additionally serializes the transition against driver pad operations
+ * with the pad mutex. */
+int vdog_sd_led_effect_begin(vdog_sd_t *sd, vdog_sd_led_effect_t effect,
+                             vdog_sd_led_token_t *out_token);
+int vdog_sd_led_effect_end(vdog_sd_t *sd, vdog_sd_led_token_t token);
 
 /* Overflow-free floor(total * 0.85) = 17*(total/20) + (17*(total%20))/20
  * — exposed for tests and the retention-pool consumer (Stage 1.5+). */

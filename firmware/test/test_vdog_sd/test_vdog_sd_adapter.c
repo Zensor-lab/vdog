@@ -169,7 +169,8 @@ void test_adapter_recording_io(void)
         vdog_sd_write(&A.core, h, payload, (uint32_t)sizeof(payload), &written));
     TEST_ASSERT_EQUAL_UINT(sizeof(payload), written);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_flush(&A.core, h));
-    TEST_ASSERT_EQUAL_UINT(2u, FAKE_SD.file_sync_calls); /* qualify + flush  */
+    TEST_ASSERT_EQUAL_UINT(3u, FAKE_SD.file_sync_calls); /* qualify + flush
+                                                  * + close-flush (R1-4)   */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&A.core, h, &sz));
     TEST_ASSERT_EQUAL_UINT64(3000ull, sz);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&A.core, h, 0ull));
@@ -553,8 +554,290 @@ void test_adapter_source_has_no_format_path(void)
     TEST_ASSERT_TRUE(total > 4096ul); /* really read the whole adapter    */
 }
 
+
+/* ===================== review 1.4 R1-5: one owner, one pad ============== */
+
+/* The adapter models ONE physical socket: process-wide bus/card/file
+ * state. A second vdog_sd_idf_t (its own core, LED gate and tokens)
+ * must never mount over, unmount or tear down the live owner's session
+ * — until the owner releases, every lifecycle forward from a stranger
+ * is refused, and the owner keeps working. */
+void test_adapter_second_owner_refused(void)
+{
+    static vdog_sd_idf_t B;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    memset(&B, 0, sizeof(B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE, vdog_sd_idf_setup(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE, vdog_sd_idf_mount(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE, vdog_sd_idf_unmount(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE, vdog_sd_idf_shutdown(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STATE, vdog_sd_idf_notify_card_removed(&B));
+    /* the live owner is untouched */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    /* released ownership admits the next adapter */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_shutdown(&A));
+    memset(&B, 0, sizeof(B));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_setup(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&B));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_shutdown(&B));
+    A.setup_done = 0u; /* adapter_up() re-claims from scratch next case    */
+}
+
+/* The pad mutex must always be balanced: whatever the lifecycle step —
+ * success or scripted failure — no path may leave the lock held. */
+void test_adapter_pad_lock_balanced(void)
+{
+    int held = -1, takes = -1, gives = -1;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_shutdown(&A));
+    vdog_sd_idf_pad_lock_stats(&held, &takes, &gives);
+    TEST_ASSERT_EQUAL_INT(0, held);
+    TEST_ASSERT_EQUAL_INT(takes, gives); /* every take matched a give      */
+}
+
+/* =========== review 1.4 R1-6: half-registered mount is unwound ========== */
+
+/* The pinned esp_vfs_fat_mount_initialized can fail AFTER the FatFs
+ * volume and context are registered (vfs map / critical-lock allocation
+ * steps). The adapter must unwind the PARTIAL volume — unregister_path
+ * plus a forced volume drop — so a retry sees a clean socket and never
+ * stacks a second FatFs volume onto the same physical bus. */
+void test_adapter_mount_fail_after_reg_rolls_back(void)
+{
+    adapter_up();
+    esp_sd_stub_mount_fail_after_reg = 1;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_idf_mount(&A));
+    esp_sd_stub_mount_fail_after_reg = 0;
+    TEST_ASSERT_EQUAL(0, FAKE_SD.sdk_ctx_registered); /* registration gone  */
+    TEST_ASSERT_EQUAL(1, FAKE_SD.sdk_fatfs_unmount_calls); /* unregister   */
+    TEST_ASSERT_EQUAL(1, FAKE_SD.fs_force_unmount_calls); /* volume dropped */
+    /* the failed attempt faulted the SESSION (honest): recovery is
+     * unmount -> fresh mount, the documented error-state rule           */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A)); /* retry works  */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+}
+
+/* =========== review 1.4 R1-7: card death under an open handle =========== */
+
+/* FR_DISK_ERR while a handle is open cannot stay a bare IO fault: the
+ * adapter's bounded post-fault probe (status query + at most one sector
+ * read) must converge. sdmmc says IDLE: the card is gone — NO_CARD, the
+ * session faults there, recovery has an honest diagnosis, and teardown
+ * still releases everything. */
+void test_adapter_pull_under_open_handle_is_no_card(void)
+{
+    vdog_sd_handle_t h;
+    static uint8_t payload[64];
+    uint32_t written = 0u;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/pull.bin", 1, 1, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, &h, payload, (uint32_t)sizeof(payload), &written));
+    /* the card dies mid-session: writes fault, the bus answers nothing  */
+    esp_sd_stub_f_sync_rc = FR_DISK_ERR;
+    esp_sd_stub_get_status_rc = ESP_ERR_NOT_FOUND; /* CMD13 answers nothing */
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_flush(&A.core, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_TRUE(FAKE_SD.sdk_get_status_calls > 0); /* probe ran        */
+    /* recovery still lands cleanly */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+}
+
+/* Same fault, but the card answers status with its INIT_DONE bits — it
+ * CLAIMS to be alive. One bounded sector read settles it: a card that
+ * answers status and never serves data is unusable media, and the
+ * honest state is NO_CARD, never an undiagnosed IO fog. */
+void test_adapter_stuck_card_probe_converges_no_card(void)
+{
+    vdog_sd_handle_t h;
+    static uint8_t payload[64];
+    uint32_t written = 0u;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/stuck.bin", 1, 1, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, &h, payload, (uint32_t)sizeof(payload), &written));
+    esp_sd_stub_f_sync_rc = FR_DISK_ERR;
+    esp_sd_stub_get_status_rc = 0;        /* CMD13 still answers (it lies) */
+    FAKE_SD.read_rc = VDOG_SD_DRV_IO;     /* data never answers            */
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_flush(&A.core, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, (int)vdog_sd_state(&A.core));
+    FAKE_SD.read_rc = 0;
+}
+
+
+/* The probe's honest OTHER answer: the card answers CMD13 AND serves the
+ * probe sector, yet the file layer faults — a genuine transport/metadata
+ * fault on a LIVE card. The probe must NOT fabricate a NO_CARD diagnosis
+ * for media that is demonstrably answering; IO_FAULT with a bounded
+ * session is the truth. */
+void test_adapter_alive_card_fault_stays_io(void)
+{
+    vdog_sd_handle_t h;
+    static uint8_t payload[64];
+    uint32_t written = 0u;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/alive.bin", 1, 1, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, &h, payload, (uint32_t)sizeof(payload), &written));
+    esp_sd_stub_f_sync_rc = FR_DISK_ERR; /* only the FatFs layer faults    */
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_flush(&A.core, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, (int)vdog_sd_state(&A.core));
+    TEST_ASSERT_TRUE(FAKE_SD.sdk_get_status_calls > 0); /* probe ran once   */
+    TEST_ASSERT_TRUE(FAKE_SD.sdk_read_sectors_calls > 2u); /* + probe read  */
+    esp_sd_stub_f_sync_rc = 0;
+}
+
+/* =========== review 1.4 R1-11 (adapter half): honest fault faces ======== */
+
+/* A raw read that times out is the DRIVER's own stall verdict:
+ * DRV_TIMEOUT is reachable at the raw layer (this is the plan's stall
+ * row via driver report — measured slow ops only count, they never
+ * retroactively fail). Session lands on IO_STALL. */
+void test_adapter_raw_timeout_is_stall(void)
+{
+    adapter_up();
+    FAKE_SD.read_rc = VDOG_SD_DRV_TIMEOUT; /* sdmmc_read_sectors -> TIMEOUT */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_STALL, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_STALL, (int)vdog_sd_state(&A.core));
+    FAKE_SD.read_rc = 0;
+}
+
+/* FR_WRITE_PROTECTED is the pinned ff.c's answer for a medium-level
+ * write-protect verdict (disk_ioctl GET_WP -> STA_PROTECT). It is the
+ * ONLY honest road to READ_ONLY: the core says "write-protected" when,
+ * and only when, the driver says so. */
+void test_adapter_confirmed_wp_is_read_only(void)
+{
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    FAKE_SD.read_only = 1; /* the driver truly knows the medium refuses   */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_READ_ONLY, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_READ_ONLY, (int)vdog_sd_state(&A.core));
+    FAKE_SD.read_only = 0;
+}
+
+/* =============== review 1.4 R1-3: reads never extend files ============= */
+
+/* The pinned ff.c f_lseek EXTENDS a WRITING file past EOF with a
+ * zero-filled hole. The adapter must never let a stream READ walk there:
+ * with the extension model armed in the stub, seeking far past EOF and
+ * reading must answer zero bytes and leave f_size exactly where it was. */
+void test_adapter_read_past_eof_never_extends(void)
+{
+    vdog_sd_handle_t h;
+    static uint8_t payload[3000];
+    static uint8_t rb[100];
+    uint32_t written = 0u, got = 99u;
+    uint64_t sz = 0ull;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)(i + 2u); }
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/noextend.bin", 1, 1, &h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, &h, payload, (uint32_t)sizeof(payload), &written));
+    esp_sd_stub_f_lseek_extend = 1; /* a stray writable seek would EXTEND  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&A.core, &h, 9000ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_read(&A.core, &h, rb, (uint32_t)sizeof(rb), &got));
+    esp_sd_stub_f_lseek_extend = 0;
+    TEST_ASSERT_EQUAL_UINT(0u, got);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&A.core, &h, &sz));
+    TEST_ASSERT_EQUAL_UINT64(3000ull, sz); /* the hole was never allocated */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&A.core, &h));
+}
+
+/* ============ review 1.4 R1-4: close flushes what was written =========== */
+
+/* f_close only syncs when FatFs deems the object dirty; a writing
+ * handle must be f_sync'ed BEFORE close so a flush fault is REPORTED
+ * (and the slot still frees — no leaked file slot, no poisoned reuse). */
+void test_adapter_close_flushes_writes(void)
+{
+    vdog_sd_handle_t h1, h2;
+    static uint8_t payload[128];
+    uint32_t written = 0u;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/flushy.bin", 1, 1, &h1));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&A.core, &h1, payload, (uint32_t)sizeof(payload), &written));
+    esp_sd_stub_f_sync_rc = FR_DISK_ERR; /* the flush-on-close fault fires */
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_close(&A.core, &h1));
+    esp_sd_stub_f_sync_rc = 0;
+    /* a lost tail is never swept under the rug: the session faults…      */
+    TEST_ASSERT_NOT_EQUAL(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&A.core));
+    /* …and the slot freed regardless — the incumbent file is still there
+     * (exclusive create meets it) and opens cleanly for reading          */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_EXISTS, vdog_sd_open_recording(&A.core,
+        "/recordings/flushy.bin", 1, 1, &h2));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+        "/recordings/flushy.bin", 0, 0, &h2));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&A.core, &h2));
+}
+
+/* =========== review 1.4 R1-5: reserve-through-write LED pair ============ */
+
+/* While the SD side owns GPIO21 no LED effect may reserve it; after
+ * unmount the pair reserves atomically (check AND take), refuses SD
+ * acquisition until ended, demands the live token, and counts the
+ * refusals it handed out. */
+void test_adapter_led_effect_reserves_pad(void)
+{
+    vdog_sd_led_token_t tok = 0u, bogus = 0x9E3779u;
+    uint32_t refusals_before;
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    refusals_before = A.core.led.led_refusals;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_REFUSE,
+        vdog_sd_idf_led_effect_begin(&A, VDOG_SD_LED_EFFECT_BLINK, &tok));
+    TEST_ASSERT_EQUAL(0, tok); /* a refusal never hands out a live token   */
+    TEST_ASSERT_EQUAL_UINT(refusals_before + 1u, A.core.led.led_refusals);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    /* free pad: reserve, hold it, and prove SD cannot take the wire      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_idf_led_effect_begin(&A, VDOG_SD_LED_EFFECT_BLINK, &tok));
+    TEST_ASSERT_NOT_EQUAL(0, (int)tok);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_OWNED,
+        vdog_sd_led_acquire_sd(&A.core.led, &(vdog_sd_led_token_t){0}));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_TOKEN,
+        vdog_sd_idf_led_effect_end(&A, bogus)); /* forged token refused     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_led_effect_end(&A, tok));
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+        vdog_sd_idf_led_effect_end(&A, tok)); /* double release refused   */
+    /* pad truly free again: mount takes it without a hint of refusal     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+}
+
 #else /* ESP_PLATFORM: compile-only qualification (never run on target). */
 
+void test_adapter_second_owner_refused(void);
+void test_adapter_pad_lock_balanced(void);
+void test_adapter_mount_fail_after_reg_rolls_back(void);
+void test_adapter_pull_under_open_handle_is_no_card(void);
+void test_adapter_stuck_card_probe_converges_no_card(void);
+void test_adapter_raw_timeout_is_stall(void);
+void test_adapter_alive_card_fault_stays_io(void);
+void test_adapter_confirmed_wp_is_read_only(void);
+void test_adapter_read_past_eof_never_extends(void);
+void test_adapter_close_flushes_writes(void);
+void test_adapter_led_effect_reserves_pad(void);
 void test_adapter_mount_qualified_never_formats(void);
 void test_adapter_no_card_rollback(void);
 void test_adapter_exfat_zero_mount_calls(void);
@@ -566,6 +849,17 @@ void test_adapter_unmount_releases_bus(void);
 void test_adapter_mount_failure_flag_stays_false(void);
 
 
+void test_adapter_second_owner_refused(void) {}
+void test_adapter_pad_lock_balanced(void) {}
+void test_adapter_mount_fail_after_reg_rolls_back(void) {}
+void test_adapter_pull_under_open_handle_is_no_card(void) {}
+void test_adapter_stuck_card_probe_converges_no_card(void) {}
+void test_adapter_raw_timeout_is_stall(void) {}
+void test_adapter_alive_card_fault_stays_io(void) {}
+void test_adapter_confirmed_wp_is_read_only(void) {}
+void test_adapter_read_past_eof_never_extends(void) {}
+void test_adapter_close_flushes_writes(void) {}
+void test_adapter_led_effect_reserves_pad(void) {}
 void test_adapter_mount_qualified_never_formats(void) {}
 void test_adapter_no_card_rollback(void) {}
 void test_adapter_exfat_zero_mount_calls(void) {}

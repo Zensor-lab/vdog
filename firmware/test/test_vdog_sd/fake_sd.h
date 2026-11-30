@@ -18,6 +18,10 @@
 #define FAKE_SD_MAX_FILES 12u
 #define FAKE_SD_FILE_CAP  16384u
 
+/* fsd_file_open result when CREATE met an existing path: exclusive-new
+ * semantics (review 1.4 R1-4) — the incumbent keeps every byte. */
+#define FSFD_EXISTS (-2)
+
 typedef enum {
     FSD_IMG_EMPTY = 0,      /* nothing meaningful at LBA 0                  */
     FSD_IMG_SUPERFLOPPY,    /* BPB (or exFAT VBR) directly at LBA 0         */
@@ -60,6 +64,9 @@ typedef struct {
         file_truncate_rc, file_close_rc, file_remove_rc;
     int remove_mid_file_ops;   /* nth file op "removes" the card (0 = off)  */
     int corrupt_writes;      /* writes are silently dropped (media lie)   */
+    int write_partial_commit;  /* >0 && len > value: vtable f_write commits
+                                * exactly this many bytes then answers
+                                * OUT_OF_SPACE (media-full mid-chunk, R1-8) */
     int stall_us;              /* make the clock jump this much per op (0=off)*/
     int now_fail_at;           /* >0: the Nth clock call returns an error    */
     int read_fail_after;       /* >0: reads AFTER this many succeed->IO      */
@@ -70,6 +77,8 @@ typedef struct {
              file_write_calls, file_read_calls, file_sync_calls,
              file_truncate_calls, file_close_calls, file_remove_calls;
     unsigned file_op_total;    /* running count of file ops                 */
+    unsigned file_exist_hits;  /* exclusive CREATE met an incumbent (R1-4)  */
+    unsigned getfree_calls;    /* f_getfree probes (rollback drive hunt)    */
 
     /* ---- opened files + content ---- */
     fsd_file_t files[FAKE_SD_MAX_FILES];
@@ -106,6 +115,11 @@ typedef struct {
     char sdk_last_open_full[160]; /* FULL path handed to f_open (drive-prefixed) */
     char sdk_last_unlink_full[160];
     int sdk_ctx_registered;       /* card registered with the vfs layer     */
+    int sdk_fatfs_unmount_calls;  /* esp_vfs_fat_unregister_path (R1-6)     */
+    int sdk_get_status_calls;     /* sdmmc_get_status (CMD13, probe half)   */
+    int fs_force_unmount_calls;   /* f_mount(NULL,...) forced volume drops  */
+    int sdk_f_mount_null_calls;   /* f_mount(NULL,...) volume force-out     */
+    int sdk_last_f_mount_drive;   /* drive of the last f_mount(NULL,...)    */
 } fsd_t;
 
 extern fsd_t FAKE_SD;
@@ -137,11 +151,22 @@ void fake_sd_bpb(uint8_t *sec, uint32_t byts_per_sec, uint8_t sec_per_clus,
 void fake_sd_bpb_fat32(uint8_t *sec, uint32_t tot_sec, const char *oem8);
 void fake_sd_exfat_vbr(uint8_t *sec);
 void fake_sd_mbr_entry(uint8_t *sec, unsigned idx, uint8_t boot, uint8_t type,
-                       uint32_t start_lba);
+                       uint32_t start_lba, uint32_t sector_count);
+/* BPB_HiddSec written into every builder-produced boot sector (spec
+ * offsets: HiddSec 28..31, TotSec32 32..35, FATSz32 36..39 — R1-1).
+ * Reset to 0; honest values are 0 (partition-relative) or part_lba
+ * (disk-absolute); anything else is a geometry lie the core must refuse. */
+void fake_sd_set_hiddsec(uint32_t hidd);
 
 void fake_sd_scenario_superfloppy_fat32(uint32_t tot_sec, const char *oem8);
+void fake_sd_scenario_superfloppy_fat32_hidd(uint32_t tot_sec, uint32_t hidd);
 void fake_sd_scenario_mbr_fat32(uint32_t tot_sec, uint32_t part_lba,
                                 const char *oem8);
+/* Independent MBR+FAT32 image (R1-1/R1-2): partition start AND length AND
+ * the VBR's HiddSec are all under test control, so no builder assumption
+ * can hide a parser offset bug. */
+void fake_sd_scenario_mbr_fat32_geom(uint32_t tot_sec, uint32_t part_lba,
+                                     uint32_t part_len, uint32_t hidd);
 void fake_sd_scenario_mbr_type(uint8_t type);   /* 0x07/0xEE/0x06/0x01/0x0B  */
 void fake_sd_scenario_fat16_superfloppy(void);
 void fake_sd_scenario_fat12_superfloppy(void);

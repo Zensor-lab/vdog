@@ -34,6 +34,12 @@ static void put32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+/* BPB_HiddSec baked into builder-produced boot sectors (review 1.4 R1-1:
+ * the fixture used to encode the SAME wrong offsets as the defective
+ * parser, so a correct parser failed against it). Honest values: 0 or
+ * the partition start; reset() clears it. */
+static uint32_t s_bpb_hidd;
+
 /* ---- shared file model (used by the vtable fake AND the SDK emulation) -- */
 
 int fsd_media_gone(void)
@@ -69,8 +75,13 @@ int fsd_file_open(const char *name, uint32_t opts)
 
     if (slot >= 0) {
         if ((opts & VDOG_SD_OF_CREATE) != 0u) {
-            FAKE_SD.files[slot].size = 0u;  /* CREATE_ALWAYS semantics      */
-            FAKE_SD.files[slot].was_created = 1u;
+            /* EXCLUSIVE NEW (review 1.4 R1-4): CREATE never truncates the
+             * incumbent — the driver answers EXISTS and every byte of the
+             * existing file survives. (The truncated-CREATE_ALWAYS world
+             * is modeled where FatFs actually has it: the SDK-stub
+             * f_open's FA_CREATE_ALWAYS branch, not here.)             */
+            FAKE_SD.file_exist_hits++;
+            return FSFD_EXISTS;
         }
         FAKE_SD.open_count++;
         return slot;
@@ -208,8 +219,22 @@ void fake_sd_bpb(uint8_t *sec, uint32_t byts_per_sec, uint8_t sec_per_clus,
     put16(sec + 22u, fatsz16);
     put16(sec + 24u, 63u);                    /* sectors/track (geometry)   */
     put16(sec + 26u, 255u);                   /* heads (geometry)           */
-    put32(sec + 28u, tot32);
-    put32(sec + 32u, fatsz32);
+    /* SPEC offsets (review 1.4 R1-1): BPB_HiddSec 28..31, BPB_TotSec32
+     * 32..35, BPB_FATSz32 36..39 — the original fixture wrote TotSec32
+     * at 28 and FATSz32 (16-bit!) at 32, the same bug the parser had. */
+    put32(sec + 28u, s_bpb_hidd);             /* BPB_HiddSec                */
+    put32(sec + 32u, tot32);                  /* BPB_TotSec32               */
+    put32(sec + 36u, fatsz32);                /* BPB_FATSz32                */
+    if (root_ent == 0u && fatsz16 == 0u && fatsz32 != 0u) {
+        /* FAT32 extended-boot-record fields the core cross-checks:
+         * RootClus32 must be 2; FSInfo/BkBootSec honest only inside the
+         * reserved region (healthy SD-Association geometry).            */
+        put32(sec + 44u, 2u);                 /* BPB_RootClus32             */
+        if (rsvd > 6u) {
+            put16(sec + 48u, 1u);             /* BPB_FSInfo32               */
+            put16(sec + 50u, 6u);             /* BPB_BkBootSec32            */
+        }
+    }
     sec[510] = 0x55u;
     sec[511] = 0xAAu;
 }
@@ -231,16 +256,21 @@ void fake_sd_exfat_vbr(uint8_t *sec)
 }
 
 void fake_sd_mbr_entry(uint8_t *sec, unsigned idx, uint8_t boot, uint8_t type,
-                       uint32_t start_lba)
+                       uint32_t start_lba, uint32_t sector_count)
 {
     uint8_t *ent = sec + 446u + (idx * 16u);
     memset(ent, 0, 16u);
     ent[0] = boot;
     ent[4] = type;
     put32(ent + 8u, start_lba);
-    put32(ent + 12u, 0x1000u);                /* sector count (unused here) */
+    put32(ent + 12u, sector_count);           /* partition length (R1-2)    */
     sec[510] = 0x55u;
     sec[511] = 0xAAu;
+}
+
+void fake_sd_set_hiddsec(uint32_t hidd)
+{
+    s_bpb_hidd = hidd;
 }
 
 static void mbr_bootstrap(uint8_t *sec)
@@ -267,8 +297,36 @@ void fake_sd_scenario_mbr_fat32(uint32_t tot_sec, uint32_t part_lba,
     FAKE_SD.part_lba = part_lba;
     FAKE_SD.part_boot = 0x80u;
     mbr_bootstrap(FAKE_SD.lba0);
-    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, part_lba);
+    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, part_lba,
+                      (uint32_t)(FAKE_SD.total_sectors - part_lba));
     fake_sd_bpb_fat32(FAKE_SD.vbr, tot_sec, oem8);
+    FAKE_SD.vbr_valid = 1u;
+}
+
+void fake_sd_scenario_superfloppy_fat32_hidd(uint32_t tot_sec, uint32_t hidd)
+{
+    /* Superfloppy with a scripted BPB_HiddSec: 0 is the only honest value
+     * (no partition to hide behind), so the core must refuse a nonzero one
+     * that would place the volume off the card. */
+    fake_sd_scenario_superfloppy_fat32(tot_sec, "MSDOS5.0");
+    fake_sd_set_hiddsec(hidd);
+    fake_sd_bpb_fat32(FAKE_SD.lba0, tot_sec, "MSDOS5.0");
+}
+
+void fake_sd_scenario_mbr_fat32_geom(uint32_t tot_sec, uint32_t part_lba,
+                                     uint32_t part_len, uint32_t hidd)
+{
+    /* Fully operator-controlled MBR+FAT32 geometry (review 1.4 R1-1/R1-2):
+     * partition start, partition length and the VBR's HiddSec are each
+     * independent, so a fixture can never mask a parser offset bug again. */
+    fake_sd_reset();
+    FAKE_SD.image = FSD_IMG_MBR;
+    FAKE_SD.part_lba = part_lba;
+    FAKE_SD.part_boot = 0x80u;
+    mbr_bootstrap(FAKE_SD.lba0);
+    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, part_lba, part_len);
+    fake_sd_set_hiddsec(hidd);
+    fake_sd_bpb_fat32(FAKE_SD.vbr, tot_sec, "MSDOS5.0");
     FAKE_SD.vbr_valid = 1u;
 }
 
@@ -278,7 +336,8 @@ void fake_sd_scenario_mbr_type(uint8_t type)
     FAKE_SD.image = FSD_IMG_MBR;
     FAKE_SD.part_lba = 8192u;
     mbr_bootstrap(FAKE_SD.lba0);
-    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, type, 8192u);
+    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, type, 8192u,
+                      (uint32_t)(FAKE_SD.total_sectors - 8192u));
     fake_sd_bpb_fat32(FAKE_SD.vbr, 62491808u, "MSDOS5.0");
     FAKE_SD.vbr_valid = (type == 0x0Bu || type == 0x0Cu) ? 1u : 0u;
 }
@@ -353,7 +412,10 @@ void fake_sd_remove_mid_file_ops(int nth)
 
 int fake_sd_seed_file(const char *name, const uint8_t *data, uint32_t len)
 {
-    int slot = fsd_file_open(name, VDOG_SD_OF_READ | VDOG_SD_OF_CREATE);
+    int slot;
+    (void)fsd_file_remove(name); /* seeding is unconditional, unlike a
+                                  * driver CREATE, which is exclusive-new  */
+    slot = fsd_file_open(name, VDOG_SD_OF_READ | VDOG_SD_OF_CREATE);
     if (slot < 0) {
         return -1;
     }
@@ -388,6 +450,7 @@ void fake_sd_clear_files(void)
 void fake_sd_reset(void)
 {
     memset(&FAKE_SD, 0, sizeof(FAKE_SD));
+    s_bpb_hidd = 0u; /* never leak a scripted geometry across scenarios     */
     FAKE_NOW = 0u;
     FAKE_STEP_US = 1000u;
 
@@ -399,7 +462,8 @@ void fake_sd_reset(void)
     FAKE_SD.part_lba = 8192u;
     FAKE_SD.part_boot = 0x80u;
     mbr_bootstrap(FAKE_SD.lba0);
-    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, FAKE_SD.part_lba);
+    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, FAKE_SD.part_lba,
+                      (uint32_t)(FSD_DEFAULT_SECTORS - FAKE_SD.part_lba));
     fake_sd_bpb_fat32(FAKE_SD.vbr,
                       (uint32_t)(FSD_DEFAULT_SECTORS - 8192u), "MSDOS5.0");
     FAKE_SD.vbr_valid = 1u;
@@ -547,6 +611,9 @@ static int fv_file_open(void *ctx, const char *path, uint32_t opts,
     strncpy(FAKE_SD.last_open_path, path, sizeof(FAKE_SD.last_open_path) - 1u);
     FAKE_SD.last_open_opts = opts;
     slot = fsd_file_open(path, opts);
+    if (slot == FSFD_EXISTS) {
+        return VDOG_SD_DRV_EXISTS; /* exclusive create met the incumbent    */
+    }
     if (slot < 0) {
         if ((opts & VDOG_SD_OF_CREATE) == 0u && fake_sd_exists(path) == 0) {
             /* mirrors the adapter's FR_NO_FILE mapping: an ordinary
@@ -590,6 +657,18 @@ static int fv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     }
     if (FAKE_SD.file_write_rc != 0) {
         return FAKE_SD.file_write_rc;
+    }
+    if (FAKE_SD.write_partial_commit > 0 &&
+        (int)len > FAKE_SD.write_partial_commit) {
+        /* Media-full MID-CHUNK (review 1.4 R1-8): the volume committed
+         * what it could hold, then the chain ran dry — the honest pin
+         * ff.c face is a short commit + media-full answer, never "0 bytes
+         * landed" after bytes actually did.                             */
+        const uint32_t land = (uint32_t)FAKE_SD.write_partial_commit;
+        if (fsd_file_write(FSD_SLOT(id), offset, src, land) != 0) {
+            return VDOG_SD_DRV_IO;
+        }
+        return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (FAKE_SD.corrupt_writes != 0) {
         /* "success" that landed the wrong bytes: the length is honest, so

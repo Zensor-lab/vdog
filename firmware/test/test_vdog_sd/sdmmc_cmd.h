@@ -41,6 +41,7 @@ typedef struct {
     bool is_initialized;
 } sdmmc_card_t;
 
+esp_err_t sdmmc_get_status(sdmmc_card_t *card); /* pinned sdmmc_cmd.h:51  */
 esp_err_t sdmmc_card_init(const sdmmc_host_t *host, sdmmc_card_t *out_card);
 esp_err_t sdmmc_read_sectors(sdmmc_card_t *card, void *dst,
                              size_t start_sector, size_t sector_count);

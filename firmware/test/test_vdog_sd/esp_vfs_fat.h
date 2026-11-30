@@ -20,6 +20,7 @@ typedef struct {
 
 esp_err_t esp_vfs_fat_info(const char *base_path, uint64_t *out_total_bytes,
                            uint64_t *out_free_bytes);
+esp_err_t esp_vfs_fat_unregister_path(const char *base_path);
 esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path,
                                      sdmmc_card_t *card);
 #endif

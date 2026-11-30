@@ -52,6 +52,7 @@ FRESULT f_sync(FIL *fp);
 FRESULT f_truncate(FIL *fp);
 FRESULT f_close(FIL *fp);
 FRESULT f_unlink(const char *path);
+FRESULT f_mount(FATFS *fs, const char *path, BYTE opt); /* rollback: NULL force-unmount */
 FRESULT f_getfree(const char *path, DWORD *nclst, FATFS **fat);
 #endif
 #endif

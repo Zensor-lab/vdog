@@ -27,6 +27,22 @@ extern int esp_sd_stub_getfree_rc;
 /* >0: f_lseek on a non-FA_WRITE handle clips at EOF, like ff.c.          */
 extern int esp_sd_stub_f_lseek_clip;
 
+/* >0: f_lseek on a handle opened FA_WRITE EXTENDS the file to the sought
+ * offset with a zero-filled hole, exactly like ff.c (ensure_alloc_tp +
+ * move_write). The adapter must never seek a READ this way (R1-3).      */
+extern int esp_sd_stub_f_lseek_extend;
+
+/* Scripted sdmmc_get_status() (CMD13) answer (R1-7): nonzero is the
+ * esp_err_t returned (e.g. ESP_ERR_NOT_FOUND = card gone from the bus);
+ * 0 keeps the default ESP_OK while the card is present.                 */
+extern int esp_sd_stub_get_status_rc;
+
+/* >0: esp_vfs_fat_mount_initialized registers the FatFs volume/context and
+ * THEN fails on a later step (ESP_FAIL), like the pinned ctx/critical-lock
+ * allocation failure after ff_diskio_register (R1-6: rollback must clear
+ * the registration so a retry can succeed).                             */
+extern int esp_sd_stub_mount_fail_after_reg;
+
 extern int esp_sd_stub_fat_info_rc;
 
 /* Short-write model of a FULL volume (pinned ff.c behavior): when >0 and

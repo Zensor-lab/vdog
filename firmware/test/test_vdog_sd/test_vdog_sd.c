@@ -37,6 +37,17 @@ extern void test_lifecycle_handles_drained_on_fault(void);
 extern void test_lifecycle_led_gate(void);
 extern void test_lifecycle_clock_fault_rolls_back(void);
 /* test_vdog_sd_adapter.c (the REAL components/vdog_sd adapter, host-built) */
+extern void test_adapter_second_owner_refused(void);
+extern void test_adapter_pad_lock_balanced(void);
+extern void test_adapter_mount_fail_after_reg_rolls_back(void);
+extern void test_adapter_pull_under_open_handle_is_no_card(void);
+extern void test_adapter_stuck_card_probe_converges_no_card(void);
+extern void test_adapter_raw_timeout_is_stall(void);
+extern void test_adapter_alive_card_fault_stays_io(void);
+extern void test_adapter_confirmed_wp_is_read_only(void);
+extern void test_adapter_read_past_eof_never_extends(void);
+extern void test_adapter_close_flushes_writes(void);
+extern void test_adapter_led_effect_reserves_pad(void);
 extern void test_adapter_mount_qualified_never_formats(void);
 extern void test_adapter_no_card_rollback(void);
 extern void test_adapter_exfat_zero_mount_calls(void);
@@ -430,7 +441,8 @@ void test_mount_self_referential_mbr(void)
      * its own boot sector forever; refused without a second read. */
     fake_sd_scenario_mbr_type(0x0Bu);
     FAKE_SD.part_lba = 0u;
-    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, 0u);
+    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, 0u,
+                      (uint32_t)FAKE_SD.total_sectors);
     sd_up();
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
     TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.read_blocks_calls);
@@ -598,14 +610,15 @@ void test_mount_qualification_readback_mismatch(void)
 
 void test_mount_qualification_sync_fails(void)
 {
-    /* FatFs defers writes, so a WRITE-PROTECTED card surfaces exactly
-     * here: the sync fails while reads still answer. The plan's
-     * acceptance row says that card reports READ_ONLY, and the core
-     * decides it from a live read probe — never from a guess. */
+    /* FatFs defers writes, so a media fault surfaces at the sync. A
+     * READABLE medium does NOT prove write protection (review R1-11):
+     * the READ_ONLY state belongs to the driver's own verdict (see the
+     * write-protect card cases), never to a read-probe guess. A generic
+     * IO sync failure lands honestly on IO_FAULT. */
     sd_up();
     FAKE_SD.file_sync_rc = VDOG_SD_DRV_IO;
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_READ_ONLY, vdog_sd_mount(&SD));
-    TEST_ASSERT_EQUAL_INT(VDOG_SD_READ_ONLY, vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, vdog_sd_state(&SD));
     TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_unmount_calls);
     TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.card_deinit_calls);
 }
@@ -625,12 +638,15 @@ void test_mount_qualification_write_fails_dead_media(void)
     TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.card_deinit_calls);
 }
 
-void test_mount_qualification_write_fails_readable_is_read_only(void)
+void test_mount_qualification_write_fails_readable_is_io_fault(void)
 {
+    /* Review R1-11: a card that still serves READS while its qualification
+     * WRITE fails on a generic driver error is a TRANSPORT fault, not a
+     * write-protected card. READ_ONLY requires the driver's own verdict. */
     sd_up();
     FAKE_SD.file_write_rc = VDOG_SD_DRV_IO; /* writes refused, reads fine  */
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_READ_ONLY, vdog_sd_mount(&SD));
-    TEST_ASSERT_EQUAL_INT(VDOG_SD_READ_ONLY, vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, vdog_sd_state(&SD));
     TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.card_deinit_calls);
     TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, vdog_sd_led_owner(&SD.led));
 }
@@ -1215,9 +1231,13 @@ void test_chunk_boundaries_min_max(void)
         vdog_sd_handle_t *h;
         char tag[32];
         sprintf(tag, "chunk=%u", (unsigned)chunks[c]);
+        char path[48];
         sd_up_chunk(chunks[c]);
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_sd_mount(&SD), tag);
-        h = open_rec("/recordings/chunked.bin", 1, 1);
+        /* Exclusive create (review R1-4) would refuse to reuse an
+         * incumbent file — every pass writes its own honest file. */
+        sprintf(path, "/recordings/chunked_%u.bin", (unsigned)c);
+        h = open_rec(path, 1, 1);
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
             vdog_sd_write(&SD, h, src, (uint32_t)sizeof(src), &written), tag);
         TEST_ASSERT_EQUAL_UINT_MESSAGE((uint32_t)sizeof(src), written, tag);
@@ -1232,6 +1252,228 @@ void test_chunk_boundaries_min_max(void)
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_sd_close(&SD, h), tag);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
     }
+}
+
+/* ================= review 1.4 R1-1/R1-2: geometry at SPEC offsets ======= */
+
+/* The Reviewer's reference 32 GB card: MBR partition at LBA 2048, VBR
+ * BPB_HiddSec 2048 (disk-absolute), BPB_TotSec32 62491808 at byte 32,
+ * BPB_FATSz32 7630 at byte 36, 64 sectors/cluster, 32 reserved, 2 FATs.
+ * The first implementation read HiddSec(28) as TotSec32 and 16 bits at
+ * 32 — and refused exactly this healthy card. Cluster count here is
+ * (62491808 - 32 - 2*7630) / 64 = 976192: unambiguously FAT32. */
+void test_mount_reference_32gb_geometry_mounts(void)
+{
+    fake_sd_reset();
+    FAKE_SD.image = FSD_IMG_MBR;
+    FAKE_SD.part_lba = 2048u;
+    FAKE_SD.part_boot = 0x80u;
+    fake_sd_mbr_entry(FAKE_SD.lba0, 0u, 0x80u, 0x0Bu, 2048u, 62495872u);
+    fake_sd_set_hiddsec(2048u);
+    fake_sd_bpb(FAKE_SD.vbr, 512u, 64u, 32u, 2u, 0u, 0u, 0u, 62491808u,
+                7630u, "MSDOS5.0");
+    FAKE_SD.vbr_valid = 1u;
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_FS_FAT32, (int)vdog_sd_last_fs_detail(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+}
+
+/* R1-2, refused BEFORE the read: a partition entry whose start+length
+ * runs past the card is corrupt geometry — not one sector of the
+ * claimed VBR may be requested. */
+void test_mount_partition_overflow_refused_before_vbr(void)
+{
+    fake_sd_scenario_mbr_fat32_geom(62491808u, 8192u, 62491809u, 0u);
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.read_blocks_calls); /* LBA0 only    */
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD != (int)vdog_sd_state(&SD), 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+}
+
+void test_mount_zero_length_partition_is_corrupt(void)
+{
+    fake_sd_scenario_mbr_fat32_geom(62491808u, 8192u, 0u, 0u);
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.read_blocks_calls);
+}
+
+/* The volume may not claim more sectors than its partition holds, even
+ * when both fit on the card: inside-partition and inside-card are TWO
+ * distinct bounds (the first version checked only the card). */
+void test_mount_volume_beyond_partition_extent_is_corrupt(void)
+{
+    fake_sd_scenario_mbr_fat32_geom(62491808u, 8192u, 62491807u, 0u);
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+}
+
+/* BPB_HiddSec must name the partition start (or 0, the partition-
+ * relative convention some formatters use) — any other value is a lie
+ * about where the volume lives. */
+void test_mount_hiddsec_mismatch_is_corrupt(void)
+{
+    fake_sd_scenario_mbr_fat32_geom(62491808u, 2048u, 62495872u, 4096u);
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+}
+
+/* A FAT32-shaped BPB whose extended record does not start the root
+ * directory at the first usable cluster (BPB_RootClus32 at 44, per the
+ * pinned ff.c) is corrupt geometry, not a FAT32 volume. */
+void test_mount_rootclus_not_two_is_corrupt(void)
+{
+    fake_sd_scenario_mbr_fat32_geom(62491808u, 8192u, 62491808u, 8192u);
+    FAKE_SD.vbr[44] = 0u;
+    FAKE_SD.vbr[45] = 0u;
+    FAKE_SD.vbr[46] = 0u;
+    FAKE_SD.vbr[47] = 0u;
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+}
+
+/* R1-2: scratch I/O runs ONLY against a CONFIRMED FAT32 mount. An
+ * UNKNOWN hint from the driver is not confirmation: refuse before a
+ * single file op — never open scratch and hope. */
+void test_mount_unknown_hint_refused_before_scratch(void)
+{
+    sd_up();
+    FAKE_SD.fs_hint = VDOG_SD_FS_UNKNOWN;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_UNSUPPORTED, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_UNSUPPORTED_FS, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_FS_UNKNOWN, (int)vdog_sd_last_fs_detail(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls); /* zero scratch   */
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_write_calls);
+}
+
+/* ============ review 1.4 R1-4: exclusive create, incumbent safe ========= */
+
+void test_open_recording_exclusive_create_preserves_incumbent(void)
+{
+    vdog_sd_handle_t *h;
+    static uint8_t payload[300];
+    static uint8_t rb[300];
+    uint32_t written = 0u, got = 99u;
+    uint64_t sz = 0ull;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)(i + 5u); }
+    sd_mount_ok();
+    h = open_rec("/recordings/take-1.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+    /* Re-open with CREATE must NOT truncate: bounded EXISTS, handle dead */
+    h = fake_sd_hcell();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_EXISTS,
+        vdog_sd_open_recording(&SD, "/recordings/take-1.bin", 1, 1, h));
+    TEST_ASSERT_EQUAL_UINT32(0u, h->magic); /* never a live value          */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    /* the incumbent is byte-for-byte still there */
+    h = open_rec("/recordings/take-1.bin", 0, 0);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&SD, h, &sz));
+    TEST_ASSERT_EQUAL_UINT64(sizeof(payload), sz);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_read(&SD, h, rb, (uint32_t)sizeof(rb), &got));
+    TEST_ASSERT_EQUAL_UINT(sizeof(payload), got);
+    TEST_ASSERT_EQUAL_MEMORY(payload, rb, sizeof(payload));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+/* A stale scratch from an interrupted session is the ONE legitimate
+ * incumbent at the qualification path: remove it once, retry once,
+ * qualify. Power loss must not brick the mount forever. */
+void test_stale_scratch_is_swept_and_mount_qualifies(void)
+{
+    static uint8_t junk[64];
+    int slot = fsd_file_open("/vdog_sd_qual.tmp",
+                             VDOG_SD_OF_READ | VDOG_SD_OF_WRITE |
+                             VDOG_SD_OF_CREATE);
+    TEST_ASSERT_TRUE(slot >= 0);
+    TEST_ASSERT_EQUAL_INT(0, fsd_file_write(slot, 0ull, junk, sizeof(junk)));
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_TRUE(fsd_file_lookup("/vdog_sd_qual.tmp") < 0); /* cleaned */
+}
+
+/* R1-3 (core side): reading at/past EOF answers zero bytes and must
+ * never disturb the file — no seek-extends-the-recording surprises. */
+void test_read_at_eof_is_zero_bytes_and_never_extends(void)
+{
+    static uint8_t payload[1000];
+    static uint8_t rb[40];
+    vdog_sd_handle_t *h;
+    uint32_t written = 0u, got = 99u;
+    uint64_t sz = 0ull;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)i; }
+    sd_mount_ok();
+    h = open_rec("/recordings/eof.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 1000ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_read(&SD, h, rb, (uint32_t)sizeof(rb), &got));
+    TEST_ASSERT_EQUAL_UINT(0u, got); /* at EOF: honest zero, not an error  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_seek(&SD, h, 4000ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_read(&SD, h, rb, (uint32_t)sizeof(rb), &got));
+    TEST_ASSERT_EQUAL_UINT(0u, got);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&SD, h, &sz));
+    TEST_ASSERT_EQUAL_UINT64(1000ull, sz); /* the read never grew the file */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+/* R1-8: when the volume runs dry MID-CHUNK the caller gets the number
+ * of bytes that actually committed — never a fabricated 0, never the
+ * requested count. */
+void test_write_short_reports_committed_count(void)
+{
+    static uint8_t payload[1000];
+    vdog_sd_handle_t *h;
+    uint32_t written = 999u;
+    uint64_t sz = 999ull;
+    unsigned i;
+    for (i = 0u; i < sizeof(payload); ++i) { payload[i] = (uint8_t)(i ^ 0x5Au); }
+    sd_mount_ok();
+    h = open_rec("/recordings/partial.bin", 1, 1);
+    FAKE_SD.write_partial_commit = 300; /* 300 land, then the chain dries  */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_OUT_OF_SPACE,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    FAKE_SD.write_partial_commit = 0;
+    TEST_ASSERT_EQUAL_UINT(300u, written); /* exactly what hit the medium  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(&SD, h, &sz));
+    TEST_ASSERT_EQUAL_UINT64(300ull, sz);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&SD, h));
+}
+
+/* R1-10: slot+generation ids from a PREVIOUS session must never be
+ * accepted after a fresh init — handle identity is session-bound. */
+void test_stale_handle_after_fresh_init_is_refused(void)
+{
+    static uint8_t payload[16];
+    vdog_sd_handle_t *h;
+    uint32_t written = 0u;
+    sd_mount_ok();
+    h = open_rec("/recordings/session.bin", 1, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    /* a fresh init is a NEW session: every old handle is a foreign object */
+    cfg_fill(&CFG, 1024u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_HANDLE,
+        vdog_sd_write(&SD, h, payload, (uint32_t)sizeof(payload), &written));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_HANDLE, vdog_sd_flush(&SD, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_HANDLE, vdog_sd_close(&SD, h));
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_sd_open_count(&SD)); /* no slot steal */
 }
 
 /* A card that reports a physically absurd sector count (near UINT64_MAX,
@@ -1482,9 +1724,31 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_handle_stale_after_slot_reuse);                                 \
     RUN_TEST(test_open_missing_recording_is_bounded);                             \
     RUN_TEST(test_mount_qualification_write_fails_dead_media);                    \
-    RUN_TEST(test_mount_qualification_write_fails_readable_is_read_only);         \
-    RUN_TEST(test_lifecycle_led_gate);                                          \
+    RUN_TEST(test_mount_qualification_write_fails_readable_is_io_fault);         \
+    RUN_TEST(test_mount_reference_32gb_geometry_mounts);                    \
+    RUN_TEST(test_mount_partition_overflow_refused_before_vbr);             \
+    RUN_TEST(test_mount_zero_length_partition_is_corrupt);                  \
+    RUN_TEST(test_mount_volume_beyond_partition_extent_is_corrupt);         \
+    RUN_TEST(test_mount_hiddsec_mismatch_is_corrupt);                       \
+    RUN_TEST(test_mount_rootclus_not_two_is_corrupt);                       \
+    RUN_TEST(test_mount_unknown_hint_refused_before_scratch);               \
+    RUN_TEST(test_open_recording_exclusive_create_preserves_incumbent);     \
+    RUN_TEST(test_stale_scratch_is_swept_and_mount_qualifies);              \
+    RUN_TEST(test_read_at_eof_is_zero_bytes_and_never_extends);             \
+    RUN_TEST(test_write_short_reports_committed_count);                     \
+    RUN_TEST(test_stale_handle_after_fresh_init_is_refused);                \
     RUN_TEST(test_adapter_mount_qualified_never_formats);                       \
+    RUN_TEST(test_adapter_second_owner_refused);                            \
+    RUN_TEST(test_adapter_pad_lock_balanced);                               \
+    RUN_TEST(test_adapter_mount_fail_after_reg_rolls_back);                 \
+    RUN_TEST(test_adapter_pull_under_open_handle_is_no_card);               \
+    RUN_TEST(test_adapter_stuck_card_probe_converges_no_card);              \
+    RUN_TEST(test_adapter_raw_timeout_is_stall);\
+    RUN_TEST(test_adapter_alive_card_fault_stays_io);                            \
+    RUN_TEST(test_adapter_confirmed_wp_is_read_only);                       \
+    RUN_TEST(test_adapter_read_past_eof_never_extends);                     \
+    RUN_TEST(test_adapter_close_flushes_writes);                            \
+    RUN_TEST(test_adapter_led_effect_reserves_pad);                         \
     RUN_TEST(test_adapter_no_card_rollback);                                    \
     RUN_TEST(test_adapter_exfat_zero_mount_calls);                              \
     RUN_TEST(test_adapter_unformatted_zero_mount_calls);                        \

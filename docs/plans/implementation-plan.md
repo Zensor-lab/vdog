@@ -405,7 +405,7 @@ stage the dependencies listed in each package override simple numeric order.
   the mount half so classification happens before any mount, and
   `format_if_mount_failed = false` is host-asserted); host suite over a
   scripted card model plus the REAL adapter compiled against an SDK
-  emulation (250 host cases). **No device was touched and no card was
+  emulation (272 host cases). **No device was touched and no card was
   mounted**: "real FAT32 card operations" and "measured latency" remain
   Part B DEVICE evidence, on owner direction only.
 - Depends: 1.2, 0.7; can parallel 1.3 in separate bounded assignments.

@@ -888,8 +888,8 @@ the other session with a freeze request (msg_903c3a320897).
   `warning:` lines in the board build (which is also the type-correctness
   proof: `vdog_sd_idf.c` compiles against the pinned `ff.h`, `sdmmc_cmd.h`,
   `driver/sdspi_host.h` and `vfs_fat_internal.h`).
-- **Host suites**: 10 environments-tests, **250 cases** (was 133) —
-  `test_vdog_sd` 105 cases incl. 21 REAL-adapter cases compiled from the target
+- **Host suites**: 10 environments-tests, **272 cases** (was 133) —
+  `test_vdog_sd` 127 cases incl. 31 REAL-adapter cases compiled from the target
   source against a host SDK emulation (MBR/superfloppy/exFAT/FAT16/FAT12/
   unformatted/GPT classification asserting ZERO mount calls, ZERO opens and
   ZERO writes on every refusal; OEM-name bytes proven inert in both
@@ -900,10 +900,23 @@ the other session with a freeze request (msg_903c3a320897).
   any case, and non-`/recordings/` targets; forged/stale/closed handle
   battery; FAT32 4 GiB−1 range guards that never wrap; chunked I/O; latency
   proven to come only from the injected clock incl. a regressing clock
-  reported as zero; the write-protect discriminator — a failed qualification
-  write/sync on a medium that still answers reads is READ_ONLY, the same
-  failure with unreadable media is a transport fault (decided from a live
-  read probe); recycled-slot handle rejection (close bumps the generation,
+  reported as zero; READ_ONLY claimed only on the driver's own verdict
+  (the pinned `ff.c` FR_WRITE_PROTECTED for STA_PROTECT, or a driver
+  DRV_READ_ONLY — there is no WP pin to guess from; a generic IO failure
+  on a medium that still answers reads is honestly IO_FAULT); death under
+  an open handle converged by ONE bounded probe — one CMD13
+  (`sdmmc_get_status`) plus at most one raw sector read — to NO_CARD when
+  the card answers neither, staying IO_FAULT when it still serves data;
+  BPB parsing and the fixture encoder at spec offsets (HiddSec@28,
+  TotSec32@32, FATSz32@36) with partition/volume extent bounds, the
+  Reviewer's reference 32 GB geometry mounting, scratch I/O gated to a
+  CONFIRMED FAT32 hint, exclusive-new CREATE with the incumbent file
+  provably untouched, flush-before-close on writing handles, single
+  adapter owner + mutex-serialized reserve-through-write LED pair,
+  half-registered-mount rollback asserted through the registration
+  counters, short commits reporting the committed byte count, and
+  session-bound handles (every stale handle after a fresh init refused
+  with zero driver traffic); recycled-slot handle rejection (close bumps the generation,
   the old copy of a live handle is refused with zero driver traffic);
   bounded NOT_FOUND; the full 4-step raw-init rollback ladder with each
   step's release set asserted exactly, and post-mount capacity-query failure
@@ -921,7 +934,7 @@ the other session with a freeze request (msg_903c3a320897).
   direction, forged/stale/double-release refusals with measured counters).
   All 10 embedded test builds compile/link `[SKIPPED]` warning-free; both new
   runners carry the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard.
-- **Host battery (this Mac)**: `pio test -e native` 250/250; purity + board
+- **Host battery (this Mac)**: `pio test -e native` 272/272; purity + board
   gates PASS; `tools/firmware` pytest 624 passed; `tools/contracts/tests`
   (CI-parity contracts run) 882 passed / 5 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. **ZERO device

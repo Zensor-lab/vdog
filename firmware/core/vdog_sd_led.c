@@ -99,6 +99,39 @@ int vdog_sd_led_allow_effect(vdog_sd_led_t *st,
     return VDOG_OK;
 }
 
+/* Reserve-through-write (review 1.4 R1-5): the gate check and the pad
+ * reservation are one indivisible state transition, so an LED effect
+ * cannot check, get YES, and then have mount() take CS before the write
+ * actually lands. While the reservation is live the SD side cannot
+ * acquire the pad at all. */
+int vdog_sd_led_begin_effect(vdog_sd_led_t *st, vdog_sd_led_effect_t effect,
+                             vdog_sd_led_token_t *out_token)
+{
+    vdog_sd_led_token_t tok = 0u;
+
+    if (st == NULL || out_token == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    *out_token = 0u;
+    if ((unsigned)effect >= (unsigned)VDOG_SD_LED_EFFECT_COUNT) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (st->owner == VDOG_SD_LED_SD) {
+        st->led_refusals += 1u;
+        return VDOG_ERR_SD_LED_REFUSE;
+    }
+    if (vdog_sd_led_acquire_led(st, &tok) != VDOG_OK) {
+        return VDOG_ERR_SD_LED_REFUSE; /* another holder: never preemptive */
+    }
+    *out_token = tok;
+    return VDOG_OK;
+}
+
+int vdog_sd_led_end_effect(vdog_sd_led_t *st, vdog_sd_led_token_t token)
+{
+    return vdog_sd_led_release(st, VDOG_SD_LED_LED, token);
+}
+
 vdog_sd_led_owner_t vdog_sd_led_owner(const vdog_sd_led_t *st)
 {
     if (st == NULL) {

@@ -31,6 +31,9 @@ int esp_sd_stub_f_open_rc, esp_sd_stub_f_write_rc, esp_sd_stub_f_read_rc,
 int esp_sd_stub_fat_info_rc;      /* esp_vfs_fat_info outcome post-mount    */
 int esp_sd_stub_f_write_short;    /* >0: FR_OK + short *bw (pinned ff.c)    */
 int esp_sd_stub_f_lseek_clip;     /* >0: read-only handles clip at EOF      */
+int esp_sd_stub_f_lseek_extend;   /* >0: writing handles EXTEND at EOF (ff.c) */
+int esp_sd_stub_get_status_rc;    /* scripted sdmmc_get_status() (0=ESP_OK)   */
+int esp_sd_stub_mount_fail_after_reg; /* >0: mount fails AFTER ctx registration */
 
 #define STUB_BASE "/sdcard"
 #define STUB_MAX_OPEN 12
@@ -59,6 +62,9 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_fat_info_rc = 0;
     esp_sd_stub_f_write_short = 0;
     esp_sd_stub_f_lseek_clip = 0;
+    esp_sd_stub_f_lseek_extend = 0;
+    esp_sd_stub_get_status_rc = 0;
+    esp_sd_stub_mount_fail_after_reg = 0;
     s_now = 0ull;
     memset(s_open_slots, 0xFF, sizeof(s_open_slots));
     s_volume.fs_type = FAKE_SD.sdk_fs_type;
@@ -208,6 +214,24 @@ esp_err_t sdmmc_card_init(const sdmmc_host_t *host, sdmmc_card_t *out_card)
     return ESP_OK;
 }
 
+esp_err_t sdmmc_get_status(sdmmc_card_t *card)
+{
+    /* Pinned sdmmc_cmd.c: one CMD13. Scriptable so the post-fault probe
+     * can be told "card answers status" (ESP_OK) or "card is gone"
+     * (ESP_ERR_NOT_FOUND) independently of the data path (read_rc).    */
+    FAKE_SD.sdk_get_status_calls++;
+    if (card == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!FAKE_SD.present) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (esp_sd_stub_get_status_rc != 0) {
+        return (esp_err_t)esp_sd_stub_get_status_rc;
+    }
+    return ESP_OK;
+}
+
 esp_err_t sdmmc_read_sectors(sdmmc_card_t *card, void *dst,
                              size_t start_sector, size_t sector_count)
 {
@@ -275,6 +299,12 @@ esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
     s_registered_pdrv = 0;
     FAKE_SD.sdk_ctx_registered = 1;
     FAKE_SD.sdk_mounted = 1;
+    if (esp_sd_stub_mount_fail_after_reg > 0) {
+        /* Pinned esp_vfs_fat_mount_initialized can still fail AFTER
+         * ff_diskio_register + context alloc (vfs registration,
+         * critical-lock creation) while the FatFs volume stays claimed. */
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }
 
@@ -307,6 +337,18 @@ esp_err_t esp_vfs_fat_info(const char *base_path, uint64_t *out_total_bytes,
     }
     *out_total_bytes = FAKE_SD.fs_total;
     *out_free_bytes = FAKE_SD.fs_free;
+    return ESP_OK;
+}
+
+esp_err_t esp_vfs_fat_unregister_path(const char *base_path)
+{
+    /* Pinned split-half rollback primitive: drops ONLY the FatFs volume
+     * registration + vfs mapping (ctx freed); the bus and card stay.    */
+    (void)base_path;
+    FAKE_SD.sdk_fatfs_unmount_calls++;
+    FAKE_SD.sdk_mounted = 0;
+    s_registered_pdrv = -1;
+    FAKE_SD.sdk_ctx_registered = 0;
     return ESP_OK;
 }
 
@@ -354,7 +396,10 @@ FRESULT f_open(FIL *fp, const char *path, BYTE mode)
         return (FRESULT)esp_sd_stub_f_open_rc;
     }
     if ((mode & FA_WRITE) != 0u && FAKE_SD.read_only) {
-        return FR_DENIED;
+        /* pinned ff.c: STA_PROTECT (disk_ioctl GET_WP) -> FR_WRITE_
+         * PROTECTED — the driver's own write-protect verdict, distinct
+         * from a file-level FR_DENIED (review R1-11)                */
+        return FR_WRITE_PROTECTED;
     }
     if ((mode & FA_WRITE) != 0u) {
         opts |= VDOG_SD_OF_WRITE;
@@ -367,6 +412,9 @@ FRESULT f_open(FIL *fp, const char *path, BYTE mode)
         return FR_NO_FILE;
     }
     slot = fsd_file_open(vol, opts);
+    if (slot == FSFD_EXISTS) {
+        return FR_EXIST; /* pinned ff.c: CREATE_NEW met the incumbent      */
+    }
     if (slot < 0) {
         return FR_DENIED;
     }
@@ -430,7 +478,7 @@ FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw)
         return FR_NOT_READY;
     }
     if (FAKE_SD.read_only) {
-        return FR_DENIED;
+        return FR_WRITE_PROTECTED; /* medium-level WP verdict (ff.c)       */
     }
     if (esp_sd_stub_f_write_rc != 0) {
         return (FRESULT)esp_sd_stub_f_write_rc;
@@ -474,12 +522,31 @@ FRESULT f_lseek(FIL *fp, FSIZE_t ofs)
     if (esp_sd_stub_f_lseek_rc != 0) {
         return (FRESULT)esp_sd_stub_f_lseek_rc;
     }
-    if (esp_sd_stub_f_lseek_clip != 0) {
+    {
         uint64_t sz = 0ull;
-        if (fsd_file_size(slot, &sz) == 0 &&
-            (FAKE_SD.files[slot].open_opts & VDOG_SD_OF_WRITE) == 0u &&
-            ofs > (FSIZE_t)sz) {
-            ofs = (FSIZE_t)sz; /* ff.c clips read-only seeks to EOF         */
+        const int writable =
+            (FAKE_SD.files[slot].open_opts & VDOG_SD_OF_WRITE) != 0u;
+        if (fsd_file_size(slot, &sz) == 0 && (uint64_t)ofs > sz) {
+            if (!writable) {
+                if (esp_sd_stub_f_lseek_clip != 0) {
+                    ofs = (FSIZE_t)sz; /* ff.c clips read-only seeks to EOF */
+                }
+            } else if (esp_sd_stub_f_lseek_extend != 0) {
+                /* ff.c f_lseek() on a WRITING object calls ensure_alloc_tp
+                 * and EXTENDS the file with a zero-filled hole (move_write
+                 * fills it). The stub models exactly that, because the
+                 * adapter must prove it never lets a READ do this (R1-3). */
+                uint64_t gap = (uint64_t)ofs - sz;
+                static uint8_t zero[512];
+                while (gap > 0ull) {
+                    uint32_t n = (gap > 512ull) ? 512u : (uint32_t)gap;
+                    if (fsd_file_write(slot, sz, zero, n) != 0) {
+                        return FR_DISK_ERR;
+                    }
+                    sz += n;
+                    gap -= n;
+                }
+            }
         }
     }
     FAKE_SD.sdk_last_lseek_target = (int)ofs;
@@ -524,7 +591,7 @@ FRESULT f_truncate(FIL *fp)
         return FR_INT_ERR;
     }
     if (FAKE_SD.read_only) {
-        return FR_DENIED;
+        return FR_WRITE_PROTECTED; /* medium-level WP verdict (ff.c)       */
     }
     if (esp_sd_stub_f_truncate_rc != 0) {
         return (FRESULT)esp_sd_stub_f_truncate_rc;
@@ -581,11 +648,32 @@ FRESULT f_unlink(const char *path)
     return (fsd_file_remove(vol) == 0) ? FR_OK : FR_NO_FILE;
 }
 
+FRESULT f_mount(FATFS *fs, const char *path, BYTE opt)
+{
+    /* ff.c f_mount: fs==NULL + opt=1 FORCE-unmounts the drive's volume —
+     * exactly what the adapter's partial-registration rollback needs.  */
+    (void)opt;
+    FAKE_SD.fs_force_unmount_calls++;
+    if (path == NULL) {
+        return FR_INT_ERR;
+    }
+    if (fs == NULL && s_registered_pdrv >= 0) {
+        s_registered_pdrv = -1;
+        FAKE_SD.sdk_mounted = 0;
+    }
+    return FR_OK;
+}
+
 FRESULT f_getfree(const char *path, DWORD *nclst, FATFS **fat)
 {
-    (void)path;
     if (esp_sd_stub_getfree_rc != 0) {
         return (FRESULT)esp_sd_stub_getfree_rc;
+    }
+    /* Faithful to ff.c: a drive answers only while a volume object is
+     * mounted on it (this stub registers at most one, pdrv 0). The
+     * adapter's rollback scan therefore sees reality, not a free pass. */
+    if (s_registered_pdrv < 0 || path == NULL || path[0] != '0') {
+        return FR_NOT_READY; /* no volume mounted on that drive            */
     }
     s_volume.fs_type = FAKE_SD.sdk_fs_type;
     if (nclst != NULL) {

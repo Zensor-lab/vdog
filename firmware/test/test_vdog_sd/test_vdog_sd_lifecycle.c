@@ -195,11 +195,11 @@ void test_lifecycle_reject_paths_release_pad(void)
         { "capacity", script_cap_fail, VDOG_ERR_SD_CAPACITY, VDOG_SD_CAP_FAIL },
         { "read-only", script_readonly, VDOG_ERR_SD_READ_ONLY, VDOG_SD_READ_ONLY },
         { "raw read", script_read_fail, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT },
-        /* a readable medium whose sync fails is refusing WRITES: the
-         * plan's write-protect acceptance row, decided from a live read
-         * probe — not a guess */
-        { "sync", script_sync_fail, VDOG_ERR_SD_READ_ONLY, VDOG_SD_READ_ONLY },
-        { "write", script_write_fail, VDOG_ERR_SD_READ_ONLY, VDOG_SD_READ_ONLY },
+        /* A generic IO failure at sync or write on a readable medium is
+         * a TRANSPORT fault (review R1-11): READ_ONLY belongs to the
+         * driver's own verdict only — the read-only row above. */
+        { "sync", script_sync_fail, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT },
+        { "write", script_write_fail, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT },
         { "truncate", script_truncate_fail, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT },
         { "scratch open", script_open_fail, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT },
         { "fs mount", script_fs_mount_io, VDOG_ERR_SD_IO, VDOG_SD_IO_FAULT },

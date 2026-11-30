@@ -22,6 +22,7 @@
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "ff.h"
+#include "freertos/semphr.h"
 #include "sdmmc_cmd.h"
 #include "vfs_fat_internal.h" /* pinned IDF 6.1 split: mount on a probed card */
 
@@ -39,9 +40,66 @@ typedef struct {
 static vdog_sd_hw_t s_hw;
 static vdog_sd_idf_diag_t s_diag;
 
+/* Review 1.4 R1-5 — single live adapter owner for the physical socket.
+ * s_hw/s_files are process-wide (one socket), so a SECOND vdog_sd_idf_t
+ * with its own core/LED-gate/token must never mount over, unmount or
+ * shut down the first handle's live session. setup() claims ownership;
+ * every lifecycle forward from a non-owner handle is refused. */
+static vdog_sd_idf_t *s_owner;
+
+/* Review 1.4 R1-5 — pad serialization. The pinned sdspi host is NOT
+ * thread safe, and the CS pad is the same wire the user LED drives: the
+ * mutex spans the whole raw bring-up (bus init through the CS pull-up)
+ * and every lifecycle teardown step, so a pad check made under this lock
+ * cannot have an SD mount race its GPIO effect (see the
+ * vdog_sd_idf_led_effect_begin/end pair, which takes the same lock
+ * around the reserve + the effect's GPIO window). */
+static SemaphoreHandle_t s_pad_lock;
+static int s_pad_takes; /* observable: prove no lock/unlock imbalance      */
+static int s_pad_gives;
+
+static void pad_lock(void)
+{
+    if (s_pad_lock == NULL) {
+        s_pad_lock = xSemaphoreCreateMutex();
+    }
+    if (s_pad_lock != NULL) {
+        (void)xSemaphoreTake(s_pad_lock, portMAX_DELAY);
+        s_pad_takes++;
+    }
+}
+
+static void pad_unlock(void)
+{
+    if (s_pad_lock != NULL) {
+        if (xSemaphoreGive(s_pad_lock) == pdTRUE) {
+            s_pad_gives++;
+        }
+    }
+}
+
+#ifndef ESP_PLATFORM
+/* Host-test observability (single-threaded model): the mutex wrapper's
+ * counters prove every pad_lock() is matched by a pad_unlock(). */
+void vdog_sd_idf_pad_lock_stats(int *held, int *takes, int *gives)
+{
+    stub_semaphore_t *st = (stub_semaphore_t *)s_pad_lock;
+    if (held != NULL) {
+        *held = (st != NULL) ? st->held : 0;
+    }
+    if (takes != NULL) {
+        *takes = s_pad_takes;
+    }
+    if (gives != NULL) {
+        *gives = s_pad_gives;
+    }
+}
+#endif /* !ESP_PLATFORM */
+
 typedef struct {
     FIL file;
     uint8_t used;
+    uint8_t wrote;               /* opened FA_WRITE: close must f_sync     */
     uint32_t gen;                /* file ids are (slot+1, generation)     */
 } vdog_sd_file_slot_t;
 
@@ -65,6 +123,13 @@ int vdog_sd_idf_setup(vdog_sd_idf_t *a)
         return VDOG_ERR_SD_STATE; /* a second setup would discard the live
                                    * mount/probe/GPIO21-token state        */
     }
+    /* Review 1.4 R1-5: one live adapter per physical socket. A second
+     * handle has its own core/LED gate but shares s_hw and s_files, so
+     * its mount/unmount/shutdown could tear down the live owner's mount
+     * and mount over it. Only the un-owned socket accepts a new owner. */
+    if (s_owner != NULL) {
+        return VDOG_ERR_SD_STATE;
+    }
     memset(&cfg, 0, sizeof(cfg));
     cfg.pins = s_configured_pins;
     cfg.spi_hz = VDOG_SD_IDF_SPI_HZ;        /* CONFIGURED until Part B     */
@@ -85,6 +150,7 @@ int vdog_sd_idf_setup(vdog_sd_idf_t *a)
     rc = vdog_sd_init(&a->core, &cfg);
     if (rc == VDOG_OK) {
         a->setup_done = 1u; /* the ONLY way to become "set up"              */
+        s_owner = a;        /* claims the physical socket (single owner)    */
     }
     return rc;
 }
@@ -123,7 +189,10 @@ static int map_raw_err(esp_err_t err)
 
 /* A sector read that fails AFTER the card answered init is a transport
  * fault (marginal contact, CRC error), NOT evidence the card vanished:
- * reporting NO_CARD there would make a good card look pulled. */
+ * reporting NO_CARD there would make a good card look pulled. A TIMEOUT
+ * is its own honest face (review 1.4 R1-11): it must reach the core as
+ * DRV_TIMEOUT so the planned IO_STALL row is reachable on target — the
+ * measured-clock stall transition is the host-side twin of this path. */
 static int map_read_err(esp_err_t err)
 {
     if (err == ESP_OK) {
@@ -131,6 +200,9 @@ static int map_read_err(esp_err_t err)
     }
     if (err == ESP_ERR_NO_MEM) {
         return VDOG_SD_DRV_NO_MEM;
+    }
+    if (err == ESP_ERR_TIMEOUT) {
+        return VDOG_SD_DRV_TIMEOUT;
     }
     return VDOG_SD_DRV_IO;
 }
@@ -157,7 +229,7 @@ static void raw_rollback_partial(void)
 
 /* ---- vtable: raw half --------------------------------------------------- */
 
-static int drv_probe(void *ctx, vdog_sd_card_info_t *out)
+static int probe_locked(void *ctx, vdog_sd_card_info_t *out)
 {
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
@@ -256,6 +328,22 @@ static int drv_probe(void *ctx, vdog_sd_card_info_t *out)
     return VDOG_SD_DRV_OK;
 }
 
+static int drv_probe(void *ctx, vdog_sd_card_info_t *out)
+{
+    int rc;
+    if (out == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    /* The whole raw bring-up — including the CS pull-up and the sdspi
+     * attach that starts driving GPIO21 — is one pad-ownership window
+     * (review 1.4 R1-5): no LED effect that was checked under this lock
+     * can have its write raced by these calls. */
+    pad_lock();
+    rc = probe_locked(ctx, out);
+    pad_unlock();
+    return rc;
+}
+
 static int drv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
                            uint8_t *dst)
 {
@@ -281,7 +369,7 @@ static int drv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
 
 static int drv_fs_unmount(void *ctx);
 
-static int drv_card_deinit(void *ctx)
+static int card_deinit_locked(void *ctx)
 {
     (void)ctx;
     if (s_hw.mounted) {
@@ -309,6 +397,15 @@ static int drv_card_deinit(void *ctx)
     return VDOG_SD_DRV_OK;
 }
 
+static int drv_card_deinit(void *ctx)
+{
+    int rc;
+    pad_lock(); /* same pad window as bring-up (review 1.4 R1-5)            */
+    rc = card_deinit_locked(ctx);
+    pad_unlock();
+    return rc;
+}
+
 /* Raw FatFs calls take a FatFs VOLUME path ("<pdrv>:/dir/file"), never a
  * VFS path: the pinned build has FF_STR_VOLUME_ID 0 and FF_FS_RPATH 0, so
  * "/sdcard/x" would resolve as a directory INSIDE the card root and every
@@ -333,6 +430,37 @@ static int fat_path(const char *path, char *out, size_t n)
 }
 
 /* ---- vtable: filesystem half (mount only after classification) ---------- */
+
+/* Roll back a HALF-registered volume (review 1.4 R1-6): FatFs volume
+ * registered + VFS path claimed, but the ctx association is gone, so
+ * esp_vfs_fat_sdcard_unmount (which routes through the ctx) cannot be
+ * used. The drive number is PROBED with f_getfree — never assumed —
+ * because any other registered volume shifts ours; the found volume is
+ * force-unregistered with f_mount(NULL, "<d>:", 1) and the VFS path is
+ * unregistered separately (pinned IDF split: the two registrations are
+ * independent, both must die or the next mount double-registers). */
+static void fs_rollback_partial_volume(void)
+{
+    FATFS *fs = NULL;
+    DWORD nclst = 0u;
+    char vol[4];
+    unsigned d;
+
+    vol[3] = 0;
+    for (d = 0u; d < 16u; ++d) {
+        vol[0] = (char)('0' + (int)d);
+        vol[1] = ':';
+        vol[2] = '/';
+        fs = NULL;
+        if (f_getfree(vol, &nclst, &fs) == FR_OK && fs != NULL) {
+            vol[2] = 0; /* f_mount wants "<d>:" without the slash          */
+            (void)f_mount(NULL, vol, 1u); /* force the volume out           */
+            break;
+        }
+    }
+    (void)esp_vfs_fat_unregister_path(VDOG_SD_IDF_BASE_PATH);
+    s_hw.mounted = 0u; /* nothing survives for the core's rollback to free  */
+}
 
 static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out)
 {
@@ -365,7 +493,14 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out)
             /* A failed mount must never have formatted anything: the flag
              * above is false and no format helper exists in this file.
              * The raw classification already refused unformatted media,
-             * so a mount failure here reads as transport, not corruption. */
+             * so a mount failure here reads as transport, not corruption.
+             * Review 1.4 R1-6: the pinned esp_vfs_fat_mount_initialized
+             * can fail AFTER ff_diskio_register + ctx alloc (vfs map,
+             * critical lock), leaving the FatFs volume CLAIMED even
+             * though the call returned an error. Roll the partial volume
+             * back here or the next mount registers a SECOND volume on
+             * the same physical socket. */
+            fs_rollback_partial_volume();
             return (err == ESP_ERR_NO_MEM) ? VDOG_SD_DRV_NO_MEM
                                            : VDOG_SD_DRV_IO;
         }
@@ -394,13 +529,25 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out)
          * FatFs volume registered first would move ours elsewhere). */
         out->fs_hint = VDOG_SD_FS_UNKNOWN;
         c = get_vfs_fat_get_sd_ctx(s_hw.card);
-        if ((c != NULL) && (c->fs != NULL)) {
-            switch (c->fs->fs_type) {
-                case FS_FAT32: out->fs_hint = VDOG_SD_FS_FAT32; break;
-                case FS_FAT16: out->fs_hint = VDOG_SD_FS_FAT16; break;
-                case FS_FAT12: out->fs_hint = VDOG_SD_FS_FAT12; break;
-                default:       out->fs_hint = VDOG_SD_FS_UNKNOWN; break;
-            }
+        if (c == NULL || c->fs == NULL) {
+            /* Late ctx failure AFTER mount reported success (review 1.4
+             * R1-6): the volume and VFS path are registered but the
+             * card->ctx association is gone, and the ordinary unmount
+             * routes THROUGH that ctx, so it can no longer be trusted to
+             * release the half-registered volume. Roll it back HERE —
+             * otherwise the next mount would register a SECOND FatFs
+             * volume over the same physical socket. mounted stays 0: the
+             * core never saw this step succeed, and nothing is left for
+             * its rollback to double-free. */
+            s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
+            fs_rollback_partial_volume();
+            return VDOG_SD_DRV_IO;
+        }
+        switch (c->fs->fs_type) {
+            case FS_FAT32: out->fs_hint = VDOG_SD_FS_FAT32; break;
+            case FS_FAT16: out->fs_hint = VDOG_SD_FS_FAT16; break;
+            case FS_FAT12: out->fs_hint = VDOG_SD_FS_FAT12; break;
+            default:       out->fs_hint = VDOG_SD_FS_UNKNOWN; break;
         }
     }
     return VDOG_SD_DRV_OK;
@@ -443,23 +590,83 @@ static vdog_sd_file_slot_t *file_slot(vdog_sd_file_id_t id)
     return &s_files[slot];
 }
 
+/* One FRESULT map for every file op. Review 1.4 R1-4/R1-7/R1-11:
+ * FR_EXIST is "exclusive create met the incumbent" (EXISTS), NOT a
+ * not-found; FR_INVALID_OBJECT is a handle invalidated by card removal
+ * (NO_CARD — the honest pull-under-open-handle answer); FR_DENIED is a
+ * file-level refusal (directory full, file is a dir) — NOT the media's
+ * write-protect verdict, which only a driver that truly knows may give
+ * (this board has no WP pin). */
 static int map_fr_open(FRESULT fr)
 {
     switch (fr) {
         case FR_OK:            return VDOG_SD_DRV_OK;
         case FR_DISK_ERR:
         case FR_INT_ERR:       return VDOG_SD_DRV_IO;
-        case FR_NOT_READY:     return VDOG_SD_DRV_NO_CARD;
-        case FR_DENIED:        return VDOG_SD_DRV_READ_ONLY;
+        case FR_NOT_READY:
+        case FR_INVALID_OBJECT:return VDOG_SD_DRV_NO_CARD;
+        case FR_WRITE_PROTECTED:
+                               return VDOG_SD_DRV_READ_ONLY; /* the pinned
+                                  * ff.c answer for STA_PROTECT (disk-level
+                                  * GET_WP): the driver's OWN write-protect
+                                  * verdict — the only honest source of
+                                  * READ_ONLY (review R1-11)              */
+        case FR_DENIED:        return VDOG_SD_DRV_DENIED;
+        case FR_EXIST:         return VDOG_SD_DRV_EXISTS;
         case FR_NO_FILESYSTEM: return VDOG_SD_DRV_CORRUPT_FS;
         case FR_NO_FILE:
         case FR_NO_PATH:
-        case FR_EXIST:
         case FR_INVALID_NAME:  return VDOG_SD_DRV_NOT_FOUND; /* ordinary
                                      * "not on the volume": bounded, the
                                      * session stays QUALIFIED             */
         default:               return VDOG_SD_DRV_IO;
     }
+}
+
+/* Review 1.4 R1-7 — post-fault diagnosis. On marginal contact a card can
+ * die UNDER an open handle: FatFs then reports FR_DISK_ERR/FR_INT_ERR
+ * (disk layer) which a naive map turns into a bare IO fault, leaving the
+ * NO_CARD condition undiagnosed until reboot. One BOUNDED probe resolves
+ * it: one CMD13 (the pinned sdmmc_get_status, sdmmc_cmd.h:51) and at
+ * most ONE raw sector read. A card that answers neither is gone: NO_CARD,
+ * which the core turns into the honest
+ * FAULTED/NO_CARD session state so recovery() re-mounts. A card that
+ * still answers data is a real transport fault and stays IO. The probe
+ * never loops, never retries the failed op, and touches nothing else. */
+static int card_answers_after_fault(void)
+{
+    uint8_t sector[512];
+    esp_err_t err;
+
+    if (!s_hw.mounted || s_hw.card == NULL) {
+        return 0; /* nothing was ever live on the wire                      */
+    }
+    /* Pinned IDF 6.1 sdmmc_cmd.h:51 — one CMD13 status query. A card that
+     * no longer answers status is gone; no point trying data.            */
+    err = sdmmc_get_status(s_hw.card);
+    if (err != ESP_OK) {
+        return 0;
+    }
+    /* A card that answers CMD13 must still serve data. One bounded sector
+     * read settles "claims alive but never serves" (unusable media =
+     * NO_CARD); a card that serves it is a real transport fault staying
+     * IO. Two host transactions MAXIMUM, no retries, no loops.           */
+    err = sdmmc_read_sectors(s_hw.card, sector, 0ull, 1u);
+    return (err == ESP_OK) ? 1 : 0;
+}
+
+/* One map for FILE ops while a handle is open (R1-7): a disk-layer fault
+ * gets the bounded probe before it is allowed to masquerade as plain IO. */
+static int map_fr_file(FRESULT fr)
+{
+    int rc = map_fr_open(fr);
+    if (rc == VDOG_SD_DRV_IO &&
+        (fr == FR_DISK_ERR || fr == FR_INT_ERR || fr == FR_NOT_READY)) {
+        if (!card_answers_after_fault()) {
+            return VDOG_SD_DRV_NO_CARD;
+        }
+    }
+    return rc;
 }
 
 /* Volume-full has ONE honest face on the pinned stack: f_write returns
@@ -493,16 +700,18 @@ static int drv_file_open(void *ctx, const char *path, uint32_t opts,
     if (i == VDOG_SD_IDF_MAX_FILES) {
         return VDOG_SD_DRV_NO_MEM;
     }
-    /* The core's contract: CREATE is ONLY ever set for the qualification
-     * scratch path (paired with WRITE). Recording opens never create —
-     * "create without write access" could only truncate someone else's
-     * recording, so it is refused outright, and a write-open never
-     * conjures a phantom empty file. */
+    /* The core's contract: CREATE is EXCLUSIVE-NEW (review 1.4 R1-4) —
+     * FA_CREATE_ALWAYS could truncate a pre-existing recording (or any
+     * pre-existing file at the scratch path) to zero bytes underneath the
+     * session. FA_CREATE_NEW leaves the incumbent untouched and answers
+     * FR_EXIST, which the core maps to the bounded EXISTS error.
+     * "create without write access" could only ever be a mistake and is
+     * refused outright; a write-open never conjures a phantom file. */
     if ((opts & VDOG_SD_OF_CREATE) != 0u) {
         if ((opts & VDOG_SD_OF_WRITE) == 0u) {
             return VDOG_SD_DRV_STATE;
         }
-        mode = FA_READ | FA_WRITE | FA_CREATE_ALWAYS; /* scratch recreate */
+        mode = FA_READ | FA_WRITE | FA_CREATE_NEW; /* exclusive create     */
     } else if ((opts & VDOG_SD_OF_WRITE) != 0u) {
         mode = FA_READ | FA_WRITE | FA_OPEN_EXISTING; /* never phantom    */
     } else {
@@ -514,6 +723,7 @@ static int drv_file_open(void *ctx, const char *path, uint32_t opts,
         return map_fr_open(fr);
     }
     s_files[i].used = 1u;
+    s_files[i].wrote = ((opts & VDOG_SD_OF_WRITE) != 0u) ? 1u : 0u;
     s_files[i].gen += 1u;
     *out = FILE_ID_MAKE(i, s_files[i].gen);
     return VDOG_SD_DRV_OK;
@@ -533,15 +743,38 @@ static int drv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     if (offset > VDOG_SD_FAT32_MAX_BYTES) {
         return VDOG_SD_DRV_STATE;
     }
+    /* Review 1.4 R1-3: ask the SIZE before seeking. On the pinned ff.c a
+     * writable file's f_lseek PAST EOF extends it (undefined pad), so a
+     * stream read must never probe past the end by seeking — answer the
+     * legitimate EOF short read (zero bytes) instead. The clamp below
+     * also keeps every read seek target strictly inside EOF, so the
+     * writable-expansion path stays unreachable from the read side. */
+    {
+        FSIZE_t sz = f_size(&s->file);
+        if ((uint64_t)sz <= offset) {
+            *got = 0u; /* at/past EOF: honest zero bytes, size untouched   */
+            return VDOG_SD_DRV_OK;
+        }
+        if ((uint64_t)want > ((uint64_t)sz - offset)) {
+            want = (uint32_t)((uint64_t)sz - offset);
+        }
+    }
     fr = f_lseek(&s->file, (FSIZE_t)offset);
     if (fr != FR_OK) {
         s_diag.last_file_err = (int)fr;
-        return map_fr_open(fr);
+        return map_fr_file(fr);
+    }
+    /* Post-seek verification (review 1.4 R1-8): FatFs can clip a seek to
+     * the volume's real geometry; a silently-clipped read position would
+     * mis-serve wrong-window bytes as if they were at the offset. */
+    if ((uint64_t)f_tell(&s->file) != offset) {
+        s_diag.last_file_err = (int)FR_INT_ERR;
+        return VDOG_SD_DRV_IO;
     }
     fr = f_read(&s->file, dst, (UINT)want, &br);
     s_diag.last_file_err = (int)fr;
     *got = (uint32_t)br;
-    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
+    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
 }
 
 static int drv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
@@ -561,12 +794,22 @@ static int drv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     fr = f_lseek(&s->file, (FSIZE_t)offset);
     if (fr != FR_OK) {
         s_diag.last_file_err = (int)fr;
-        return map_fr_open(fr);
+        return map_fr_file(fr);
+    }
+    /* Review 1.4 R1-8: a write that lands after a CLIPPED seek would put
+     * recording bytes into the wrong cluster window while the core's
+     * stream offset claims otherwise. The lseek return alone does not
+     * prove the position — verify f_tell before committing a single byte
+     * (extending writes legitimately seek past EOF; what must never
+     * happen is the pointer disagreeing with the requested offset). */
+    if ((uint64_t)f_tell(&s->file) != offset) {
+        s_diag.last_file_err = (int)FR_INT_ERR;
+        return VDOG_SD_DRV_IO;
     }
     fr = f_write(&s->file, src, (UINT)len, &bw);
     s_diag.last_file_err = (int)fr;
     if (fr != FR_OK) {
-        return map_fr_write(fr);
+        return map_fr_file(fr);
     }
     if (bw != (UINT)len) {
         /* FR_OK + short count: the volume ran out of clusters (the pinned
@@ -598,7 +841,7 @@ static int drv_file_sync(void *ctx, vdog_sd_file_id_t id)
     }
     fr = f_sync(&s->file);
     s_diag.last_file_err = (int)fr;
-    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_write(fr);
+    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
 }
 
 /* Shrink via seek+truncate (FatFs truncates AT the pointer and never
@@ -649,8 +892,15 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
             if (fr != FR_OK) {
                 return map_fr_write(fr);
             }
-            if (bw == 0u) {
-                return VDOG_SD_DRV_IO; /* no forward progress: stop        */
+            if (bw < (UINT)n) {
+                /* Full volume turning truncate-extend short (review 1.4
+                 * R1-8): FR_OK + short count is the pinned ff.c's media-
+                 * full face (create_chain yields 0 and the write loop
+                 * breaks) — the SAME bounded signal drv_file_write gives.
+                 * The caller gets OUT_OF_SPACE and the session stays
+                 * QUALIFIED; claiming IO here would fatal a healthy card
+                 * merely because the volume ran out of clusters. */
+                return VDOG_SD_DRV_OUT_OF_SPACE;
             }
         }
     }
@@ -668,10 +918,28 @@ static int drv_file_close(void *ctx, vdog_sd_file_id_t id)
     if (s == NULL) {
         return VDOG_SD_DRV_STATE;
     }
+    /* Review 1.4 R1-4: a writing handle must be f_sync'ed BEFORE close.
+     * f_close alone syncs only when FatFs thinks the object is dirty; an
+     * explicit f_sync first surfaces a flush fault (FR_DISK_ERR) as an
+     * error the caller can act on, instead of a silently-lost tail when
+     * close's internal sync fails after the slot is already released.
+     * The slot ALWAYS frees afterwards: a stuck file slot is a leak, and
+     * the poisoned file id keeps every later use of it bounded. */
+    if (s->wrote != 0u) {
+        fr = f_sync(&s->file);
+        s_diag.last_file_err = (int)fr;
+        if (fr != FR_OK) {
+            (void)f_close(&s->file);
+            s->used = 0u;
+            s->wrote = 0u;
+            return map_fr_file(fr);
+        }
+    }
     fr = f_close(&s->file);
     s_diag.last_file_err = (int)fr;
     s->used = 0u; /* slot always frees: no leak, id poisons on reuse       */
-    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_write(fr);
+    s->wrote = 0u;
+    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
 }
 
 static int drv_file_remove(void *ctx, const char *path)
@@ -713,12 +981,24 @@ const vdog_sd_driver_t *vdog_sd_idf_driver(void)
 
 int vdog_sd_idf_mount(vdog_sd_idf_t *a)
 {
-    return (a == NULL) ? VDOG_ERR_INVALID_ARG : vdog_sd_mount(&a->core);
+    if (a == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (s_owner != NULL && s_owner != a) {
+        return VDOG_ERR_SD_STATE; /* another handle owns the live socket    */
+    }
+    return vdog_sd_mount(&a->core);
 }
 
 int vdog_sd_idf_unmount(vdog_sd_idf_t *a)
 {
-    return (a == NULL) ? VDOG_ERR_INVALID_ARG : vdog_sd_unmount(&a->core);
+    if (a == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (s_owner != NULL && s_owner != a) {
+        return VDOG_ERR_SD_STATE; /* must not tear down the live owner      */
+    }
+    return vdog_sd_unmount(&a->core);
 }
 
 int vdog_sd_idf_shutdown(vdog_sd_idf_t *a)
@@ -726,6 +1006,9 @@ int vdog_sd_idf_shutdown(vdog_sd_idf_t *a)
     int rc;
     if (a == NULL) {
         return VDOG_ERR_INVALID_ARG;
+    }
+    if (s_owner != NULL && s_owner != a) {
+        return VDOG_ERR_SD_STATE; /* the live owner's socket is not yours   */
     }
     rc = vdog_sd_shutdown(&a->core);
     /* Belt and braces: whatever the portable core released is gone, and
@@ -750,13 +1033,59 @@ int vdog_sd_idf_shutdown(vdog_sd_idf_t *a)
     raw_rollback_partial();
     memset(s_files, 0, sizeof(s_files));
     a->setup_done = 0u;
+    if (s_owner == a) {
+        s_owner = NULL; /* releases the physical socket for the next owner  */
+    }
     return rc;
 }
 
 int vdog_sd_idf_notify_card_removed(vdog_sd_idf_t *a)
 {
-    return (a == NULL) ? VDOG_ERR_INVALID_ARG
-                       : vdog_sd_notify_card_removed(&a->core);
+    if (a == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (s_owner != NULL && s_owner != a) {
+        return VDOG_ERR_SD_STATE; /* only the live owner may drive the card */
+    }
+    return vdog_sd_notify_card_removed(&a->core);
+}
+
+/* Review 1.4 R1-5 — reserve-through-write pair. The pad check and the
+ * pad reservation happen as ONE state transition under the adapter mutex,
+ * so no SD mount/acquire can slip between "may I blink?" and the actual
+ * GPIO21 write; while the reservation is live the SD side cannot take
+ * the pad (core vdog_sd_led_acquire_sd refuses), and end_effect demands
+ * the live token. Refusals are counted by the core gate. */
+int vdog_sd_idf_led_effect_begin(vdog_sd_idf_t *a,
+                                 vdog_sd_led_effect_t effect,
+                                 vdog_sd_led_token_t *out_token)
+{
+    int rc;
+    if (a == NULL || out_token == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (s_owner != NULL && s_owner != a) {
+        return VDOG_ERR_SD_STATE; /* not the socket owner: no pad claims    */
+    }
+    pad_lock();
+    rc = vdog_sd_led_begin_effect(&a->core.led, effect, out_token);
+    pad_unlock();
+    return rc;
+}
+
+int vdog_sd_idf_led_effect_end(vdog_sd_idf_t *a, vdog_sd_led_token_t token)
+{
+    int rc;
+    if (a == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (s_owner != NULL && s_owner != a) {
+        return VDOG_ERR_SD_STATE;
+    }
+    pad_lock();
+    rc = vdog_sd_led_end_effect(&a->core.led, token);
+    pad_unlock();
+    return rc;
 }
 
 int vdog_sd_idf_allow_led_effect(vdog_sd_idf_t *a,
