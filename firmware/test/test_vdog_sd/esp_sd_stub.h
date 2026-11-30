@@ -65,6 +65,8 @@ int esp_sd_stub_open_slots_in_use(void);  /* FIL slots still checked out   */
 int esp_sd_stub_ctx_count(void);      /* live SD contexts (vfs ctx array)    */
 int esp_sd_stub_ctx_overflow(void);   /* save_ctx exceeded its bounded array */
 int esp_sd_stub_dev_attached(void);   /* SDSPI devices still attached      */
+int esp_sd_stub_uaf_faults(void);     /* ff.c dereferences of freed fat_ctx */
+void esp_sd_stub_reset_uaf(void);     /* zero the UAF counter                */
 extern int esp_sd_stub_bus_free_last_rc; /* last spi_bus_free verdict       */
 int esp_sd_stub_impl_alive(int drv);  /* diskio callback table entry         */
 /* Plant a stale s_cards[] binding (a leaked registration from a previous

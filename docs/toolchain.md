@@ -888,8 +888,8 @@ the other session with a freeze request (msg_903c3a320897).
   `warning:` lines in the board build (which is also the type-correctness
   proof: `vdog_sd_idf.c` compiles against the pinned `ff.h`, `sdmmc_cmd.h`,
   `driver/sdspi_host.h` and `vfs_fat_internal.h`).
-- **Host suites**: 10 environments-tests, **308 cases** (was 133) —
-  `test_vdog_sd` 127 cases incl. 31 REAL-adapter cases compiled from the target
+- **Host suites**: 10 environments-tests, **309 cases** (was 133) —
+  `test_vdog_sd` 164 cases incl. 31 REAL-adapter cases compiled from the target
   source against a host SDK emulation (MBR/superfloppy/exFAT/FAT16/FAT12/
   unformatted/GPT classification asserting ZERO mount calls, ZERO opens and
   ZERO writes on every refusal; OEM-name bytes proven inert in both
@@ -934,7 +934,7 @@ the other session with a freeze request (msg_903c3a320897).
   direction, forged/stale/double-release refusals with measured counters).
   All 10 embedded test builds compile/link `[SKIPPED]` warning-free; both new
   runners carry the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard.
-- **Host battery (this Mac)**: `pio test -e native` 308/308; purity + board
+- **Host battery (this Mac)**: `pio test -e native` 309/309; purity + board
   gates PASS; `tools/firmware` pytest 624 passed; `tools/contracts/tests`
   (CI-parity contracts run) 882 passed / 5 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. **ZERO device

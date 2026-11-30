@@ -71,6 +71,50 @@ static int s_path_alive;         /* the /sdcard vfs registration is up       */
 static sdmmc_card_t *s_diskio_card[STUB_FF_VOLUMES]; /* pinned s_cards[]     */
 static int s_impl_alive[STUB_FF_VOLUMES];            /* pinned diskio impls[]*/
 static int s_vol_alive[STUB_FF_VOLUMES];     /* FatFs volume registered     */
+/* Review 1.4 R6-1 fidelity: the pinned esp_vfs_fat_register calloc's ONE
+ * fat_ctx per mount and the FatFs volume object is EMBEDDED in it
+ * (vfs_fat.c:60); esp_vfs_fat_unregister_path frees it (vfs_fat.c:265).
+ * A FatFs[] entry still pointing into a freed fat_ctx is a use-after-
+ * free the moment ff.c:3766-3782 touches it (reads cfs->win, ff_memfree
+ * on it, writes cfs->fs_type = 0). The round-6 model used a STATIC
+ * s_volume, which made that UAF invisible; the stub now separates the
+ * BINDING from the BACKING STORE liveness and COUNTS every dereference
+ * of a dangling FatFs[] entry.                                            */
+static int s_fatfs_bound[STUB_FF_VOLUMES];   /* FatFs[d] != NULL            */
+static int s_fatfs_dangling[STUB_FF_VOLUMES];/* ... and its fat_ctx is GONE */
+static int s_ctxfs_alive[STUB_FF_VOLUMES];   /* this mount's fat_ctx alive  */
+static int s_path_owner = -1;                /* drive whose path owns the ctx */
+static int s_uaf_faults;                     /* ff.c-dereferences-freed ops */
+int esp_sd_stub_uaf_faults(void) { return s_uaf_faults; }
+void esp_sd_stub_reset_uaf(void) { s_uaf_faults = 0; }
+
+/* pinned esp_vfs_fat_unregister_path's free(fat_ctx) as the FatFs[]
+ * table experiences it: the embedded volume object becomes dangling
+ * while the entry stays non-NULL (ff.c only clears it on f_mount).    */
+static void stub_free_fat_ctx(int d)
+{
+    if (d < 0 || d >= STUB_FF_VOLUMES || !s_ctxfs_alive[d]) {
+        return; /* double unregister_path is a no-op (pinned s_fat_ctxs)   */
+    }
+    s_ctxfs_alive[d] = 0;
+    if (s_fatfs_bound[d]) {
+        s_fatfs_dangling[d] = 1; /* FatFs[d] now names freed heap           */
+    }
+}
+
+/* ff.c:3765-3782 f_mount(NULL, "d:",0): a NULL entry is skipped (safe);
+ * a LIVE one is released cleanly; a DANGLING one is a UAF — counted.   */
+static void stub_fatfs_unregister(BYTE d)
+{
+    if (d >= STUB_FF_VOLUMES || !s_fatfs_bound[d]) {
+        return; /* pinned: if (cfs) { ... } — NULL is a safe no-op         */
+    }
+    if (s_fatfs_dangling[d] || !s_ctxfs_alive[d]) {
+        s_uaf_faults++; /* reading/freeing cfs->win in freed memory        */
+    }
+    s_fatfs_bound[d] = 0;
+    s_fatfs_dangling[d] = 0;
+}
 static int s_force_unmount[STUB_FF_VOLUMES]; /* f_mount(NULL,"d:",.) calls  */
 static int s_diskio_unreg[STUB_FF_VOLUMES];  /* ff_diskio_register(d,NULL)  */
 static int s_foreign_drv = -1;               /* drive of the unrelated vol  */
@@ -294,6 +338,8 @@ void esp_sd_stub_mount_foreign_volume(void)
     s_impl_alive[0] = 1; /* its callbacks are live: get_drive skips drive 0 */
     s_foreign_volume.fs_type = 3;
     s_foreign_volume.volbase = 0u;
+    s_fatfs_bound[0] = 1;      /* its own FatFs entry over its own fat_ctx */
+    s_ctxfs_alive[0] = 1;
 }
 int esp_sd_stub_foreign_alive(void)
 {
@@ -340,6 +386,11 @@ void esp_sd_stub_reset(void)
     memset(s_vol_alive, 0, sizeof(s_vol_alive));
     memset(s_force_unmount, 0, sizeof(s_force_unmount));
     memset(s_diskio_unreg, 0, sizeof(s_diskio_unreg));
+    memset(s_fatfs_bound, 0, sizeof(s_fatfs_bound));
+    memset(s_fatfs_dangling, 0, sizeof(s_fatfs_dangling));
+    memset(s_ctxfs_alive, 0, sizeof(s_ctxfs_alive));
+    s_path_owner = -1;
+    s_uaf_faults = 0;
     memset(s_binding_clear, 0, sizeof(s_binding_clear));
     esp_sd_stub_f_sync_cb = NULL;
     esp_sd_stub_host_deinit_cb = NULL;
@@ -810,6 +861,10 @@ esp_err_t esp_vfs_fat_mount_initialized(sdmmc_card_t *card,
                                                   : v.fmt;
     s_volume.volbase = v.volbase;
     s_registered_pdrv = pdrv;
+    s_fatfs_bound[pdrv] = 1;   /* f_mount registered the embedded object   */
+    s_ctxfs_alive[pdrv] = 1;   /* mount_prepare calloc'd the fat_ctx       */
+    s_fatfs_dangling[pdrv] = 0;
+    s_path_owner = pdrv;       /* the VFS path owns THIS mount's fat_ctx   */
     FAKE_SD.sdk_mounted = 1;
     if (esp_sd_stub_mount_mid_cb != NULL) {
         esp_sd_stub_mount_mid_cb(card); /* R5-2c: plant a foreign binding  */
@@ -886,6 +941,13 @@ esp_err_t esp_vfs_fat_unregister_path(const char *base_path)
     }
     FAKE_SD.sdk_fatfs_unmount_calls++;
     FAKE_SD.sdk_mounted = 0;
+    stub_free_fat_ctx(s_path_owner); /* pinned free(fat_ctx), vfs_fat.c:265 */
+    if (s_path_owner == s_registered_pdrv) {
+        /* f_mount(NULL) has not cleared the binding? FatFs[owner] is now
+         * DANGLING — the exact R6-1 state; the next f_mount on it is a
+         * counted UAF.                                                    */
+    }
+    s_path_owner = -1;
     s_path_alive = 0;
     if (s_registered_pdrv >= 0) {
         s_vol_alive[s_registered_pdrv] = 0;
@@ -906,10 +968,13 @@ esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
      * device and the card itself. */
     BYTE pdrv;
     BYTE cnt;
+    int reg_drv;
     (void)base_path;
     if (card == NULL || !s_ctx_alive || s_ctx_card != card) {
         return ESP_ERR_INVALID_ARG;
     }
+    reg_drv = s_path_owner; /* the mount's fat_ctx — freed at the end of
+                             * unmount_card_core via unregister_path       */
     s_ctx_alive = 0;
     s_ctx_card = NULL;
     if (s_ctx_count > 0) {
@@ -932,6 +997,8 @@ esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
     FAKE_SD.sdk_fatfs_unmount_calls++;
     FAKE_SD.fs_force_unmount_calls++; /* pinned calls f_mount(0, drv, 0)    */
     s_force_unmount[pdrv]++;
+    stub_fatfs_unregister(pdrv); /* ff.c unregisters THAT drive's object —
+                                  * the LOWEST binding, possibly not ours  */
     /* Pinned unmount_card_core calls ff_diskio_unregister(pdrv) — which
      * clears the CALLBACK table ONLY. s_cards[] keeps its binding here
      * forever (diskio_sdmmc.c clears it nowhere): blanking it is the
@@ -947,6 +1014,13 @@ esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
             s_dev_attached--; /* pinned call_host_deinit -> remove_device   */
         }
         free(card);
+    }
+    /* unmount_card_core's LAST step is esp_vfs_fat_unregister_path ->
+     * free(fat_ctx) (vfs_fat.c:265), whatever drive it unmounted. Any
+     * FatFs[] entry still bound to it becomes DANGLING (R6-1).          */
+    stub_free_fat_ctx(reg_drv);
+    if (s_path_owner == reg_drv) {
+        s_path_owner = -1;
     }
     /* Review 1.4 R5-1: the pinned wrapper's status comes from
      * esp_vfs_fat_unregister_path INSIDE unmount_card_core — i.e. AFTER
@@ -1264,6 +1338,8 @@ FRESULT f_mount(FATFS *fs, const char *path, BYTE opt)
     d = path[0] - '0';
     if (fs == NULL) {
         s_force_unmount[d]++; /* per-drive evidence for the R2-1 asserts   */
+        stub_fatfs_unregister((BYTE)d); /* ff.c:3766-3782; DANGLING binds
+                                         * are COUNTED UAFs (review R6-1)  */
         if (d == s_registered_pdrv) {
             s_registered_pdrv = -1;
             s_vol_alive[d] = 0;

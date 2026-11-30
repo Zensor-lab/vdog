@@ -77,6 +77,7 @@ extern void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void);
 extern void test_adapter_unmount_path_failure_frees_card_once(void);
 extern void test_adapter_aliased_unmount_lower_drive_alias(void);
 extern void test_adapter_parked_rollback_releases_spi_device(void);
+extern void test_adapter_stub_catches_dangling_fatfs_unmount(void);
 extern void test_adapter_rollback_tracked_never_touches_foreign(void);
 extern void test_adapter_mount_target_mismatch_refused(void);
 extern void test_adapter_led_authorization_and_handoff_model(void);
@@ -2095,6 +2096,23 @@ void test_classify_non_fat32_shapes_are_corrupt(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
 
+    /* Face 4 (R6 polish): the FAT table swallows every sector — zero
+     * cluster heap. A tiny BPB whose own fatsz32 covers tot_sec leaves
+     * (tot_sec - used) == 0: round 6 called that FAT12/UNSUPPORTED.     */
+    fake_sd_scenario_superfloppy_fat32(200000u, "MSDOS5.0");
+    FAKE_SD.lba0[13] = 1u;                    /* BPB_SecPerClus 1          */
+    FAKE_SD.lba0[32] = 0x11u; FAKE_SD.lba0[33] = 0x01u;
+    FAKE_SD.lba0[34] = 0x00u; FAKE_SD.lba0[35] = 0x00u; /* TotSec32 273   */
+    FAKE_SD.lba0[36] = 0x80u; FAKE_SD.lba0[37] = 0x00u;
+    FAKE_SD.lba0[38] = 0x00u; FAKE_SD.lba0[39] = 0x00u; /* FATSz32 128    */
+    sd_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, (int)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_mount_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.file_open_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&SD));
+
     /* Face 3: cluster heap beyond MAX_FAT32 (0x0FFFFFF5). */
     fake_sd_scenario_superfloppy_fat32(0x10200000u, "MSDOS5.0");
     FAKE_SD.total_sectors = 0x10400000ull; /* the media LIE holds it       */
@@ -2538,6 +2556,7 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_unmount_path_failure_frees_card_once);                              \
     RUN_TEST(test_adapter_aliased_unmount_lower_drive_alias);                                 \
     RUN_TEST(test_adapter_parked_rollback_releases_spi_device);                               \
+    RUN_TEST(test_adapter_stub_catches_dangling_fatfs_unmount);                               \
     RUN_TEST(test_adapter_source_has_no_format_path);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3

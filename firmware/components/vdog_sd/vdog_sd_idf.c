@@ -386,7 +386,9 @@ static int drv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
     if (s_hw.card == NULL || dst == NULL) {
         return VDOG_SD_DRV_STATE;
     }
-    if ((uint64_t)s_hw.card->csd.capacity > 0ull &&
+    if (s_hw.card->csd.capacity > 0 && /* positive BEFORE any uint64 cast
+                                        * (R6 polish: a negative int would
+                                        * otherwise look enormous).        */
         (sector >= (uint64_t)s_hw.card->csd.capacity ||
          (uint64_t)count >
              (uint64_t)s_hw.card->csd.capacity - sector)) {
@@ -813,6 +815,27 @@ static int drv_fs_unmount(void *ctx)
      * (the round-5 else-branch) was a double free.                       */
     had_ctx = (s_hw.card != NULL &&
                get_vfs_fat_get_sd_ctx(s_hw.card) != NULL);
+    /* Review 1.4 R6-1 (the R5-2b UAF): tear down OUR OWN drive's FatFs
+     * entry HERE, while the fat_ctx that object lives inside is still
+     * ALIVE. The pinned unmount_card_core unmounts
+     * ff_diskio_get_pdrv_card(card) — the LOWEST binding naming the
+     * card — and then esp_vfs_fat_unregister_path frees the fat_ctx
+     * (vfs_fat.c:265; the FATFS object is EMBEDDED in fat_ctx at :60).
+     * With a lower stale alias the core unmounts the WRONG drive, so
+     * calling f_mount(NULL,"N:") only afterwards dereferences the
+     * freed object: ff.c:3766-3782 reads cfs->win, ff_memfree()s it
+     * (double free of the dynamic window) and writes cfs->fs_type = 0
+     * into freed heap. Clearing ours first is exactly safe: ff.c:3765
+     * skips a drive whose FatFs entry is already NULL, so the core's
+     * own f_mount(0, drv, 0) — and every later take-down step — become
+     * no-ops on our drive.                                              */
+    if (pdrv != 0xFFu && reg_drive_is_mine(pdrv)) {
+        char pre[3];
+        pre[0] = (char)('0' + (int)pdrv);
+        pre[1] = ':';
+        pre[2] = 0;
+        (void)f_mount(NULL, pre, 0u);
+    }
     uret = esp_vfs_fat_sdcard_unmount(VDOG_SD_IDF_BASE_PATH, s_hw.card);
     s_hw.mounted = 0u;
     s_live_pdrv = 0xFFu;

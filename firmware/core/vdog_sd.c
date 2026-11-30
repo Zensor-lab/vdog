@@ -485,6 +485,12 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
     }
 
     clusters = (((uint64_t)tot_sec - used) / (uint64_t)sec_per_clus);
+    if (clusters == 0ull) {
+        /* No cluster heap at all: the FAT table (or the reserved region)
+         * swallows the whole volume. Not a tiny FAT12 — a shape no
+         * ff.c mount can serve (R6 polish).                              */
+        return VDOG_ERR_SD_CORRUPT;
+    }
     if (clusters > 0x0FFFFFF5ull) {
         /* Pinned ff.c:3628 MAX_FAT32: beyond this the FAT table cannot
          * address its own cluster heap; no real card is shaped this
@@ -507,7 +513,8 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
     }
     /* FAT32 extended boot record (review 1.4 R1-2 + R2-4), offsets per
      * the pinned FatFs (ff.c BPB_RootClus32=44, BPB_FSInfo32=48,
-     * BPB_BkBootSec32=50, BPB_FSVer32=64): the root directory must start
+     * BPB_BkBootSec32=50, BPB_FSVer32 = the WORD at 42): the root
+     * directory must start
      * at a REAL usable cluster — ff.c mounts dirbase = RootClus32, so it
      * must lie in [2, clusters+2) — FSInfo / backup-boot must be absent
      * (0) or sit inside the reserved region, the FAT revision must be 0.0

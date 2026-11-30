@@ -1276,6 +1276,7 @@ void test_adapter_unmount_path_failure_frees_card_once(void)
     unsigned i, j;
     int dr0;
     int bc0;
+    int u0;
 
     adapter_up();
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_sd_idf_mount(&A), "r5f1 mount");
@@ -1283,8 +1284,10 @@ void test_adapter_unmount_path_failure_frees_card_once(void)
     dr0 = FAKE_SD.sdk_dev_remove_calls;
     bc0 = esp_sd_stub_binding_clear_calls(0); /* our drive: 0 (no foreign) */
     esp_sd_stub_unmount_path_rc = 0x105; /* status AFTER the pinned free   */
+    u0 = esp_sd_stub_uaf_faults();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
     esp_sd_stub_unmount_path_rc = 0;
+    TEST_ASSERT_EQUAL_INT(u0, esp_sd_stub_uaf_faults()); /* no UAF (R6-1) */
     /* The pinned path ran its single free + host release...             */
     TEST_ASSERT_EQUAL_UINT((unsigned)(dr0 + 1),
                            (unsigned)FAKE_SD.sdk_dev_remove_calls);
@@ -1328,6 +1331,7 @@ void test_adapter_aliased_unmount_lower_drive_alias(void)
     int fu1;
     int bc1;
     int q0;
+    int u0;
 
     adapter_up();
     esp_sd_stub_mount_foreign_volume(); /* healthy FATFS owns drive 0      */
@@ -1338,7 +1342,16 @@ void test_adapter_aliased_unmount_lower_drive_alias(void)
     fu1 = esp_sd_stub_force_unmount_calls(1);
     bc1 = esp_sd_stub_binding_clear_calls(1);
     q0 = vdog_sd_idf_card_quarantine_count();
+    u0 = esp_sd_stub_uaf_faults();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    /* Review 1.4 R6-1: ZERO use-after-free. The stub models the pinned
+     * fat_ctx (the FatFs object is EMBEDDED in it, vfs_fat.c:60) and its
+     * free by unregister_path (vfs_fat.c:265): if the adapter cleared
+     * OUR FatFs entry only AFTER the pinned core freed the ctx (the
+     * round-6 ordering), f_mount(NULL,"1:") would dereference the freed
+     * object (ff.c:3766-3782: reads/ff_memfree's cfs->win, writes
+     * cfs->fs_type) and the stub would count the fault.                 */
+    TEST_ASSERT_EQUAL_INT(u0, esp_sd_stub_uaf_faults());
     /* OUR drive was taken down by US, not by the confused pinned core:
      * forced f_mount(NULL,"1:") + callbacks dead + binding blanked.     */
     TEST_ASSERT_TRUE(esp_sd_stub_force_unmount_calls(1) >= fu1 + 1);
@@ -1405,6 +1418,43 @@ void test_adapter_parked_rollback_releases_spi_device(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
 }
 
+/* Review 1.4 R6-1 (oracle verification): the stub's UAF counter really
+ * fires when a FatFs[] entry is unregistered AFTER its embedded object's
+ * fat_ctx was freed — the round-6 (wrong) ordering. Driving the stub
+ * primitives DIRECTLY reproduces exactly that sequence, so the zero-
+ * fault assertions in the unmount tests above are real evidence, not a
+ * blind counter. (Pinned: esp_vfs_fat_unregister_path frees fat_ctx,
+ * vfs_fat.c:265; ff.c:3766-3782 then dereferences cfs on the stale
+ * FatFs[] entry.)                                                        */
+void test_adapter_stub_catches_dangling_fatfs_unmount(void)
+{
+    char drv[3];
+    int u0;
+    int d;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    d = (int)s_live_pdrv; /* recorded at mount success                     */
+    TEST_ASSERT_TRUE(d >= 0 && d < 10);
+    drv[0] = (char)('0' + d);
+    drv[1] = ':';
+    drv[2] = 0;
+    u0 = esp_sd_stub_uaf_faults();
+    /* OLD ordering step 1: unregister_path frees the fat_ctx while our
+     * FatFs[] entry is STILL bound (the pinned core unmounted a LOWER
+     * drive in the alias face — reproduced here directly).              */
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+                          esp_vfs_fat_unregister_path(VDOG_SD_IDF_BASE_PATH));
+    /* OLD ordering step 2: clearing our FatFs entry NOW dereferences the
+     * freed object — the stub must count exactly this fault.            */
+    TEST_ASSERT_EQUAL_INT(FR_OK, f_mount(NULL, drv, 0u));
+    TEST_ASSERT_EQUAL_INT(u0 + 1, esp_sd_stub_uaf_faults());
+    /* And the fixed ordering is the safe no-op ff.c promises: a drive
+     * whose entry is already NULL is skipped (no further fault).        */
+    TEST_ASSERT_EQUAL_INT(FR_OK, f_mount(NULL, drv, 0u));
+    TEST_ASSERT_EQUAL_INT(u0 + 1, esp_sd_stub_uaf_faults());
+}
+
 void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void)
 {
     vdog_sd_handle_t *h;
@@ -1447,6 +1497,7 @@ void test_adapter_aliased_unmount_pins_and_recycles_card(void)
 {
     sdmmc_card_t *card;
     int q0;
+    int u0;
 
     adapter_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
@@ -1454,7 +1505,9 @@ void test_adapter_aliased_unmount_pins_and_recycles_card(void)
     esp_sd_stub_set_stale_impl(2, card); /* second binding, same address   */
     TEST_ASSERT_EQUAL_UINT(2u, (unsigned)esp_sd_stub_drv_cnt_card(card));
     q0 = vdog_sd_idf_card_quarantine_count();
+    u0 = esp_sd_stub_uaf_faults();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&A));
+    TEST_ASSERT_EQUAL_INT(u0, esp_sd_stub_uaf_faults()); /* no UAF (R6-1) */
     /* The pinned path skipped the free (cnt != 1): the buffer is still
      * named by drive 2's binding — it must be PINNED, not freed.        */
     TEST_ASSERT_EQUAL_INT(q0 + 1, vdog_sd_idf_card_quarantine_count());
@@ -1581,6 +1634,7 @@ void test_adapter_rollback_attributes_current_registration_only(void) {}
 void test_adapter_unmount_path_failure_frees_card_once(void) {}
 void test_adapter_aliased_unmount_lower_drive_alias(void) {}
 void test_adapter_parked_rollback_releases_spi_device(void) {}
+void test_adapter_stub_catches_dangling_fatfs_unmount(void) {}
 void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void) {}
 void test_adapter_aliased_unmount_pins_and_recycles_card(void) {}
 void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void) {}
