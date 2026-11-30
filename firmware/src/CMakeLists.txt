@@ -4,14 +4,15 @@
 # Stage 1.1 adds the vdog_board component: board-profile adapter + portable
 # identity gate (console reporting only, still no peripheral initialization).
 # Stage 1.3 adds the vdog_camera component to REQUIRES so the adapter and
-# the portable capture core actually compile and link (plan v2 finding 4).
-# main.c itself still contains ZERO camera call sites: link-only, exactly
-# the 0.2 esp32-camera precedent — Part A initializes no pin and runs no
-# capture (plan §6/§8).
+# the portable capture core actually compile and link (plan v2 finding 4);
+# Stage 1.4 adds the vdog_sd component to REQUIRES the same way (plan A3).
+# main.c itself still contains ZERO camera and ZERO SD call sites:
+# link-only, exactly the 0.2 esp32-camera precedent — Part A initializes
+# no pin, runs no capture and no storage I/O (plan §6/§8).
 idf_component_register(
     SRCS "main.c"
     INCLUDE_DIRS "."
-    REQUIRES vdog_core vdog_board vdog_camera esp32-camera
+    REQUIRES vdog_core vdog_board vdog_camera vdog_sd esp32-camera
     PRIV_REQUIRES app_update esp_system esp_timer log unity
 )
 

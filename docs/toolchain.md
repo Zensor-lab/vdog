@@ -831,3 +831,115 @@ the other session with a freeze request (msg_903c3a320897).
   gates PASS; `tools/firmware` pytest 618 passed / 6 skipped; both
   `check_lockfiles` modes OK; `git diff --check` clean. ZERO device
   operations were performed.
+
+
+### What package 1.4 added (Part A desk work, 2026-11-29)
+
+- **No toolchain movement, no new managed component.** Platform
+  `platformio/espressif32` 8.0.0, framework 4.60100.0 (IDF v6.1.0), toolchain
+  15.2.0+20251204 unchanged; the storage path is entirely **in-tree IDF**
+  (`esp_driver_sdspi` + `sdmmc` + `fatfs` + `esp_driver_spi` + `esp_timer` +
+  `esp_hw_support`), so `firmware/dependencies.lock`, `idf_component.yml`,
+  `sdkconfig.defaults`, `platformio.ini` and `partitions/` are untouched
+  (`git diff --exit-code` clean after a full `pio run`; frozen-file diff
+  against the base `40c7cd7` is empty for `main.c`, lockfiles, scripts,
+  `.github/`, `contracts/` and `tools/`). The local `vdog-core` library was
+  bumped **1.3.0 → 1.4.0** with the two new headers so the version-keyed
+  native lib cache picks them up (the known 1.2 trap).
+- **New portable core**: `core/vdog_sd.{h,c}` (driver-vtable storage
+  qualification: reviewed SCK7/MISO8/MOSI9/CS21 pin+claim gate, MBR/BPB
+  classifier that decides FAT type by Microsoft-specified geometry —
+  `CountOfClusters` at the 4085/65525 boundaries — and NEVER by the OEM-name
+  bytes 3..10, exFAT recognized only by `"EXFAT   "` plus an all-zero
+  reserved region 11..63, protective-MBR/GPT refusal, 64-bit capacity sanity
+  that refuses `total == 0` and `free > total` instead of underflowing,
+  chunked explicit-offset read/write/sync/truncate, magic+generation handle
+  ownership, per-op latency derived only from the injected clock, and the
+  overflow-free retention pool `floor(total × 0.85)` as `17q + ⌊17r/20⌋`) and
+  `core/vdog_sd_led.{h,c}` (GPIO21 SD-CS / user-LED single-owner arbitration:
+  no preemption either direction, generation-stamped tokens that cannot be
+  forged, replayed or double-released, and the pad-write gate every
+  blink/heartbeat/PWM/direct path must pass). The vtable has **no raw-sector
+  write and no format entry point at all**, which makes the no-format and
+  no-pre-qualification-write invariants mechanical rather than a promise.
+  The core-purity gate now scans **19 portable-core files** (was 15), still
+  zero forbidden tokens; the core vocabulary is "SD SPI" / "card" / "volume".
+- **New ESP-IDF component** `firmware/components/vdog_sd` (added to
+  `firmware/src/CMakeLists.txt` REQUIRES): the only translation unit allowed
+  to include the pinned SD-over-SPI/sdmmc/FatFs headers. It keeps the **raw
+  card half strictly separate from the filesystem half** — `probe`/
+  `read_blocks`/`card_deinit` drive `spi_bus_initialize` + `sdspi_host_init`
+  + `sdspi_host_init_device` + `sdmmc_card_init` + `sdmmc_read_sectors`,
+  while `fs_mount` alone runs the pinned split pair
+  `esp_vfs_fat_mount_initialized(card, base, &cfg)` (the mount-on-an-already-
+  probed-card half of `esp_vfs_fat_sdspi_sdcard_init`) with
+  `format_if_mount_failed = false` and teardown via
+  `esp_vfs_fat_sdcard_unmount`. That ordering is what lets the core classify
+  exFAT/unformatted/corrupt cards from raw reads BEFORE any mount could tear
+  the session down. Zero policy lives here. Link-only proof: the final ELF
+  contains no `vdog_sd_*` symbols and `main.c` is byte-identical to `main`.
+- **Zero image bytes, measured both ways**: RAM 19,212–19,216 B / 327,680
+  (5.9%), Flash 217,669–217,673 B / 3,145,728 (6.9%) with `vdog_sd` in
+  REQUIRES, and the same 19,212–19,216 / 217,669–217,673 band with the entry
+  removed — the ±4 B jitter is reproducible build-to-build noise with the
+  entry fixed, and the full `nm` symbol tables of the two images differ only
+  by address relayout: the adapter and the portable core are gc-sectioned out
+  because nothing references them; zero
+  `warning:` lines in the board build (which is also the type-correctness
+  proof: `vdog_sd_idf.c` compiles against the pinned `ff.h`, `sdmmc_cmd.h`,
+  `driver/sdspi_host.h` and `vfs_fat_internal.h`).
+- **Host suites**: 10 environments-tests, **309 cases** (was 133) —
+  `test_vdog_sd` 164 cases incl. 31 REAL-adapter cases compiled from the target
+  source against a host SDK emulation (MBR/superfloppy/exFAT/FAT16/FAT12/
+  unformatted/GPT classification asserting ZERO mount calls, ZERO opens and
+  ZERO writes on every refusal; OEM-name bytes proven inert in both
+  directions — a FAT32 BPB literally labelled `EXFAT   ` qualifies, a genuine
+  exFAT VBR does not; capacity lies refused; a driver that reports write
+  success while storing the wrong bytes caught by the read-back; pre-
+  qualification recording refusals incl. path traversal, the scratch path in
+  any case, and non-`/recordings/` targets; forged/stale/closed handle
+  battery; FAT32 4 GiB−1 range guards that never wrap; chunked I/O; latency
+  proven to come only from the injected clock incl. a regressing clock
+  reported as zero; READ_ONLY claimed only on the driver's own verdict
+  (the pinned `ff.c` FR_WRITE_PROTECTED for STA_PROTECT, or a driver
+  DRV_READ_ONLY — there is no WP pin to guess from; a generic IO failure
+  on a medium that still answers reads is honestly IO_FAULT); death under
+  an open handle converged by ONE bounded probe — one CMD13
+  (`sdmmc_get_status`) plus at most one raw sector read — to NO_CARD when
+  the card answers neither, staying IO_FAULT when it still serves data;
+  BPB parsing and the fixture encoder at spec offsets (HiddSec@28,
+  TotSec32@32, FATSz32@36) with partition/volume extent bounds, the
+  Reviewer's reference 32 GB geometry mounting, scratch I/O gated to a
+  CONFIRMED FAT32 hint, exclusive-new CREATE with the incumbent file
+  provably untouched, flush-before-close on writing handles, single
+  adapter owner + mutex-serialized reserve-through-write LED pair,
+  half-registered-mount rollback asserted through the registration
+  counters, short commits reporting the committed byte count, and
+  session-bound handles (every stale handle after a fresh init refused
+  with zero driver traffic); recycled-slot handle rejection (close bumps the generation,
+  the old copy of a live handle is refused with zero driver traffic);
+  bounded NOT_FOUND; the full 4-step raw-init rollback ladder with each
+  step's release set asserted exactly, and post-mount capacity-query failure
+  rolling the whole mount back; drive-prefixed FatFs volume paths for raw
+  `f_open`/`f_unlink` asserted through the emulation (which refuses any other
+  spelling); CONFIGURED 10 MHz clock / CS pull-up / disk-status-check
+  asserted as APPLIED at card init; full card (FR_OK + short `*bw`) as the
+  bounded OUT_OF_SPACE answer; open-mode policy (CREATE requires WRITE,
+  write-open never fabricates a file); a source scan proving no
+  `f_mkfs`/`f_fdisk`/format call site in the adapter; 15 scripted refusal
+  paths plus 20 injected clock-fault interruption points, each asserted
+  pad-free and recoverable; `format_if_mount_failed = false` asserted through the
+  real mount config on both the success and the failure mount), and
+  `test_vdog_sd_led` 12 cases (single-owner pad, no preemption either
+  direction, forged/stale/double-release refusals with measured counters).
+  All 10 embedded test builds compile/link `[SKIPPED]` warning-free; both new
+  runners carry the standard `CONFIG_IDF_TARGET_ESP32S3` `app_main` guard.
+- **Host battery (this Mac)**: `pio test -e native` 309/309; purity + board
+  gates PASS; `tools/firmware` pytest 624 passed; `tools/contracts/tests`
+  (CI-parity contracts run) 882 passed / 5 skipped; both
+  `check_lockfiles` modes OK; `git diff --check` clean. **ZERO device
+  operations were performed** — no card was mounted, no pin was claimed, no
+  flash/monitor/port was touched; "real FAT32 card operations" and "measured
+  latency" remain Part B DEVICE evidence behind the 0.7 card preparation,
+  the 1.2 Part B bench, the 0.3/E07 GPIO21 electrical sign-off and an owner
+  release.
