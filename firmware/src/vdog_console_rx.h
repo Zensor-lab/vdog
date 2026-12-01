@@ -32,12 +32,23 @@ typedef struct {
      * drains; only consuming another byte (the LF itself included) clears
      * it. */
     bool pending_cr;
-    /* True from any disconnect observation (or the attach edge) until the
-     * ring has been sink-flushed: the driver RX ring survives SOF
-     * transitions, so bytes typed before the disconnect may still be
-     * queued and MUST NOT reach the parser of the new session. */
-    bool stale_backlog;
+    /* Bytes the stale-byte sink may STILL discard (round 6 exact-budget
+     * state machine). The driver RX ring survives SOF transitions, so
+     * pre-disconnect bytes must never reach the new session's parser — but
+     * fresh LIVE input must never be discarded either. Armed to
+     * VDOG_CONSOLE_FLUSH_CAP only on the connected->disconnected edge; any
+     * read that returns fewer bytes than requested proves the ring empty
+     * and zeroes it immediately, so a flush can never run past the old
+     * backlog into input that arrives later. 0 means clean / ring proven
+     * empty: an attach then preserves every fresh byte. */
+    size_t stale_budget;
 } vdog_console_rx_t;
+
+/* Hard caps: bytes per sink chunk / per parse drain, and the total the
+ * stale sink may ever discard for one disconnect (the driver's default RX
+ * ring capacity, USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT). */
+#define VDOG_CONSOLE_DRAIN_MAX 32u
+#define VDOG_CONSOLE_FLUSH_CAP 256u
 
 /* One Enter keypress closed by this byte (a CR, or an LF not completing a
  * CR). */
@@ -133,45 +144,56 @@ static inline vdog_console_step_t vdog_console_rx_step(bool connected)
     return connected ? VDOG_CONSOLE_STEP_PARSE : VDOG_CONSOLE_STEP_DISCARD;
 }
 
-/* Stale-backlog tracking (PR #14 round 5, P2). The driver's default RX ring
- * is 256 bytes (USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT) and is NOT cleared
- * across SOF transitions, so discarding only one bounded chunk and then
- * sleeping can hand the REMAINDER of a previous session's backlog to the
- * new session's parser if the host reconnects during the sleep (a stale CR
- * then replays and arms pending_cr against a later, independent LF). The
- * service loop therefore marks the ring stale on every disconnect
- * observation AND on the attach edge, and sink-flushes it in bounded
- * VDOG_CONSOLE_DRAIN_MAX chunks — with a tick yield per non-empty chunk —
- * to completion BEFORE parsing anything: while disconnected it keeps
- * discarding immediately (only the 500 ms idle poll waits for a proven
- * empty ring), and across reconnect it flushes until a zero-timeout read
- * returns 0 bytes or the strict per-flush ceiling below is reached. The
- * ceiling equals the RX ring capacity, so a continuously streaming new host
- * can never livelock the flush; bytes beyond the ceiling belong to the
- * live session and may be parsed. */
-#define VDOG_CONSOLE_FLUSH_CAP 256u
+/* Stale-budget state machine (PR #14 rounds 5-6, P2/P3). The driver's
+ * default RX ring is 256 bytes and is NOT cleared across SOF transitions,
+ * so pre-disconnect bytes (a lone CR included) can still sit in it when the
+ * host returns — parsing them would replay a stale Enter and swallow the
+ * new session's first lone LF. The budget makes the sink's reach EXACT:
+ * armed only when a connected->disconnected edge is observed, every sink
+ * read is capped by what the budget still allows (so the total discarded
+ * can never exceed VDOG_CONSOLE_FLUSH_CAP, even with partial chunks), and
+ * any read that returns fewer bytes than requested proves the ring empty
+ * and closes the budget on the spot — bytes arriving afterwards are LIVE
+ * session input and must be parsed, never discarded. The attach edge does
+ * NOT arm: an attach after the ring was proven empty while disconnected
+ * preserves every fresh Enter byte. */
 
-/* Disconnect/attach-edge marker: closes the delimiter session AND flags the
- * ring as possibly holding previous-session bytes. */
-static inline void vdog_console_rx_mark_stale(vdog_console_rx_t *rx)
+/* The connected->disconnected edge: arm the exact sink budget and close
+ * the delimiter session. Never called for "still disconnected" (budget 0
+ * there means proven-empty and must not be re-armed). */
+static inline void vdog_console_rx_on_disconnect(vdog_console_rx_t *rx)
 {
-    rx->stale_backlog = true;
+    rx->stale_budget = VDOG_CONSOLE_FLUSH_CAP;
     rx->pending_cr = false;
 }
 
-/* True while a sink-flush still has to run before the parser may touch the
- * ring. */
-static inline bool vdog_console_rx_need_flush(const vdog_console_rx_t *rx)
+/* Bytes the next sink chunk may read AT MOST: capped by the remaining
+ * budget so a partial chunk plus refill can never overshoot the cap. */
+static inline size_t vdog_console_rx_flush_request(const vdog_console_rx_t *rx)
 {
-    return rx->stale_backlog;
+    return (rx->stale_budget < VDOG_CONSOLE_DRAIN_MAX) ? rx->stale_budget
+                                                        : VDOG_CONSOLE_DRAIN_MAX;
 }
 
-/* Flush complete (ring proven empty by a zero-byte read, or the per-flush
- * ceiling reached): the next session starts with a clean parser state. */
-static inline void vdog_console_rx_flush_done(vdog_console_rx_t *rx)
+/* Record one sink chunk result against the budget. got < to_read (0
+ * included) means the ring held fewer bytes than asked: it is EMPTY now,
+ * so the budget closes immediately and the delimiter session resets — a
+ * further chunk (e.g. after the tick yield) could only eat fresh input. */
+static inline void vdog_console_rx_flush_account(vdog_console_rx_t *rx,
+                                                 size_t to_read, size_t got)
 {
-    rx->stale_backlog = false;
-    rx->pending_cr = false;
+    rx->stale_budget = (got < rx->stale_budget) ? (rx->stale_budget - got) : 0u;
+    if (got < to_read) {
+        rx->stale_budget = 0u;
+        rx->pending_cr = false;
+    }
+}
+
+/* True while the sink still has budget to spend, i.e. a flush must finish
+ * (bounded chunks, tick yield per chunk) before the parser may run. */
+static inline bool vdog_console_rx_flush_pending(const vdog_console_rx_t *rx)
+{
+    return rx->stale_budget > 0u;
 }
 
 #ifdef __cplusplus

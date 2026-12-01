@@ -220,12 +220,8 @@ static void vdog_boot_report_print(void)
 #define VDOG_USB_POLL_MS 50u
 #define VDOG_CONSOLE_POLL_MS 100u
 #define VDOG_CONSOLE_POLL_IDLE_MS 500u
-#define VDOG_CONSOLE_DRAIN_MAX 32u /* hard cap on ring bytes consumed (and
-                                    * therefore state-machine work done) per
-                                    * service-loop iteration: the Idle/Task
-                                    * WDT is never more than one 32-byte
-                                    * batch + one tick behind, even under a
-                                    * continuous input stream */
+/* VDOG_CONSOLE_DRAIN_MAX / VDOG_CONSOLE_FLUSH_CAP live in
+ * vdog_console_rx.h with the budget state machine that enforces them. */
 
 /* Returns the connection sample as last observed before returning, so the
  * service loop can start from it and still notice a host that arrives while
@@ -283,16 +279,17 @@ static bool vdog_console_rx_start(void)
     return true;
 }
 
-/* One bounded sink-drain chunk: up to VDOG_CONSOLE_DRAIN_MAX bytes taken
- * from the RX ring with ZERO-timeout reads and discarded — never fed to the
- * delimiter parser, never replaying. Returns the bytes consumed; 0 proves
- * the ring empty at this instant. Only ever called once the driver is
- * installed (rx_ok). */
-static size_t vdog_console_sink_chunk(void)
+/* One bounded sink-drain chunk: up to max_bytes taken from the RX ring with
+ * ZERO-timeout reads and discarded — never fed to the delimiter parser,
+ * never replaying. Callers pass vdog_console_rx_flush_request() so a chunk
+ * can never read beyond the remaining stale budget. Returns the bytes
+ * consumed; a count below max_bytes proves the ring empty at this instant.
+ * Only ever called once the driver is installed (rx_ok). */
+static size_t vdog_console_sink_chunk(size_t max_bytes)
 {
     uint8_t sink = 0u;
     size_t got = 0u;
-    while (got < VDOG_CONSOLE_DRAIN_MAX &&
+    while (got < max_bytes &&
            usb_serial_jtag_read_bytes(&sink, 1u, 0u) == 1) {
         ++got;
     }
@@ -312,18 +309,18 @@ static size_t vdog_console_sink_chunk(void)
  * (vdog_console_rx_yield_after) — consecutive short batches, each below the
  * cap, can never keep the loop fed without a blocked read, and a continuous
  * input stream can never defer the Idle tasks or the Task WDT. While
- * DISCONNECTED nothing is ever parsed or replayed: the ring is sink-drained
- * in bounded chunks with a tick yield per non-empty chunk, and only a
- * zero-byte chunk (ring proven empty) permits the idle poll — otherwise a
- * reconnect during that sleep would hand the remaining pre-disconnect
- * backlog to the parser. Across reconnect the flush continues before any
- * parse, bounded by the per-flush ring-capacity ceiling
- * (VDOG_CONSOLE_FLUSH_CAP) so a streaming host cannot livelock it. Never
+ * DISCONNECTED nothing is ever parsed or replayed: the stale sink spends
+ * its exact budget (armed only on the connected->disconnected edge) in
+ * bounded chunks with a tick yield per chunk, a short read proves the ring
+ * empty and closes the budget on the spot, and only a closed budget
+ * permits the idle poll. Across reconnect an unspent budget is finished
+ * before any parse — total discarded can never exceed
+ * VDOG_CONSOLE_FLUSH_CAP, and fresh LIVE bytes are never sunk. Never
  * returns. */
 static void vdog_console_service_loop(bool attached_at_boot)
 {
     const bool rx_ok = vdog_console_rx_start();
-    vdog_console_rx_t rx = {.pending_cr = false, .stale_backlog = false};
+    vdog_console_rx_t rx = {.pending_cr = false, .stale_budget = 0u};
     /* Start from the pre-print sample, not a fresh one: an attach during
      * the initial print must still produce the late-attach reprint. */
     bool was_connected = attached_at_boot;
@@ -331,58 +328,65 @@ static void vdog_console_service_loop(bool attached_at_boot)
     for (;;) {
         const bool connected = usb_serial_jtag_is_connected();
         if (connected && !was_connected) {
-            /* Attach edge: the ring may still hold previous-session bytes
-             * (it is not cleared across SOF transitions), so mark it stale —
-             * the flush gate below must run before the new session parses
-             * anything — then replay once for the newly attached host. */
-            vdog_console_rx_mark_stale(&rx);
-            vdog_boot_report_print(); /* host attached after boot */
+            /* Attach edge: reset the delimiter session and replay once for
+             * the newly attached host. It does NOT arm the sink budget —
+             * arming belongs to the connected->disconnected edge only, so
+             * an attach after the ring was proven empty while disconnected
+             * preserves every fresh Enter byte (round 6 P2). */
+            vdog_console_rx_session_reset(&rx);
+            vdog_boot_report_print();
+        } else if (!connected && was_connected) {
+            /* The only arming edge: give the stale sink its exact budget. */
+            vdog_console_rx_on_disconnect(&rx);
         }
         was_connected = connected;
 
         if (vdog_console_rx_step(connected) == VDOG_CONSOLE_STEP_DISCARD) {
-            /* Disconnected: mark the ring stale AND sink-drain it in one
-             * bounded chunk. The SOF monitor does not clear the driver RX
-             * ring, so pre-disconnect bytes (a lone CR included) would
-             * otherwise sit there, get parsed after a reconnect, and let a
-             * stale Enter fire a replay. A non-empty chunk proves more
-             * backlog MAY remain: yield one tick and keep discarding on the
-             * next iteration immediately (re-sampling the connection
-             * meanwhile) instead of sleeping — a reconnect during a 500 ms
-             * sleep must not hand the remainder to the parser. Only a
-             * zero-byte chunk proves the ring empty, and only then is the
-             * idle poll taken. */
-            vdog_console_rx_mark_stale(&rx);
-            const size_t chunk = rx_ok ? vdog_console_sink_chunk() : 0u;
-            if (vdog_console_rx_yield_after(chunk) == VDOG_CONSOLE_YIELD_TICK) {
-                vTaskDelay(1u);
-                continue; /* backlog proven non-empty: keep discarding */
+            /* Disconnected: spend the budget in bounded chunks if any
+             * remains. A read that returns fewer bytes than requested (0
+             * included) proves the ring empty and closes the budget on the
+             * spot, so we can never run past the old backlog; a full chunk
+             * yields one tick and continues immediately (re-sampling the
+             * connection) instead of sleeping — a reconnect during a 500 ms
+             * sleep must not hand the remainder to the parser. The idle
+             * poll is taken only with the budget closed (ring proven
+             * empty). */
+            if (vdog_console_rx_flush_pending(&rx)) {
+                const size_t to_read = vdog_console_rx_flush_request(&rx);
+                const size_t got = rx_ok ? vdog_console_sink_chunk(to_read)
+                                          : 0u;
+                vdog_console_rx_flush_account(&rx, to_read, got);
+                if (vdog_console_rx_yield_after(got) == VDOG_CONSOLE_YIELD_TICK) {
+                    vTaskDelay(1u);
+                    continue; /* budget may remain: keep discarding now */
+                }
+                /* got == 0 < to_read closed the budget on the spot */
             }
-            vdog_console_rx_flush_done(&rx); /* ring provably empty */
             vTaskDelay(pdMS_TO_TICKS(VDOG_CONSOLE_POLL_IDLE_MS));
             continue;
         }
 
-        if (vdog_console_rx_need_flush(&rx)) {
-            /* Reconnect (or a still-unfinished disconnect-time discard):
-             * finish flushing the stale ring in bounded chunks, one tick
-             * yield per chunk, BEFORE parsing anything of the new session.
-             * The strict per-flush ceiling (VDOG_CONSOLE_FLUSH_CAP = the
-             * driver's RX ring capacity) bounds this loop even if the new
-             * host is streaming continuously, so the flush can never
-             * livelock; bytes beyond the ceiling belong to the live session
-             * and may be parsed. Completing the flush also clears
-             * pending_cr for the new session. */
-            size_t flushed = 0u;
-            while (flushed < VDOG_CONSOLE_FLUSH_CAP) {
-                const size_t chunk = rx_ok ? vdog_console_sink_chunk() : 0u;
-                if (chunk == 0u) {
-                    break; /* ring empty */
+        if (vdog_console_rx_flush_pending(&rx)) {
+            /* Reconnect with an outstanding flush (budget armed but not
+             * exhausted, e.g. the host returned during a discard tick
+             * yield): finish discarding before PARSE. Each chunk reads at
+             * most vdog_console_rx_flush_request() — never more than the
+             * remaining budget — so the total discarded can never exceed
+             * VDOG_CONSOLE_FLUSH_CAP (256 bytes) even with partial chunks
+             * (round 6 P3), and a short read closes the budget immediately
+             * so fresh input arriving during a tick yield is parsed, never
+             * sunk. One tick yield per chunk keeps the Idle/Task WDT fed. */
+            while (vdog_console_rx_flush_pending(&rx)) {
+                const size_t to_read = vdog_console_rx_flush_request(&rx);
+                const size_t got = rx_ok ? vdog_console_sink_chunk(to_read)
+                                          : 0u;
+                vdog_console_rx_flush_account(&rx, to_read, got);
+                if (got == 0u) {
+                    break; /* ring empty; the account closed the budget */
                 }
-                flushed += chunk;
                 vTaskDelay(1u); /* one tick yield per bounded chunk */
             }
-            vdog_console_rx_flush_done(&rx);
+            vdog_console_rx_session_reset(&rx); /* session starts clean */
         }
 
         if (!rx_ok) {
