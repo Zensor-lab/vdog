@@ -1565,6 +1565,74 @@ void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void)
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)esp_sd_stub_ctx_count()); /* gone  */
 }
 
+/* ============ [R4-F6] the production adapter owns the 1.5 seam =========== */
+
+void test_adapter_dirs_seam_forwards_the_production_vtable(void)
+{
+    /* test_vdog_sd_dirs.c proves the core's gates and calls the f_*
+     * emulation face directly; NOTHING there ever reached the production
+     * vtable. This case drives the core's gated mkdir / rename / remove /
+     * ensure-prefix wrappers ALL the way through this translation unit's
+     * drv_dir_make / drv_file_rename / drv_file_remove — so the volume-id
+     * prefixing (fat_path), the FRESULT maps and the bounded/fatal split
+     * are all production code. The face-honest stub answers FR_NO_PATH
+     * for any path it cannot resolve on OUR volume, so the model gaining
+     * the objects is itself the forwarding proof. */
+    vdog_sd_handle_t hv;
+    vdog_sd_handle_t *h = &hv;
+    uint8_t payload[4] = {9u, 8u, 7u, 6u};
+    uint32_t committed = 0u;
+    const vdog_sd_idf_diag_t *d;
+    unsigned dm, rn, del;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&A.core));
+
+    /* ensure_prefix through the production seam: the prefix dir exists on
+     * the model only because the adapter prepended the volume id. */
+    dm = FAKE_SD.dir_make_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_ensure_prefix(&A.core));
+    TEST_ASSERT_TRUE(FAKE_SD.dir_make_calls > dm);
+    TEST_ASSERT_TRUE(fake_sd_dir_exists("/recordings")); /* core default   */
+
+    /* mkdir, create+write+close, rename and remove all forward. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mkdir(&A.core, "/recordings/sub"));
+    TEST_ASSERT_TRUE(fake_sd_dir_exists("/recordings/sub"));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&A.core,
+                                                         "/recordings/sub/a.bin", 1u, 1u, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_write(&A.core, h, payload, 4u, &committed));
+    TEST_ASSERT_EQUAL_UINT32(4u, committed);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&A.core, h));
+    rn = FAKE_SD.file_rename_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_rename(&A.core, "/recordings/sub/a.bin",
+                                                 "/recordings/sub/b.bin"));
+    TEST_ASSERT_EQUAL_UINT(rn + 1u, FAKE_SD.file_rename_calls);
+    TEST_ASSERT_TRUE(fake_sd_file_exists("/recordings/sub/b.bin"));
+    TEST_ASSERT_FALSE(fake_sd_file_exists("/recordings/sub/a.bin"));
+
+    /* An FR_DENIED from the SDK face maps to the BOUNDED core refusal:
+     * the session stays QUALIFIED (a refusal is never a session fault). */
+    esp_sd_stub_f_rename_rc = FR_DENIED;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED,
+                          vdog_sd_rename(&A.core, "/recordings/sub/b.bin",
+                                         "/recordings/sub/c.bin"));
+    esp_sd_stub_f_rename_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&A.core));
+    d = vdog_sd_idf_diag(); /* the raw verdict is recorded, not invented   */
+    TEST_ASSERT_NOT_NULL(d);
+    TEST_ASSERT_EQUAL_INT((int)FR_DENIED, d->last_file_err);
+
+    /* remove forwards; a name that is not on the volume answers the
+     * bounded NOT_FOUND through the production map. */
+    del = FAKE_SD.file_remove_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&A.core, "/recordings/sub/b.bin"));
+    TEST_ASSERT_EQUAL_UINT(del + 1u, FAKE_SD.file_remove_calls);
+    TEST_ASSERT_FALSE(fake_sd_file_exists("/recordings/sub/b.bin"));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NOT_FOUND,
+                          vdog_sd_remove(&A.core, "/recordings/sub/ghost.bin"));
+}
+
 #else /* ESP_PLATFORM: compile-only qualification (never run on target). */
 
 void test_adapter_second_owner_refused(void);
@@ -1635,6 +1703,7 @@ void test_adapter_unmount_path_failure_frees_card_once(void) {}
 void test_adapter_aliased_unmount_lower_drive_alias(void) {}
 void test_adapter_parked_rollback_releases_spi_device(void) {}
 void test_adapter_stub_catches_dangling_fatfs_unmount(void) {}
+void test_adapter_dirs_seam_forwards_the_production_vtable(void) {}
 void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void) {}
 void test_adapter_aliased_unmount_pins_and_recycles_card(void) {}
 void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void) {}

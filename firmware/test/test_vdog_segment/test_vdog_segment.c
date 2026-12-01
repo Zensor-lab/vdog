@@ -1,0 +1,622 @@
+/*
+ * Host (native environment) tests for the vdog portable indexed segment
+ * writer (package 1.5, docs/plans/1.5-assignment.md §4.5). Run with:
+ *   pio test -d firmware -e native          (HOST evidence only)
+ *
+ * The suite drives the REAL vdog_sd core over the scripted fake_fs
+ * medium plus the REAL writer — "real module, fake world" as in 1.4.
+ * This TU owns the runner, setUp/tearDown and the H (happy path) and
+ * T (timestamp) batteries; the C/S batteries live in
+ * test_vdog_segment_cutover.c and F/E in test_vdog_segment_faults.c,
+ * G/P in test_vdog_segment_contract.c.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "unity.h"
+
+#include "fake_fs.h"
+#include "vdog_hash.h"
+#include "vdog_sd.h"
+#include "vdog_segment.h"
+
+extern int vdog_segment_cpp_smoke(void);
+void test_segment_cpp_smoke(void);
+
+/* cross-TU battery cases (runner lives here, cases live beside their
+ * subject) */
+void test_cutover_time_target(void);
+void test_cutover_hard_cap(void);
+void test_cutover_payload_limit(void);
+void test_cutover_frame_limit(void);
+void test_cutover_index_limit(void);
+void test_cutover_reason_codes_begin_again(void);
+void test_s_frame_size_gate(void);
+void test_s_malformed_gate(void);
+void test_s_limits_gate(void);
+void test_s_init_envelope(void);
+void test_s_state_machine(void);
+void test_s_id_validators(void);
+void test_s_label_clock_validators(void);
+void test_s_final_path_builder(void);
+void test_f_partial_write_repaired(void);
+void test_f_sync_failures_retryable_before_budget(void);
+void test_f_frame0_anchor_retry_burns_id(void);
+void test_f_index_write_failure_keeps_pairing(void);
+void test_f_repair_truncate_failure_faults(void);
+void test_f_sync_after_card_gone_faults(void);
+void test_f_clock_failure_preserves_persisted(void);
+void test_f_finalize_failure_keeps_prior_record(void);
+void test_f_cutover_cut_flag_when_republish_fails(void);
+void test_cutover_oversized_frame_drops_size(void);
+void test_f_silent_drop_not_finalized(void);
+void test_f_rename_fault_keeps_tmp(void);
+void test_f_sync_budget_storage_fault(void);
+void test_f_power_loss_survives_reresolve(void);
+void test_f_writer_refused_while_sd_degraded(void);
+void test_f_active_publish_write_fault_terminates(void);
+void test_f_finalize_close_failure_keeps_prior_record(void);
+void test_f_finalize_index_close_failure_keeps_prior_record(void);
+void test_f_finalize_close_fatal_tears_down_session(void);
+void test_f_payload_sync_failure_defers_index_sync(void);
+void test_f_durable_pair_matches_durable_acks(void);
+void test_f_unpersisted_unknown_start_faults(void);
+void test_f_unpersisted_window_from_first_dirty_frame(void);
+void test_f_unpersisted_late_completion_faults(void);
+void test_f_finalize_payload_flush_and_close_fail_pair(void);
+void test_f_clock_failure_still_flushes_before_the_ack(void);
+void test_f_deadline_breached_during_the_flush(void);
+void test_f_finalize_advances_the_persisted_ack(void);
+void test_f_fatal_payload_flush_leaves_no_dangling_index_line(void);
+void test_f_finalize_flush_fail_safe_with_failing_truncates(void);
+void test_f_stage_overflow_drains_through_a_pass(void);
+void test_f_finalize_deadline_breach_records_storage_fault(void);
+void test_f_finalize_within_budget_keeps_caller_reason(void);
+void test_f_cutover_deadline_breach_records_storage_fault(void);
+void test_f_sync_cadence_anchored_at_pass_start(void);
+void test_f_partial_rollback_after_lost_batch_keeps_pairing(void);
+void test_f_emit_rollback_failure_faults_closed(void);
+void test_f_full_stage_drain_faults_on_retry_budget(void);
+void test_f_full_stage_drain_faults_on_age_budget(void);
+void test_f_full_stage_drain_past_deadline_rejects_frame(void);
+void test_f_cutover_failed_finalize_leaves_cut_clear(void);
+void test_f_terminal_fault_preserved_over_drain_budget(void);
+void test_f_unknown_start_faults_when_not_due(void);
+void test_f_unknown_start_latched_at_sync_ack(void);
+void test_f_double_publish_keeps_both_records(void);
+void test_f_handoff_queue_evicts_oldest_when_starved(void);
+void test_f_failed_finalize_leaves_queue_untouched(void);
+void test_cutover_index_cap_frame0_form(void);
+void test_g_baseline_payload_index_bytes(void);
+void test_g_index_line_exact(void);
+void test_g_active_json_unknown_clock_exact(void);
+void test_g_active_json_phone_clock_exact(void);
+void test_g_no_checksums_manifest_writer(void);
+void test_p_chunking_bounded_window(void);
+void test_p_zero_driver_calls_finalized(void);
+void test_p_hooks_order_and_clock_map(void);
+void test_p_error_code_pairwise_distinct(void);
+
+static vdog_sd_t SD;
+static vdog_sd_config_t CFG;
+static vdog_segment_t W;
+static vdog_segment_config_t SCFG;
+
+static uint8_t FRAME[1024];
+
+void setUp(void)
+{
+    ffs_reset();
+}
+
+void tearDown(void)
+{
+}
+
+/* Configure + mount the REAL sd core over fake_fs, then bind the writer
+ * with a known-good media-v1 config. Chunk 512 keeps the O(1)-memory
+ * ceiling tight (every driver write window must stay <= this). Shared
+ * across the package's TUs (one runner owns setUp/tearDown). */
+void seg_default_cfg(vdog_segment_config_t *c)
+{
+    vdog_segment_config_default(c);
+    strcpy(c->device_id, "0123456789abcdef0123456789abcdef");
+    strcpy(c->boot_id, "b8923b565f8f13e7a4938196677b17b0");
+    c->width = 64u;
+    c->height = 64u;
+    c->nominal_fps = 15u;
+    c->jpeg_quality = 40u;
+    c->firmware_version = "0.1.0";
+    c->hardware_revision = "xiao-esp32s3-sense-proto-a";
+    c->now_us = ffs_now_us;
+    c->now_ctx = NULL;
+}
+
+void seg_up_card(void)
+{
+    ffs_scenario_fat32(4u * 1024u * 1024u);
+    (void)vdog_sd_shutdown(&SD); /* idempotent from every state           */
+    memset(&CFG, 0, sizeof(CFG));
+    CFG.pins = vdog_sd_reviewed_map;
+    CFG.spi_hz = 40000000u;
+    CFG.spi_mode = 0u;
+    CFG.cs_pull_up = 1u;
+    CFG.chunk_max = 512u;
+    CFG.stall_timeout_us = 1000000u;
+    CFG.record_prefix = VDOG_SEG_CLIP_PREFIX;
+    CFG.now_us = ffs_now_us;
+    CFG.now_ctx = NULL;
+    CFG.drv = fake_fs_driver();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&SD));
+
+    seg_default_cfg(&SCFG);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+}
+
+vdog_sd_t *seg_sd(void) { return &SD; }
+vdog_segment_t *seg_writer(void) { return &W; }
+uint8_t *seg_frame_buf(void) { return FRAME; }
+
+/* One-shot lowercase-hex digest helper (shared by the package TUs). */
+int seg_sha_hex(const uint8_t *data, size_t len,
+                char out[VDOG_SHA256_HEX_CHARS + 1u])
+{
+    uint8_t dig[VDOG_SHA256_DIGEST_BYTES];
+    if (vdog_sha256_one_shot(data, len, dig) != VDOG_OK) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return vdog_sha256_to_hex(dig, out);
+}
+
+static void seg_ready(void)
+{
+    seg_up_card();
+}
+
+/* SOI/EOI-honest synthetic frame (the writer checks signatures only). */
+void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed)
+{
+    uint32_t i;
+    TEST_ASSERT_TRUE(len >= 4u);
+    b[0] = 0xFFu;
+    b[1] = 0xD8u;
+    for (i = 2u; i + 2u < len; ++i) {
+        b[i] = (uint8_t)(seed + i * 7u);
+    }
+    b[len - 2u] = 0xFFu;
+    b[len - 1u] = 0xD9u;
+}
+
+static void clip_path(char *out, size_t cap, const char *name)
+{
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id, dir));
+    TEST_ASSERT_TRUE(strlen(dir) + 1u + strlen(name) + 1u <= cap);
+    strcpy(out, dir);
+    strcat(out, "/");
+    strcat(out, name);
+}
+
+static int app(vdog_segment_t *w, const uint8_t *data, uint32_t len,
+               uint64_t t_us, uint8_t *cut)
+{
+    return vdog_segment_append(w, data, (size_t)len, t_us, cut);
+}
+
+/* ---- H — happy paths ------------------------------------------------------ */
+
+void test_seg_begin_writes_zero_bytes(void)
+{
+    unsigned snap[FFS_OP_COUNT];
+    uint8_t cut = 9u;
+    seg_ready();
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    /* [v2 M2] lazy frame-0: begin allocated the ID but touched NO ONE. */
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(&W));
+    {
+        char id[VDOG_SEG_ID_CHARS + 1u];
+        char dir[VDOG_SD_PATH_MAX + 1u];
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id, dir));
+        TEST_ASSERT_EQUAL_STRING_LEN(
+            "b8923b565f8f13e7a4938196677b17b0-00000000", id, 41u);
+        TEST_ASSERT_EQUAL_STRING("/vdog/v1/clips/"
+                                 "b8923b565f8f13e7a4938196677b17b0-00000000",
+                                 dir);
+    }
+    (void)cut;
+}
+
+/* Four baseline-equivalent frames, honest SOI/EOI, closed cleanly. */
+static void app_n(uint32_t n, uint32_t base_len)
+{
+    uint8_t cut;
+    uint32_t i;
+    for (i = 0u; i < n; ++i) {
+        seg_mkframe(FRAME, base_len + i * 11u, i);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+            app(&W, FRAME, base_len + i * 11u, FFS_clock + i * 66667ull, &cut));
+        TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    }
+}
+
+void test_seg_happy_close_contract(void)
+{
+    vdog_segment_final_t fin;
+    vdog_segment_metrics_t m;
+    uint8_t buf[8192];
+    char sha[VDOG_SHA256_HEX_CHARS + 1u];
+    char path[VDOG_SD_PATH_MAX + 32u];
+    int n;
+
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    app_n(4u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_close(&W, VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FINALIZED, vdog_segment_state(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&W, &fin));
+    TEST_ASSERT_EQUAL_UINT32(4u, fin.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(400u + 411u + 422u + 433u, fin.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64(0u, fin.dropped_frames);
+    TEST_ASSERT_EQUAL_UINT8(0u, fin.recovered); /* 1.5 never claims recovery */
+
+    /* [v2 §4.4] close FLUSHES+SYNCES+CLOSES and freezes the handoff
+     * record, but the .part names and active.json STAY: rename,
+     * active-removal, manifest and catalog are Stage 1.6's job. */
+    clip_path(path, sizeof(path), "video.mjpg.part");
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT((int)fin.payload_bytes, n);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, seg_sha_hex(buf, (size_t)n, sha));
+    TEST_ASSERT_EQUAL_STRING(sha, fin.payload_sha256); /* digest == bytes   */
+    clip_path(path, sizeof(path), "frames.jsonl.part");
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT((int)fin.index_bytes, n);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, seg_sha_hex(buf, (size_t)n, sha));
+    TEST_ASSERT_EQUAL_STRING(sha, fin.index_sha256);
+    clip_path(path, sizeof(path), "active.json");
+    TEST_ASSERT_NOT_NULL(ffs_find(path)); /* 1.6 removes it, not us        */
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&W, &m));
+    TEST_ASSERT_EQUAL_UINT64(4u, m.frames_retained);
+    TEST_ASSERT_EQUAL_UINT64(0u, m.frames_dropped_ts);
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_open_file_violations); /* B2 structural */
+
+    /* consume -> a second begin takes the NEXT seq */
+    vdog_segment_finalized_consume(&W);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    {
+        char id[VDOG_SEG_ID_CHARS + 1u];
+        char dir[VDOG_SD_PATH_MAX + 1u];
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id, dir));
+        TEST_ASSERT_EQUAL_STRING("b8923b565f8f13e7a4938196677b17b0-00000001", id);
+    }
+}
+
+void test_seg_call_order_active_before_payload(void)
+{
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    app_n(1u, 400u);
+    /* [v2 M1] the active record must be committed BEFORE any payload or
+     * index byte reaches the medium: the first open of the clip's files
+     * is active.json. */
+    {
+        char active[VDOG_SD_PATH_MAX + 32u];
+        char pay[VDOG_SD_PATH_MAX + 32u];
+        int i_active, i_pay;
+        clip_path(active, sizeof(active), "active.json.tmp");
+        clip_path(pay, sizeof(pay), "video.mjpg.part");
+        i_active = ffs_log_find(FFS_OP_OPEN, active, 0u);
+        i_pay = ffs_log_find(FFS_OP_OPEN, pay, 0u);
+        TEST_ASSERT_TRUE(i_active >= 0);
+        TEST_ASSERT_TRUE(i_pay >= 0);
+        TEST_ASSERT_TRUE(i_active < i_pay);
+    }
+}
+
+void test_seg_zero_frame_close_leaves_nothing(void)
+{
+    unsigned before;
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    before = ffs_node_count();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_close(&W, VDOG_SEG_CLOSE_SHUTDOWN));
+    /* media §4: never finalize an empty clip — dispose, zero residue. */
+    TEST_ASSERT_EQUAL_UINT(before, ffs_node_count());
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_IDLE, vdog_segment_state(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_segment_finalized(&W, NULL));
+}
+
+void test_seg_abort_disposes_and_advances_seq(void)
+{
+    char id1[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    unsigned before;
+
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    before = ffs_node_count(); /* lazy frame-0: begin created NOTHING      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_abort(&W));
+    TEST_ASSERT_EQUAL_UINT(before, ffs_node_count()); /* zero residue      */
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_IDLE, vdog_segment_state(&W));
+    (void)id1;
+    /* [v2 Q2] an issued ID is NEVER handed out again, even when the
+     * attempt aborted before frame 0 landed: the next begin advances.  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    {
+        char id2[VDOG_SEG_ID_CHARS + 1u];
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id2, dir));
+        TEST_ASSERT_EQUAL_STRING("b8923b565f8f13e7a4938196677b17b0-00000001", id2);
+    }
+}
+
+void test_seg_abort_after_frames_faults(void)
+{
+    unsigned snap[FFS_OP_COUNT];
+    uint8_t cut;
+
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    app_n(2u, 400u); /* frames ARE durable: dropping them breaks pairing   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_abort(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(&W));
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED, vdog_segment_begin(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED,
+                          app(&W, FRAME, 400u, FFS_clock, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED,
+                          vdog_segment_close(&W, VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap)); /* no driver I/O   */
+}
+
+void test_seg_frame0_failure_advances_seq(void)
+{
+    char id1[VDOG_SEG_ID_CHARS + 1u];
+    char id2[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    uint8_t cut;
+
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id1, dir));
+    /* First payload write lands nothing (media lie) -> append fails.   */
+    FFS_write_silent = 1;
+    seg_mkframe(FRAME, 420u, 0u);
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, app(&W, FRAME, 420u, FFS_clock, &cut));
+    TEST_ASSERT_NOT_EQUAL(VDOG_SEGMENT_FAULT, vdog_segment_state(&W));
+    /* [R1-H3] The frame-0 attempt BURNED this clip_id: the writer left
+     * ACTIVE — a later append cannot reuse it, only begin() can.        */
+    if (vdog_segment_state(&W) == VDOG_SEGMENT_ACTIVE) {
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                              app(&W, FRAME, 420u, FFS_clock, &cut));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_abort(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(&W, id2, dir));
+    TEST_ASSERT_TRUE(strcmp(id1, id2) != 0); /* [v2 Q2] never reused       */
+}
+
+void test_seg_sync_api_passes(void)
+{
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    app_n(2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(&W));
+    {
+        vdog_segment_metrics_t m;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&W, &m));
+        TEST_ASSERT_TRUE(m.sync_passes >= 1u);
+    }
+    /* persisted-frame counter advances with every committed sync pass   */
+    TEST_ASSERT_EQUAL_UINT32(2u, vdog_segment_persisted_frames(&W));
+}
+
+/* ---- T — timestamp policy -------------------------------------------------- */
+
+void test_t_first_frame_relative_zero(void)
+{
+    vdog_segment_final_t fin;
+    uint8_t buf[4096];
+    uint8_t cut;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    int n;
+
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    /* The writer anchors at the FIRST accepted frame whatever its
+     * absolute clock says (media §2: t_us is relative to segment start). */
+    seg_mkframe(FRAME, 400u, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app(&W, FRAME, 400u, 987654321ull, &cut));
+    seg_mkframe(FRAME, 400u, 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app(&W, FRAME, 400u, 987654321ull + 50ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_close(&W, VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&W, &fin));
+    clip_path(path, sizeof(path), "frames.jsonl.part");
+    n = ffs_read_back(path, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"t_us\":0"));
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"t_us\":50"));
+}
+
+void test_t_backwards_and_equal_dropped(void)
+{
+    vdog_segment_metrics_t m;
+    uint8_t cut;
+
+    seg_ready();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    seg_mkframe(FRAME, 400u, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app(&W, FRAME, 400u, 1000ull, &cut));
+    seg_mkframe(FRAME, 401u, 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app(&W, FRAME, 401u, 2000ull, &cut));
+    seg_mkframe(FRAME, 402u, 2u);
+    /* backwards -> DISTINCT drop return (plan v2 L2)                    */
+    TEST_ASSERT_EQUAL_INT(VDOG_SEG_DROPPED_TS, app(&W, FRAME, 402u, 1500ull, &cut));
+    /* equal (tie) -> also dropped, monotonic strictly-increasing index   */
+    TEST_ASSERT_EQUAL_INT(VDOG_SEG_DROPPED_TS, app(&W, FRAME, 402u, 1500ull, &cut));
+    /* beyond UINT53_MAX is not representable in the JSON contract         */
+    TEST_ASSERT_EQUAL_INT(VDOG_SEG_DROPPED_TS,
+                          app(&W, FRAME, 402u, VDOG_SEG_UINT53_MAX + 1ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&W, &m));
+    TEST_ASSERT_EQUAL_UINT64(2u, m.frames_retained);
+    TEST_ASSERT_EQUAL_UINT64(3u, m.frames_dropped_ts);
+    TEST_ASSERT_EQUAL_UINT64(0u, m.frames_dropped_size);
+    TEST_ASSERT_EQUAL_UINT64(0u, m.frames_dropped_bad);
+}
+
+void test_t_clock_failure_never_silently_skips_sync(void)
+{
+    vdog_segment_metrics_t m;
+    uint8_t cut;
+    uint32_t i;
+
+    seg_ready();
+    /* Writer gets its OWN clock hook so the sd telemetry is untouched:
+     * it dies on call #3 (unpersisted-stamp, cadence, sync-stamp) —
+     * the writer must treat an unusable clock as DUE (force the pass),
+     * never as "not yet due".                                           */
+    SCFG.now_us = ffs_wclock_us;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+    FFS_wfail_at = 3;
+    for (i = 0u; i < 6u; ++i) {
+        seg_mkframe(FRAME, 400u, (uint8_t)i);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, app(&W, FRAME, 400u, i * 66667ull, &cut));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&W, &m));
+    TEST_ASSERT_TRUE(m.clock_failures >= 1u);
+    TEST_ASSERT_TRUE(m.sync_passes >= 1u); /* cadence was NOT starved      */
+}
+
+void test_t_uint53_hook_order(void)
+{
+    /* capture_order_start above UINT53_MAX would emit a JSON number the
+     * contract cannot parse — the sequential fallback refuses begin
+     * with a bounded code and ZERO media writes (plan v2 Q5).            */
+    seg_ready();
+    SCFG.capture_order_start = VDOG_SEG_UINT53_MAX + 1ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_CONFIG,
+                          vdog_segment_init(&W, &SD, &SCFG));
+    /* exactly UINT53_MAX is representable and accepted                    */
+    SCFG.capture_order_start = VDOG_SEG_UINT53_MAX;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
+}
+
+/* ---- runner ---------------------------------------------------------------- */
+
+#define SEG_TEST_LIST(X)                                                      \
+    X(test_seg_begin_writes_zero_bytes)                                       \
+    X(test_seg_happy_close_contract)                                          \
+    X(test_seg_call_order_active_before_payload)                              \
+    X(test_seg_zero_frame_close_leaves_nothing)                               \
+    X(test_seg_abort_disposes_and_advances_seq)                                 \
+    X(test_seg_abort_after_frames_faults)                                   \
+    X(test_seg_frame0_failure_advances_seq)                                     \
+    X(test_seg_sync_api_passes)                                               \
+    X(test_t_first_frame_relative_zero)                                       \
+    X(test_t_backwards_and_equal_dropped)                                     \
+    X(test_t_clock_failure_never_silently_skips_sync)                         \
+    X(test_t_uint53_hook_order)                                               \
+    X(test_cutover_time_target)                                               \
+    X(test_cutover_hard_cap)                                                  \
+    X(test_cutover_payload_limit)                                             \
+    X(test_cutover_frame_limit)                                               \
+    X(test_cutover_oversized_frame_drops_size)                                \
+    X(test_cutover_index_limit)                                               \
+    X(test_cutover_reason_codes_begin_again)                                  \
+    X(test_s_frame_size_gate)                                                 \
+    X(test_s_malformed_gate)                                                  \
+    X(test_s_limits_gate)                                                     \
+    X(test_s_init_envelope)                                                   \
+    X(test_s_state_machine)                                                   \
+    X(test_s_id_validators)                                                   \
+    X(test_s_label_clock_validators)                                          \
+    X(test_s_final_path_builder)                                              \
+    X(test_f_partial_write_repaired)                                          \
+    X(test_f_sync_failures_retryable_before_budget)                           \
+    X(test_f_frame0_anchor_retry_burns_id)                                    \
+    X(test_f_index_write_failure_keeps_pairing)                               \
+    X(test_f_repair_truncate_failure_faults)                                  \
+    X(test_f_sync_after_card_gone_faults)                                     \
+    X(test_f_clock_failure_preserves_persisted)                               \
+    X(test_f_finalize_failure_keeps_prior_record)                             \
+    X(test_f_cutover_cut_flag_when_republish_fails)                           \
+    X(test_f_silent_drop_not_finalized)                                       \
+    X(test_f_rename_fault_keeps_tmp)                                          \
+    X(test_f_sync_budget_storage_fault)                                       \
+    X(test_f_power_loss_survives_reresolve)                                   \
+    X(test_f_writer_refused_while_sd_degraded)                                \
+    X(test_f_active_publish_write_fault_terminates)                           \
+    X(test_f_finalize_close_failure_keeps_prior_record)                       \
+    X(test_f_finalize_index_close_failure_keeps_prior_record)                 \
+    X(test_f_finalize_close_fatal_tears_down_session)                         \
+    X(test_f_payload_sync_failure_defers_index_sync)                          \
+    X(test_f_durable_pair_matches_durable_acks)                               \
+    X(test_f_unpersisted_unknown_start_faults)                                \
+    X(test_f_unpersisted_window_from_first_dirty_frame)                       \
+    X(test_f_unpersisted_late_completion_faults)                              \
+    X(test_f_finalize_payload_flush_and_close_fail_pair)                      \
+    X(test_f_clock_failure_still_flushes_before_the_ack)                      \
+    X(test_f_deadline_breached_during_the_flush)                              \
+    X(test_f_finalize_advances_the_persisted_ack)                             \
+    X(test_f_fatal_payload_flush_leaves_no_dangling_index_line)                                                            \
+    X(test_f_finalize_flush_fail_safe_with_failing_truncates)                                                            \
+    X(test_f_stage_overflow_drains_through_a_pass)                                                            \
+    X(test_f_finalize_deadline_breach_records_storage_fault)                                                            \
+    X(test_f_finalize_within_budget_keeps_caller_reason)                                                            \
+    X(test_f_cutover_deadline_breach_records_storage_fault)                                                            \
+    X(test_f_sync_cadence_anchored_at_pass_start)                                                            \
+    X(test_f_partial_rollback_after_lost_batch_keeps_pairing)                                                            \
+    X(test_f_emit_rollback_failure_faults_closed)                                                            \
+    X(test_f_full_stage_drain_faults_on_retry_budget)                                                            \
+    X(test_f_full_stage_drain_faults_on_age_budget)                                                            \
+    X(test_f_full_stage_drain_past_deadline_rejects_frame)                                                            \
+    X(test_f_cutover_failed_finalize_leaves_cut_clear)                                                            \
+    X(test_f_terminal_fault_preserved_over_drain_budget)                                                            \
+    X(test_f_unknown_start_faults_when_not_due)                                                            \
+    X(test_f_unknown_start_latched_at_sync_ack)                                                            \
+    X(test_f_double_publish_keeps_both_records)                                                            \
+    X(test_f_handoff_queue_evicts_oldest_when_starved)                                                            \
+    X(test_f_failed_finalize_leaves_queue_untouched)                                                            \
+    X(test_cutover_index_cap_frame0_form)                                     \
+    X(test_g_baseline_payload_index_bytes)                                    \
+    X(test_g_index_line_exact)                                                \
+    X(test_g_active_json_unknown_clock_exact)                                 \
+    X(test_g_active_json_phone_clock_exact)                                   \
+    X(test_g_no_checksums_manifest_writer)                                    \
+    X(test_p_chunking_bounded_window)                                         \
+    X(test_p_zero_driver_calls_finalized)                                     \
+    X(test_p_hooks_order_and_clock_map)                                       \
+    X(test_p_error_code_pairwise_distinct)
+
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+/* Embedded build-only contract (compile/link qualification, NEVER run in
+ * this stage: no card, no pins, no storage I/O). */
+void app_main(void)
+{
+    UnityBegin("test/test_vdog_segment/test_vdog_segment.c");
+#define X(name) RUN_TEST(name);
+    SEG_TEST_LIST(X)
+#undef X
+    RUN_TEST(test_segment_cpp_smoke);
+    (void)UnityEnd();
+}
+#else
+int main(void)
+{
+    UnityBegin("test/test_vdog_segment/test_vdog_segment.c");
+#define X(name) RUN_TEST(name);
+    SEG_TEST_LIST(X)
+#undef X
+    RUN_TEST(test_segment_cpp_smoke);
+    return (int)UnityEnd();
+}
+#endif

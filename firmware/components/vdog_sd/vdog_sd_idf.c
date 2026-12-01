@@ -1281,6 +1281,47 @@ static int drv_file_remove(void *ctx, const char *path)
     return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
 }
 
+/* Stage 1.5 (plan 1.5 D1): ONE directory per call — the pinned FatFs
+ * f_mkdir is NOT recursive (FF_FS_MINIMIZE 0 keeps it; a missing parent
+ * answers FR_NO_PATH, mapped bounded NOT_FOUND, exactly as the core's
+ * ensure_prefix walk expects), and an existing path answers FR_EXIST
+ * mapped bounded EXISTS so the writer can refuse ID collisions. The
+ * core has already passed path hygiene; fat_path adds the volume id. */
+static int drv_dir_make(void *ctx, const char *path)
+{
+    char full[VDOG_SD_PATH_MAX + 16u];
+    FRESULT fr;
+    (void)ctx;
+    if (path == NULL || fat_path(path, full, sizeof(full)) != 0) {
+        return VDOG_SD_DRV_STATE;
+    }
+    fr = f_mkdir(full);
+    s_diag.last_file_err = (int)fr;
+    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
+}
+
+/* Stage 1.5 (plan 1.5 D1/B2): same-volume rename. The pinned ff.c
+ * refuses an existing destination (FR_EXIST → bounded EXISTS) and the
+ * core has ALREADY refused any rename touching a live-open path (the
+ * pinned FF_FS_LOCK is 0: no enforcement below, so the flush-CLOSE-
+ * then-rename order is the contract and the core owns it). */
+static int drv_file_rename(void *ctx, const char *path_old,
+                           const char *path_new)
+{
+    char old_full[VDOG_SD_PATH_MAX + 16u];
+    char new_full[VDOG_SD_PATH_MAX + 16u];
+    FRESULT fr;
+    (void)ctx;
+    if (path_old == NULL || path_new == NULL ||
+        fat_path(path_old, old_full, sizeof(old_full)) != 0 ||
+        fat_path(path_new, new_full, sizeof(new_full)) != 0) {
+        return VDOG_SD_DRV_STATE;
+    }
+    fr = f_rename(old_full, new_full);
+    s_diag.last_file_err = (int)fr;
+    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
+}
+
 /* Session quiesce (reviews 1.4 R3-4 + R4-3): the core calls this LAST on
  * every session teardown — after every handle close (each may flush dirty
  * bytes to the medium), after the filesystem unmount, and after the card
@@ -1327,6 +1368,8 @@ static const vdog_sd_driver_t s_driver = {
     drv_file_close,
     drv_file_remove,
     drv_session_quiesce,
+    drv_dir_make,    /* stage 1.5 optional entries (plan 1.5 D1)            */
+    drv_file_rename,
 };
 
 const vdog_sd_driver_t *vdog_sd_idf_driver(void)

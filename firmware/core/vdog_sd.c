@@ -211,6 +211,7 @@ static void teardown_resources(vdog_sd_t *sd)
             sd->slots[i].gen += 1u;
             sd->slots[i].offset = 0u;
             sd->slots[i].writable = 0u;
+            sd->slots[i].path[0] = '\0'; /* stage 1.5 open-path ledger */
             if (sd->cfg.drv != NULL && sd->cfg.drv->file_close != NULL) {
                 (void)sd->cfg.drv->file_close(sd->cfg.drv->ctx, fid);
             }
@@ -764,6 +765,53 @@ static int scratch_family_match(const char *path, const char *base)
 
 /* ---- path hygiene (plan v2 F4) ------------------------------------------ */
 
+/* [R5-2] ONE canonical-name rule set, shared by path_is_clean AND the
+ * configured-prefix walk so no entry point is looser than another. The
+ * pinned ff.c normalizes a path component BEFORE it looks the entry up:
+ * "Snip off trailing spaces and dots if exist" (ff.c:2940-2942) and
+ * "Remove leading spaces" (ff.c:2949), while IsTerminator() treats every
+ * byte below ' ' as end-of-name (ff.c:53/2915) and the generated 8.3 form
+ * folds "FOO~1EXT" onto the same entry (ff.c:2934/3034). So all of
+ * "foo", "foo.", "foo  ", " foo", "foo\tx" and "FOO~1TXT" resolve to the
+ * SAME directory entry — and with FF_FS_LOCK = 0 the open-path ledger and
+ * the self-rename guard are the only protection, both of which compare
+ * case-folded STRINGS. An alias that reaches the driver could therefore
+ * rename or remove an OPEN recording past those guards, so every alias
+ * spelling is refused at hygiene with zero driver calls, and every name
+ * the volume can resolve stays distinct in the ledger. */
+static int name_elem_is_canonical(const char *s, size_t start, size_t end)
+{
+    const size_t elen = end - start;
+    size_t k;
+
+    if (elen == 0u) {
+        return 0;                                  /* empty element / "//" */
+    }
+    if (elen == 1u && s[start] == '.') {
+        return 0;                                                  /* "."  */
+    }
+    if (elen == 2u && s[start] == '.' && s[start + 1u] == '.') {
+        return 0;                                                 /* ".." */
+    }
+    if (s[start] == ' ' || s[end - 1u] == ' ' || s[end - 1u] == '.') {
+        return 0;                    /* leading space / trailing space|dot */
+    }
+    for (k = start; k < end; ++k) {
+        if ((unsigned char)s[k] < (unsigned char)' ' ||
+            (unsigned char)s[k] > (unsigned char)0x7E) {
+            return 0; /* [R6-3] non-printable ASCII (control bytes end a
+                       * FatFs name; >= 0x7F — DEL and the OEM/CP437 face
+                       * the pinned volume uppercases through Unicode —
+                       * leaves the ASCII-folding open-path ledger unable
+                       * to recognise a later alias of the same entry)   */
+        }
+        if (s[k] == '~') {
+            return 0;                         /* "FOO~1EXT" 8.3 alias      */
+        }
+    }
+    return 1;
+}
+
 static int path_is_clean(const vdog_sd_t *sd, const char *path)
 {
     size_t len = 0u;
@@ -785,20 +833,13 @@ static int path_is_clean(const vdog_sd_t *sd, const char *path)
     if (path[0] != '/') {
         return 0; /* absolute in-volume paths only                     */
     }
-    /* Element scan: reject empty, "." and ".." elements (traversal). */
+    /* Element scan: every component must answer the SAME canonical-name
+     * rules the pinned FatFs applies before it resolves a path [R5-2]. */
     elem_start = 1u;
     for (i = 1u; i <= len; ++i) {
         if (i == len || path[i] == '/') {
-            const size_t elen = i - elem_start;
-            if (elen == 0u) {
-                return 0;                       /* empty element / //    */
-            }
-            if (elen == 1u && path[elem_start] == '.') {
-                return 0;                       /* "." element           */
-            }
-            if (elen == 2u && path[elem_start] == '.' &&
-                path[elem_start + 1u] == '.') {
-                return 0;                       /* ".." traversal        */
+            if (!name_elem_is_canonical(path, elem_start, i)) {
+                return 0;
             }
             elem_start = i + 1u;
         }
@@ -1452,6 +1493,9 @@ int vdog_sd_open_recording(vdog_sd_t *sd, const char *path, uint8_t create,
     sd->slots[i].session = sd->session;
     sd->slots[i].offset = 0u;
     sd->slots[i].writable = (write_access != 0u) ? 1u : 0u;
+    /* Open-path ledger (stage 1.5 B2): the hygiene gate already proved
+     * len <= VDOG_SD_PATH_MAX, so this copy always fits with the NUL. */
+    memcpy(sd->slots[i].path, path, strlen(path) + 1u);
     out_handle->magic = VDOG_SD_HANDLE_MAGIC;
     out_handle->gen = sd->slots[i].gen;
     out_handle->session = sd->session;
@@ -1838,11 +1882,294 @@ int vdog_sd_close(vdog_sd_t *sd, const vdog_sd_handle_t *h)
     sd->slots[h->slot].gen += 1u;
     sd->slots[h->slot].offset = 0u;
     sd->slots[h->slot].writable = 0u;
+    sd->slots[h->slot].path[0] = '\0'; /* open-path ledger cleared */
     if (drc != VDOG_SD_DRV_OK) {
         if (driver_failure_is_fatal(drc)) {
             return fail_session(sd, drc);
         }
         return bounded_drv_err(sd, drc);
+    }
+    return VDOG_OK;
+}
+
+/* ---- Stage 1.5 additive directory/rename/remove (plan 1.5 D1) ----------
+ * Every entry mirrors the open_recording discipline EXACTLY: hygiene
+ * FIRST (refused from ANY state with zero driver calls), then the
+ * QUALIFIED gate (counted), then one driver call mapped through the
+ * same bounded/fatal rules. The OPTIONAL vtable entries make the whole
+ * surface a no-op with VDOG_ERR_SD_NO_ENTRY on pre-1.5 drivers.      */
+
+/* Any live-open slot whose path equals `path` (case-insensitively, as
+ * the volume compares names)? */
+static int any_slot_has_path(const vdog_sd_t *sd, const char *path)
+{
+    unsigned i;
+
+    for (i = 0u; i < VDOG_SD_MAX_HANDLES; ++i) {
+        if (sd->slots[i].used && sd->slots[i].path[0] != '\0' &&
+            sd_str_ieq(sd->slots[i].path, path)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* [R6-3] Any live-open path that lives STRICTLY UNDER `anc` — case-folded
+ * `slot_path` starts with `anc` + '/'? Exact equality alone (the ledger
+ * check above) lets a rename of a CONTAINING directory slip past: the
+ * volume moves the directory entry, every file beneath it silently
+ * changes absolute path, and the open-path ledger keeps a name nothing
+ * can resolve any more — while FF_FS_LOCK = 0 means the volume itself
+ * never objects. rename/remove therefore refuse ANY candidate that is an
+ * ancestor directory of a live recording, with zero driver calls. */
+static int any_slot_under_path(const vdog_sd_t *sd, const char *anc)
+{
+    size_t alen = 0u;
+    unsigned i;
+
+    if (anc == NULL) {
+        return 0;
+    }
+    while (anc[alen] != '\0' && alen <= VDOG_SD_PATH_MAX) {
+        alen++;
+    }
+    if (alen == 0u || alen > VDOG_SD_PATH_MAX) {
+        return 0;
+    }
+    for (i = 0u; i < VDOG_SD_MAX_HANDLES; ++i) {
+        const char *p;
+        size_t k;
+        if (!sd->slots[i].used || sd->slots[i].path[0] == '\0') {
+            continue;
+        }
+        p = sd->slots[i].path;
+        for (k = 0u; k < alen; ++k) {
+            char a = anc[k];
+            char b = p[k];
+            if (a >= 'A' && a <= 'Z') {
+                a = (char)(a - 'A' + 'a');
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = (char)(b - 'A' + 'a');
+            }
+            if (a != b) {
+                break;
+            }
+        }
+        if (k == alen && p[k] == '/') {
+            return 1; /* strict descendant: anc is a parent of an OPEN file */
+        }
+    }
+    return 0;
+}
+
+int vdog_sd_mkdir(vdog_sd_t *sd, const char *path)
+{
+    int rc;
+
+    if (sd == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!path_is_clean(sd, path) || !path_under_prefix(sd, path)) {
+        return VDOG_ERR_INVALID_ARG; /* zero driver calls, any state    */
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u; /* the §1.4 gate, measured     */
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->dir_make == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY; /* no faked filesystem primitive   */
+    }
+    rc = sd->cfg.drv->dir_make(sd->cfg.drv->ctx, path);
+    if (rc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)rc;
+        if (driver_failure_is_fatal(rc)) {
+            return fail_session(sd, rc);
+        }
+        return bounded_drv_err(sd, rc); /* EXISTS/NOT_FOUND/... bounded  */
+    }
+    return VDOG_OK;
+}
+
+int vdog_sd_rename(vdog_sd_t *sd, const char *path_old, const char *path_new)
+{
+    int rc;
+
+    if (sd == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    /* BOTH paths pass the full gate (plan v2 F4 discipline), and a
+     * case-insensitive self-rename is caller confusion the volume
+     * would answer as EXISTS anyway — refuse it up front [v2 M5].    */
+    if (!path_is_clean(sd, path_old) || !path_under_prefix(sd, path_old) ||
+        !path_is_clean(sd, path_new) || !path_under_prefix(sd, path_new)) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (sd_str_ieq(path_old, path_new)) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    /* Renaming a live-open file is silent corruption on a volume with
+     * no file-lock enforcement: flush + close first (plan 1.5 B2).
+     * [R6-3] So is renaming INTO or OUT OF a directory that CONTAINS a
+     * live recording: the ledger tracks absolute paths, and moving the
+     * parent strands every open child under an unresolvable name. */
+    if (any_slot_has_path(sd, path_old) || any_slot_has_path(sd, path_new) ||
+        any_slot_under_path(sd, path_old) ||
+        any_slot_under_path(sd, path_new)) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (sd->cfg.drv->file_rename == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    rc = sd->cfg.drv->file_rename(sd->cfg.drv->ctx, path_old, path_new);
+    if (rc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)rc;
+        if (driver_failure_is_fatal(rc)) {
+            return fail_session(sd, rc);
+        }
+        return bounded_drv_err(sd, rc);
+    }
+    return VDOG_OK;
+}
+
+int vdog_sd_remove(vdog_sd_t *sd, const char *path)
+{
+    int rc;
+
+    if (sd == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!path_is_clean(sd, path) || !path_under_prefix(sd, path)) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (any_slot_has_path(sd, path) || any_slot_under_path(sd, path)) {
+        return VDOG_ERR_INVALID_ARG; /* remove of a live-open file, or of
+                                      * a directory CONTAINING one [R6-3] */
+    }
+    rc = sd->cfg.drv->file_remove(sd->cfg.drv->ctx, path);
+    if (rc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)rc;
+        if (driver_failure_is_fatal(rc)) {
+            return fail_session(sd, rc);
+        }
+        return bounded_drv_err(sd, rc);
+    }
+    return VDOG_OK;
+}
+
+int vdog_sd_ensure_prefix(vdog_sd_t *sd)
+{
+    char walk[VDOG_SD_PATH_MAX + 1u];
+    const char *pfx;
+    size_t n = 0u;
+    size_t w = 0u;
+    int rc;
+
+    if (sd == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    pfx = sd->cfg.record_prefix;
+    if (pfx == NULL || pfx[0] == '\0') {
+        return VDOG_ERR_INVALID_ARG; /* unconfigured: nothing to ensure   */
+    }
+    /* [R1-M1] The ENTIRE prefix is validated in a pure pass FIRST —
+     * before the QUALIFIED gate and before a single dir_make: a
+     * malformed config refuses with the same code and ZERO side
+     * effects whether or not the session is live. A backslash is never
+     * a path separator on this volume and is refused outright.       */
+    {
+        size_t k;
+        if (pfx[0] != '/') {
+            return VDOG_ERR_INVALID_ARG; /* must be absolute            */
+        }
+        for (k = 0u; pfx[k] != '\0'; ++k) {
+            if (pfx[k] == '\\') {
+                return VDOG_ERR_INVALID_ARG; /* no backslash faces       */
+            }
+        }
+    }
+    while (pfx[n] != '\0') {
+        size_t start;
+        size_t elen;
+        if (pfx[n] != '/') {
+            return VDOG_ERR_INVALID_ARG; /* must be absolute            */
+        }
+        if (pfx[n + 1u] == '\0') {
+            break; /* trailing separator: the walk is complete          */
+        }
+        if (pfx[n + 1u] == '/') {
+            return VDOG_ERR_INVALID_ARG; /* empty element "//"          */
+        }
+        start = n + 1u;
+        while (pfx[n + 1u] != '\0' && pfx[n + 1u] != '/') {
+            n++;
+        }
+        elen = (n + 1u) - start;
+        /* [R5-2] The SAME canonical-name rules as every other entry
+         * point: a prefix component that FatFs would normalize is a
+         * CONFIGURATION alias (it could name the very directory an open
+         * recording lives in), so the pure pass refuses it with zero
+         * driver calls exactly like path_is_clean does for a path. */
+        if (!name_elem_is_canonical(pfx, start, n + 1u) ||
+            w + 1u + elen > VDOG_SD_PATH_MAX) {
+            return VDOG_ERR_INVALID_ARG; /* traversal / overflow / alias   */
+        }
+        walk[w] = '/';
+        memcpy(walk + w + 1u, pfx + start, elen);
+        w += 1u + elen;
+        walk[w] = '\0';
+        if (sd_str_ieq(walk, sd->cfg.qualify_path) ||
+            scratch_family_match(walk, sd->cfg.qualify_path)) {
+            return VDOG_ERR_INVALID_ARG; /* scratch collision refused    */
+        }
+        n++; /* step over the separator (or finish) */
+    }
+
+    /* Validated: only now the session gates (same verdicts as before). */
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->dir_make == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    /* Execution walk: every component already passed the pure pass.
+     * EXISTS at any step means the component is already there — OK,
+     * not an error [v2 B3].                                            */
+    n = 0u;
+    w = 0u;
+    while (pfx[n] != '\0') {
+        size_t start;
+        size_t elen;
+        if (pfx[n + 1u] == '\0') {
+            break;
+        }
+        start = n + 1u;
+        while (pfx[n + 1u] != '\0' && pfx[n + 1u] != '/') {
+            n++;
+        }
+        elen = (n + 1u) - start;
+        walk[w] = '/';
+        memcpy(walk + w + 1u, pfx + start, elen);
+        w += 1u + elen;
+        walk[w] = '\0';
+        n++;
+        rc = sd->cfg.drv->dir_make(sd->cfg.drv->ctx, walk);
+        if (rc != VDOG_SD_DRV_OK && rc != VDOG_SD_DRV_EXISTS) {
+            sd->last_error = (uint8_t)rc;
+            if (driver_failure_is_fatal(rc)) {
+                return fail_session(sd, rc);
+            }
+            return bounded_drv_err(sd, rc);
+        }
     }
     return VDOG_OK;
 }

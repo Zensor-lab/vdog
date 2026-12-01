@@ -28,6 +28,8 @@
 int esp_sd_stub_f_open_rc, esp_sd_stub_f_write_rc, esp_sd_stub_f_read_rc,
     esp_sd_stub_f_sync_rc, esp_sd_stub_f_truncate_rc, esp_sd_stub_f_close_rc,
     esp_sd_stub_f_unlink_rc, esp_sd_stub_f_lseek_rc, esp_sd_stub_getfree_rc;
+int esp_sd_stub_f_mkdir_rc;  /* stage 1.5 scripted faces (0 = off)           */
+int esp_sd_stub_f_rename_rc;
 int esp_sd_stub_fat_info_rc;      /* esp_vfs_fat_info outcome post-mount    */
 int esp_sd_stub_f_write_short;    /* >0: FR_OK + short *bw (pinned ff.c)    */
 int esp_sd_stub_f_lseek_clip;     /* >0: read-only handles clip at EOF      */
@@ -354,6 +356,8 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_f_sync_rc = 0;
     esp_sd_stub_f_truncate_rc = 0;
     esp_sd_stub_f_close_rc = 0;
+    esp_sd_stub_f_mkdir_rc = 0;
+    esp_sd_stub_f_rename_rc = 0;
     esp_sd_stub_f_unlink_rc = 0;
     esp_sd_stub_f_lseek_rc = 0;
     esp_sd_stub_getfree_rc = 0;
@@ -1284,13 +1288,23 @@ FRESULT f_close(FIL *fp)
         return FR_INT_ERR;
     }
     i = fp->slot - 1;
-    if (esp_sd_stub_f_close_rc != 0) {
-        s_open_slots[i] = -1; /* FatFs releases the object even on error    */
-        return (FRESULT)esp_sd_stub_f_close_rc;
-    }
-    s_open_slots[i] = -1;
-    if (FAKE_SD.open_count > 0u) {
-        FAKE_SD.open_count--;
+    {
+        const int slot = s_open_slots[i]; /* before the release below      */
+        if (esp_sd_stub_f_close_rc != 0) {
+            s_open_slots[i] = -1; /* FatFs releases the object even on error    */
+            return (FRESULT)esp_sd_stub_f_close_rc;
+        }
+        s_open_slots[i] = -1;
+        if (FAKE_SD.open_count > 0u) {
+            FAKE_SD.open_count--;
+        }
+        /* [R1-M3] The per-file open count must balance f_open's
+         * fsd_file_open increment: an object that is CLOSED is not OPEN,
+         * and the faithful f_unlink/f_rename below answer DENIED while a
+         * file is live.                                                  */
+        if (slot >= 0 && FAKE_SD.files[slot].open_cnt > 0u) {
+            FAKE_SD.files[slot].open_cnt--;
+        }
     }
     fp->slot = 0;
     return FR_OK;
@@ -1317,7 +1331,22 @@ FRESULT f_unlink(const char *path)
     if (esp_sd_stub_f_unlink_rc != 0) {
         return (FRESULT)esp_sd_stub_f_unlink_rc;
     }
-    return (fsd_file_remove(vol) == 0) ? FR_OK : FR_NO_FILE;
+    /* [R1-M3] Same model entry the driver face uses: refuses open files
+     * and non-empty directories like a real volume, and COUNTS a
+     * remove-of-OPEN that reached the driver — structural evidence.      */
+    {
+        const fsd_op_r r = fsd_remove_entry(vol);
+        if (r == FSD_OP_DENIED) {
+            if (fake_sd_file_is_open_test(vol)) {
+                FAKE_SD.remove_open_violations++;
+            }
+            return FR_DENIED;
+        }
+        if (r == FSD_OP_NOENT) {
+            return FR_NO_FILE;
+        }
+        return FR_OK;
+    }
 }
 
 FRESULT f_mount(FATFS *fs, const char *path, BYTE opt)
@@ -1397,6 +1426,94 @@ int64_t esp_timer_get_time(void)
     uint64_t v = s_now;
     s_now += FAKE_STEP_US;
     return (int64_t)v;
+}
+
+
+/* ---- stage 1.5 SDK-emulation additions (NEW symbols only: the frozen
+ * f_open/f_read/f_write/f_sync/f_truncate/f_close/f_unlink above are the
+ * 1.4 suite's, byte for byte) --------------------------------------------- */
+
+FRESULT f_mkdir(const char *path)
+{
+    fsd_op_r r;
+    int drive = -1;
+    const char *vol;
+    FAKE_SD.dir_make_calls++;
+    if (path == NULL) {
+        return FR_INT_ERR;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    if (FAKE_SD.read_only) {
+        return FR_WRITE_PROTECTED;
+    }
+    /* [R1-M3] Same face-honesty as f_unlink above: the SDK path is the
+     * drive-prefixed spelling and a path on ANOTHER volume must never
+     * land on our card's model.                                            */
+    vol = strip_drive(path, &drive);
+    if (vol == NULL) {
+        return FR_NO_PATH;
+    }
+    if (drive != stub_file_drive()) {
+        return FR_INVALID_DRIVE;
+    }
+    if (esp_sd_stub_f_mkdir_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_mkdir_rc;
+    }
+    r = fsd_dir_make(vol);
+    switch (r) {
+        case FSD_OP_OK:     return FR_OK;
+        case FSD_OP_EXISTS: return FR_EXIST;
+        case FSD_OP_NOPATH: return FR_NO_PATH;
+        case FSD_OP_DENIED: return FR_DENIED;
+        default:            return FR_DISK_ERR;
+    }
+}
+
+FRESULT f_rename(const char *path_old, const char *path_new)
+{
+    fsd_op_r r;
+    int d_old = -1, d_new = -1;
+    const char *vol_old;
+    const char *vol_new;
+    FAKE_SD.file_rename_calls++;
+    if (path_old == NULL || path_new == NULL) {
+        return FR_INT_ERR;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    if (FAKE_SD.read_only) {
+        return FR_WRITE_PROTECTED;
+    }
+    /* [R1-M3] Drive hygiene identical to f_unlink: both operands must
+     * resolve ON OUR volume, or the rename belongs to somebody else.    */
+    vol_old = strip_drive(path_old, &d_old);
+    vol_new = strip_drive(path_new, &d_new);
+    if (vol_old == NULL || vol_new == NULL) {
+        return FR_NO_PATH;
+    }
+    if (d_old != stub_file_drive() || d_new != stub_file_drive()) {
+        return FR_INVALID_DRIVE;
+    }
+    if (esp_sd_stub_f_rename_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_rename_rc;
+    }
+    /* [R1-M3] A rename of an OPEN file counted here is a structural bug
+     * in the caller (the core owns that refusal): count it exactly like
+     * the driver-face fv_file_rename so either face can prove 0.         */
+    if (fake_sd_file_is_open_test(vol_old) || fake_sd_file_is_open_test(vol_new)) {
+        FAKE_SD.rename_open_violations++;
+    }
+    r = fsd_rename(vol_old, vol_new);
+    switch (r) {
+        case FSD_OP_OK:     return FR_OK;
+        case FSD_OP_EXISTS: return FR_EXIST;
+        case FSD_OP_NOENT:  return FR_NO_FILE;
+        case FSD_OP_DENIED: return FR_DENIED;
+        default:            return FR_DISK_ERR;
+    }
 }
 
 #endif /* !ESP_PLATFORM */
