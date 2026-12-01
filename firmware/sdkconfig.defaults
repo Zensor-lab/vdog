@@ -25,10 +25,27 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 
 # ---- Console on the native USB port (XIAO USB-C) ----
-# In ESP-IDF v6.1 CONFIG_ESP_CONSOLE_USB_CDC selects the ROM CDC driver on
-# the USB-OTG port (the XIAO's USB-C; incompatible with TinyUSB, which vdog
-# does not use). Secondary output disabled to keep a single console channel.
-CONFIG_ESP_CONSOLE_USB_CDC=y
+# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG routes stdio through the ESP32-S3
+# USB-Serial/JTAG peripheral: ONE persistent USB device (0x303A:0x1001) from
+# the ROM bootloader through app boot, so the ROM "boot:0x.." strap lines and
+# the application summary share one port with no mid-boot re-enumeration —
+# the persistent-path and live-delivery behaviour is an EXPECTATION pending
+# Stage 1.2 Part B device verification, not a proven property: the pinned
+# IDF's USJ VFS still returns EIO from write() while its connection monitor
+# reports no host, and the driver-backed TX ring drops bytes the host never
+# drains (usb_serial_jtag_vfs.c, TX_FLUSH_TIMEOUT_US). What is deterministic
+# in the app is src/main.c's retained boot-summary cache and its Enter /
+# late-attach reprint.
+#
+# CONFIG_ESP_CONSOLE_USB_CDC is deliberately NOT used: in ESP-IDF v6.1 it
+# selects the ROM CDC driver on the USB-OTG peripheral, which switches the USB
+# PHY mid-boot (the device re-enumerates), drops the ROM "boot:0x.." strap
+# lines the Stage 1.2 Part B boot-mode evidence needs, and discards
+# app_main() TX whenever no host is attached (esp_usb_cdc_rom_console
+# vfs_cdcacm.c:82-103, cdcacm_write -> esp_usb_console_write_buf). It is also
+# incompatible with TinyUSB, which vdog does not use. Secondary output
+# disabled to keep a single console channel.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
 # ---- Custom partition table (must match board_build.partitions) ----

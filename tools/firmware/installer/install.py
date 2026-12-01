@@ -1608,8 +1608,10 @@ def classify_device(transport: EsptoolTransport, port: str, manifest: dict[str, 
       offset, size, flags, labels, duplicate labels) and byte-for-byte, the
       NVS is provably empty across the FULL partition, and the on-device
       otadata parses strictly as pinned v6.1 select records (P0-2);
-    * unreadable/unknown layouts, corrupted records and paired/provisioned
-      devices are refused — never assumed blank.
+    * unreadable/unknown layouts, corrupted records and any NVS partition that
+      is not fully erased are refused — never assumed blank. A non-erased NVS
+      means either a provisioned/paired device or leftover settings from earlier
+      non-vdog firmware; the refusal names both readings and never claims one.
     """
     _chip, size = transport.flash_id(port)
     if size != EXPECTED_FLASH_BYTES:
@@ -1706,10 +1708,18 @@ def classify_device(transport: EsptoolTransport, port: str, manifest: dict[str, 
                 EXIT_REFUSED,
             )
     if not all(b == 0xFF for b in nvs_data):
+        nvs_lo, nvs_hi = nvs["offset"], nvs["offset"] + nvs["size"] - 1
         raise InstallerError(
-            "refusing: NVS partition contains settings — the board is provisioned/"
-            "paired; replacing it needs the separately qualified preservation route "
-            "(this installer never touches NVS)",
+            f"refusing: NVS partition contains settings — non-erased bytes were "
+            f"found across the NVS partition (0x{nvs_lo:04X}..0x{nvs_hi:04X}). That "
+            "partition holds settings, so the two admissible readings are a "
+            "provisioned/paired device OR leftover data from earlier non-vdog "
+            "firmware (a factory, Arduino or other ESP-IDF image writes NVS too); "
+            "this check cannot tell them apart and does not claim the board is "
+            "paired. The installer never erases or touches NVS, so replacing a "
+            "populated NVS needs the separately qualified preservation route — "
+            "for an authorized development board see the NVS row of the "
+            "troubleshooting table (§9) in INSTALL.md",
             EXIT_REFUSED,
         )
     require_ota_data_records(otadata, where="on-device otadata")

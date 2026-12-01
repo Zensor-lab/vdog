@@ -304,6 +304,26 @@ def test_refuses_provisioned_even_beyond_first_nvs_sector(installed_package) -> 
     assert transport.writes == []
 
 
+def test_nvs_refusal_names_the_range_and_both_readings(installed_package) -> None:
+    """Item #57 wording gate: a non-erased NVS is refused fail-closed AND
+    described honestly — the inspected range is named, BOTH admissible
+    readings (a provisioned/paired device or leftover settings from earlier
+    non-vdog firmware) are stated instead of asserting the board is paired, the
+    operator is pointed at the troubleshooting table, and the no-erase promise
+    is repeated. The behaviour is unchanged: exit 3 and zero writes."""
+    root, payload, _manifest = installed_package
+    flash_map = support.blank_device_table(payload)
+    flash_map[0x9000 + 0x3000] = b"\x5a\x5a"  # one populated page deep in NVS
+    transport = _install_expect(
+        installed_package, support.FakeTransport(flash_map=flash_map),
+        inst.EXIT_REFUSED,
+        "NVS partition contains settings", "0x9000..0xEFFF",
+        "provisioned/paired", "non-vdog", "does not claim the board is paired",
+        "never erases", "troubleshooting",
+    )
+    assert transport.writes == []
+
+
 def test_partial_nvs_data_is_never_treated_as_factory_blank(installed_package) -> None:
     root, _payload, _manifest = installed_package
     # Partition table and otadata erased, but NVS sector 2 holds data.

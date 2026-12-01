@@ -75,7 +75,7 @@ EXPECTED_KEYS: tuple[tuple[str, object], ...] = (
     ("SPIRAM_SPEED_80M", True),
     ("PARTITION_TABLE_CUSTOM", True),
     ("PARTITION_TABLE_CUSTOM_FILENAME", EXPECTED_CSV),
-    ("ESP_CONSOLE_USB_CDC", True),
+    ("ESP_CONSOLE_USB_SERIAL_JTAG", True),
     ("ESP_CONSOLE_SECONDARY_NONE", True),
 )
 
@@ -726,9 +726,10 @@ LAYER1_CASES = [
     ),
     (
         "leading-whitespace",
-        replace_declaration("ESP_CONSOLE_USB_CDC", " CONFIG_ESP_CONSOLE_USB_CDC=y"),
+        replace_declaration("ESP_CONSOLE_USB_SERIAL_JTAG",
+                            " CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"),
         1,
-        ("CONFIG_ESP_CONSOLE_USB_CDC: " + UNDECLARED,),
+        ("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG: " + UNDECLARED,),
     ),
     (
         "bool-written-as-one",
