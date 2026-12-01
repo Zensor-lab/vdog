@@ -147,6 +147,11 @@ extern "C" {
  * writer's fixed memory: an append that would overflow the stage commits
  * a sync pass first, so no unbounded backlog of un-acked lines can form. */
 #define VDOG_SEG_IDX_STAGE_MAX      64u
+/* [R8-1] Fixed handoff queue depth: one append can publish TWO records
+ * (a cutover plus an immediate budget fault-close of the fresh
+ * segment), so the writer must hold both until Stage 1.6 drains them.
+ * No heap, bounded (plan §1.5 "no whole-segment buffer"). */
+#define VDOG_SEG_FINAL_Q_DEPTH      2u
 typedef struct {
     uint32_t seq;
     uint64_t offset;
@@ -290,6 +295,9 @@ typedef struct {
     uint64_t stray_artifacts;              /* disposal artifacts a remove kept failing */
     uint64_t payload_bytes_total; /* committed across segments               */
     uint64_t index_bytes_total;
+    uint64_t final_evictions;   /* [R8-1] handoff records dropped by the
+                                 * bounded queue when a caller stopped
+                                 * draining (must stay 0 in healthy use) */
 } vdog_segment_metrics_t;
 
 /* Caller-allocated context (static or heap); no allocation inside.
@@ -379,8 +387,23 @@ typedef struct {
     uint8_t unpersisted_breach;
     /* per-segment drop counters (merged into the final record) */
     uint64_t seg_dropped_ts, seg_dropped_size, seg_dropped_bad;
-    /* last finalized record (survives begin until replaced/consumed —
-     * plan v2 H4) */
+    /* [R8-1] Handoff FIFO (plan v2 H4): finalized records PENDING
+     * harvest by Stage 1.6, oldest at final_q_head. A single
+     * vdog_segment_append() can publish twice — a cutover record and
+     * the fresh segment's budget fault-close record — and "replace the
+     * last one" semantics permanently lost the older clip. Records are
+     * ENQUEUED only by finalize_segment()'s all-OK tail, so a failed
+     * finalize never disturbs the queue [R1-B2]. The queue survives
+     * begin() (records outlive the segment that made them) and abort().
+     * If it is FULL at publish time the OLDEST pending record is
+     * evicted and counted in metrics.final_evictions — never a silent
+     * overwrite, never an overflow (a caller that stops draining loses
+     * only the oldest handoff, explicitly and observably). */
+    vdog_segment_final_t final_q[VDOG_SEG_FINAL_Q_DEPTH];
+    uint8_t final_q_head; /* index of the oldest pending record  */
+    uint8_t final_q_len;  /* pending count: 0..VDOG_SEG_FINAL_Q_DEPTH */
+    /* mirrors (diagnostic): queue non-empty / most recent publish.
+     * The queue is authoritative; these never gate anything. */
     uint8_t has_final;
     vdog_segment_final_t last;
     vdog_segment_metrics_t m;
@@ -418,8 +441,11 @@ int vdog_segment_begin(vdog_segment_t *w);
  * a direct cutover (even if the fresh begin() or the frame-0 publish
  * afterwards failed), the full-stage forced drain's budget fault-close,
  * and the cadence-path budget fault-close [R7-3]. It stays 0 whenever
- * no record was published. It does NOT by itself claim the triggering
- * frame landed (on VDOG_OK after a cutover it did).
+ * no record was published. A single call CAN publish two records
+ * (cutover then fresh-segment fault-close): drain finalized()+
+ * finalized_consume() until VDOG_ERR_SEG_STATE to harvest both
+ * [R8-1]. It does NOT by itself claim the triggering frame landed (on
+ * VDOG_OK after a cutover it did).
  * Returns VDOG_OK, a distinct drop return (L2), or one of
  * VDOG_ERR_SEG_* — see the code comments above. */
 int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
@@ -447,12 +473,18 @@ int vdog_segment_abort(vdog_segment_t *w);
 /* ---- queries ------------------------------------------------------------- */
 
 vdog_segment_state_t vdog_segment_state(const vdog_segment_t *w);
-/* Copies the last finalized record (until replaced/consumed).
- * VDOG_OK or VDOG_ERR_INVALID_ARG; VDOG_ERR_SEG_STATE when none. */
+/* Copies the OLDEST finalized record still pending harvest [R8-1].
+ * Repeated calls without consume return the SAME record (peek — plan
+ * v2 H4 "copies the record until consumed"). VDOG_OK or
+ * VDOG_ERR_INVALID_ARG; VDOG_ERR_SEG_STATE when the queue is empty.
+ * A single append can leave TWO records pending (cutover + fresh
+ * segment storage fault): callers must DRAIN — finalized() then
+ * vdog_segment_finalized_consume() repeatedly — until finalized()
+ * returns VDOG_ERR_SEG_STATE, so no clip handoff is ever missed. */
 int vdog_segment_finalized(const vdog_segment_t *w,
                            vdog_segment_final_t *out);
-/* Clears the stored record (Stage 1.6 calls it once it has consumed
- * the handoff). Idempotent. */
+/* Pops the oldest pending record (Stage 1.6 calls it once it has
+ * consumed THAT handoff). Idempotent on an empty queue. */
 void vdog_segment_finalized_consume(vdog_segment_t *w);
 int vdog_segment_metrics(const vdog_segment_t *w,
                          vdog_segment_metrics_t *out);

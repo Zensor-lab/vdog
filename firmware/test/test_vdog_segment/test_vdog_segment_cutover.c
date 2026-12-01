@@ -294,10 +294,21 @@ void test_cutover_index_cap_frame0_form(void)
     TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, vdog_segment_state(seg_writer()));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    /* [R8-1] BOTH handoffs wait in the queue, oldest first: the cutover
+     * record (peek is stable until consumed [v2 H4]), then the close
+     * record — the old single-slot replace silently lost the cutover.  */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
     TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
-    TEST_ASSERT_EQUAL_UINT64(435ull, fin.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64(434ull, fin.payload_bytes); /* the CUTOVER clip */
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_SIZE, (int)fin.close_reason);
+    vdog_segment_finalized_consume(seg_writer());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(1u, fin.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(435ull, fin.payload_bytes); /* the close clip   */
     TEST_ASSERT_EQUAL_UINT64(66ull, fin.index_bytes);
+    vdog_segment_finalized_consume(seg_writer());
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                          vdog_segment_finalized(seg_writer(), &fin));
     /* and a frame whose FRAME-0 line alone busts the cap is still an
      * honest impossible-fit SIZE drop with zero driver traffic            */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));

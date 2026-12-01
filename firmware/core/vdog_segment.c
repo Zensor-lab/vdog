@@ -1400,9 +1400,27 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     rec.recovered = 0u;
 
     /* Every durable step above answered OK: the record becomes visible
-     * atomically from here — never a half-written one [R1-B2]. */
-    w->last = rec;
-    w->has_final = 1u;
+     * atomically from here — never a half-written one [R1-B2]. [R8-1]
+     * It enters the bounded handoff FIFO (capture order, oldest first):
+     * a single append CAN publish twice (this cutover record, then the
+     * fresh segment's budget fault-close record), and the caller may
+     * not have harvested the first one yet — the queue is the only
+     * place both survive. If both slots hold unconsumed records the
+     * OLDEST is evicted and counted: bounded memory, never a silent
+     * overwrite, never an overflow. */
+    if (w->final_q_len >= (uint8_t)VDOG_SEG_FINAL_Q_DEPTH) {
+        memset(&w->final_q[w->final_q_head], 0,
+               sizeof(w->final_q[w->final_q_head])); /* evicted is gone */
+        w->final_q_head = (uint8_t)((w->final_q_head + 1u) %
+                                    (uint8_t)VDOG_SEG_FINAL_Q_DEPTH);
+        w->final_q_len -= 1u;
+        w->m.final_evictions += 1u;
+    }
+    w->final_q[(unsigned)((w->final_q_head + w->final_q_len) %
+                          (uint8_t)VDOG_SEG_FINAL_Q_DEPTH)] = rec;
+    w->final_q_len += 1u;
+    w->last = rec;    /* mirror: most recent publish (diagnostic)      */
+    w->has_final = 1u; /* mirror: queue non-empty                        */
     w->m.payload_bytes_total += w->payload_bytes;
     w->m.index_bytes_total += w->index_bytes;
     w->segments_published += 1u; /* stale-clock gate (H2)                  */
@@ -1902,18 +1920,32 @@ int vdog_segment_finalized(const vdog_segment_t *w, vdog_segment_final_t *out)
     if (w == NULL || out == NULL || w->inited == 0u) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (w->has_final == 0u) {
+    /* [R8-1] PEEK the OLDEST pending handoff (capture order). Both the
+     * cutover record and a same-append storage_fault record are
+     * recoverable: drain with finalized_consume() until STATE. */
+    if (w->final_q_len == 0u) {
         return VDOG_ERR_SEG_STATE;
     }
-    *out = w->last;
+    *out = w->final_q[w->final_q_head];
     return VDOG_OK;
 }
 
 void vdog_segment_finalized_consume(vdog_segment_t *w)
 {
-    if (w != NULL) {
-        w->has_final = 0u;
-        memset(&w->last, 0, sizeof(w->last));
+    if (w == NULL) {
+        return;
+    }
+    /* [R8-1] POP the oldest pending record (idempotent on empty). */
+    if (w->final_q_len == 0u) {
+        return;
+    }
+    memset(&w->final_q[w->final_q_head], 0,
+           sizeof(w->final_q[w->final_q_head]));
+    w->final_q_head = (uint8_t)((w->final_q_head + 1u) %
+                                (uint8_t)VDOG_SEG_FINAL_Q_DEPTH);
+    w->final_q_len -= 1u;
+    if (w->final_q_len == 0u) {
+        w->has_final = 0u; /* mirror: nothing pending any more          */
     }
 }
 

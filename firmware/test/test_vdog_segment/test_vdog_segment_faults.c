@@ -1921,3 +1921,187 @@ void test_f_unknown_start_latched_at_sync_ack(void)
     /* [R7-3] published on the cadence face => *cut says so.              */
     TEST_ASSERT_EQUAL_UINT(1u, (unsigned)cut);
 }
+
+/* ============ [R8-1] double-publish handoff FIFO ========================= */
+
+/* Verify record r's payload/index digests and byte counts against the
+ * files under r.clip_dir (the record is its own pointer to the card). */
+static void assert_record_matches_files(const vdog_segment_final_t *r,
+                                        uint32_t payload_expect)
+{
+    char path[VDOG_SD_PATH_MAX + 32u];
+    uint8_t buf[FFS_FILE_CAP];
+    char sha[VDOG_SHA256_HEX_CHARS + 1u];
+    int n;
+
+    sprintf(path, "%s/video.mjpg.part", r->clip_dir);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT((int)payload_expect, n);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)n, r->payload_bytes);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, seg_sha_hex(buf, (size_t)n, sha));
+    TEST_ASSERT_EQUAL_STRING(sha, r->payload_sha256);
+    sprintf(path, "%s/frames.jsonl.part", r->clip_dir);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)n, r->index_bytes);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, seg_sha_hex(buf, (size_t)n, sha));
+    TEST_ASSERT_EQUAL_STRING(sha, r->index_sha256);
+}
+
+void test_f_double_publish_keeps_both_records(void)
+{
+    /* [R8-1] One append, two publications: the frame-count cutover
+     * freezes segment 1 into the handoff (cutover reason), the fresh
+     * segment's first dirty frame cannot be stamped, and the very same
+     * append then fault-closes segment 2 with a storage_fault record.
+     * R7 stored both into ONE slot: the caller saw *cut == 1 but
+     * vdog_segment_finalized() could only ever return the second —
+     * segment 1's metadata was permanently lost for Stage 1.6. The
+     * 2-slot FIFO keeps BOTH, drainable in capture order with accurate
+     * byte counts and digests against the card. */
+    vdog_segment_config_t c;
+    vdog_segment_final_t r1, r2;
+    vdog_segment_metrics_t m;
+    char id1[VDOG_SEG_ID_CHARS + 1u];
+    char dir1[VDOG_SD_PATH_MAX + 1u];
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX; /* cadence idle  */
+    c.max_unpersisted_us = 500000ull;
+    c.frame_limit = 2u;                     /* cut over after 2 frames     */
+    strcpy(c.boot_id, "11111111111111111111111111111111");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* acked  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1066667ull, &cut)); /* staged */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), id1, dir1));
+    /* The crossing frame: cutover publishes record 1 (its [R5-3] final
+     * stamp consumes writer-clock call #1 and answers OK), then the
+     * fresh segment's first dirty stamp — call #2 — dies [R7-2 latches
+     * the breach on the acking pass] and the budget check fault-closes. */
+    FFS_wfail_at = (int)FFS_wnow_calls + 2;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, app1(400u, 1133334ull, &cut));
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)cut);
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    /* Peek is STABLE on the OLDEST pending record until consumed [v2 H4]. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &r1));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &r2));
+    TEST_ASSERT_EQUAL_STRING(r1.clip_id, r2.clip_id); /* one peeked record */
+    /* Drain in capture order: the CUTOVER clip first...                  */
+    TEST_ASSERT_EQUAL_STRING(id1, r1.clip_id); /* the old segment's ID     */
+    TEST_ASSERT_EQUAL_UINT32(2u, r1.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_SIZE, (int)r1.close_reason);
+    assert_record_matches_files(&r1, 800u); /* frames 0-1 of segment 1     */
+    vdog_segment_finalized_consume(seg_writer());
+    /* ...then the storage_fault clip — BOTH recoverable.                 */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &r2));
+    TEST_ASSERT_TRUE(strcmp(r2.clip_id, id1) != 0); /* a DIFFERENT clip    */
+    TEST_ASSERT_EQUAL_UINT32(1u, r2.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_STORAGE_FAULT, (int)r2.close_reason);
+    assert_record_matches_files(&r2, 400u); /* the one frame of segment 2  */
+    vdog_segment_finalized_consume(seg_writer());
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                          vdog_segment_finalized(seg_writer(), &r1));
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)seg_writer()->final_q_len);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_EQUAL_UINT64(0ull, m.final_evictions); /* nothing starved */
+}
+
+void test_f_handoff_queue_evicts_oldest_when_starved(void)
+{
+    /* [R8-1] A caller that never drains must never overflow the bounded
+     * queue and never be silently corrupted: the THIRD handoff evicts
+     * the OLDEST record and counts it (metrics.final_evictions), the
+     * queue keeps the two newest in capture order, and a fresh init
+     * starts empty. */
+    vdog_segment_config_t c;
+    vdog_segment_final_t r;
+    vdog_segment_metrics_t m;
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX;
+    c.max_unpersisted_us = 0ull;           /* budgets off: pure cutovers  */
+    c.frame_limit = 1u;                    /* every new frame cuts over   */
+    strcpy(c.boot_id, "22222222222222222222222222222222");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* seg 1 */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1066667ull, &cut)); /* rec 1 */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1133334ull, &cut)); /* rec 2 */
+    TEST_ASSERT_EQUAL_UINT(2u, (unsigned)seg_writer()->final_q_len);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1200001ull, &cut)); /* rec 3 */
+    TEST_ASSERT_EQUAL_UINT(2u, (unsigned)seg_writer()->final_q_len); /* no overflow */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_EQUAL_UINT64(1ull, m.final_evictions); /* the oldest went */
+    /* What remains are the two NEWEST, oldest-first (capture_order).    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &r));
+    TEST_ASSERT_EQUAL_UINT64(1ull, r.capture_order); /* segment 2        */
+    TEST_ASSERT_EQUAL_UINT32(1u, r.frame_count);
+    vdog_segment_finalized_consume(seg_writer());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &r));
+    TEST_ASSERT_EQUAL_UINT64(2ull, r.capture_order); /* segment 3        */
+    vdog_segment_finalized_consume(seg_writer());
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                          vdog_segment_finalized(seg_writer(), &r));
+    /* init() starts a fresh writer with an EMPTY queue.                */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                          vdog_segment_finalized(seg_writer(), &r));
+}
+
+void test_f_failed_finalize_leaves_queue_untouched(void)
+{
+    /* [R8-1]/[R1-B2] A finalize that FAILS (the close's flush dies)
+     * enqueues NOTHING: the already-queued cutover record survives
+     * completely untouched, and after draining it the queue is EMPTY —
+     * no half-built record for the failed segment ever appears. */
+    vdog_segment_config_t c;
+    vdog_segment_final_t r;
+    vdog_segment_metrics_t m;
+    char id1[VDOG_SEG_ID_CHARS + 1u];
+    char dir1[VDOG_SD_PATH_MAX + 1u];
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX;
+    c.max_unpersisted_us = 500000ull;
+    c.frame_limit = 2u;
+    strcpy(c.boot_id, "33333333333333333333333333333333");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* acked  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1066667ull, &cut)); /* staged */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), id1, dir1));
+    /* Crossing frame: segment 1 published (record queued), segment 2
+     * starts honestly and its frame 0 is acknowledged.                  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1133334ull, &cut));
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)seg_writer()->final_q_len);
+    /* Explicit close of segment 2 whose flush dies: finalize FAILS.     */
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_SYNC] = 1;
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_NO_MEM;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    /* The queued cutover record is COMPLETELY untouched...             */
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)seg_writer()->final_q_len);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &r));
+    TEST_ASSERT_EQUAL_STRING(id1, r.clip_id);
+    TEST_ASSERT_EQUAL_UINT32(2u, r.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_SIZE, (int)r.close_reason);
+    /* ...and nothing of the failed segment was queued.                 */
+    vdog_segment_finalized_consume(seg_writer());
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                          vdog_segment_finalized(seg_writer(), &r));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_EQUAL_UINT64(0ull, m.final_evictions);
+}

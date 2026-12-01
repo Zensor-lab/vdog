@@ -84,6 +84,9 @@ void test_f_cutover_failed_finalize_leaves_cut_clear(void);
 void test_f_terminal_fault_preserved_over_drain_budget(void);
 void test_f_unknown_start_faults_when_not_due(void);
 void test_f_unknown_start_latched_at_sync_ack(void);
+void test_f_double_publish_keeps_both_records(void);
+void test_f_handoff_queue_evicts_oldest_when_starved(void);
+void test_f_failed_finalize_leaves_queue_untouched(void);
 void test_cutover_index_cap_frame0_form(void);
 void test_g_baseline_payload_index_bytes(void);
 void test_g_index_line_exact(void);
@@ -580,6 +583,9 @@ void test_t_uint53_hook_order(void)
     X(test_f_terminal_fault_preserved_over_drain_budget)                                                            \
     X(test_f_unknown_start_faults_when_not_due)                                                            \
     X(test_f_unknown_start_latched_at_sync_ack)                                                            \
+    X(test_f_double_publish_keeps_both_records)                                                            \
+    X(test_f_handoff_queue_evicts_oldest_when_starved)                                                            \
+    X(test_f_failed_finalize_leaves_queue_untouched)                                                            \
     X(test_cutover_index_cap_frame0_form)                                     \
     X(test_g_baseline_payload_index_bytes)                                    \
     X(test_g_index_line_exact)                                                \
