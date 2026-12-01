@@ -136,6 +136,13 @@ extern unsigned FFS_dir_extra;
  * work of a mixed directory: >4,096 raw reads with fewer than 4,096 entries
  * the caller is allowed to see. Cleared by ffs_reset(). */
 extern unsigned FFS_dir_bad;
+/* [1.6 R4-2] THE FILTERED SUFFIX: yielded only AFTER the directory's real
+ * listing is exhausted — the dir_read call that ANSWERS EOF then spends its
+ * whole internal scan on names the core filters away, which is the run a
+ * scan that charges only after a delivered entry would never bill. Must
+ * stay below the 4,096 per-call scan guard so that call answers EOF rather
+ * than the guard. Cleared by ffs_reset(). */
+extern unsigned FFS_dir_tail_bad;
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);
@@ -154,6 +161,15 @@ void ffs_scenario_fat32(uint32_t total_sectors); /* superfloppy FAT32    */
 ffs_node_t *ffs_find(const char *path);
 int ffs_seed_dir(const char *path);
 int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len);
+/* [1.6 R4-1/R4-5] Seeds (replacing a CLOSED leftover) a file of exactly
+ * head_len + fill_len + tail_len bytes from a SMALL caller buffer, filling the
+ * middle with `fill`. The oversized-token and 16-KiB-boundary faces need files
+ * past 32 KiB without putting that much into a test TU's .bss (the embedded
+ * test image pays for every static byte); it promotes to the host-only arena
+ * exactly like ffs_seed_file. */
+int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
+                    uint8_t fill, uint32_t fill_len, const uint8_t *tail,
+                    uint32_t tail_len);
 int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 */
 unsigned ffs_node_count(void);              /* every surviving node     */
 unsigned ffs_call_count(ffs_op_t op);

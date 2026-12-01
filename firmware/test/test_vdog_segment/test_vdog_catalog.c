@@ -1950,3 +1950,449 @@ void test_cat_seed_raw_entry_budget_fails_closed(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
     TEST_ASSERT_EQUAL_UINT64(100ull, order);
 }
+
+/* ---- [R4-1] the parser stops AT the writer's ceiling -------------------- */
+
+/* One active.json = head + `fill`*pad_len + tail, assembled by the fake so a
+ * 40 KiB face costs the test TU no .bss at all (the embedded test image pays
+ * for every static byte, and these cases run on the host only).            */
+static int act_emit(const char *path, const char *head, uint8_t fill,
+                    uint32_t pad_len, const char *tail)
+{
+    return ffs_seed_tailed(path, (const uint8_t *)head,
+                           (uint32_t)strlen(head), fill, pad_len,
+                           (tail != NULL) ? (const uint8_t *)tail : NULL,
+                           (tail != NULL) ? (uint32_t)strlen(tail) : 0u);
+}
+
+/* [R4-1] VDOG_SEG_ACTIVE_MAX is enforced on EVERY byte the parser takes, so
+ * an oversized token stops the walk at the ceiling (priced in driver READs,
+ * not in trust) and a document one byte too long is refused even when it
+ * ends exactly "}" then "\n" — 16,384 B is a record, 16,385 B is not.     */
+void test_cat_seed_active_stops_at_the_writers_ceiling(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    char jp[VDOG_SD_PATH_MAX + 8u];
+    char head[384];
+    unsigned snap[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    ffs_node_t *node;
+    uint32_t reads;
+    uint32_t hl;
+    uint64_t order;
+    const uint32_t cap = VDOG_SEG_ACTIVE_MAX; /* the writer's own ceiling     */
+    const uint32_t max_reads =
+        (cap + 1u + VDOG_CATALOG_CHUNK - 1u) / VDOG_CATALOG_CHUNK;
+
+    pub_up_root(&cat);
+    pub_final_simple(&f, 5u, 5u, 5ull);
+    publish_real(&cat, &f, NULL); /* the clip exists; the journal gets deleted */
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+#define DROP_JOURNAL()                                                      \
+    do {                                                                    \
+        pub_journal(jp, sizeof(jp));                                        \
+        node = ffs_find(jp);                                                \
+        if (node != NULL) {                                                 \
+            node->exists = 0u; /* seeding consults ONLY active.json        */\
+        }                                                                   \
+    } while (0)
+#define SCAN()                                                              \
+    do {                                                                    \
+        ffs_counters_snapshot(snap);                                        \
+        memset(&cat, 0, sizeof(cat));                                       \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&cat, seg_sd(),    \
+                                                        PUB_ROOT_PREFIX));  \
+        ffs_counters_snapshot(after);                                       \
+        reads = after[FFS_OP_READ] - snap[FFS_OP_READ];                     \
+    } while (0)
+
+    /* (1) an unterminated 40 KB string: the walk must STOP at the ceiling. */
+    DROP_JOURNAL();
+    hl = (uint32_t)sprintf(head,
+                           "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\","
+                           "\"clip_id\":\"%s\",\"capture_order\":77,"
+                           "\"junk\":\"",
+                           f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_TRUE(hl > 0u && hl < sizeof(head));
+    TEST_ASSERT_EQUAL_INT(0, act_emit(path, head, (uint8_t)'a', 40000u, NULL));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_TRUE(node->size > 32768u); /* far past what may be scanned   */
+    SCAN();
+    TEST_ASSERT_TRUE(reads <= max_reads); /* bounded by the ceiling, the file
+                                           * could have been any size        */
+    TEST_ASSERT_TRUE(reads < 32768u / VDOG_CATALOG_CHUNK); /* NOT the file   */
+    order = 9ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(0ull, order); /* 77 was never adopted            */
+
+    /* (2) a 40 KB whitespace run before the object: the walk never left the
+     * ceiling either — a token the loop head never regains control of.     */
+    DROP_JOURNAL();
+    TEST_ASSERT_EQUAL_INT(0, act_emit(path, "{", (uint8_t)' ', 40000u, NULL));
+    SCAN();
+    TEST_ASSERT_TRUE(reads <= max_reads);
+    order = 9ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(0ull, order);
+
+    /* (3) BOUNDARY, ACCEPTED: exactly 16,384 bytes, the '}' on byte 16,384. */
+    DROP_JOURNAL();
+    hl = (uint32_t)sprintf(head,
+                           "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\","
+                           "\"clip_id\":\"%s\",\"capture_order\":77,"
+                           "\"pad\":\"",
+                           f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_TRUE(hl + 3u < cap);
+    TEST_ASSERT_EQUAL_INT(0, act_emit(path, head, (uint8_t)'x',
+                                      cap - hl - 2u, "\"}"));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_EQUAL_UINT32(cap, node->size); /* '}' IS byte 16,384          */
+    SCAN();
+    TEST_ASSERT_TRUE(reads <= max_reads + 1u); /* + the chunk read that sees EOF */
+    order = 9ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(78ull, order); /* the claim at the cap IS live   */
+
+    /* (4) BOUNDARY, REFUSED: '}' on byte 16,384 and '\n' on byte 16,385.
+     * One byte over the writer's ceiling is not a record it ever emitted.  */
+    DROP_JOURNAL();
+    TEST_ASSERT_EQUAL_INT(0, act_emit(path, head, (uint8_t)'x',
+                                      cap - hl - 2u, "\"}\n"));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_EQUAL_UINT32(cap + 1u, node->size);
+    SCAN();
+    TEST_ASSERT_TRUE(reads <= max_reads + 1u);
+    order = 9ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(0ull, order); /* 16,385 bytes claims nothing     */
+#undef DROP_JOURNAL
+#undef SCAN
+}
+
+/* ---- [R4-2] the EOF call pays for the names it filtered away ----------- */
+
+/* [R4-2] The dir_read call that ANSWERS EOF may have spent its whole
+ * internal scan on entries the sd core refuses. A scan that charges only
+ * after a delivered entry lets that suffix through and commits a cursor on
+ * an enumeration it never actually weighed — so the RAW delta is billed
+ * BEFORE the EOF verdict, and the answer here is SCAN_INCOMPLETE.          */
+void test_cat_seed_charges_the_filtered_suffix_before_eof(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_sd_stats_t s0;
+    vdog_sd_stats_t s1;
+    uint64_t order = 999ull;
+    uint32_t raw;
+    uint32_t bad;
+
+    pub_up_root(&cat);
+    pub_final_simple(&f, 3u, 3u, 99ull);
+    publish_real(&cat, &f, NULL); /* the journal claims 99                    */
+
+    /* 2,000 entries the catalog may see (comfortably under the accepted
+     * budget), then 2,500 it never sees, then EOF: the RAW walk is ~4,500. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(seg_sd(), &s0));
+    FFS_dir_extra = 2000u;
+    FFS_dir_tail_bad = 2500u;
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAT_SCAN_INCOMPLETE,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.active_scan_incomplete);
+    TEST_ASSERT_EQUAL_UINT8(0u, cat.have_order); /* NO cursor was committed   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(seg_sd(), &s1));
+    raw = s1.dir_entries - s0.dir_entries;
+    bad = s1.dir_bad_names - s0.dir_bad_names;
+    TEST_ASSERT_TRUE(raw > VDOG_CATALOG_ACTIVE_SCAN_MAX); /* the suffix was
+                                                           * really walked    */
+    TEST_ASSERT_TRUE(bad >= 2500u); /* and accounted for, not swallowed      */
+    order = 777ull;
+    FFS_dir_extra = 2000u; /* the knobs are consumed as yielded: re-arm them
+                            * so reserve_order faces the SAME card           */
+    FFS_dir_tail_bad = 2500u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAT_SCAN_INCOMPLETE,
+                          vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(777ull, order); /* nothing was handed out        */
+
+    /* CONTROL — the same tree with the hostile suffix gone adopts the
+     * claim: the refusal above was the proof, not a broken world.          */
+    FFS_dir_extra = 0u;
+    FFS_dir_tail_bad = 0u;
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    order = 0ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(100ull, order);
+}
+
+/* ---- [R4-3] a spent handle is dead until it is closed ------------------ */
+
+/* [R4-3] The per-handle raw bound is LATCHED, and checked BEFORE the driver
+ * is invoked: a caller that retries on the limit error makes ZERO further
+ * driver calls, and an enumeration can never walk on past the bound into a
+ * false EOF. The bound is per open handle, not per session: an honest scan
+ * after a spent one still runs.                                            */
+void test_sd_dir_scan_total_latches_the_handle(void)
+{
+    vdog_catalog_t cat;
+    vdog_sd_dir_t d;
+    vdog_sd_dirent_t e;
+    uint8_t found;
+    unsigned delivered = 0u;
+    unsigned calls0;
+    unsigned calls1;
+    unsigned i;
+    int rc;
+
+    pub_up_root(&cat);
+    TEST_ASSERT_EQUAL_UINT(SD_DIR_SCAN_TOTAL_PIN, 8192u); /* pinned literally */
+    FFS_dir_extra = 40000u; /* far more entries than any handle may spend    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(), "/vdog/v1/clips", &d));
+    calls0 = ffs_call_count(FFS_OP_DIR_READ);
+    for (;;) {
+        found = 99u;
+        rc = vdog_sd_dir_read(seg_sd(), &d, &e, &found);
+        if (rc != VDOG_OK) {
+            break;
+        }
+        if (found == 0u) {
+            TEST_FAIL_MESSAGE("a card of 40,000 entries may not answer EOF");
+        }
+        ++delivered;
+        TEST_ASSERT_TRUE(delivered <= SD_DIR_SCAN_TOTAL_PIN);
+        TEST_ASSERT_TRUE(delivered < 20000u); /* belt against a runaway loop  */
+    }
+    calls1 = ffs_call_count(FFS_OP_DIR_READ);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER, rc);
+    /* exactly the bound: every accepted entry was delivered once, and the
+     * driver was touched no time more than that                            */
+    TEST_ASSERT_EQUAL_UINT(SD_DIR_SCAN_TOTAL_PIN, delivered);
+    TEST_ASSERT_EQUAL_UINT(SD_DIR_SCAN_TOTAL_PIN, calls1 - calls0);
+
+    /* [R4-3] every retry: the SAME verdict with ZERO additional driver
+     * calls — the latch is the point, and it holds across any number of
+     * retries, so a persistent caller cannot grind the card to a false EOF. */
+    for (i = 0u; i < 5u; ++i) {
+        found = 99u;
+        rc = vdog_sd_dir_read(seg_sd(), &d, &e, &found);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER, rc);
+    }
+    TEST_ASSERT_EQUAL_UINT(calls1, ffs_call_count(FFS_OP_DIR_READ));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(seg_sd(), &d));
+
+    /* A FRESH handle is armed again: the bound prices ONE enumeration, and
+     * the next honest scan of the same session must still be able to run.  */
+    FFS_dir_extra = 10u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(), "/vdog/v1/clips", &d));
+    found = 99u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_read(seg_sd(), &d, &e, &found));
+    TEST_ASSERT_EQUAL_UINT8(1u, found);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(seg_sd(), &d));
+}
+
+/* ---- [R4-4] an escaped top-level key is not a member ------------------- */
+
+/* [R4-4] Media v1 keys are plain ASCII identifiers, so an ESCAPED top-level
+ * key is not a member the writer ever emitted. Accepting one would let
+ * "capture_\u006frder" sit beside the real "capture_order" as a second,
+ * invisible claim — the bytes differ, so a compare-on-raw-bytes duplicate
+ * check cannot see the collision.                                          */
+void test_cat_seed_active_rejects_escaped_keys(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    char line[512];
+    uint64_t order;
+
+    pub_up_root(&cat);
+    pub_final_simple(&f, 5u, 5u, 5ull);
+    publish_real(&cat, &f, NULL); /* journal claims 5 -> next is 6            */
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+#define RESEED_ESC(expected_next)                                           \
+    do {                                                                    \
+        memset(&cat, 0, sizeof(cat));                                       \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&cat, seg_sd(),    \
+                                                        PUB_ROOT_PREFIX));  \
+        order = 0ull;                                                       \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,                                      \
+                              vdog_catalog_reserve_order(&cat, &order));    \
+        TEST_ASSERT_EQUAL_UINT64((expected_next), order);                   \
+    } while (0)
+
+    /* (a) the same captured key TWICE, plainly spelled: an ambiguity the
+     * writer cannot produce, so it claims nothing (belt, already pinned). */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77,\"capture_order\":999}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED_ESC(6ull); /* neither 77 nor 999 was adopted                       */
+
+    /* (b) the same claim twice, the SECOND one spelled with an escape: the
+     * raw-bytes duplicate check cannot see this one, so the escaped key is
+     * refused outright — and the plain 77 beside it may not sneak through
+     * either, because the document as a whole is not one the writer wrote. */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77,\"capture_\\u006frder\":999}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED_ESC(7ull); /* "capture_\u006frder" is not a member: no 77 either   */
+
+    /* (c) the identity member itself escaped: a claim about THIS directory
+     * smuggled in a spelling the writer never uses claims nothing.          */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\","
+            "\"clip_\\u0069d\":\"%s\",\"capture_order\":77}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED_ESC(8ull);
+
+    /* (d) an escaped key on a SKIPPED member is still a top-level key the
+     * writer never emitted: refused too, uniformly.                         */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77,\"no\\u0074e\":1}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED_ESC(9ull);
+
+    /* CONTROL — the plainly spelled claim at the same place IS adopted.    */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED_ESC(78ull);
+#undef RESEED_ESC
+}
+
+/* ---- [R4-5] strings are UTF-8, validated across chunk boundaries ------- */
+
+/* [R4-5] media-format.md pins active.json text to UTF-8. The parser walks
+ * the file a byte at a time through 512-byte chunks, so a multi-byte
+ * sequence that straddles a chunk boundary must validate exactly like one
+ * inside a chunk — which is only true if the validator carries its state
+ * (bytes owed, next-byte bounds) across cj_get, not per chunk. A string
+ * whose bytes are not strict RFC 3629 is not a record the writer wrote.  */
+/* Build the ONE shape these cases need: a perfect record whose claim (77)
+ * the catalog would adopt, except for the raw BYTES sitting inside the
+ * skipped "note" string — pad 'p' bytes before them so a sequence can be
+ * placed to straddle a 512-byte chunk boundary exactly.                   */
+static uint32_t act_note(char *out, const vdog_segment_final_t *f,
+                         const uint8_t *note, uint32_t nlen, uint32_t pad)
+{
+    char tailbuf[256];
+    size_t L;
+    int tl;
+
+    static const char HEAD[] = "{\"v\":1,\"note\":\"";
+    const uint32_t hl = (uint32_t)(sizeof(HEAD) - 1u); /* pinned by the test  */
+
+    L = 0u;
+    memcpy(out + L, HEAD, hl);
+    L += hl;
+    memset(out + L, 'p', pad);
+    L += pad;
+    memcpy(out + L, note, nlen);
+    L += nlen;
+    tl = sprintf(tailbuf,
+                 "\",\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+                 "\"capture_order\":77}\n",
+                 f->device_id, f->boot_id, f->clip_id);
+    TEST_ASSERT_TRUE(tl > 0 && (size_t)tl < sizeof(tailbuf));
+    memcpy(out + L, tailbuf, (size_t)tl);
+    L += (size_t)tl;
+    return (uint32_t)L;
+}
+
+void test_cat_seed_active_validates_utf8_strings(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    char line[1200];
+    uint32_t L;
+    uint32_t pad;
+    uint64_t order;
+    unsigned k;
+    /* every face lands INSIDE the "note" string of an otherwise perfect
+     * record whose claim (77) the catalog would otherwise adopt           */
+    static const uint8_t faces[][6] = {
+        {0xFFu, 0u, 0u, 0u, 0u, 0u},                                /* 0xFF  */
+        {0x80u, 0u, 0u, 0u, 0u, 0u},                          /* lone 0x80  */
+        {0xC0u, 0x80u, 0u, 0u, 0u, 0u},                    /* overlong C0  */
+        {0xE0u, 0x80u, 0x80u, 0u, 0u, 0u},          /* overlong E0 80 ..  */
+        {0xEDu, 0xA0u, 0x80u, 0u, 0u, 0u},   /* UTF-16 surrogate U+D800  */
+        {0xE2u, 0x82u, 0u, 0u, 0u, 0u},     /* truncated by the quote     */
+        {0xF5u, 0x80u, 0x80u, 0x80u, 0u, 0u},   /* lead past U+10FFFF     */
+        {0xF4u, 0x90u, 0x80u, 0x80u, 0u, 0u},   /* F4 90.. past U+10FFFF  */
+        {'\\', 'u', 'D', '8', '0', '0'}     /* lone-surrogate \uD800      */
+    };
+    static const uint8_t flen[] = {1u, 1u, 2u, 3u, 3u, 2u, 4u, 4u, 6u};
+    static const uint8_t cafe[] = {0x63u, 0x61u, 0x66u, 0xC3u, 0xA9u};
+    static const uint8_t emo[] = {0xF0u, 0x9Fu, 0x98u, 0x80u};
+
+    pub_up_root(&cat);
+    pub_final_simple(&f, 5u, 5u, 5ull);
+    publish_real(&cat, &f, NULL); /* journal claims 5 -> next is 6            */
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+#define RESEED_U8(expected_next)                                            \
+    do {                                                                    \
+        memset(&cat, 0, sizeof(cat));                                       \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&cat, seg_sd(),    \
+                                                        PUB_ROOT_PREFIX));  \
+        order = 0ull;                                                       \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,                                      \
+                              vdog_catalog_reserve_order(&cat, &order));    \
+        TEST_ASSERT_EQUAL_UINT64((expected_next), order);                   \
+    } while (0)
+
+    /* (0..8) each invalid face claims nothing: the journal cursor keeps
+     * walking 6, 7, 8 ... — so a refusal really means the 77 died.         */
+    for (k = 0u; k < sizeof(flen) / sizeof(flen[0]); ++k) {
+        L = act_note(line, &f, faces[k], flen[k], 0u);
+        TEST_ASSERT_EQUAL_INT(0,
+                              pub_write_file(path, (const uint8_t *)line, L));
+        RESEED_U8(6ull + k);
+    }
+
+    /* CONTROL 1 — valid multi-byte UTF-8 (é) inside one chunk: adopted.    */
+    L = act_note(line, &f, cafe, (uint32_t)sizeof(cafe), 0u);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line, L));
+    RESEED_U8(78ull); /* max(journal 14, active 77) + 1                       */
+
+    /* CONTROL 2 — a 4-byte sequence STRADDLING a 512-byte chunk boundary:
+     * pad so the lead byte is the LAST byte of its chunk, which is exactly
+     * the shape a per-chunk validator would misjudge and a streaming one
+     * must accept.                                                         */
+    pad = (uint32_t)(VDOG_CATALOG_CHUNK - (15u % VDOG_CATALOG_CHUNK) - 1u) %
+          VDOG_CATALOG_CHUNK;
+    TEST_ASSERT_EQUAL_UINT((15u + pad) % VDOG_CATALOG_CHUNK,
+                           VDOG_CATALOG_CHUNK - 1u); /* lead straddles        */
+    L = act_note(line, &f, emo, (uint32_t)sizeof(emo), pad);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line, L));
+    RESEED_U8(79ull); /* journal now claims 78, active still 77 -> 79         */
+
+    /* CONTROL 3 — and the SAME straddle bytes refused when the trailer is
+     * broken mid-sequence at that very boundary (lead + 1 of 3 owed): the
+     * straddling state machine is what refuses it, not luck.               */
+    L = act_note(line, &f, emo, 2u, pad);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line, L));
+    RESEED_U8(80ull); /* the quote cuts the straddling sequence short         */
+#undef RESEED_U8
+}

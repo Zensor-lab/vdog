@@ -1403,17 +1403,35 @@ typedef struct {
     cat_stream_t *st;
     uint8_t have; /* 1 = `byte` was given back and is still unread           */
     uint8_t byte;
+    uint8_t over; /* 1 = the document passed the writer's ceiling: it is dead */
 } cj_t;
 
+/* [R4-1] The writer's ceiling is enforced HERE, on every byte the parser
+ * takes — not only at the loop head, which an unterminated string, a runaway
+ * number or a whitespace run never returns to. One byte PAST the cap is still
+ * looked at, because the tail check has to be able to SEE the '\n' that
+ * follows a '}' landing exactly on byte CAT_ACTIVE_MAX; the latched `over`
+ * then refuses the document, so a 16,385-byte active.json claims nothing
+ * however it ends, and an oversized file is never scanned past the cap.    */
 static int cj_get(cj_t *p, uint8_t *c, uint8_t *ok)
 {
+    int rc;
+
     if (p->have != 0u) {
         p->have = 0u;
         *c = p->byte;
         *ok = 1u;
         return VDOG_OK;
     }
-    return cs_get(p->st, c, ok);
+    if (p->over != 0u) {
+        *ok = 0u; /* past the ceiling: the parser stops reading entirely     */
+        return VDOG_OK;
+    }
+    rc = cs_get(p->st, c, ok);
+    if (rc == VDOG_OK && *ok != 0u && p->st->total > CAT_ACTIVE_MAX) {
+        p->over = 1u;
+    }
+    return rc;
 }
 
 static void cj_unget(cj_t *p, uint8_t c)
@@ -1456,6 +1474,66 @@ static int cj_ws(cj_t *p, uint8_t *c, uint8_t *ok)
     }
 }
 
+/* [R4-5] RFC 3629 UTF-8, validated AS THE BYTES ARRIVE. The string reader
+ * walks the file one byte at a time, so a sequence that straddles a 512-byte
+ * chunk boundary is validated exactly like one inside a chunk: `rem` counts
+ * the continuation bytes still owed and `lo`/`hi` bound the NEXT byte, which
+ * rejects overlong forms (C0/C1, E0 80, F0 80), UTF-16 surrogates (ED A0..)
+ * and anything above U+10FFFF at the LEAD byte instead of after the fact.
+ * Returns 1 when a sequence started, 0 when the lead byte is not legal.    */
+static int cj_utf8_lead(uint8_t c, uint8_t *rem, uint8_t *lo, uint8_t *hi)
+{
+    if (c >= (uint8_t)0xc2u && c <= (uint8_t)0xdfu) {
+        *rem = 1u; /* 2-byte, and C0/C1 (overlong) are refused              */
+        *lo = (uint8_t)0x80u;
+        *hi = (uint8_t)0xbfu;
+        return 1;
+    }
+    if (c == (uint8_t)0xe0u) {
+        *rem = 2u;
+        *lo = (uint8_t)0xa0u; /* E0 80..9F would be overlong                 */
+        *hi = (uint8_t)0xbfu;
+        return 1;
+    }
+    if (c >= (uint8_t)0xe1u && c <= (uint8_t)0xecu) {
+        *rem = 2u;
+        *lo = (uint8_t)0x80u;
+        *hi = (uint8_t)0xbfu;
+        return 1;
+    }
+    if (c == (uint8_t)0xedu) {
+        *rem = 2u;
+        *lo = (uint8_t)0x80u;
+        *hi = (uint8_t)0x9fu; /* ED A0.. = U+D800.. surrogates are not UTF-8 */
+        return 1;
+    }
+    if (c >= (uint8_t)0xeeu && c <= (uint8_t)0xefu) {
+        *rem = 2u;
+        *lo = (uint8_t)0x80u;
+        *hi = (uint8_t)0xbfu;
+        return 1;
+    }
+    if (c == (uint8_t)0xf0u) {
+        *rem = 3u;
+        *lo = (uint8_t)0x90u; /* F0 80..8F would be overlong                 */
+        *hi = (uint8_t)0xbfu;
+        return 1;
+    }
+    if (c >= (uint8_t)0xf1u && c <= (uint8_t)0xf3u) {
+        *rem = 3u;
+        *lo = (uint8_t)0x80u;
+        *hi = (uint8_t)0xbfu;
+        return 1;
+    }
+    if (c == (uint8_t)0xf4u) {
+        *rem = 3u;
+        *lo = (uint8_t)0x80u;
+        *hi = (uint8_t)0x8fu; /* F4 90.. would pass U+10FFFF                 */
+        return 1;
+    }
+    return 0; /* 0x80..0xBF alone, 0xC0/0xC1, 0xF5..0xFF                     */
+}
+
 /* A JSON string, called just past its opening quote. Bytes are collected up
  * to cap-1; a longer value is REPORTED through *n == cap (never refused -
  * the rest still has to be consumed to reach the close) and stays
@@ -1465,6 +1543,9 @@ static int cj_ws(cj_t *p, uint8_t *c, uint8_t *ok)
 static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
                      uint8_t *bad)
 {
+    uint8_t rem = 0u; /* continuation bytes still owed [R4-5]                */
+    uint8_t lo = (uint8_t)0x80u;
+    uint8_t hi = (uint8_t)0xbfu;
     uint8_t c;
     uint8_t ok;
     int rc;
@@ -1482,6 +1563,10 @@ static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
             return VDOG_OK;
         }
         if (c == (uint8_t)'"') {
+            if (rem != 0u) {
+                *bad = 1u; /* the quote cut a sequence short: truncated       */
+                return VDOG_OK;
+            }
             out[(*n < cap) ? *n : (cap - 1u)] = '\0';
             return VDOG_OK;
         }
@@ -1490,12 +1575,30 @@ static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
             return VDOG_OK;
         }
         if (c != (uint8_t)'\\') {
+            if (rem != 0u) {
+                if (c < lo || c > hi) {
+                    *bad = 1u; /* a lone or misplaced continuation byte       */
+                    return VDOG_OK;
+                }
+                --rem;
+                lo = (uint8_t)0x80u;
+                hi = (uint8_t)0xbfu;
+            } else if (c >= (uint8_t)0x80u) {
+                if (cj_utf8_lead(c, &rem, &lo, &hi) == 0) {
+                    *bad = 1u; /* not a legal lead byte                       */
+                    return VDOG_OK;
+                }
+            }
             if (*n + 1u < cap) {
                 out[(*n)++] = (char)c;
             } else {
                 *n = cap; /* too long to be an identity, still consumed      */
             }
             continue;
+        }
+        if (rem != 0u) {
+            *bad = 1u; /* a backslash inside a multi-byte sequence            */
+            return VDOG_OK;
         }
         *esc = 1u;
         rc = cj_get(p, &c, &ok);
@@ -1508,6 +1611,7 @@ static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
         }
         if (c == (uint8_t)'u') {
             unsigned k;
+            unsigned cp = 0u;
 
             for (k = 0u; k < 4u; ++k) {
                 rc = cj_get(p, &c, &ok);
@@ -1518,6 +1622,14 @@ static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
                     *bad = 1u; /* \u takes exactly four hex digits            */
                     return VDOG_OK;
                 }
+                cp = (cp << 4) | ((c <= (uint8_t)'9')
+                                      ? (unsigned)(c - (uint8_t)'0')
+                                      : (unsigned)((c & 0x0fu) + 9u));
+            }
+            if (cp >= 0xd800u && cp <= 0xdfffu) {
+                *bad = 1u; /* [R4-5] UTF-16 surrogates are not UTF-8, paired
+                            * or lone, and the writer never emits an escape   */
+                return VDOG_OK;
             }
         } else if (c == (uint8_t)'"' || c == (uint8_t)'\\' ||
                    c == (uint8_t)'/' || c == (uint8_t)'b' ||
@@ -1783,6 +1895,7 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
 
     p.st = &st;
     p.have = 0u;
+    p.over = 0u; /* [R4-1] the ceiling latch starts open                     */
     have_id = 0u;
     have_order = 0u;
     v = 0ull;
@@ -1798,8 +1911,8 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
     phase = CJ_ELEM;
 
     for (;;) {
-        if (st.total > CAT_ACTIVE_MAX) {
-            ACTIVE_REFUSE(); /* past the writer's ceiling: not its record    */
+        if (p.over != 0u) {
+            ACTIVE_REFUSE(); /* [R4-1] past the writer's ceiling: not its record */
         }
         if (depth == 0u) {
             /* The object closed: at most ONE '\n' may follow, then EOF. Any
@@ -1860,6 +1973,13 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
             }
             ACTIVE_STEP(cj_string(&p, key, sizeof(key), &n, &esc, &bad));
             if (bad != 0u) {
+                ACTIVE_REFUSE();
+            }
+            if (depth == 1u && esc != 0u) {
+                /* [R4-4] Media v1 keys are plain ASCII identifiers, so an
+                 * ESCAPED top-level key is not a member the writer emitted.
+                 * Accepting it would let "capture_\u006frder" sit beside the
+                 * real "capture_order" as a second, invisible claim.       */
                 ACTIVE_REFUSE();
             }
             ACTIVE_STEP(cj_ws(&p, &c, &ok));
@@ -1946,6 +2066,9 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
             phase = (pushed != 0u) ? CJ_ELEM : CJ_SEP;
         }
     }
+        if (p.over != 0u) {
+            ACTIVE_REFUSE();
+        }
 #undef ACTIVE_REFUSE
 #undef ACTIVE_STEP
     rc = cs_close(&st);
@@ -2011,9 +2134,11 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
             (void)vdog_sd_dir_close(cat->sd, &d);
             return rc;
         }
-        if (found == 0u) {
-            break; /* TRUE EOF: everything the tree holds has been weighed   */
-        }
+        /* [R4-2] Charge the RAW work FIRST, before the EOF verdict. The call
+         * that ANSWERS EOF may have spent its whole internal scan on entries
+         * the sd core filtered away, and a suffix of those names right before
+         * EOF would otherwise never be billed: the scan would "complete" on
+         * an enumeration it never actually weighed.                        */
         if (vdog_sd_stats(cat->sd, &stats) != VDOG_OK) {
             (void)vdog_sd_dir_close(cat->sd, &d);
             return VDOG_ERR_DRIVER;
@@ -2024,6 +2149,9 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
                              * entries still behind it were never weighed,
                              * so nothing may be committed on this answer    */
             break;
+        }
+        if (found == 0u) {
+            break; /* TRUE EOF: everything the tree holds has been weighed   */
         }
         /* [R2-3] The budget is about WORK on a hostile card, so it counts
          * every entry the driver hands us — regular files, overlong names,

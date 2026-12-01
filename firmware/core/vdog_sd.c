@@ -2565,6 +2565,15 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
     if (sd->cfg.drv->dir_read == NULL) {
         return VDOG_ERR_SD_NO_ENTRY;
     }
+    /* [R4-3] A handle that has spent its total is DEAD until it is closed,
+     * and the check runs BEFORE the driver is touched: a caller that retries
+     * on the limit error makes ZERO further driver calls, and an enumeration
+     * can never walk past the bound into a false EOF. `raw` only ever rises
+     * (and saturates at the bound), so the latch cannot be lost; dir_open
+     * arms a fresh handle and dir_close retires the slot.                  */
+    if (sd->dirs[d->slot].raw >= VDOG_SD_DIR_SCAN_TOTAL) {
+        return VDOG_ERR_DRIVER; /* latched: the driver is not called again   */
+    }
     *out_found = 0u;
     for (guard = 0u; guard < VDOG_SD_DIR_SCAN_GUARD; ++guard) {
         memset(&e, 0, sizeof(e));
@@ -2589,7 +2598,9 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
          * the false EOF a spinning scan would hand out.                    */
         sd->stats.dir_entries += 1u;
         if (++sd->dirs[d->slot].raw > VDOG_SD_DIR_SCAN_TOTAL) {
-            return VDOG_ERR_DRIVER;
+            return VDOG_ERR_DRIVER; /* [R4-3] latched at the bound: ONE open
+                                     * handle costs at most
+                                     * VDOG_SD_DIR_SCAN_TOTAL driver yields   */
         }
         /* Core re-validation [M4][Q6]: bound the name BEFORE measuring it
          * (a driver that forgot the NUL cannot overrun), drop "." / "..",

@@ -37,6 +37,7 @@ int FFS_reclaim_enabled;
  * entries the next enumeration hands out before it admits EOF. */
 unsigned FFS_dir_extra;
 unsigned FFS_dir_bad;
+unsigned FFS_dir_tail_bad;
 static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 #ifndef ESP_PLATFORM
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
@@ -821,6 +822,20 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
         *out_found = 1u;
         return VDOG_SD_DRV_OK;
     }
+    /* [1.6 R4-2] THE FILTERED SUFFIX: yielded only AFTER this directory's
+     * real listing is exhausted — the dir_read call that ANSWERS EOF then
+     * spends its whole internal scan on names the core filters away, which
+     * is the run a scan that charges only after a delivered entry would
+     * never bill. */
+    if (FFS_dir_tail_bad != 0u) {
+        FFS_dir_tail_bad--;
+        memset(out_entry, 0, sizeof(*out_entry));
+        strcpy(out_entry->name, "zz-suffix");
+        out_entry->is_dir = 0u;
+        out_entry->overlong = 1u;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
     *out_found = 0u; /* repeatable EOF                                       */
     return VDOG_SD_DRV_OK;
 }
@@ -1008,6 +1023,7 @@ void ffs_reset(void)
     FFS_reclaim_enabled = 0;
     FFS_dir_extra = 0u;
     FFS_dir_bad = 0u;
+    FFS_dir_tail_bad = 0u;
     s_born = 0u; /* [M6] aging restarts with the world                      */
     memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;
@@ -1081,6 +1097,50 @@ int ffs_promote_big(const char *path)
     n->ext_cap = FFS_BIG_CAP;
     return 0;
 #endif
+}
+
+int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
+                    uint8_t fill, uint32_t fill_len, const uint8_t *tail,
+                    uint32_t tail_len)
+{
+    uint32_t len = head_len + fill_len + tail_len;
+    ffs_node_t *n = node_at(path);
+
+    if (n != NULL) {
+        if (n->open_count != 0u) {
+            return -1; /* a file the code under test holds stays off limits */
+        }
+        memset(n, 0, sizeof(*n));
+    } else {
+        if (!parent_ok(path)) {
+            return -1;
+        }
+        n = free_slot();
+        if (n == NULL) {
+            return -1;
+        }
+        memset(n, 0, sizeof(*n));
+    }
+    n->exists = 1u;
+    n->born = ++s_born;
+    memcpy(n->path, path, strlen(path) + 1u);
+    if (len > FFS_FILE_CAP && ffs_promote_big(path) != 0) {
+        memset(n, 0, sizeof(*n));
+        return -1; /* embedded target: no arena, fail CLOSED [M6]           */
+    }
+    if (head_len != 0u && head != NULL) {
+        memcpy(node_buf(n), head, head_len);
+    }
+    if (fill_len != 0u) {
+        memset(node_buf(n) + head_len, fill, fill_len);
+    }
+    if (tail_len != 0u && tail != NULL) {
+        memcpy(node_buf(n) + head_len + fill_len, tail, tail_len);
+    }
+    n->size = len;
+    n->synced = len;
+    n->ever_flushed = 1u;
+    return 0;
 }
 
 int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len)

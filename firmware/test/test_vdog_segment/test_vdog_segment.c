@@ -560,6 +560,11 @@ void test_cat_seed_active_rejects_torn_or_foreign(void);
 void test_cat_seed_active_rejects_nested_or_trailing(void);
 void test_cat_seed_adopts_long_label_active_json(void);
 void test_cat_seed_raw_entry_budget_fails_closed(void);
+void test_cat_seed_active_stops_at_the_writers_ceiling(void);
+void test_cat_seed_charges_the_filtered_suffix_before_eof(void);
+void test_sd_dir_scan_total_latches_the_handle(void);
+void test_cat_seed_active_rejects_escaped_keys(void);
+void test_cat_seed_active_validates_utf8_strings(void);
 void test_cat_page_ties_manifest_to_journal_row(void);
 void test_cat_append_repairs_line_missing_final_lf(void);
 void test_cat_blank_card_writer_reserves_durable_order(void);
@@ -717,6 +722,11 @@ void test_catalog_cpp_smoke(void);
     X(test_cat_seed_active_rejects_nested_or_trailing)                        \
     X(test_cat_seed_adopts_long_label_active_json)                            \
     X(test_cat_seed_raw_entry_budget_fails_closed)                            \
+    X(test_cat_seed_active_stops_at_the_writers_ceiling)                      \
+    X(test_cat_seed_charges_the_filtered_suffix_before_eof)                   \
+    X(test_sd_dir_scan_total_latches_the_handle)                              \
+    X(test_cat_seed_active_rejects_escaped_keys)                              \
+    X(test_cat_seed_active_validates_utf8_strings)                            \
     X(test_cat_page_ties_manifest_to_journal_row)                             \
     X(test_cat_append_repairs_line_missing_final_lf)                          \
     X(test_cat_blank_card_writer_reserves_durable_order)                      \
