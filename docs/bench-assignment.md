@@ -65,9 +65,14 @@ This session may begin only when ALL wake conditions in §1 are recorded here
 
 ## 5. Port procedure (finding 6 — re-identify after EVERY transition)
 
-Native USB re-enumerates on every BOOT/reset transition, so a recorded path
-expires at the next transition. Procedure per attach **and** per BOOT/reset
-transition:
+The qualified console is now the ESP32-S3 **USB-Serial/JTAG** device
+(`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`, one persistent `303A:1001`), so the
+mid-boot PHY switch/re-enumeration the USB-OTG/CDC console caused is expected to
+be gone, and the ROM `boot:0x..` line is expected on the same path as the app
+summary — both are Part B transcript rows to record verbatim, not claims.
+Expecting a stable path is reasonable; **reusing** a recorded path is not —
+download-mode entry, a replug or a host re-scan can still rename it. Procedure
+per attach **and** per BOOT/reset transition (unchanged):
 
 1. `ls /dev/cu.*` before attaching (or before the transition),
 2. `ls /dev/cu.*` after,

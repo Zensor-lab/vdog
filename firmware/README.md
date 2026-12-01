@@ -85,7 +85,7 @@ declaration, resolved config, component definitions, effective partition
 table — see the script header). It checks these keys present-and-equal: `IDF_TARGET`,
 `ESPTOOLPY_FLASHSIZE_8MB`, `ESPTOOLPY_FLASHMODE_QIO`, `ESPTOOLPY_FLASHFREQ_80M`,
 `SPIRAM`, `SPIRAM_MODE_OCT`, `SPIRAM_SPEED_80M`, `PARTITION_TABLE_CUSTOM`,
-`PARTITION_TABLE_CUSTOM_FILENAME`, `ESP_CONSOLE_USB_CDC`,
+`PARTITION_TABLE_CUSTOM_FILENAME`, `ESP_CONSOLE_USB_SERIAL_JTAG`,
 `ESP_CONSOLE_SECONDARY_NONE`, plus `board == seeed_xiao_esp32s3` (observed from
 `$BOARD` — `board` is a PlatformIO board id, not an ESP-IDF Kconfig key).
 A failure prints every offending key with expected and actual values and exits
