@@ -144,30 +144,33 @@ static inline vdog_console_step_t vdog_console_rx_step(bool connected)
     return connected ? VDOG_CONSOLE_STEP_PARSE : VDOG_CONSOLE_STEP_DISCARD;
 }
 
-/* Stale-budget state machine (PR #14 rounds 5-7, P2/P3). The driver's
+/* Stale-budget state machine (PR #14 rounds 5-8, P2/P3). The driver's
  * default RX ring is 256 bytes and is NOT cleared across SOF transitions,
  * so pre-disconnect bytes (a lone CR included) can still sit in it when the
  * host returns — parsing them would replay a stale Enter and swallow the
  * new session's first lone LF. The budget makes the sink's reach EXACT:
- * while disconnected it mirrors the driver's own queued-byte count
- * (usb_serial_jtag_get_read_bytes_available(), clamped to
- * VDOG_CONSOLE_FLUSH_CAP), so it equals the number of stale bytes actually
- * in the ring — NEVER a fixed 256 that would also cover fresh bytes the
- * new host queues behind the stale tail before the first short read
- * (round 7 P2). Every sink read is capped by what the budget still allows
- * (so the total discarded can never exceed the cap, even with partial
- * chunks), and any read that returns fewer bytes than requested proves the
- * ring empty and closes the budget on the spot — bytes arriving afterwards
- * are LIVE session input and must be parsed, never discarded. The attach
- * edge does NOT arm: the budget carried over from the last disconnected
+ * armed ONCE at the connected->disconnected edge from the driver's own
+ * queued-byte count (usb_serial_jtag_get_read_bytes_available(), clamped
+ * to VDOG_CONSOLE_FLUSH_CAP), it equals the stale bytes really in the ring
+ * then — NEVER a fixed 256 (round 7) and never resampled on later
+ * !connected polls (round 8: the RX ISR accepts the reconnecting host's
+ * bytes before the SOF flag flips, so resampling would fold live bytes
+ * into the budget). Every sink read is capped by what the budget still
+ * allows (so the total discarded can never exceed the cap, even with
+ * partial chunks), and any read that returns fewer bytes than requested
+ * proves the ring empty and closes the budget on the spot — bytes arriving
+ * afterwards are LIVE session input and must be parsed, never discarded.
+ * The attach edge does NOT arm: the budget carried over from the edge
  * sample is the exact remaining stale count, and a budget of 0 preserves
  * every fresh Enter byte. */
 
-/* The only arming edge — a disconnected observation: record the EXACT
- * number of bytes the driver reports still queued (clamped to the ring
- * capacity). Never called when the driver is not installed. Re-sampled on
- * every disconnected iteration, so the budget always mirrors the ring's
- * real stale content (0 when proven empty). */
+/* The ONLY arming edge — the connected->disconnected transition: record
+ * the EXACT number of bytes the driver reports queued at that instant
+ * (clamped to the ring capacity). Never called on subsequent !connected
+ * polls (round 8): the RX ISR already accepts a reconnecting host's bytes
+ * before the SOF tick flips is_connected(), so resampling would EXPAND
+ * the budget with those live bytes and sink them. Never called when the
+ * driver is not installed; 0 at the edge means ring proven empty. */
 static inline void vdog_console_rx_on_disconnect(vdog_console_rx_t *rx,
                                                  size_t queued_bytes)
 {
