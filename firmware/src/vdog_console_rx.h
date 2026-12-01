@@ -107,6 +107,27 @@ static inline vdog_console_yield_t vdog_console_rx_yield_after(size_t got)
     return (got > 0u) ? VDOG_CONSOLE_YIELD_TICK : VDOG_CONSOLE_YIELD_NONE;
 }
 
+/* Service-loop step decision on the connection sample (PR #14 round 4, P2).
+ * ESP-IDF's SOF connection monitor does NOT drain the driver RX ring on
+ * disconnect, so bytes typed before the disconnect (e.g. a lone CR) stay
+ * queued there. Feeding them into the delimiter parser would re-arm
+ * pending_cr after vdog_console_rx_session_reset() — swallowing the next
+ * session's first lone LF — and a stale Enter could even fire a replay long
+ * after it was typed. So while disconnected the ring must be drained into a
+ * SINK, never into the parser: close the delimiter session, discard stale
+ * bytes bounded by the caller's drain cap (yield_after applies to discards
+ * too), and never replay. While connected, bytes are parsed normally and
+ * split-CRLF hold-back stays valid within the session. */
+typedef enum {
+    VDOG_CONSOLE_STEP_DISCARD = 0, /* disconnected: reset + sink, no parse */
+    VDOG_CONSOLE_STEP_PARSE = 1    /* connected: feed parser, replay on Enter */
+} vdog_console_step_t;
+
+static inline vdog_console_step_t vdog_console_rx_step(bool connected)
+{
+    return connected ? VDOG_CONSOLE_STEP_PARSE : VDOG_CONSOLE_STEP_DISCARD;
+}
+
 #ifdef __cplusplus
 }
 #endif

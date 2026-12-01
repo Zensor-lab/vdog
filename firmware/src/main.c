@@ -287,14 +287,18 @@ static bool vdog_console_rx_start(void)
  * when USB bus activity shows a host attaching after the initial print, and
  * once per drained burst that contains at least one Enter keypress — CR, LF
  * or CRLF, whole or split across drains, collapsed by vdog_console_rx.h so
- * one Enter is exactly one replay. Bounded by construction: the first byte
- * of a drain waits at most POLL_MS / POLL_IDLE_MS inside the FreeRTOS ring
- * (a blocking, tick-based yield), the rest are taken without waiting and
+ * one Enter is exactly one replay. Bounded by construction, with the
+ * connection step from vdog_console_rx_step(): while CONNECTED the first
+ * byte of a drain waits at most POLL_MS inside the FreeRTOS ring (a
+ * blocking, tick-based yield), the rest are taken without waiting and
  * capped at VDOG_CONSOLE_DRAIN_MAX bytes per iteration, and ANY iteration
  * that consumed bytes yields one tick unconditionally before the next drain
  * (vdog_console_rx_yield_after) — consecutive short batches, each below the
  * cap, can never keep the loop fed without a blocked read, and a continuous
- * input stream can never defer the Idle tasks or the Task WDT. Never
+ * input stream can never defer the Idle tasks or the Task WDT. While
+ * DISCONNECTED nothing is ever parsed or replayed: the ring is sink-drained
+ * bounded (stale pre-disconnect bytes must not re-arm the delimiter state
+ * or fire replays) and the loop yields with the idle poll delay. Never
  * returns. */
 static void vdog_console_service_loop(bool attached_at_boot)
 {
@@ -307,16 +311,38 @@ static void vdog_console_service_loop(bool attached_at_boot)
     for (;;) {
         const bool connected = usb_serial_jtag_is_connected();
         if (connected && !was_connected) {
+            /* New delimiter session begins clean, then the late-attach
+             * replay runs. (The reset also happens on every disconnect
+             * observation below; this is the session-start guarantee.) */
+            vdog_console_rx_session_reset(&rx);
             vdog_boot_report_print(); /* host attached after boot */
         }
         was_connected = connected;
 
-        /* A disconnect closes the delimiter session: a lone CR left in the
-         * state from the previous USB session must not swallow the next
-         * session's first lone LF. Within one connected session the
-         * hold-back survives polls, so split CRLF stays one Enter. */
-        if (!connected) {
+        if (vdog_console_rx_step(connected) == VDOG_CONSOLE_STEP_DISCARD) {
+            /* Disconnected: close the delimiter session AND sink-drain the
+             * ring. The SOF monitor does not clear the driver RX ring, so
+             * bytes typed before the disconnect (a lone CR included) would
+             * otherwise sit there, re-arm pending_cr on the next iteration,
+             * swallow the new session's first lone LF, and let a stale
+             * Enter fire a replay. Discard never feeds the parser and never
+             * replays; it is bounded by VDOG_CONSOLE_DRAIN_MAX per iteration
+             * with the same tick yield any consuming batch gets. */
             vdog_console_rx_session_reset(&rx);
+            if (rx_ok) {
+                uint8_t sink = 0u;
+                size_t discarded = 0u;
+                while (discarded < VDOG_CONSOLE_DRAIN_MAX &&
+                       usb_serial_jtag_read_bytes(&sink, 1u, 0u) == 1) {
+                    ++discarded;
+                }
+                if (vdog_console_rx_yield_after(discarded) ==
+                    VDOG_CONSOLE_YIELD_TICK) {
+                    vTaskDelay(1u);
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(VDOG_CONSOLE_POLL_IDLE_MS));
+            continue;
         }
 
         if (!rx_ok) {
@@ -326,9 +352,9 @@ static void vdog_console_service_loop(bool attached_at_boot)
 
         uint8_t batch[VDOG_CONSOLE_DRAIN_MAX];
         size_t got = 0u;
-        const TickType_t first_wait = pdMS_TO_TICKS(
-            connected ? VDOG_CONSOLE_POLL_MS : VDOG_CONSOLE_POLL_IDLE_MS);
-        if (usb_serial_jtag_read_bytes(&batch[0], 1u, first_wait) == 1) {
+        if (usb_serial_jtag_read_bytes(&batch[0], 1u,
+                                       pdMS_TO_TICKS(VDOG_CONSOLE_POLL_MS)) ==
+            1) {
             got = 1u;
             while (got < VDOG_CONSOLE_DRAIN_MAX &&
                    usb_serial_jtag_read_bytes(&batch[got], 1u, 0u) == 1) {

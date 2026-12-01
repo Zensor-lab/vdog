@@ -234,6 +234,135 @@ void test_session_reset_keeps_within_session_crlf_safe(void)
     TEST_ASSERT_EQUAL_UINT(1u, feed("\r\n"));
 }
 
+/* ---- round 4: queued RX while disconnected (sink-drain step) ------------
+ * These drive the PRODUCTION loop-step decisions — vdog_console_rx_step(),
+ * vdog_console_rx_session_reset(), vdog_console_rx_drain() and
+ * vdog_console_rx_yield_after() — through a per-iteration driver that
+ * mirrors the main.c service loop exactly: DISCARD iterations sink-drain
+ * the ring without ever touching the parser or replaying; PARSE iterations
+ * feed the parser and replay once per burst containing an Enter. The cap
+ * mirrors main.c's VDOG_CONSOLE_DRAIN_MAX (32). The ESP-IDF SOF monitor
+ * does not drain the driver RX ring on disconnect, so a stale CR can be
+ * queued there at the moment of disconnect — the P2 was that feeding such
+ * bytes re-armed pending_cr and swallowed the next session's first lone LF.
+ */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos; /* read cursor: what the driver RX ring still holds */
+} fake_ring_t;
+
+typedef struct {
+    unsigned replays;   /* vdog_boot_report_print() calls */
+    unsigned yields;    /* vTaskDelay(1) calls */
+    size_t discarded;   /* bytes sink-drained while disconnected */
+    unsigned discains;  /* DISCARD iterations run */
+} loop_stats_t;
+
+static void disc_iter(fake_ring_t *ring, vdog_console_rx_t *st, loop_stats_t *stats)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_CONSOLE_STEP_DISCARD,
+                                  (int)vdog_console_rx_step(false),
+                                  "step says DISCARD when disconnected");
+    vdog_console_rx_session_reset(st);
+    size_t got = 0u;
+    while (got < 32u && ring->pos < ring->len) {
+        ++ring->pos; /* sink: consumed, never parsed */
+        ++got;
+    }
+    stats->discarded += got;
+    ++stats->discains;
+    if (vdog_console_rx_yield_after(got) == VDOG_CONSOLE_YIELD_TICK) {
+        ++stats->yields;
+    }
+}
+
+static void conn_iter(fake_ring_t *ring, vdog_console_rx_t *st, loop_stats_t *stats)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_CONSOLE_STEP_PARSE,
+                                  (int)vdog_console_rx_step(true),
+                                  "step says PARSE when connected");
+    uint8_t batch[32];
+    const size_t avail = ring->len - ring->pos;
+    const size_t got = (avail < 32u) ? avail : 32u;
+    for (size_t i = 0u; i < got; ++i) {
+        batch[i] = ring->data[ring->pos + i];
+    }
+    ring->pos += got;
+    size_t enters = 0u;
+    (void)vdog_console_rx_drain(st, batch, got, 32u, &enters);
+    if (enters > 0u) {
+        ++stats->replays;
+    }
+    if (vdog_console_rx_yield_after(got) == VDOG_CONSOLE_YIELD_TICK) {
+        ++stats->yields;
+    }
+}
+
+void test_stale_cr_queued_at_disconnect_new_session_lf_fires(void)
+{
+    /* Reviewer case 1: a lone CR sits queued in the RX ring at disconnect.
+     * The DISCARD iteration must sink it WITHOUT arming pending_cr, so the
+     * new session's first lone LF is an Enter that fires a replay. */
+    fake_ring_t ring = {(const uint8_t *)"\r", 1u, 0u};
+    loop_stats_t stats = {0u, 0u, 0u, 0u};
+
+    disc_iter(&ring, &rx, &stats);
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)stats.discarded);
+    TEST_ASSERT_FALSE(rx.pending_cr);        /* never fed to the parser */
+    TEST_ASSERT_EQUAL_UINT(0u, stats.replays); /* stale Enter never replays */
+
+    /* reconnect: the new session's lone LF is a fresh Enter */
+    fake_ring_t lf = {(const uint8_t *)"\n", 1u, 0u};
+    conn_iter(&lf, &rx, &stats);
+    TEST_ASSERT_EQUAL_UINT(1u, stats.replays);
+}
+
+void test_reconnect_split_crlf_still_one_replay(void)
+{
+    /* Reviewer case 2: after disconnect discards a stale CR and the host
+     * reconnects, a CRLF split across two polls still collapses to exactly
+     * ONE replay (session reset did not break the hold-back within the new
+     * connected session). */
+    fake_ring_t stale = {(const uint8_t *)"\r", 1u, 0u};
+    loop_stats_t stats = {0u, 0u, 0u, 0u};
+    disc_iter(&stale, &rx, &stats);
+
+    fake_ring_t poll1 = {(const uint8_t *)"\r", 1u, 0u};
+    conn_iter(&poll1, &rx, &stats);  /* CR closes an Enter, arms pending   */
+    fake_ring_t poll2 = {(const uint8_t *)"\n", 1u, 0u};
+    conn_iter(&poll2, &rx, &stats);  /* its CRLF tail: no second replay    */
+    TEST_ASSERT_EQUAL_UINT(1u, stats.replays);
+}
+
+void test_stale_discard_bounded_parser_free_yielding(void)
+{
+    /* Reviewer case 3: 100 stale bytes (CRLF soup) queued at disconnect.
+     * Discard must be bounded at the cap per iteration (32,32,32,4), yield
+     * on every consuming iteration, never parse (no replays, clean state),
+     * and the next session's Enter still fires. */
+    static uint8_t soup[100];
+    size_t i;
+    for (i = 0u; i < sizeof(soup); ++i) {
+        soup[i] = (uint8_t)((i % 3u == 0u) ? '\r' : (i % 3u == 1u ? '\n' : 'x'));
+    }
+    fake_ring_t ring = {soup, sizeof(soup), 0u};
+    loop_stats_t stats = {0u, 0u, 0u, 0u};
+
+    while (ring.pos < ring.len) {
+        disc_iter(&ring, &rx, &stats);
+    }
+    TEST_ASSERT_EQUAL_UINT(100u, (unsigned)stats.discarded);
+    TEST_ASSERT_EQUAL_UINT(4u, stats.discains); /* 32+32+32+4, capped */
+    TEST_ASSERT_EQUAL_UINT(4u, stats.yields);   /* every consuming iter */
+    TEST_ASSERT_EQUAL_UINT(0u, stats.replays);  /* parser never touched */
+    TEST_ASSERT_FALSE(rx.pending_cr);
+
+    fake_ring_t enter = {(const uint8_t *)"\r\n", 2u, 0u};
+    conn_iter(&enter, &rx, &stats); /* untouched parser: Enter fires now */
+    TEST_ASSERT_EQUAL_UINT(1u, stats.replays);
+}
+
 #define ALL_CONSOLE_RX_TESTS()                                                \
     RUN_TEST(test_zeroed_state_is_ready);                                     \
     RUN_TEST(test_lone_cr_is_exactly_one_enter);                              \
@@ -253,7 +382,10 @@ void test_session_reset_keeps_within_session_crlf_safe(void)
     RUN_TEST(test_any_consumed_bytes_force_a_tick_yield);                     \
     RUN_TEST(test_consecutive_short_batches_always_yield);                    \
     RUN_TEST(test_disconnect_resets_pending_cr_next_lf_enters);               \
-    RUN_TEST(test_session_reset_keeps_within_session_crlf_safe);
+    RUN_TEST(test_session_reset_keeps_within_session_crlf_safe);              \
+    RUN_TEST(test_stale_cr_queued_at_disconnect_new_session_lf_fires);        \
+    RUN_TEST(test_reconnect_split_crlf_still_one_replay);                     \
+    RUN_TEST(test_stale_discard_bounded_parser_free_yielding);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract: this runner exists so the embedded
