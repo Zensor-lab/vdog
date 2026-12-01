@@ -81,6 +81,9 @@ void test_f_full_stage_drain_faults_on_retry_budget(void);
 void test_f_full_stage_drain_faults_on_age_budget(void);
 void test_f_full_stage_drain_past_deadline_rejects_frame(void);
 void test_f_cutover_failed_finalize_leaves_cut_clear(void);
+void test_f_terminal_fault_preserved_over_drain_budget(void);
+void test_f_unknown_start_faults_when_not_due(void);
+void test_f_unknown_start_latched_at_sync_ack(void);
 void test_cutover_index_cap_frame0_form(void);
 void test_g_baseline_payload_index_bytes(void);
 void test_g_index_line_exact(void);
@@ -574,6 +577,9 @@ void test_t_uint53_hook_order(void)
     X(test_f_full_stage_drain_faults_on_age_budget)                                                            \
     X(test_f_full_stage_drain_past_deadline_rejects_frame)                                                            \
     X(test_f_cutover_failed_finalize_leaves_cut_clear)                                                            \
+    X(test_f_terminal_fault_preserved_over_drain_budget)                                                            \
+    X(test_f_unknown_start_faults_when_not_due)                                                            \
+    X(test_f_unknown_start_latched_at_sync_ack)                                                            \
     X(test_cutover_index_cap_frame0_form)                                     \
     X(test_g_baseline_payload_index_bytes)                                    \
     X(test_g_index_line_exact)                                                \

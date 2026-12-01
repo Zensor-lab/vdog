@@ -413,10 +413,13 @@ int vdog_segment_begin(vdog_segment_t *w);
  * the 1.3 capture-buffer release). t_us is the ABSOLUTE capture time;
  * the writer stores base on frame 0 and emits relative values.
  * *cut (optional) is set 1 whenever a finalize_segment() inside this
- * call SUCCEEDED — i.e. a record is ready to harvest via
- * vdog_segment_finalized() [R1-M5] — even if the fresh begin() or the
- * frame-0 publish afterwards failed. It does NOT by itself claim the
- * triggering frame landed (on VDOG_OK after a cutover it did).
+ * call PUBLISHED a record — i.e. one is ready to harvest via
+ * vdog_segment_finalized() [R1-M5] — on EVERY path that can publish:
+ * a direct cutover (even if the fresh begin() or the frame-0 publish
+ * afterwards failed), the full-stage forced drain's budget fault-close,
+ * and the cadence-path budget fault-close [R7-3]. It stays 0 whenever
+ * no record was published. It does NOT by itself claim the triggering
+ * frame landed (on VDOG_OK after a cutover it did).
  * Returns VDOG_OK, a distinct drop return (L2), or one of
  * VDOG_ERR_SEG_* — see the code comments above. */
 int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,

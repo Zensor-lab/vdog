@@ -1749,7 +1749,10 @@ void test_f_full_stage_drain_past_deadline_rejects_frame(void)
     FFS_clock_bump_us = 600000ull;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, app1(100u, 2000000ull, &cut));
     TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
-    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)cut); /* no cutover ran           */
+    /* [R7-3] No cutover ran, but the overdue verdict fault-closed WITH a
+     * published storage_fault record — *cut follows publication on the
+     * forced-drain face too, exactly as on a direct cutover.          */
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)cut);
     /* The drain completed honestly...                                     */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
     TEST_ASSERT_TRUE(m.sync_passes == 2u); /* frame 0's pass + the drain   */
@@ -1790,4 +1793,131 @@ void test_f_cutover_failed_finalize_leaves_cut_clear(void)
                           app1(420u, 1133333ull, &cut)); /* forces cutover */
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)cut); /* nothing was published    */
     TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+}
+
+/* ============ [R7] terminal fault, unknown start, uniform *cut =========== */
+
+void test_f_terminal_fault_preserved_over_drain_budget(void)
+{
+    /* [R7-1] The full-stage forced drain dies the way R6-1b does —
+     * payload flush OK, index emit short-commits, and the rollback's
+     * truncate FAILS, so the writer terminal-FAULTs with both handles
+     * closed. The age budget is meanwhile expired (the clock advanced
+     * past max_unpersisted_us while 64 records sat staged). R6 ran
+     * durability_check on top of that terminal FAULT: its budget path
+     * called finalize_segment, which skipped every flush (handles were
+     * closed), advanced persisted_frames, and PUBLISHED a bogus record
+     * whose digests matched nothing on the card. [R7-1] preserves the
+     * terminal verdict: no finalize, no record, no ack movement. */
+    vdog_segment_config_t c;
+    vdog_segment_final_t fin;
+    uint8_t cut = 9u;
+    int rc;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX; /* cadence idle  */
+    c.max_unpersisted_us = 500000ull;                      /* 500 ms budget */
+    strcpy(c.boot_id, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    stage_full_stage(100u, 0ull); /* 65 frames: frame 0 acked, 64 staged   */
+    FFS_clock += 600000ull; /* the staged window is now 600 ms > 500 ms    */
+    ffs_rebase_scripts();
+    FFS_write_short_at = 1; /* the drain's first index line short-commits  */
+    FFS_write_short_n = 3;
+    FFS_fail_from[FFS_OP_TRUNC] = 1; /* and the rollback cannot verify      */
+    FFS_fail_rc[FFS_OP_TRUNC] = VDOG_SD_DRV_NO_MEM; /* card itself stays OK  */
+    rc = app1(100u, 2000000ull, &cut); /* forces the doomed drain           */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED, rc);
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    /* No record was ever published — the bogus finalize is unreachable:
+     * neither the writer's ledger nor a harvestable record moved.       */
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)cut); /* [R7-3] no publish, no cut */
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)seg_writer()->has_final);
+    TEST_ASSERT_EQUAL_UINT64(0ull, seg_writer()->segments_published);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE, /* nothing to harvest          */
+                          vdog_segment_finalized(seg_writer(), &fin));
+    /* The acknowledgement froze at frame 0 — it did NOT run up to seq.   */
+    TEST_ASSERT_EQUAL_UINT32(1u, vdog_segment_persisted_frames(seg_writer()));
+    /* The card is fine: this FAULT is the writer's own terminal verdict,
+     * not a dead session — and it is FINAL.                              */
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(seg_sd()));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_FAULTED, app1(100u, 2066667ull, &cut));
+}
+
+void test_f_unknown_start_faults_when_not_due(void)
+{
+    /* [R7-2a] The first dirty frame cannot be stamped (have_dirty = 1,
+     * have_unpersisted = 0, unknown start) and cadence is NOT due. The
+     * old append gate keyed on have_unpersisted, so durability_check
+     * never ran and the writer accepted frames forever on a budget it
+     * could never prove. The gate keys on have_dirty now: the very next
+     * append fault-closes with a published storage_fault record — and
+     * [R7-3] *cut follows that publication on this face too. */
+    vdog_segment_config_t c;
+    vdog_segment_final_t fin;
+    vdog_segment_metrics_t m;
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;
+    c.sync_period_us = (uint32_t)VDOG_SEG_SYNC_PERIOD_MAX; /* never due     */
+    c.max_unpersisted_us = 500000ull;
+    strcpy(c.boot_id, "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* acked   */
+    FFS_wfail_at = (int)FFS_wnow_calls + 1; /* THIS frame's stamp dies       */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, app1(410u, 1066667ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_TRUE(m.clock_failures >= 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(2u, fin.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_STORAGE_FAULT, (int)fin.close_reason);
+    /* [R7-3] the budget fault-close PUBLISHED — the caller must see it.  */
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)cut);
+}
+
+void test_f_unknown_start_latched_at_sync_ack(void)
+{
+    /* [R7-2b] Same unknown-start window, but cadence IS due when it
+     * opens, so the very same append commits AND acknowledges it: the
+     * old do_sync_pass cleared the pending bookkeeping, durability_check
+     * then saw nothing dirty, and the unprovable window vanished —
+     * VDOG_OK, ACTIVE, no record, ever. Now the ack latches the breach
+     * BEFORE clearing, and the check that follows fault-closes with a
+     * storage_fault record. */
+    vdog_segment_config_t c;
+    vdog_segment_final_t fin;
+    vdog_segment_metrics_t m;
+    uint8_t cut = 9u;
+
+    seg_up_card();
+    seg_default_cfg(&c);
+    c.now_us = ffs_wclock_us;
+    c.sync_period_us = 100000u;            /* due again 100 ms later        */
+    c.max_unpersisted_us = 500000ull;
+    strcpy(c.boot_id, "07070707070707070707070707070707");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(seg_writer(), seg_sd(), &c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, app1(400u, 1000000ull, &cut)); /* acked   */
+    FFS_clock += 150000ull;                /* next pass is due               */
+    FFS_wfail_at = (int)FFS_wnow_calls + 1; /* THIS frame's stamp dies        */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, app1(410u, 1150000ull, &cut));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, vdog_segment_state(seg_writer()));
+    /* The pass really ran and really acknowledged — clearing happened,
+     * and the breach was latched ON the clear, not skipped by it.        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(seg_writer(), &m));
+    TEST_ASSERT_TRUE(m.sync_passes >= 2u);
+    TEST_ASSERT_TRUE(m.clock_failures >= 1u);
+    TEST_ASSERT_EQUAL_UINT32(2u, vdog_segment_persisted_frames(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &fin));
+    TEST_ASSERT_EQUAL_UINT32(2u, fin.frame_count);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOSE_STORAGE_FAULT, (int)fin.close_reason);
+    /* [R7-3] published on the cadence face => *cut says so.              */
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)cut);
 }

@@ -1060,6 +1060,19 @@ static int do_sync_pass(vdog_segment_t *w)
         (now - w->unpersisted_since_us) >= w->cfg.max_unpersisted_us) {
         w->unpersisted_breach = 1u;
     }
+    /* [R7-2] An unknown dirty start can NEVER be silently erased by this
+     * (or any later) successful pass: if frames were dirty while the
+     * clock could not stamp the window's START (have_dirty set,
+     * have_unpersisted clear), the elapsed budget was never provable, so
+     * the verdict latches BEFORE the pending bookkeeping is cleared —
+     * mirroring the deadline latch above and the finalize-side check in
+     * [R5-3]. The next durability_check (the forced drain runs one right
+     * after this pass; the cadence path reaches it through the append
+     * gate) fault-closes on the latched breach. */
+    if (w->cfg.max_unpersisted_us != 0u && w->have_dirty != 0u &&
+        w->have_unpersisted == 0u) {
+        w->unpersisted_breach = 1u;
+    }
     w->m.sync_passes += 1u;
     w->sync_fail_streak = 0u;
     w->persisted_frames = w->seq; /* frames 0..N-1 acknowledged           */
@@ -1122,6 +1135,14 @@ static int durability_check(vdog_segment_t *w)
     uint64_t now = 0u;
     int breach = 0;
 
+    /* [R7-1] A terminal FAULT is final: never run budget arithmetic on
+     * top of it, and above all never reach finalize_segment() — a
+     * faulted writer may hold closed handles and an uncommitted stage,
+     * where a "finalize" would skip the I/O and could publish a bogus
+     * record with digests that do not match the files.                 */
+    if (w->state != VDOG_SEGMENT_ACTIVE) {
+        return VDOG_ERR_SEG_FAULTED;
+    }
     if (vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED) {
         /* [R1-H1] The session died under us: no budget arithmetic can
          * make durability true — fatal immediately, never swallowed.    */
@@ -1195,6 +1216,20 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     uint64_t measured = 0u;
     uint64_t frame_us;
     int breach_latched = 0; /* [R5-3] budget blown during the final flushes  */
+
+    /* [R7-1] Defense in depth: finalize is an I/O-and-staging operation
+     * that assumes LIVE handles. A writer already terminal-FAULTed (a
+     * failed emit rollback closes both handles), so running the tail on
+     * top of it would skip every flush, advance persisted_frames, and
+     * publish a record whose digests do not match the files. Same for
+     * any state with staged records but closed handles: those bytes can
+     * never reach the index, so no honest record exists to publish. The
+     * verdict is the terminal FAULT itself — the prior unconsumed record
+     * survives untouched [R1-B2]. */
+    if (w->state == VDOG_SEGMENT_FAULT ||
+        (w->idx_stage_n != 0u && (!w->ph_open || !w->ih_open))) {
+        return VDOG_ERR_SEG_FAULTED;
+    }
 
     /* The handoff identity block: every fact 1.6 needs, straight from
      * the live segment (plan v2 H4). */
@@ -1529,6 +1564,14 @@ static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
     if (w->idx_stage_n >= VDOG_SEG_IDX_STAGE_MAX) {
         int drc;
         rc = do_sync_pass(w);
+        if (w->state != VDOG_SEGMENT_ACTIVE) {
+            /* [R7-1] A terminal FAULT (fatal flush, failed emit rollback)
+             * is FINAL: running the budget path on top of it could reach
+             * finalize_segment with closed handles and an uncommitted
+             * stage, which would publish a bogus record. Preserve the
+             * terminal verdict, do not run durability_check.            */
+            return VDOG_ERR_SEG_FAULTED;
+        }
         drc = durability_check(w); /* BOTH faces: failure AND success     */
         if (drc != VDOG_OK) {
             return drc; /* budget breach fault-closed; frame NOT written   */
@@ -1605,6 +1648,7 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
     char line[VDOG_SEG_LINE_MAX];
     int guard;
     int rc;
+    uint64_t pub_before; /* [R7-3] publication watermark for *cut         */
 
     if (w == NULL || w->inited == 0u) {
         return VDOG_ERR_INVALID_ARG;
@@ -1612,6 +1656,7 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
     if (cut != NULL) {
         *cut = 0u;
     }
+    pub_before = w->segments_published;
     if (w->state == VDOG_SEGMENT_FAULT) {
         return VDOG_ERR_SEG_FAULTED;
     }
@@ -1772,7 +1817,14 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
          * boundary, the digests never saw the ghost bytes, state stays
          * ACTIVE — and a retry at a DIFFERENT anchor than the published
          * active.json is refused above [R1-B1]. A failed repair or a
-         * dead session already FAULTED inside repair_frame.             */
+         * dead session already FAULTED inside repair_frame.
+         * [R7-3] The full-stage forced drain inside write_frame runs the
+         * budget check too: if it fault-closed with a storage_fault
+         * record, that record was PUBLISHED during this call and *cut
+         * must say so even though this append failed.                  */
+        if (cut != NULL && w->segments_published != pub_before) {
+            *cut = 1u;
+        }
         return rc;
     }
     w->last_abs_t_us = t_us;
@@ -1803,12 +1855,37 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
         if (due != 0) {
             rc = do_sync_pass(w);
             if (w->state == VDOG_SEGMENT_FAULT) {
+                /* [R7-3] Uniform publication accounting (no publish is
+                 * possible on this face, but *cut never lies either
+                 * way).                                                */
+                if (cut != NULL && w->segments_published != pub_before) {
+                    *cut = 1u;
+                }
                 return rc; /* card gone mid-append: say so, immediately  */
             }
         }
-        if (due != 0 || w->have_unpersisted != 0u) {
-            return durability_check(w);
+        if (due != 0 || w->have_dirty != 0u) {
+            /* [R7-2] The gate is have_dirty, NOT have_unpersisted: when
+             * the clock failed on the FIRST dirty frame the window has
+             * no start stamp (have_unpersisted = 0), and gating on it
+             * let the writer accept frames forever on an unprovable,
+             * never-checked budget while cadence was not due. Whatever
+             * is dirty is whatever the budget must judge.              */
+            const int drc = durability_check(w);
+            /* [R7-3] *cut follows PUBLICATION, uniformly, on every
+             * return path of this call: the budget fault-close above
+             * publishes a storage_fault record just like a direct
+             * cutover, and a caller checking *cut may never miss it.  */
+            if (cut != NULL && w->segments_published != pub_before) {
+                *cut = 1u;
+            }
+            return drc;
         }
+    }
+    /* [R7-3] Uniform publication accounting on the success face too (the
+     * forced drain inside write_frame may have published this call). */
+    if (cut != NULL && w->segments_published != pub_before) {
+        *cut = 1u;
     }
     return VDOG_OK;
 }
