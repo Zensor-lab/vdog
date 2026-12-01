@@ -532,3 +532,126 @@ void test_dirs_ensure_prefix_refuses_alias_spellings(void)
     TEST_ASSERT_TRUE(fake_sd_dir_exists(DIR_ROOT));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
 }
+
+/* ==================== [R6-3] OEM bytes & open-parent custody ============= */
+
+void test_dirs_hygiene_refuses_nonascii_bytes(void)
+{
+    /* The pinned FatFs compares names through the CP437 OEM uppercase
+     * table, so bytes >= 0x80 (and DEL 0x7F) can fold onto spellings the
+     * core's ASCII-only case fold in the open-path ledger cannot
+     * reproduce — an alias the ledger would not recognise [R6-3]. The
+     * canonical element rule is therefore printable ASCII (0x20..0x7E)
+     * and nothing else: every non-printable byte refuses at hygiene with
+     * ZERO driver calls, across every entry point AND the prefix walk. */
+    static const char *oem[] = {
+        "/live\x80.bin",  /* CP437 box-drawing byte mid-name              */
+        "/live.bin\xFF",  /* trailing OEM byte                            */
+        "/live\x7F.bin",  /* DEL                                          */
+        "/\xA0live.bin"   /* leading NBSP-lookalike OEM byte              */
+    };
+    uint8_t payload[4] = {1u, 2u, 3u, 4u};
+    vdog_sd_handle_t hv;
+    vdog_sd_handle_t *h = &hv;
+    unsigned dm, rn, del, i;
+
+    dup_mount();
+    seed_clips();
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir(DIR_C1));
+    seed(DIR_C1 "/live.bin", payload, 4u);
+    dm = FAKE_SD.dir_make_calls;
+    rn = FAKE_SD.file_rename_calls;
+    del = FAKE_SD.file_remove_calls;
+
+    for (i = 0u; i < sizeof(oem) / sizeof(oem[0]); ++i) {
+        char path[VDOG_SD_PATH_MAX + 1u];
+        strcpy(path, DIR_C1);
+        strcat(path, oem[i]);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              vdog_sd_open_recording(&D_SD, path, 1u, 1u, h));
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_sd_remove(&D_SD, path));
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              vdog_sd_rename(&D_SD, path, DIR_C1 "/gone.bin"));
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              vdog_sd_rename(&D_SD, DIR_C1 "/fresh.bin", path));
+        strcpy(path, DIR_ROOT);
+        strcat(path, oem[i]);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_sd_mkdir(&D_SD, path));
+    }
+    /* every refusal answered with ZERO driver calls, volume untouched    */
+    TEST_ASSERT_EQUAL_UINT(dm, FAKE_SD.dir_make_calls);
+    TEST_ASSERT_EQUAL_UINT(rn, FAKE_SD.file_rename_calls);
+    TEST_ASSERT_EQUAL_UINT(del, FAKE_SD.file_remove_calls);
+    TEST_ASSERT_TRUE(fake_sd_file_exists(DIR_C1 "/live.bin"));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+
+    /* the configured prefix walk holds the SAME rule [R6-3]              */
+    dup_mount_cfg("/vdog/v1\x80/", NULL, NULL);
+    dm = FAKE_SD.dir_make_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_sd_ensure_prefix(&D_SD));
+    TEST_ASSERT_EQUAL_UINT(dm, FAKE_SD.dir_make_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&D_SD));
+    TEST_ASSERT_FALSE(fake_sd_dir_exists("/vdog/v1\x80")); /* never made */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}
+
+void test_dirs_rename_remove_refuse_open_parent(void)
+{
+    /* Exact path equality in the open-path ledger is not enough: with
+     * FF_FS_LOCK = 0 the volume happily moves a CONTAINING directory
+     * out from under an open recording, stranding the handle's absolute
+     * path in the ledger [R6-3]. rename (either direction) and remove
+     * must refuse any candidate that is a case-folded ANCESTOR directory
+     * of a live open path — zero driver calls, handle intact. */
+    uint8_t payload[4] = {9u, 8u, 7u, 6u};
+    uint8_t more[4] = {1u, 1u, 2u, 3u};
+    vdog_sd_handle_t hv;
+    vdog_sd_handle_t *h = &hv;
+    unsigned rn, del;
+
+    dup_mount();
+    seed_clips();
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir(DIR_C1));
+    seed(DIR_C1 "/live.bin", payload, 4u);
+    seed(DIR_ROOT "/fresh.bin", payload, 4u);
+    seed(DIR_ROOT "/other.bin", payload, 4u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_open_recording(&D_SD, DIR_C1 "/live.bin",
+                                                 0u, 1u, h));
+    rn = FAKE_SD.file_rename_calls;
+    del = FAKE_SD.file_remove_calls;
+
+    /* renaming the immediate parent away: refused, zero driver calls     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_C1, DIR_ROOT "/clips/seg2"));
+    /* renaming INTO the open recording's directory: refused too          */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_ROOT "/fresh.bin", DIR_C1));
+    /* a grandparent too — the case-folded spelling is the same directory */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, "/VDOG/V1/CLIPS/C1",
+                                         DIR_ROOT "/clips/seg3"));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_ROOT "/clips",
+                                         DIR_ROOT "/clips_moved"));
+    /* removing a directory that contains the open recording: refused     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_sd_remove(&D_SD, DIR_C1));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_remove(&D_SD, DIR_ROOT "/clips"));
+
+    TEST_ASSERT_EQUAL_UINT(rn, FAKE_SD.file_rename_calls);
+    TEST_ASSERT_EQUAL_UINT(del, FAKE_SD.file_remove_calls);
+    TEST_ASSERT_TRUE(fake_sd_file_exists(DIR_C1 "/live.bin"));
+
+    /* the open handle is fully intact: it still writes and closes        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_write(&D_SD, h, more, 4u, NULL));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&D_SD, h));
+
+    /* with no open descendant, the same renames/removes still work       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_rename(&D_SD, DIR_ROOT "/other.bin",
+                                         DIR_ROOT "/other2.bin"));
+    TEST_ASSERT_EQUAL_UINT(rn + 1u, FAKE_SD.file_rename_calls);
+    TEST_ASSERT_TRUE(fake_sd_file_exists(DIR_ROOT "/other2.bin"));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}

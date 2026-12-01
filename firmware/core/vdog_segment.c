@@ -887,6 +887,7 @@ int vdog_segment_begin(vdog_segment_t *w)
     w->index_bytes = 0u;
     w->persisted_frames = 0u;
     w->persisted_index_bytes = 0u;
+    w->emitted_index_bytes = 0u; /* [R6-1] a fresh segment emitted nothing */
     w->idx_stage_n = 0u; /* [R5-1] a fresh segment stages nothing yet     */
     w->sync_fail_streak = 0u;
     w->have_last_sync = 0u;
@@ -918,15 +919,36 @@ int vdog_segment_begin(vdog_segment_t *w)
  * after the payload flush of the same pass answered OK, so every line this
  * writes names bytes the medium already holds — Media v1 §5.3 becomes an
  * invariant of the ordering rather than something a cleanup close has to
- * undo. A partial emit rolls the handle back to w->persisted_index_bytes
- * and restores the digest snapshot; the records STAY staged, so a retry
- * re-emits them byte-for-byte and the acknowledgement never advances past
- * what the card actually holds. (Rolling back is hygiene, not safety: at
- * this point the payload is durable, so even a committing close could not
- * name bytes that do not exist.) */
+ * undo. [R6-1] The rollback boundary is w->emitted_index_bytes — what is
+ * ACTUALLY in the file — not the (possibly older) acknowledgement: a
+ * previous batch may already be emitted-but-unacked (its flush or clock
+ * stamp failed after the records left staging), and truncating to the ack
+ * would erase lines whose records are gone while the digest snapshot
+ * still covered them. The rollback's truncate AND seek returns are
+ * checked: a boundary that cannot be verified FAULTS the writer, never a
+ * retry on sand. */
+static int index_emit_rollback(vdog_segment_t *w, uint64_t boundary,
+                               const vdog_sha256_t *save)
+{
+    int t1, t2;
+
+    t1 = vdog_sd_truncate(w->sd, &w->ih, boundary);
+    t2 = vdog_sd_seek(w->sd, &w->ih, boundary);
+    w->index_sha = *save; /* the digest never saw the ghost bytes        */
+    w->emitted_index_bytes = boundary;
+    if (t1 != VDOG_OK || t2 != VDOG_OK) {
+        /* Unverified boundary: a retry could append onto ghost bytes.
+         * Fail closed exactly like a failed payload repair (B1).        */
+        enter_fault(w);
+        return VDOG_ERR_SEG_FAULTED;
+    }
+    return VDOG_ERR_SEG_WRITE;
+}
+
 static int index_emit_staged(vdog_segment_t *w)
 {
     const vdog_sha256_t save = w->index_sha; /* O(1) struct-copy snapshot  */
+    const uint64_t emitted_before = w->emitted_index_bytes;
     uint32_t i;
 
     for (i = 0u; i < w->idx_stage_n; ++i) {
@@ -937,20 +959,18 @@ static int index_emit_staged(vdog_segment_t *w)
                                             r->seq, r->offset, r->size,
                                             r->rel_t_us, r->crc32);
         if (n == 0u) {
-            (void)vdog_sd_truncate(w->sd, &w->ih, w->persisted_index_bytes);
-            (void)vdog_sd_seek(w->sd, &w->ih, w->persisted_index_bytes);
-            w->index_sha = save;
-            return VDOG_ERR_SEG_CONFIG; /* unrepresentable: never staged   */
+            /* [R6-1] Roll back ONLY the bytes this emit wrote, to the
+             * verified pre-emit file boundary, and trust nothing: a
+             * failed truncate/seek faults instead of returning.        */
+            return index_emit_rollback(w, emitted_before, &save);
         }
         if (vdog_sd_write(w->sd, &w->ih, (const uint8_t *)line, n, &wr) !=
                 VDOG_OK ||
             wr != n) {
-            (void)vdog_sd_truncate(w->sd, &w->ih, w->persisted_index_bytes);
-            (void)vdog_sd_seek(w->sd, &w->ih, w->persisted_index_bytes);
-            w->index_sha = save; /* the digest never saw the ghost bytes    */
-            return VDOG_ERR_SEG_WRITE;
+            return index_emit_rollback(w, emitted_before, &save);
         }
         vdog_sha256_update(&w->index_sha, (const uint8_t *)line, n);
+        w->emitted_index_bytes += (uint64_t)n; /* now IN the file         */
     }
     w->idx_stage_n = 0u;
     return VDOG_OK;
@@ -1499,12 +1519,22 @@ static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
     /* Fixed memory: the stage cannot grow past the cap. Its entries all
      * describe frames whose payload is already written, so committing a
      * pass here is always meaningful — and if that pass fails, nothing of
-     * THIS frame touched the card yet and the caller simply retries. */
+     * THIS frame touched the card yet and the caller simply retries.
+     * [R6-2] The forced drain is a durability event like any cadence
+     * pass, so durability_check runs on EVERY face of it: a bounded
+     * drain failure must not loop forever past sync_retry_limit or the
+     * unpersisted budget without the active fault-close, and a drain
+     * that completed past the deadline (latched verdict) must reject the
+     * incoming frame BEFORE a single byte of it is written. */
     if (w->idx_stage_n >= VDOG_SEG_IDX_STAGE_MAX) {
+        int drc;
         rc = do_sync_pass(w);
+        drc = durability_check(w); /* BOTH faces: failure AND success     */
+        if (drc != VDOG_OK) {
+            return drc; /* budget breach fault-closed; frame NOT written   */
+        }
         if (rc != VDOG_OK) {
-            return (w->state == VDOG_SEGMENT_FAULT) ? VDOG_ERR_SEG_FAULTED
-                                                    : VDOG_ERR_SEG_SYNC;
+            return VDOG_ERR_SEG_SYNC; /* bounded drain failure: retry     */
         }
     }
 
@@ -1547,18 +1577,23 @@ static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
  * allocate the next. [R1-M5] *cut (when given) is set as soon as
  * finalize_segment SUCCEEDS — even if begin() or the frame-0 publish
  * afterwards fails — so callers reliably know to harvest the frozen
- * record via vdog_segment_finalized(). */
+ * record via vdog_segment_finalized(). [R6-4] It is ALSO set whenever
+ * finalize PUBLISHED a record, even if it then returned
+ * VDOG_ERR_SEG_SYNC under the [R5-3] storage-fault verdict: a caller
+ * that checks *cut must never miss a published record. No record
+ * published (flush/close failure before the tail) => *cut stays 0. */
 static int cutover_to(vdog_segment_t *w, vdog_seg_close_reason_t reason,
                       uint64_t trigger_t_us, uint8_t *cut)
 {
+    const uint64_t published_before = w->segments_published;
     int rc = finalize_segment(w, reason, 1u, trigger_t_us);
+    if (cut != NULL && w->segments_published != published_before) {
+        *cut = 1u; /* a record exists to harvest, verdict or not         */
+    }
     if (rc != VDOG_OK) {
         return rc;
     }
     w->m.cutovers += 1u;
-    if (cut != NULL) {
-        *cut = 1u;
-    }
     return vdog_segment_begin(w);
 }
 

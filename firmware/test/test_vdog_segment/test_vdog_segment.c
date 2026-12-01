@@ -75,6 +75,12 @@ void test_f_finalize_deadline_breach_records_storage_fault(void);
 void test_f_finalize_within_budget_keeps_caller_reason(void);
 void test_f_cutover_deadline_breach_records_storage_fault(void);
 void test_f_sync_cadence_anchored_at_pass_start(void);
+void test_f_partial_rollback_after_lost_batch_keeps_pairing(void);
+void test_f_emit_rollback_failure_faults_closed(void);
+void test_f_full_stage_drain_faults_on_retry_budget(void);
+void test_f_full_stage_drain_faults_on_age_budget(void);
+void test_f_full_stage_drain_past_deadline_rejects_frame(void);
+void test_f_cutover_failed_finalize_leaves_cut_clear(void);
 void test_cutover_index_cap_frame0_form(void);
 void test_g_baseline_payload_index_bytes(void);
 void test_g_index_line_exact(void);
@@ -562,6 +568,12 @@ void test_t_uint53_hook_order(void)
     X(test_f_finalize_within_budget_keeps_caller_reason)                                                            \
     X(test_f_cutover_deadline_breach_records_storage_fault)                                                            \
     X(test_f_sync_cadence_anchored_at_pass_start)                                                            \
+    X(test_f_partial_rollback_after_lost_batch_keeps_pairing)                                                            \
+    X(test_f_emit_rollback_failure_faults_closed)                                                            \
+    X(test_f_full_stage_drain_faults_on_retry_budget)                                                            \
+    X(test_f_full_stage_drain_faults_on_age_budget)                                                            \
+    X(test_f_full_stage_drain_past_deadline_rejects_frame)                                                            \
+    X(test_f_cutover_failed_finalize_leaves_cut_clear)                                                            \
     X(test_cutover_index_cap_frame0_form)                                     \
     X(test_g_baseline_payload_index_bytes)                                    \
     X(test_g_index_line_exact)                                                \

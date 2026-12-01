@@ -797,8 +797,13 @@ static int name_elem_is_canonical(const char *s, size_t start, size_t end)
         return 0;                    /* leading space / trailing space|dot */
     }
     for (k = start; k < end; ++k) {
-        if ((unsigned char)s[k] < (unsigned char)' ') {
-            return 0;                       /* FatFs name terminator       */
+        if ((unsigned char)s[k] < (unsigned char)' ' ||
+            (unsigned char)s[k] > (unsigned char)0x7E) {
+            return 0; /* [R6-3] non-printable ASCII (control bytes end a
+                       * FatFs name; >= 0x7F — DEL and the OEM/CP437 face
+                       * the pinned volume uppercases through Unicode —
+                       * leaves the ASCII-folding open-path ledger unable
+                       * to recognise a later alias of the same entry)   */
         }
         if (s[k] == '~') {
             return 0;                         /* "FOO~1EXT" 8.3 alias      */
@@ -1909,6 +1914,55 @@ static int any_slot_has_path(const vdog_sd_t *sd, const char *path)
     return 0;
 }
 
+/* [R6-3] Any live-open path that lives STRICTLY UNDER `anc` — case-folded
+ * `slot_path` starts with `anc` + '/'? Exact equality alone (the ledger
+ * check above) lets a rename of a CONTAINING directory slip past: the
+ * volume moves the directory entry, every file beneath it silently
+ * changes absolute path, and the open-path ledger keeps a name nothing
+ * can resolve any more — while FF_FS_LOCK = 0 means the volume itself
+ * never objects. rename/remove therefore refuse ANY candidate that is an
+ * ancestor directory of a live recording, with zero driver calls. */
+static int any_slot_under_path(const vdog_sd_t *sd, const char *anc)
+{
+    size_t alen = 0u;
+    unsigned i;
+
+    if (anc == NULL) {
+        return 0;
+    }
+    while (anc[alen] != '\0' && alen <= VDOG_SD_PATH_MAX) {
+        alen++;
+    }
+    if (alen == 0u || alen > VDOG_SD_PATH_MAX) {
+        return 0;
+    }
+    for (i = 0u; i < VDOG_SD_MAX_HANDLES; ++i) {
+        const char *p;
+        size_t k;
+        if (!sd->slots[i].used || sd->slots[i].path[0] == '\0') {
+            continue;
+        }
+        p = sd->slots[i].path;
+        for (k = 0u; k < alen; ++k) {
+            char a = anc[k];
+            char b = p[k];
+            if (a >= 'A' && a <= 'Z') {
+                a = (char)(a - 'A' + 'a');
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = (char)(b - 'A' + 'a');
+            }
+            if (a != b) {
+                break;
+            }
+        }
+        if (k == alen && p[k] == '/') {
+            return 1; /* strict descendant: anc is a parent of an OPEN file */
+        }
+    }
+    return 0;
+}
+
 int vdog_sd_mkdir(vdog_sd_t *sd, const char *path)
 {
     int rc;
@@ -1959,8 +2013,13 @@ int vdog_sd_rename(vdog_sd_t *sd, const char *path_old, const char *path_new)
         return VDOG_ERR_SD_NOT_QUALIFIED;
     }
     /* Renaming a live-open file is silent corruption on a volume with
-     * no file-lock enforcement: flush + close first (plan 1.5 B2).    */
-    if (any_slot_has_path(sd, path_old) || any_slot_has_path(sd, path_new)) {
+     * no file-lock enforcement: flush + close first (plan 1.5 B2).
+     * [R6-3] So is renaming INTO or OUT OF a directory that CONTAINS a
+     * live recording: the ledger tracks absolute paths, and moving the
+     * parent strands every open child under an unresolvable name. */
+    if (any_slot_has_path(sd, path_old) || any_slot_has_path(sd, path_new) ||
+        any_slot_under_path(sd, path_old) ||
+        any_slot_under_path(sd, path_new)) {
         return VDOG_ERR_INVALID_ARG;
     }
     if (sd->cfg.drv->file_rename == NULL) {
@@ -1991,8 +2050,9 @@ int vdog_sd_remove(vdog_sd_t *sd, const char *path)
         sd->stats.refused_prequal += 1u;
         return VDOG_ERR_SD_NOT_QUALIFIED;
     }
-    if (any_slot_has_path(sd, path)) {
-        return VDOG_ERR_INVALID_ARG; /* remove of a live-open file       */
+    if (any_slot_has_path(sd, path) || any_slot_under_path(sd, path)) {
+        return VDOG_ERR_INVALID_ARG; /* remove of a live-open file, or of
+                                      * a directory CONTAINING one [R6-3] */
     }
     rc = sd->cfg.drv->file_remove(sd->cfg.drv->ctx, path);
     if (rc != VDOG_SD_DRV_OK) {
