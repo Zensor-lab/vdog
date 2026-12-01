@@ -257,13 +257,17 @@ sh ./install.sh ports
 ```
 
 The console is the board's **USB-Serial/JTAG** port, not a UART and not the
-USB-OTG CDC console: one persistent USB serial device (`303A:1001`) carries the
-application summary and — on this board, per the macOS bench report — the ROM
-bootloader output including the `boot:0x..` strap line, all on the same path
-you just installed to. Nothing re-enumerates when the app starts, so a terminal
-that is already open on that path sees the whole boot, ROM stage included.
-(The verbatim boot-mode transcript is still recorded by the Stage 1.2 Part B
-session; nothing here is claimed as DEVICE evidence by this document.)
+USB-OTG CDC console. What follows is **EXPECTED behaviour pending Stage 1.2
+Part B device verification** — the macOS bench report observed exactly this
+on this board, and the Part B session records the verbatim transcript that
+establishes it or not; nothing here is a DEVICE result:
+
+- one persistent USB serial device (`303A:1001`) is *expected* to carry the
+  application summary **and** the ROM bootloader output, including the
+  `boot:0x..` strap line, on the same path you just installed to;
+- **no re-enumeration** when the app starts is likewise *expected*, so a
+  terminal already open on that path at RESET time is expected to see the
+  whole boot, ROM stage included.
 
 What the firmware guarantees is the **retained boot-summary cache** and its
 **reprint** (Enter or late attach) — that is application behaviour, not a
@@ -280,6 +284,12 @@ installed):
 ```sh
 ./.venv-installer/bin/python -m serial.tools.miniterm /dev/cu.usbmodem123 115200
 ```
+
+That is the **default POSIX** venv interpreter path of §3. From PowerShell
+use the documented Windows default `.\.venv-installer\Scripts\python.exe`
+(per `install.ps1`) with the same `-m serial.tools.miniterm …` arguments; a
+custom §3 venv location uses `<venv>/bin/python` (POSIX) or
+`<venv>\Scripts\python.exe` (Windows).
 
 `115200` is the configured `monitor_speed`; the USB-Serial/JTAG link ignores
 baud, so the value only has to be accepted by the terminal. Close any other
@@ -303,9 +313,12 @@ summary reliable to capture (macOS bench report, Item #57):
   Reprinting changes nothing — no chip query and no OTA check-in is re-run.
 
 ROM output is different: the ROM bootloader emits its lines (including
-`boot:0x..`) once, during the ROM stage, and they are **not** replayed. To
-record them, open the terminal first and then press RESET; the ROM banner, the
-`boot:0x..` strap line and the application summary all arrive on that one port.
+`boot:0x..`) once, during the ROM stage, and they are **not** replayed —
+Enter gets you the cached summary, never the ROM lines. To attempt their
+capture, open the terminal first and then press RESET; if the Part B
+expectation above holds, the ROM banner, the `boot:0x..` strap line and the
+application summary all arrive on that one port. Until Part B records them
+there, their arrival on this port is expected, not established.
 
 Expected startup lines (the exact identity values come from *your* bundle's
 `VERSION.json` / `manifest.json`; the `board:`, `mem:` and `identity:` lines
@@ -385,7 +398,7 @@ other device function — that verification is still outstanding.
 | An install failed partway | **Stop first.** If it failed before any write (connection or classification stage), rerunning the same validated command is safe. If it failed during or after a write, do NOT blindly rerun: verify the physical board is the one you plugged in and that an interrupted vdog install actually happened — rerun only what you are sure was your own failed session |
 | `port … disappeared mid-session` | The installer holds ONE verified connection for the whole run (classification, consent, writes, read-back, reset), so the native USB port should not move; if the connection drops it never continues and never follows a renumbered path. Run `sh ./install.sh ports` and rerun with the **current** path |
 | `on-device partition table is unreadable/unknown` (exit 3) | **Stop — do not rerun to force it through.** A generic unknown-table refusal is never routed into an overwrite: verify the physical board is the expected XIAO ESP32S3 Sense and whether an interrupted vdog install actually happened. If (and only if) confirmed, recovery uses the separately authorized route (re-flash from a source build per [installation.md](installation.md), which writes the table from scratch); otherwise leave the device untouched and investigate |
-| `refusing: NVS partition contains settings` (exit 3) | **Stop — the read-only classification found non-erased bytes in the NVS partition (`0x9000..0xEFFF`) and refused before writing anything.** Blankness has to be provable across the **whole** partition, so this fires even when the on-device partition table matches the bundle byte-for-byte. Two readings qualify and the installer cannot tell them apart: the board is provisioned/paired, **or** those bytes are leftovers from earlier non-vdog firmware (a factory test image, an Arduino sketch or any other ESP-IDF build all write NVS). The refusal deliberately does not claim which. Rerunning changes nothing. If the owner confirms the unit is a disposable development board and that nothing in its NVS is worth keeping, the one-time recovery happens **outside this installer** — which never erases and never touches NVS — with the qualified esptool 5.4.0, run through the documented private environment (§3): back the region up first (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> read-flash 0x9000 0x6000 nvs-backup.bin`), then blank exactly that region (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> erase-region 0x9000 0x6000`) and rerun `sh ./install.sh inspect --port <current port>`; the source-build upload route ([installation.md](installation.md), `pio run -d firmware -e vdog_xiao_sense_proto -t upload`) is the other authorized path. That erase destroys anything the board was configured with, so it is never a reflex, and a device that may have been paired goes to the separately qualified preservation route instead. From Stage 1.9 on the firmware itself owns NVS (`nvs_flash_init()`); until a package adds NVS-aware inspection — treating **initialized pages that contain no settings** as not-`settings` — or the qualified preservation route, this refusal stays this strict. Note for that future inspection: on the pinned ESP-IDF, `nvs_flash_init()` alone on a fully-erased healthy partition leaves the region's bytes erased until something actually writes pages and keys, so an unused partition still reads all-`0xFF` after init — a byte-blank scan cannot distinguish "initialized, no settings" from "untouched", and the check must be page/namespace-aware rather than byte-based |
+| `refusing: NVS partition contains settings` (exit 3) | **Stop — the read-only classification found non-erased bytes in the NVS partition (`0x9000..0xEFFF`) and refused before writing anything.** Blankness has to be provable across the **whole** partition, so this fires even when the on-device partition table matches the bundle byte-for-byte. Two readings qualify and the installer cannot tell them apart: the board is provisioned/paired, **or** those bytes are leftovers from earlier non-vdog firmware (a factory test image, an Arduino sketch or any other ESP-IDF build all write NVS). The refusal deliberately does not claim which. Rerunning changes nothing. If the owner confirms the unit is a disposable development board and that nothing in its NVS is worth keeping, the one-time recovery happens **outside this installer** — which never erases and never touches NVS — with the qualified esptool 5.4.0, run through the documented private environment (§3): back the region up first (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> read-flash 0x9000 0x6000 nvs-backup.bin`), then blank exactly that region (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> erase-region 0x9000 0x6000`; those commands show the **default POSIX** venv path — PowerShell uses `.\.venv-installer\Scripts\python.exe`, a custom §3 venv location uses `<venv>/bin/python` or `<venv>\Scripts\python.exe`) and rerun `sh ./install.sh inspect --port <current port>`; the source-build upload route ([installation.md](installation.md), `pio run -d firmware -e vdog_xiao_sense_proto -t upload`) is the other authorized path. That erase destroys anything the board was configured with, so it is never a reflex, and a device that may have been paired goes to the separately qualified preservation route instead. From Stage 1.9 on the firmware itself owns NVS (`nvs_flash_init()`); until a package adds NVS-aware inspection — treating **initialized pages that contain no settings** as not-`settings` — or the qualified preservation route, this refusal stays this strict. Note for that future inspection: on the pinned ESP-IDF, `nvs_flash_init()` alone on a fully-erased healthy partition leaves the region's bytes erased until something actually writes pages and keys, so an unused partition still reads all-`0xFF` after init — a byte-blank scan cannot distinguish "initialized, no settings" from "untouched", and the check must be page/namespace-aware rather than byte-based |
 | `uv: command not found` | Install `uv`, or export `VDOG_INSTALLER_UV=/path/to/uv`, then rerun |
 
 ## 10. What the installer will never do

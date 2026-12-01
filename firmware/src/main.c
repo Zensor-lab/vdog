@@ -290,9 +290,12 @@ static bool vdog_console_rx_start(void)
  * one Enter is exactly one replay. Bounded by construction: the first byte
  * of a drain waits at most POLL_MS / POLL_IDLE_MS inside the FreeRTOS ring
  * (a blocking, tick-based yield), the rest are taken without waiting and
- * capped at VDOG_CONSOLE_DRAIN_MAX bytes per iteration, and a full batch
- * yields one tick before the next drain — a continuous input stream can
- * never defer the Idle tasks or the Task WDT. Never returns. */
+ * capped at VDOG_CONSOLE_DRAIN_MAX bytes per iteration, and ANY iteration
+ * that consumed bytes yields one tick unconditionally before the next drain
+ * (vdog_console_rx_yield_after) — consecutive short batches, each below the
+ * cap, can never keep the loop fed without a blocked read, and a continuous
+ * input stream can never defer the Idle tasks or the Task WDT. Never
+ * returns. */
 static void vdog_console_service_loop(bool attached_at_boot)
 {
     const bool rx_ok = vdog_console_rx_start();
@@ -307,6 +310,14 @@ static void vdog_console_service_loop(bool attached_at_boot)
             vdog_boot_report_print(); /* host attached after boot */
         }
         was_connected = connected;
+
+        /* A disconnect closes the delimiter session: a lone CR left in the
+         * state from the previous USB session must not swallow the next
+         * session's first lone LF. Within one connected session the
+         * hold-back survives polls, so split CRLF stays one Enter. */
+        if (!connected) {
+            vdog_console_rx_session_reset(&rx);
+        }
 
         if (!rx_ok) {
             vTaskDelay(pdMS_TO_TICKS(VDOG_CONSOLE_POLL_IDLE_MS));
@@ -331,8 +342,8 @@ static void vdog_console_service_loop(bool attached_at_boot)
         if (enters > 0u) {
             vdog_boot_report_print(); /* pure and idempotent */
         }
-        if (got == VDOG_CONSOLE_DRAIN_MAX) {
-            vTaskDelay(1u); /* bounded work per yield under a byte storm */
+        if (vdog_console_rx_yield_after(got) == VDOG_CONSOLE_YIELD_TICK) {
+            vTaskDelay(1u); /* consumed bytes: yield before the next drain */
         }
     }
 }

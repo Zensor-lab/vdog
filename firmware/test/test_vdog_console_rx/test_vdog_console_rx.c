@@ -171,6 +171,69 @@ void test_null_delims_is_accepted(void)
     TEST_ASSERT_EQUAL_UINT(2u, (unsigned)consumed);
 }
 
+/* ---- round 3: unconditional yield decision + disconnect reset ---------- */
+
+void test_zero_byte_iteration_needs_no_extra_yield(void)
+{
+    /* The next timed read blocks on the ring — that IS the yield. */
+    TEST_ASSERT_EQUAL_INT(VDOG_CONSOLE_YIELD_NONE,
+                          (int)vdog_console_rx_yield_after(0u));
+}
+
+void test_any_consumed_bytes_force_a_tick_yield(void)
+{
+    /* Every 1..32-byte batch, including every SHORT batch below the cap,
+     * must yield: the P2 was that only a full 32-byte batch did. */
+    size_t got;
+    for (got = 1u; got <= 32u; ++got) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            VDOG_CONSOLE_YIELD_TICK, (int)vdog_console_rx_yield_after(got),
+            "consumed batch must yield one tick");
+    }
+}
+
+void test_consecutive_short_batches_always_yield(void)
+{
+    /* The starvation shape the reviewer named: an always-ready ring keeps
+     * handing out short (3-byte) batches. Every single iteration must yield
+     * — never two fed iterations without a yield between them. */
+    unsigned yields = 0u;
+    unsigned iterations;
+    for (iterations = 0u; iterations < 1000u; ++iterations) {
+        const size_t got = 3u; /* a short batch, below the 32-byte cap */
+        if (vdog_console_rx_yield_after(got) == VDOG_CONSOLE_YIELD_TICK) {
+            ++yields;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(1000u, yields);
+}
+
+void test_disconnect_resets_pending_cr_next_lf_enters(void)
+{
+    /* lone CR (Enter #1) -> disconnect observed -> reconnect -> a lone LF
+     * in the NEW session is Enter #2, not the swallowed tail of a CRLF
+     * that ended days ago. */
+    TEST_ASSERT_EQUAL_UINT(1u, feed("\r"));
+    TEST_ASSERT_TRUE(rx.pending_cr);
+
+    /* the service loop calls this on every !connected observation */
+    vdog_console_rx_session_reset(&rx);
+    TEST_ASSERT_FALSE(rx.pending_cr);
+
+    TEST_ASSERT_EQUAL_UINT(1u, feed("\n")); /* replays in the new session */
+}
+
+void test_session_reset_keeps_within_session_crlf_safe(void)
+{
+    /* Within one connected session (no reset call) the split CRLF is still
+     * exactly one Enter; the reset is only the disconnect boundary. */
+    TEST_ASSERT_EQUAL_UINT(1u, feed("\r"));
+    TEST_ASSERT_EQUAL_UINT(0u, feed("\n"));
+    TEST_ASSERT_FALSE(rx.pending_cr);
+    /* and after that clean pair, a fresh Enter still fires: */
+    TEST_ASSERT_EQUAL_UINT(1u, feed("\r\n"));
+}
+
 #define ALL_CONSOLE_RX_TESTS()                                                \
     RUN_TEST(test_zeroed_state_is_ready);                                     \
     RUN_TEST(test_lone_cr_is_exactly_one_enter);                              \
@@ -185,7 +248,12 @@ void test_null_delims_is_accepted(void)
     RUN_TEST(test_drain_cap_bounds_consumed_bytes_and_resumes);               \
     RUN_TEST(test_drain_cap_splitting_crlf_neither_doubles_nor_loses);        \
     RUN_TEST(test_empty_batch_consumes_nothing);                              \
-    RUN_TEST(test_null_delims_is_accepted);
+    RUN_TEST(test_null_delims_is_accepted);                                   \
+    RUN_TEST(test_zero_byte_iteration_needs_no_extra_yield);                  \
+    RUN_TEST(test_any_consumed_bytes_force_a_tick_yield);                     \
+    RUN_TEST(test_consecutive_short_batches_always_yield);                    \
+    RUN_TEST(test_disconnect_resets_pending_cr_next_lf_enters);               \
+    RUN_TEST(test_session_reset_keeps_within_session_crlf_safe);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract: this runner exists so the embedded

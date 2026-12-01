@@ -116,15 +116,20 @@ Open a serial monitor at the configured 115200 baud, using the current port:
 pio device monitor --port /dev/cu.usbmodemXXXX --baud 115200
 ```
 
-The console is the ESP32-S3 **USB-Serial/JTAG** port (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`):
-one persistent USB device (`303A:1001`) carries the application output, and the
-macOS bench report observed the ROM bootloader output — including the
-`boot:0x..` strap line — on that same path, with no re-enumeration when the app
-starts. The baud rate is a formality on that link. The persistent-path and
-live-delivery behaviour is an expectation pending the Stage 1.2 Part B
-transcript — the pinned IDF console write path reports `EIO` while the
-connection monitor sees no host and drops undrained bytes — so what the
-firmware actually guarantees is the retained summary cache and its reprint.
+The console is the ESP32-S3 **USB-Serial/JTAG** port (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`).
+Its behaviour here is **expected, pending Stage 1.2 Part B device
+verification**: the macOS bench report observed on this board one persistent
+USB device (`303A:1001`) carrying both the application output and the ROM
+bootloader output — including the `boot:0x..` strap line — on the same path,
+with no re-enumeration when the app starts; treat single-port persistence and
+ROM-line capture as expectations until the Part B transcript records them.
+Keep two things distinct: a terminal **actively reading** the port, and USB
+**SOF bus activity** — the firmware's attach signal tracks the latter
+(host enumeration activity), not whether a terminal program has the port
+open. The baud rate is a formality on that link. The pinned IDF console write
+path reports `EIO` while the connection monitor sees no host and drops
+undrained bytes — so what the firmware actually guarantees is the retained
+summary cache and its reprint.
 
 Press RESET with BOOT released to capture startup messages. If the monitor was
 opened only after the boot, press **Enter** instead: `app_main()` waits a

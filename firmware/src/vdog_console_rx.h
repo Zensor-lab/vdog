@@ -80,6 +80,33 @@ static inline size_t vdog_console_rx_drain(vdog_console_rx_t *rx,
     return n;
 }
 
+/* Clear the half-received delimiter. Called by the service loop whenever it
+ * observes a disconnect: a lone CR from the PREVIOUS USB session must not
+ * swallow the first lone LF of the NEXT one (that LF is a fresh Enter).
+ * Within one connected session the hold-back stays intact, so a CRLF split
+ * across polls is still exactly one Enter. */
+static inline void vdog_console_rx_session_reset(vdog_console_rx_t *rx)
+{
+    rx->pending_cr = false;
+}
+
+/* Service-loop step decision (PR #14 round 3, P2): after a drain that
+ * consumed ANY bytes the loop must unconditionally yield one tick before
+ * draining again — consecutive SHORT batches (each below the drain cap) can
+ * otherwise be fed by an always-ready RX ring with zero blocked reads,
+ * starving the Idle tasks and the Task WDT. A zero-byte iteration needs no
+ * extra yield: the next iteration's first read waits on the ring with a
+ * timeout, and that blocked read IS the yield. */
+typedef enum {
+    VDOG_CONSOLE_YIELD_NONE = 0, /* consumed nothing: timed read yields */
+    VDOG_CONSOLE_YIELD_TICK = 1  /* consumed bytes: vTaskDelay(1) first */
+} vdog_console_yield_t;
+
+static inline vdog_console_yield_t vdog_console_rx_yield_after(size_t got)
+{
+    return (got > 0u) ? VDOG_CONSOLE_YIELD_TICK : VDOG_CONSOLE_YIELD_NONE;
+}
+
 #ifdef __cplusplus
 }
 #endif
