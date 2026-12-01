@@ -130,6 +130,12 @@ extern int FFS_reclaim_enabled;
  * far more entries than the node table can hold (the catalog's seed budget is
  * about work done, so files count too). Cleared by ffs_reset(). */
 extern unsigned FFS_dir_extra;
+/* [1.6 R3-3] >0: the next N dir_read calls hand out a SYNTHETIC entry the core
+ * filters INTERNALLY (overlong name, [R1-14]) — the caller never sees it, yet
+ * the card was walked for it. Together with FFS_dir_extra this prices the raw
+ * work of a mixed directory: >4,096 raw reads with fewer than 4,096 entries
+ * the caller is allowed to see. Cleared by ffs_reset(). */
+extern unsigned FFS_dir_bad;
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);

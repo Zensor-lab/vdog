@@ -164,6 +164,33 @@ void seg_up_card(void)
     seg_up_card_mode(VDOG_SEG_CLIP_PREFIX);
 }
 
+/* [1.6 R3-1] A writer whose RELEASE LABEL is at the media-v1 cap (1..4096 of
+ * [0-9A-Za-z._+-], vdog_segment_valid_label): act_emit_active then writes an
+ * active.json well past 4 KiB — still inside the writer's own
+ * VDOG_SEG_ACTIVE_MAX. A seed reader bounded BELOW that ceiling silently
+ * drops such a clip's reservation claim, so the 1.6 suites need this shape.
+ * The label is a STRING LITERAL on purpose: vdog_segment_config_t BORROWS the
+ * pointer (so it must outlive the call), and this TU is compiled into the
+ * embedded test image too, where a 4 KiB writable array overflows DRAM.    */
+#define SEG_LAB_16 "abcdefghijbcdefg" /* the legal label charset only        */
+#define SEG_LAB_64 SEG_LAB_16 SEG_LAB_16 SEG_LAB_16 SEG_LAB_16
+#define SEG_LAB_256 SEG_LAB_64 SEG_LAB_64 SEG_LAB_64 SEG_LAB_64
+#define SEG_LAB_1024 SEG_LAB_256 SEG_LAB_256 SEG_LAB_256 SEG_LAB_256
+#define SEG_LAB_4096 SEG_LAB_1024 SEG_LAB_1024 SEG_LAB_1024 SEG_LAB_1024
+static const char seg_long_label[] = SEG_LAB_4096;
+
+void seg_up_card_label(const char *record_prefix, const char *firmware_version)
+{
+    TEST_ASSERT_EQUAL_UINT(4097u, (unsigned)sizeof(seg_long_label));
+    if (firmware_version == NULL) {
+        firmware_version = seg_long_label;
+    }
+    seg_up_card_mode(record_prefix); /* card + default writer config         */
+    seg_default_cfg(&SCFG);
+    SCFG.firmware_version = firmware_version;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+}
+
 vdog_sd_t *seg_sd(void) { return &SD; }
 vdog_segment_t *seg_writer(void) { return &W; }
 uint8_t *seg_frame_buf(void) { return FRAME; }
@@ -530,6 +557,9 @@ void test_cat_reserve_failure_rolls_back_and_reuses(void);
 void test_cat_reserve_needs_qualified(void);
 void test_cat_seed_scan_budget_fails_closed(void);
 void test_cat_seed_active_rejects_torn_or_foreign(void);
+void test_cat_seed_active_rejects_nested_or_trailing(void);
+void test_cat_seed_adopts_long_label_active_json(void);
+void test_cat_seed_raw_entry_budget_fails_closed(void);
 void test_cat_page_ties_manifest_to_journal_row(void);
 void test_cat_append_repairs_line_missing_final_lf(void);
 void test_cat_blank_card_writer_reserves_durable_order(void);
@@ -684,6 +714,9 @@ void test_catalog_cpp_smoke(void);
     X(test_cat_append_line_is_canonical_and_dedupes)                          \
     X(test_cat_seed_scan_budget_fails_closed)                                 \
     X(test_cat_seed_active_rejects_torn_or_foreign)                           \
+    X(test_cat_seed_active_rejects_nested_or_trailing)                        \
+    X(test_cat_seed_adopts_long_label_active_json)                            \
+    X(test_cat_seed_raw_entry_budget_fails_closed)                            \
     X(test_cat_page_ties_manifest_to_journal_row)                             \
     X(test_cat_append_repairs_line_missing_final_lf)                          \
     X(test_cat_blank_card_writer_reserves_durable_order)                      \

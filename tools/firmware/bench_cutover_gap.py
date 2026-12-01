@@ -122,6 +122,11 @@ def parse_pinned_table(name: str) -> dict:
 STEADY_TABLE = parse_pinned_table("t_steady")   # one publication, 1 line
 VIRGIN_TABLE = parse_pinned_table("t_virgin")   # first publication, no journal
 RESERVE_TABLE = parse_pinned_table("t_reserve")  # the begin-time reservation
+# [R3-4] the FIRST reservation also CREATES the journal (an exclusive-create
+# miss costs the extra open) and reads nothing: no tail to probe.
+RESERVE_VIRGIN_TABLE = parse_pinned_table("t_reserve_virgin")
+# [R3-4] the WHOLE zero-journal wired cutover, pinned in C and MEASURED there.
+WIRED_ZERO_PIN = parse_pinned_table("t_wired_zero")
 JOURNAL_CHUNK = parse_c_uint("FIN_JOURNAL_CHUNK")            # 512 B window
 CLIP_LINE_BYTES = parse_c_uint("FIN_JOURNAL_LINE_BYTES")     # canonical clip
 RESERVE_LINE_BYTES = parse_c_uint("FIN_JOURNAL_RESERVE_LINE_BYTES")
@@ -136,10 +141,26 @@ assert VIRGIN_TABLE == {"open": 4, "read": 0, "write": 3, "size": 1,
                         "stat": 10}, "the pinned virgin table changed"
 assert CLIP_LINE_BYTES == 268 and RESERVE_LINE_BYTES == 60, \
     "the pinned canonical journal line widths changed"
+# [R3-4] the first reservation CREATES the journal: an exclusive-create miss
+# costs the extra open, and there is no tail to read.
+assert RESERVE_VIRGIN_TABLE == {"open": 2, "read": 0, "write": 1, "size": 1,
+                                "sync": 1, "close": 1, "remove": 0,
+                                "rename": 0, "stat": 0}, \
+    "the pinned virgin-reservation table changed"
+# [R3-4] the C suite MEASURES the whole zero-journal wired cutover as one
+# table; the model below has to reproduce it op for op.
+assert WIRED_ZERO_PIN == {"open": 5, "read": 3, "write": 4, "size": 2,
+                          "sync": 3, "close": 4, "remove": 1, "rename": 3,
+                          "stat": 10}, \
+    "the C-pinned zero-journal wired cutover table changed"
 
 # Everything the wired cutover costs EXCEPT READ (which the growth law moves).
 WIRED_FIXED = {op: STEADY_TABLE[op] + RESERVE_TABLE[op]
                for op in OPS if op != "read"}
+# [R3-4] ... and the same at an EMPTY journal, where the reservation is the
+# one that creates the file (its own virgin table) instead of appending to it.
+WIRED_ZERO_FIXED = {op: STEADY_TABLE[op] + RESERVE_VIRGIN_TABLE[op]
+                    for op in OPS if op != "read"}
 
 
 def publication_reads(journal_bytes: int) -> int:
@@ -171,16 +192,39 @@ def wired_reads(pre_bytes: int) -> int:
 
 
 def publication_table_at(journal_bytes: int) -> dict:
+    """The PUBLICATION-ONLY table (the pre-[R2-9] model) at `journal_bytes`.
+    At an empty journal the publication itself creates the file, so it pays
+    its own pinned virgin table [R3-4]."""
+    if journal_bytes <= 0:
+        return dict(VIRGIN_TABLE)
     t = dict(STEADY_TABLE)
     t["read"] = publication_reads(journal_bytes)
     return t
 
 
 def wired_table_at(pre_bytes: int) -> dict:
-    """The per-cutover op table at a journal of `pre_bytes` (READ moves)."""
-    t = dict(WIRED_FIXED)
+    """The per-cutover op table at a journal of `pre_bytes` (READ moves).
+
+    [R3-4] At an EMPTY journal the reservation is the op that CREATES the
+    file, so it pays its own virgin table (an extra open, no tail read) — and
+    the publication that follows is NOT virgin: the reserve row is already
+    there, so it walks a `RESERVE_LINE_BYTES` journal as any steady
+    publication does. Pricing the first cutover as a virgin publication
+    underbilled it by 2 reads and 2 closes."""
+    t = dict(WIRED_ZERO_FIXED if pre_bytes <= 0 else WIRED_FIXED)
     t["read"] = wired_reads(pre_bytes)
     return t
+
+
+# [R3-4] THE zero-journal wired cutover, derived — and pinned against the
+# table the C suite MEASURED (test_fin_wired_cutover_prices_both_journal_lines
+# asserts it against the real driver counters at journal_bytes == 0).
+WIRED_ZERO_TABLE = wired_table_at(0)
+assert WIRED_ZERO_TABLE == WIRED_ZERO_PIN, \
+    ("the model's zero-journal wired cutover disagrees with the C: %s != %s"
+     % (WIRED_ZERO_TABLE, WIRED_ZERO_PIN))
+assert WIRED_ZERO_TABLE["read"] == 3 and WIRED_ZERO_TABLE["close"] == 4, \
+    "the first wired cutover is 3 reads and 4 closes, not 1 read and 3"
 
 
 def gap_ms(table: dict, costs: dict) -> float:
@@ -190,10 +234,9 @@ def gap_ms(table: dict, costs: dict) -> float:
 def service_ms(regime: str, pre_bytes: int, wired: bool = True) -> float:
     """One cutover's SERVER TIME at a journal of `pre_bytes`."""
     costs = REGIMES_MS[regime]
-    if pre_bytes <= 0 and wired:
-        # the virgin cutover: the publication has its own pinned table and
-        # the reservation has its own (it also CREATES the journal).
-        return gap_ms(VIRGIN_TABLE, costs) + gap_ms(RESERVE_TABLE, costs)
+    # [R3-4] NO special case: wired_table_at() prices the empty journal the
+    # way the wired code actually runs it (virgin reservation, then a STEADY
+    # publication over the row that reservation just wrote).
     table = wired_table_at(pre_bytes) if wired else \
         publication_table_at(pre_bytes)
     return gap_ms(table, costs)

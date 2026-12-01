@@ -1712,3 +1712,241 @@ void test_cat_blank_card_writer_reserves_durable_order(void)
         TEST_ASSERT_EQUAL_UINT64(1ull, order);
     }
 }
+
+/* [R3-1] The seed reader is bounded by the WRITER's own ceiling, not by a
+ * smaller number: a clip whose release label sits at the media-v1 4,096-char
+ * cap produces an active.json well past 4 KiB, and its reservation claim
+ * must survive the journal being lost.                                      */
+void test_cat_seed_adopts_long_label_active_json(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    char path[VDOG_SD_PATH_MAX + 8u];
+    ffs_node_t *node;
+    uint32_t size = 0u;
+    uint64_t order = 99ull;
+
+    pub_up_card_label(&cat); /* the writer emits a 4,096-char label          */
+    pub_capture(1u, 2u, 400u);
+    memset(&f, 0, sizeof(f));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &f));
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node); /* the writer's claim is LIVE                 */
+    size = node->size;
+    TEST_ASSERT_TRUE(size > 4096u); /* THE face: past the old seed bound      */
+    TEST_ASSERT_TRUE(size <= VDOG_SEG_ACTIVE_MAX); /* and still legal         */
+
+    /* the journal (with its reserve line) never made it: [R1-6]'s question. */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    if (node != NULL) {
+        node->exists = 0u;
+    }
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.have_order);
+    TEST_ASSERT_EQUAL_UINT64(f.capture_order + 1ull, cat.next_order);
+    TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.active_seed_claims);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(f.capture_order + 1ull, order);
+}
+
+/* [R3-2] The active.json proof is a JSON STRUCTURE, so a claim only counts at
+ * the top level of a record that is about THIS directory. A claim buried in a
+ * nested object, a trailing comma, an extra brace or garbage after the final
+ * '}' all claim nothing — even though each of them ENDS in '}'.             */
+void test_cat_seed_active_rejects_nested_or_trailing(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_segment_final_t other;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    char line[512];
+    uint64_t order = 999ull;
+
+    pub_up_root(&cat);
+    pub_final_simple(&f, 5u, 5u, 5ull);
+    publish_real(&cat, &f, NULL); /* journal claims 5 -> next is 6            */
+    pub_final_simple(&other, 6u, 6u, 6ull); /* a DIFFERENT clip_id            */
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+#define RESEED(expected_next)                                                 \
+    do {                                                                      \
+        memset(&cat, 0, sizeof(cat));                                         \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&cat, seg_sd(),      \
+                                                        PUB_ROOT_PREFIX));    \
+        order = 0ull;                                                         \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,                                        \
+                              vdog_catalog_reserve_order(&cat, &order));      \
+        TEST_ASSERT_EQUAL_UINT64((expected_next), order);                     \
+    } while (0)
+
+    /* (a) the claim exists ONLY inside a nested object: the shape the writer
+     * never produces, so a foreign structure cannot speak for this clip.    */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"extra\":{\"clip_id\":\"%s\",\"capture_order\":999}}\n",
+            f.device_id, f.boot_id, f.clip_id, other.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(6ull); /* 999 was NEVER adopted                                     */
+
+    /* (a') the SAME nested claim with the directory's own id inside: still
+     * nested, still nothing.                                                */
+    sprintf(line,
+            "{\"v\":1,\"extra\":{\"clip_id\":\"%s\",\"capture_order\":998}}\n",
+            f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(7ull);
+
+    /* (b) an array element is not a member either.                          */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"orders\":[{\"capture_order\":997}]}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(8ull);
+
+    /* (c) malformed and ENDING IN '}': a second object after the record.    */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77} {\"v\":1,\"capture_order\":1001}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(9ull);
+
+    /* (d) an unbalanced extra brace, and a second line: both end in '}' and
+     * both are trailing garbage.                                            */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77}}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(10ull);
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77}\n}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(11ull);
+
+    /* (e) a trailing comma inside a NESTED object: legal-looking, ends in
+     * '}', and no JSON parser accepts it. Substring matching never noticed. */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"profile\":{\"width\":64,},\"capture_order\":77}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(12ull);
+
+    /* (f) a non-canonical number in a skipped member is still a malformed
+     * document: the whole record has to be well formed, not only the part
+     * the catalog reads.                                                    */
+    sprintf(line,
+            "{\"v\":01,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(13ull);
+
+    /* (g) CONTROL — the same bytes with the nested claim MOVED TO THE TOP
+     * LEVEL are adopted: every refusal above is the structure proof, not the
+     * file being ignored.                                                   */
+    sprintf(line,
+            "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
+            "\"capture_order\":77}\n",
+            f.device_id, f.boot_id, f.clip_id);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    RESEED(78ull);
+    TEST_ASSERT_TRUE(cat.metrics.active_seed_claims >= 1ull);
+#undef RESEED
+}
+
+/* [R3-3] The seed budget pays for RAW driver entries, not for the entries the
+ * sd core chose to show: overlong / non-canonical names are filtered INSIDE
+ * vdog_sd_dir_read, and a hostile card can bury a scan in them. Past the
+ * budget the scan reports VDOG_ERR_CAT_SCAN_INCOMPLETE and commits nothing. */
+/* vdog_sd.c's private VDOG_SD_DIR_SCAN_TOTAL: 2 x the 4,096-entry per-call
+ * VDOG_SD_DIR_SCAN_GUARD. Literals on purpose — a silent change to either
+ * bound in the core has to trip a test.                                    */
+#define SD_DIR_SCAN_GUARD_PIN 4096u
+#define SD_DIR_SCAN_TOTAL_PIN (2u * SD_DIR_SCAN_GUARD_PIN)
+
+void test_cat_seed_raw_entry_budget_fails_closed(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_sd_stats_t s0;
+    vdog_sd_stats_t s1;
+    uint64_t order = 999ull;
+    uint32_t raw;
+    uint32_t bad;
+
+    pub_up_root(&cat);
+    pub_final_simple(&f, 3u, 3u, 99ull);
+    publish_real(&cat, &f, NULL); /* the journal claims 99                    */
+    TEST_ASSERT_EQUAL_UINT(SD_DIR_SCAN_TOTAL_PIN,
+                           8192u); /* the bound this case prices             */
+
+    /* (a) 3,000 entries the core refuses INTERNALLY (never handed to the
+     * catalog) plus 2,000 it does see: the accepted count stays under the
+     * budget, the WORK does not.                                            */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(seg_sd(), &s0));
+    FFS_dir_bad = 3000u;
+    FFS_dir_extra = 2000u;
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAT_SCAN_INCOMPLETE,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.active_scan_incomplete);
+    TEST_ASSERT_EQUAL_UINT8(0u, cat.have_order); /* NO cursor was committed   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(seg_sd(), &s1));
+    raw = s1.dir_entries - s0.dir_entries;   /* the work THAT scan did        */
+    bad = s1.dir_bad_names - s0.dir_bad_names;
+    TEST_ASSERT_TRUE(raw > VDOG_CATALOG_ACTIVE_SCAN_MAX); /* work was really done */
+    TEST_ASSERT_TRUE(bad > 0u); /* the filtered names were COUNTED, not lost   */
+    /* ... and it stayed bounded: ONE handle may not outlive the driver's own
+     * total, VDOG_SD_DIR_SCAN_TOTAL in vdog_sd.c (2 x the 4,096-entry
+     * per-call scan guard). Pinned literally: change either bound in the core
+     * and this case trips.                                                  */
+    TEST_ASSERT_TRUE(raw <= SD_DIR_SCAN_TOTAL_PIN);
+    order = 777ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(seg_sd(), &s0));
+    FFS_dir_bad = 3000u;
+    FFS_dir_extra = 2000u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAT_SCAN_INCOMPLETE,
+                          vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(777ull, order); /* nothing was handed out        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(seg_sd(), &s1));
+    TEST_ASSERT_TRUE(s1.dir_entries - s0.dir_entries <= SD_DIR_SCAN_TOTAL_PIN);
+
+    /* (b) the driver's OWN belt: a card that yields nothing but refused names
+     * cannot spin the enumeration forever, and a spin is a bounded driver
+     * error — never a hang, never the false EOF that would let the seed
+     * commit a cursor.                                                      */
+    FFS_dir_bad = SD_DIR_SCAN_TOTAL_PIN + 808u; /* beyond the driver's total  */
+    FFS_dir_extra = 0u;
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT8(0u, cat.have_order);
+
+    /* (c) CONTROL — the same tree without the hostile tail adopts the claim:
+     * the refusals above were the proof, not a broken world.                */
+    FFS_dir_bad = 0u;
+    FFS_dir_extra = 0u;
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    order = 0ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(100ull, order);
+}

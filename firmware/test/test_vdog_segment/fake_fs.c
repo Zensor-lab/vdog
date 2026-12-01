@@ -36,6 +36,7 @@ int FFS_reclaim_enabled;
 /* [1.6 R2-3] See f_dir_read: the number of EXTRA (synthetic, regular-file)
  * entries the next enumeration hands out before it admits EOF. */
 unsigned FFS_dir_extra;
+unsigned FFS_dir_bad;
 static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 #ifndef ESP_PLATFORM
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
@@ -743,6 +744,21 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
         s_ffs_dirs[slot].gen != FFS_DIR_ID_GEN(id)) {
         return VDOG_SD_DRV_STATE;
     }
+    /* [1.6 R3-3] THE FILTERED-ENTRY FACE. An entry the core refuses internally
+     * (a name the volume could not represent, [R1-14]) is never handed to the
+     * caller — but the card was still walked for it, and a hostile card can
+     * bury a scan in such names. The ONLY way to price the RAW work a bounded
+     * scan really did is to let the driver yield them: they count into
+     * vdog_sd_stats_t.dir_entries and dir_bad_names and surface as nothing. */
+    if (FFS_dir_bad != 0u) {
+        FFS_dir_bad--;
+        memset(out_entry, 0, sizeof(*out_entry));
+        strcpy(out_entry->name, "zz-filtered");
+        out_entry->is_dir = 0u;
+        out_entry->overlong = 1u;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
     /* [1.6 R2-3] THE HOSTILE-CARD FACE. The node table caps a real world far
      * below the catalog's seed budget, so the ONLY way to price the budget
      * path is to let an enumeration hand out entries the table does not
@@ -991,6 +1007,7 @@ void ffs_reset(void)
     FFS_max_write_len = 0u;
     FFS_reclaim_enabled = 0;
     FFS_dir_extra = 0u;
+    FFS_dir_bad = 0u;
     s_born = 0u; /* [M6] aging restarts with the world                      */
     memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;

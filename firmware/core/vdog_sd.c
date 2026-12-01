@@ -2343,6 +2343,15 @@ int vdog_sd_led_effect_end(vdog_sd_t *sd, vdog_sd_led_token_t token)
                                       * answer EOF within a bounded number
                                       * of yields; one is a corruption
                                       * caught, not hung on.               */
+/* [R3-3] The same bound applied to a WHOLE enumeration, not one call. The
+ * per-call guard alone lets a hostile card hide work: every call may spend
+ * nearly GUARD yields on entries the core filters internally (overlong or
+ * non-canonical names), so a directory with millions of such names costs
+ * unbounded driver work while the caller counts almost nothing. A
+ * legitimate caller bounds itself far below this (the catalog's clips
+ * enumeration stops at VDOG_CATALOG_ACTIVE_SCAN_MAX), so only a card that
+ * hides work in refused names can ever reach it.                          */
+#define VDOG_SD_DIR_SCAN_TOTAL (2u * VDOG_SD_DIR_SCAN_GUARD)
 
 /* `path` case-insensitively equals the configured prefix minus its
  * trailing '/'? ("/vdog/v1" for "/vdog/v1/", "/vdog/v1/clips" for
@@ -2523,6 +2532,7 @@ int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out)
     sd->dirs[i].gen += 1u;
     sd->dirs[i].session = sd->session;
     sd->dirs[i].did = did;
+    sd->dirs[i].raw = 0u; /* [R3-3] this enumeration has done no work yet  */
     memcpy(sd->dirs[i].path, path, strlen(path) + 1u); /* proven <= MAX   */
     out->magic = VDOG_SD_DIR_MAGIC;
     out->gen = sd->dirs[i].gen;
@@ -2569,6 +2579,17 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
         }
         if (found == 0u) {
             return VDOG_OK; /* repeatable EOF                                 */
+        }
+        /* [R3-3] The raw entry was EXAMINED, whether or not the filters below
+         * let the caller see it: this is the counter a bounded scan budgets
+         * against, so hostile names cannot hide work. And one handle may not
+         * spend unbounded work on them: the per-call guard above bounds a
+         * single call, this bounds the whole enumeration. Either way the
+         * answer is the same bounded driver error — never a hang, and never
+         * the false EOF a spinning scan would hand out.                    */
+        sd->stats.dir_entries += 1u;
+        if (++sd->dirs[d->slot].raw > VDOG_SD_DIR_SCAN_TOTAL) {
+            return VDOG_ERR_DRIVER;
         }
         /* Core re-validation [M4][Q6]: bound the name BEFORE measuring it
          * (a driver that forgot the NUL cannot overrun), drop "." / "..",

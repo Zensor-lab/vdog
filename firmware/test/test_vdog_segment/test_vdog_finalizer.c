@@ -1229,15 +1229,30 @@ static const unsigned t_reserve[9] = {1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u};
  * costs the extra open), exactly as the publication has its own virgin
  * table.                                                                  */
 static const unsigned t_reserve_virgin[9] = {2u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u};
+/* [R3-4] THE COMBINED ZERO-JOURNAL WIRED CUTOVER, pinned as ONE table: the
+ * virgin reservation CREATES the journal (so it pays no tail read), and the
+ * publication that follows is therefore NOT virgin — it sees the reserve row
+ * and pays a STEADY publication over that 60-byte journal. The whole first
+ * cutover is 5 opens, 3 reads, 4 writes, 2 sizes, 3 syncs, 4 closes,
+ * 1 remove, 3 renames, 10 stats — NOT the 1 read / 3 closes a
+ * publication-only model would claim. bench_cutover_gap.py parses, re-derives
+ * and prices exactly this sum.                                            */
+static const unsigned t_wired_zero[9] = {5u, 3u, 4u, 2u, 3u, 4u, 1u, 3u, 10u};
+static const unsigned wired_zero_ops[9] = {
+    FFS_OP_OPEN,  FFS_OP_READ,  FFS_OP_WRITE, FFS_OP_SIZE, FFS_OP_SYNC,
+    FFS_OP_CLOSE, FFS_OP_REMOVE, FFS_OP_RENAME, FFS_OP_STAT
+};
 
 void test_fin_wired_cutover_prices_both_journal_lines(void)
 {
     vdog_catalog_t cat;
     char jpath[VDOG_SD_PATH_MAX + 8u];
     unsigned snap[FFS_OP_COUNT];
+    unsigned snap0[FFS_OP_COUNT]; /* [R3-4] reservation+publication window   */
     uint32_t clip_line = 0u;
     uint32_t last_post = 0u;
     unsigned k;
+    unsigned z;
 #ifdef ESP_PLATFORM
     const unsigned n = 6u; /* build-only here [M6]                          */
 #else
@@ -1261,6 +1276,7 @@ void test_fin_wired_cutover_prices_both_journal_lines(void)
         pre = (jn != NULL) ? jn->size : 0u;
 
         /* (1) THE reservation — exactly what vdog_segment_begin calls.     */
+        ffs_counters_snapshot(snap0); /* [R3-4] the WHOLE cutover's baseline */
         ffs_counters_snapshot(snap);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
         TEST_ASSERT_EQUAL_UINT64((uint64_t)k, order);
@@ -1317,6 +1333,15 @@ void test_fin_wired_cutover_prices_both_journal_lines(void)
         TEST_ASSERT_EQUAL_UINT(0u, PD(FFS_OP_DIR_READ));
 #undef PD
         if (k == 0u) {
+            /* [R3-4] ONE table for the WHOLE first cutover: the virgin
+             * reservation created the journal, so the publication that
+             * follows is a STEADY publication over the reserve row — 3
+             * reads and 4 closes for the cutover, not 1 read and 3.       */
+            for (z = 0u; z < 9u; ++z) {
+                TEST_ASSERT_EQUAL_UINT(
+                    t_wired_zero[z],
+                    after[wired_zero_ops[z]] - snap0[wired_zero_ops[z]]);
+            }
             clip_line = post - mid; /* the wired clip line's canonical width  */
             TEST_ASSERT_TRUE(clip_line > 200u);
             TEST_ASSERT_TRUE(clip_line <= VDOG_CATALOG_LINE_MAX);

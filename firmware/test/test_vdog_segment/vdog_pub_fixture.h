@@ -20,6 +20,11 @@
 #include "vdog_segment.h"
 
 extern void seg_up_card_mode(const char *record_prefix);
+/* [1.6 R3-1] same bring-up but with a chosen firmware_version label (NULL =
+ * the 4,096-character label at the media-v1 cap, which pushes active.json
+ * past 4 KiB). */
+extern void seg_up_card_label(const char *record_prefix,
+                              const char *firmware_version);
 extern void seg_default_cfg(vdog_segment_config_t *c);
 extern vdog_sd_t *seg_sd(void);
 
@@ -300,6 +305,23 @@ extern void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed);
 static inline void pub_up_card(vdog_catalog_t *cat)
 {
     pub_up_root(cat);
+}
+
+/* [1.6 R3-1] The same bring-up with the WRITER configured to emit a release
+ * label at the media-v1 cap: every active.json it publishes is then well past
+ * 4 KiB (still legal — the writer's own ceiling is VDOG_SEG_ACTIVE_MAX). */
+static inline void pub_up_card_label(vdog_catalog_t *cat)
+{
+    ffs_reset();
+    seg_up_card_label(PUB_ROOT_PREFIX, NULL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    if (cat != NULL) {
+        memset(cat, 0, sizeof(*cat));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_catalog_init(cat, seg_sd(), PUB_ROOT_PREFIX));
+    }
 }
 
 /* Runs the writer to completion `n` times: n handoff records sit in the

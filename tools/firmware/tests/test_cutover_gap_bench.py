@@ -128,6 +128,39 @@ def test_wired_cutover_prices_both_walks() -> None:
     assert bench.wired_reads(1000) >= bench.publication_reads(1000)
 
 
+def test_zero_journal_wired_cutover_is_priced_wired() -> None:
+    """[R3-4] At journal_bytes == 0 the WIRED sequence is a VIRGIN
+    RESERVATION (it CREATES the journal and reads nothing) followed by a
+    STEADY publication over the reserve row that reservation just wrote:
+    3 READs and 4 CLOSEs for the cutover, not the 1 read and 3 closes a
+    virgin-PUBLICATION model would claim. The C suite measures this table
+    against real driver counters (t_wired_zero), and the bench has to
+    reproduce it op for op."""
+    bench = _bench()
+    zero = bench.wired_table_at(0)
+    assert zero == bench.WIRED_ZERO_TABLE == bench.WIRED_ZERO_PIN
+    for op in bench.OPS:
+        if op == "read":
+            assert zero[op] == (
+                bench.publication_reads(bench.RESERVE_LINE_BYTES)
+                + bench.reservation_reads(0)) == 3, op
+        else:
+            assert zero[op] == (bench.STEADY_TABLE[op]
+                                + bench.RESERVE_VIRGIN_TABLE[op]), op
+    assert zero["read"] == 3 and zero["close"] == 4 and zero["open"] == 5
+    # ... and it is strictly more than the publication-only model priced it
+    assert (zero["read"], zero["close"]) > (
+        bench.VIRGIN_TABLE["read"] + bench.RESERVE_TABLE["read"],
+        bench.VIRGIN_TABLE["close"] + bench.RESERVE_TABLE["close"])
+    # the C's own measured table, spelled out so a silent edit trips here
+    assert bench.WIRED_ZERO_PIN == {"open": 5, "read": 3, "write": 4,
+                                    "size": 2, "sync": 3, "close": 4,
+                                    "remove": 1, "rename": 3, "stat": 10}
+    for regime, costs in bench.REGIMES_MS.items():
+        assert bench.service_ms(regime, 0) == bench.gap_ms(zero, costs), regime
+        assert bench.service_ms(regime, 0) > 0.0, regime
+
+
 def test_journal_growth_is_linear_and_monotone() -> None:
     """The journal may only ever add READs, at one read per chunk, and both
     record kinds grow it."""

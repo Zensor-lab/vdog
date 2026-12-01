@@ -1369,73 +1369,399 @@ static int order_scan_cb(void *arg, const char *line, size_t len,
  * chunk window at a time, and at most VDOG_CATALOG_ACTIVE_SCAN_MAX
  * directories are probed. */
 
-/* [R2-4] The writer's active.json is a BOUNDED canonical record, and only a
- record that is structurally WHOLE and ABOUT ITS OWN DIRECTORY may move the
- reservation cursor. The shape is act_emit_active's (vdog_segment.c):
- {"v":1,…,"clip_id":"<41>","capture_order":N,…}\n — so the walk demands the
- opening brace, this directory's own clip_id, the capture_order needle,
- canonical digits followed by a REAL JSON delimiter, and a complete tail
- ('}' as the last byte, LF optional). A file truncated at EOF — the exact
- crash shape — claims NOTHING instead of handing out half a number, and a
- record planted in another clip's directory claims nothing either.       */
-#define CAT_ACTIVE_CLIP_NEEDLE ",\"clip_id\":\""
-#define CAT_ACTIVE_NEEDLE ",\"capture_order\":"
-#define CAT_ACTIVE_MAX 4096u /* far past any canonical active.json          */
+/* [R2-4][R3-2] The writer's active.json is a BOUNDED canonical JSON record,
+ * and only a record that is a WHOLE, WELL-FORMED OBJECT ABOUT ITS OWN
+ * DIRECTORY may move the reservation cursor. act_emit_active (vdog_segment.c)
+ * writes
+ *   {"v":1,"device_id":"..","boot_id":"..","clip_id":"<41>","capture_order":N,
+ *    "firmware_version":"..","hardware_revision":"..","profile":{..},
+ *    "clock":{..},"start_boot_us":N}\n
+ *
+ * [R3-2] So the reader is a strict STRUCTURAL JSON parser, not a substring
+ * hunt: it walks the document member by member and takes clip_id /
+ * capture_order ONLY as members of the TOP-LEVEL object. A claim buried in a
+ * nested object or array is a shape the writer never produces, so it proves
+ * nothing; every other member is still validated IN FULL (nested containers,
+ * strings with escapes, canonical numbers, true/false/null) and skipped
+ * without buffering, so trailing garbage cannot hide behind a final '}' and a
+ * torn file - the exact crash shape - claims NOTHING. A captured member that
+ * appears twice is an ambiguity the writer cannot create, so it proves
+ * nothing either.
+ * [R3-1] The bound is the WRITER's own ceiling VDOG_SEG_ACTIVE_MAX, read
+ * through the same O(1) 512-byte window, so a clip whose release label sits
+ * at the schema's 4096-character cap keeps its reservation claim.         */
+#define CAT_ACTIVE_MAX VDOG_SEG_ACTIVE_MAX /* the writer's own ceiling        */
+#define CAT_ACTIVE_DEPTH_MAX 32u           /* nesting no real record reaches  */
+#define CAT_ACTIVE_KEY_MAX 16u             /* both captured names fit; a longer
+                                            * key cannot be one of them, and a
+                                            * truncated key never matches     */
 
-/* Walks FORWARD to the first complete occurrence of `needle` (no proper
- * prefix of either needle is also its suffix, so this one-pass matcher
- * cannot miss an occurrence) and stops just past it. */
-static int cs_seek_needle(cat_stream_t *st, const char *needle, uint8_t *hit)
+/* ONE byte of pushback: the parser needs a two-byte lookahead at most, and
+ * keeping it here costs no chunk re-read (cs_back at a window edge drops and
+ * re-reads a whole 512-byte chunk).                                       */
+typedef struct {
+    cat_stream_t *st;
+    uint8_t have; /* 1 = `byte` was given back and is still unread           */
+    uint8_t byte;
+} cj_t;
+
+static int cj_get(cj_t *p, uint8_t *c, uint8_t *ok)
 {
-    size_t k = 0u;
+    if (p->have != 0u) {
+        p->have = 0u;
+        *c = p->byte;
+        *ok = 1u;
+        return VDOG_OK;
+    }
+    return cs_get(p->st, c, ok);
+}
+
+static void cj_unget(cj_t *p, uint8_t c)
+{
+    p->have = 1u;
+    p->byte = c;
+}
+
+static int cj_is_digit(uint8_t c)
+{
+    return c >= (uint8_t)'0' && c <= (uint8_t)'9';
+}
+
+static int cj_is_hex(uint8_t c)
+{
+    return cj_is_digit(c) != 0 || (c >= (uint8_t)'a' && c <= (uint8_t)'f') ||
+           (c >= (uint8_t)'A' && c <= (uint8_t)'F');
+}
+
+static int cj_is_space(uint8_t c)
+{
+    return c == (uint8_t)' ' || c == (uint8_t)'\t' || c == (uint8_t)'\n' ||
+           c == (uint8_t)'\r';
+}
+
+/* The next byte that is not JSON insignificant whitespace. ok==0 only at a
+ * clean EOF; a negative rc is an SD failure, never a verdict about the
+ * record.                                                                 */
+static int cj_ws(cj_t *p, uint8_t *c, uint8_t *ok)
+{
+    for (;;) {
+        const int rc = cj_get(p, c, ok);
+
+        if (rc != VDOG_OK || *ok == 0u) {
+            return rc;
+        }
+        if (cj_is_space(*c) == 0) {
+            return VDOG_OK;
+        }
+    }
+}
+
+/* A JSON string, called just past its opening quote. Bytes are collected up
+ * to cap-1; a longer value is REPORTED through *n == cap (never refused -
+ * the rest still has to be consumed to reach the close) and stays
+ * NUL-terminated, so an over-long value simply cannot match an identity.
+ * `esc` marks an escape: an escaped value is not the plain hex clip_id a
+ * directory is named after.                                               */
+static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
+                     uint8_t *bad)
+{
     uint8_t c;
     uint8_t ok;
     int rc;
 
-    *hit = 0u;
+    *n = 0u;
+    *esc = 0u;
+    *bad = 0u;
     for (;;) {
-        rc = cs_get(st, &c, &ok);
+        rc = cj_get(p, &c, &ok);
         if (rc != VDOG_OK) {
             return rc;
         }
         if (ok == 0u) {
-            return VDOG_OK; /* EOF: the needle never completed               */
+            *bad = 1u; /* EOF inside a string: a torn record                  */
+            return VDOG_OK;
         }
-        if (st->total > CAT_ACTIVE_MAX) {
-            return VDOG_OK; /* beyond any canonical record: stop reading     */
+        if (c == (uint8_t)'"') {
+            out[(*n < cap) ? *n : (cap - 1u)] = '\0';
+            return VDOG_OK;
         }
-        if (c == (uint8_t)needle[k]) {
-            ++k;
-            if (needle[k] == '\0') {
-                *hit = 1u;
-                return VDOG_OK;
+        if (c < (uint8_t)0x20u) {
+            *bad = 1u; /* a raw control byte may not sit inside a string      */
+            return VDOG_OK;
+        }
+        if (c != (uint8_t)'\\') {
+            if (*n + 1u < cap) {
+                out[(*n)++] = (char)c;
+            } else {
+                *n = cap; /* too long to be an identity, still consumed      */
             }
             continue;
         }
-        k = (c == (uint8_t)needle[0]) ? 1u : 0u;
+        *esc = 1u;
+        rc = cj_get(p, &c, &ok);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (ok == 0u) {
+            *bad = 1u;
+            return VDOG_OK;
+        }
+        if (c == (uint8_t)'u') {
+            unsigned k;
+
+            for (k = 0u; k < 4u; ++k) {
+                rc = cj_get(p, &c, &ok);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+                if (ok == 0u || cj_is_hex(c) == 0) {
+                    *bad = 1u; /* \u takes exactly four hex digits            */
+                    return VDOG_OK;
+                }
+            }
+        } else if (c == (uint8_t)'"' || c == (uint8_t)'\\' ||
+                   c == (uint8_t)'/' || c == (uint8_t)'b' ||
+                   c == (uint8_t)'f' || c == (uint8_t)'n' ||
+                   c == (uint8_t)'r' || c == (uint8_t)'t') {
+            /* the seven single-character escapes JSON defines */
+        } else {
+            *bad = 1u; /* \' \a ... are not escapes                           */
+            return VDOG_OK;
+        }
+        if (*n + 1u < cap) {
+            out[(*n)++] = (char)c;
+        } else {
+            *n = cap;
+        }
     }
 }
 
+/* `lit` must follow byte for byte: the tails of true / false / null, which
+ * have to be spelled exactly and must end on a delimiter the caller gets to
+ * see (a literal that runs into EOF is a torn record).                    */
+static int cj_lit(cj_t *p, const char *lit, uint8_t *bad)
+{
+    size_t i = 0u;
+    uint8_t c;
+    uint8_t ok;
+    int rc;
+
+    *bad = 0u;
+    for (;;) {
+        if (lit[i] == '\0') {
+            rc = cj_get(p, &c, &ok);
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            if (ok == 0u) {
+                *bad = 1u; /* the literal ran into EOF: torn                  */
+                return VDOG_OK;
+            }
+            cj_unget(p, c); /* the delimiter belongs to the caller           */
+            return VDOG_OK;
+        }
+        rc = cj_get(p, &c, &ok);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (ok == 0u || c != (uint8_t)lit[i]) {
+            *bad = 1u; /* tru e, NULL, nul are not literals                   */
+            return VDOG_OK;
+        }
+        ++i;
+    }
+}
+
+/* A JSON number, called ON its first character (which is '-' or a digit).
+ * `plain` marks the canonical unsigned-integer form - no sign, no fraction,
+ * no exponent, no leading zero - which is the only form capture_order may
+ * take; `val` saturates just above CAT_UINT53 so a nonsense claim is refused
+ * without overflowing. The delimiter that ended the number is given back.  */
+#define CJ_NUMBER_DIGIT()                                                   \
+    do {                                                                    \
+        rc = cj_get(p, &c, &ok);                                            \
+        if (rc != VDOG_OK) {                                                \
+            return rc;                                                      \
+        }                                                                   \
+        if (ok == 0u) {                                                     \
+            *bad = 1u; /* digits ran into EOF: torn                         */\
+            return VDOG_OK;                                                 \
+        }                                                                   \
+    } while (0)
+
+static int cj_number(cj_t *p, uint8_t first, uint64_t *val, uint8_t *plain,
+                     uint8_t *bad)
+{
+    uint8_t c = first;
+    uint8_t ok;
+    int rc;
+
+    *val = 0ull;
+    *plain = 1u;
+    *bad = 0u;
+    if (c == (uint8_t)'-') {
+        *plain = 0u;
+        CJ_NUMBER_DIGIT();
+    }
+    if (c == (uint8_t)'0') { /* the integer part is 0 | [1-9][0-9]*         */
+        CJ_NUMBER_DIGIT();
+        if (cj_is_digit(c) != 0) {
+            *bad = 1u; /* 07 is not a JSON number                            */
+            return VDOG_OK;
+        }
+    } else {
+        if (cj_is_digit(c) == 0) {
+            *bad = 1u; /* '-', '.' or a letter is not a number               */
+            return VDOG_OK;
+        }
+        for (;;) {
+            if (*val > (CAT_UINT53 / 10ull)) {
+                *val = CAT_UINT53 + 1ull; /* beyond any legal claim          */
+            } else {
+                *val = *val * 10ull + (uint64_t)(c - (uint8_t)'0');
+                if (*val > CAT_UINT53) {
+                    *val = CAT_UINT53 + 1ull;
+                }
+            }
+            CJ_NUMBER_DIGIT();
+            if (cj_is_digit(c) == 0) {
+                break;
+            }
+        }
+    }
+    if (c == (uint8_t)'.') { /* optional fraction */
+        *plain = 0u;
+        CJ_NUMBER_DIGIT();
+        if (cj_is_digit(c) == 0) {
+            *bad = 1u; /* "1." is not a number                               */
+            return VDOG_OK;
+        }
+        for (;;) {
+            CJ_NUMBER_DIGIT();
+            if (cj_is_digit(c) == 0) {
+                break;
+            }
+        }
+    }
+    if (c == (uint8_t)'e' || c == (uint8_t)'E') { /* optional exponent */
+        *plain = 0u;
+        CJ_NUMBER_DIGIT();
+        if (c == (uint8_t)'+' || c == (uint8_t)'-') {
+            CJ_NUMBER_DIGIT();
+        }
+        if (cj_is_digit(c) == 0) {
+            *bad = 1u; /* "1e" / "1e+x" are not numbers                      */
+            return VDOG_OK;
+        }
+        for (;;) {
+            CJ_NUMBER_DIGIT();
+            if (cj_is_digit(c) == 0) {
+                break;
+            }
+        }
+    }
+    cj_unget(p, c);
+    return VDOG_OK;
+}
+
+/* Parses ONE value at the cursor (called with its first byte unread).
+ * pushed==1 means the value was a container whose opening byte has just been
+ * consumed: the caller must then drive the loop over its elements. bad==1 is
+ * a structural refusal; a negative rc is an SD failure.                   */
+static int cj_value(cj_t *p, uint8_t *kind, uint8_t *seen, uint8_t *depth,
+                    uint8_t *pushed, uint8_t *bad)
+{
+    char scratch[CAT_ACTIVE_KEY_MAX];
+    uint64_t v;
+    size_t n;
+    uint8_t plain;
+    uint8_t esc;
+    uint8_t c;
+    uint8_t ok;
+    int rc;
+
+    *pushed = 0u;
+    *bad = 0u;
+    rc = cj_ws(p, &c, &ok);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (ok == 0u) {
+        *bad = 1u; /* a value had to stand here                              */
+        return VDOG_OK;
+    }
+    if (c == (uint8_t)'{' || c == (uint8_t)'[') {
+        if (*depth >= CAT_ACTIVE_DEPTH_MAX) {
+            *bad = 1u; /* deeper than any record the writer emits            */
+            return VDOG_OK;
+        }
+        kind[*depth] = (c == (uint8_t)'{') ? (uint8_t)'O' : (uint8_t)'A';
+        seen[*depth] = 0u; /* an empty container is still legal              */
+        ++(*depth);
+        *pushed = 1u;
+        return VDOG_OK;
+    }
+    if (c == (uint8_t)'"') {
+        return cj_string(p, scratch, sizeof(scratch), &n, &esc, bad);
+    }
+    if (c == (uint8_t)'t') {
+        return cj_lit(p, "rue", bad);
+    }
+    if (c == (uint8_t)'f') {
+        return cj_lit(p, "alse", bad);
+    }
+    if (c == (uint8_t)'n') {
+        return cj_lit(p, "ull", bad);
+    }
+    if (c == (uint8_t)'-' || cj_is_digit(c) != 0) {
+        return cj_number(p, c, &v, &plain, bad);
+    }
+    *bad = 1u; /* '}' ']' ',' ':' and stray letters are not values           */
+    return VDOG_OK;
+}
+
+/* [R3-2] The two positions the walk alternates between: an ELEMENT (a member
+ * or an array item has to start here) and a SEPARATOR (an element just
+ * finished, so ',' or the container's own close has to come). Keeping this
+ * explicit is what makes "1 2", a missing comma, a trailing comma or a
+ * mismatched bracket a refusal instead of a shrug.                        */
+#define CJ_ELEM 0u
+#define CJ_SEP 1u
+
+/* Reads <clips>/<dir_name>/active.json and reports the capture_order it
+ * CLAIMS. found==0 for anything that is not a whole, well-formed top-level
+ * object ABOUT THIS DIRECTORY - including a claim that only appears nested.
+ * A negative rc is an SD failure; a structural failure is never fatal, it
+ * simply claims nothing.                                                  */
 static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
                             uint64_t *out, uint8_t *found)
 {
     char path[VDOG_SD_PATH_MAX + 1u];
+    char key[CAT_ACTIVE_KEY_MAX];
+    char val[VDOG_SEG_ID_CHARS + 2u];
     cat_stream_t st;
+    uint8_t kind[CAT_ACTIVE_DEPTH_MAX];
+    uint8_t seen[CAT_ACTIVE_DEPTH_MAX];
+    cj_t p;
+    uint64_t v;
+    size_t n;
     uint8_t exists;
+    uint8_t depth;
+    uint8_t pushed;
+    uint8_t phase;
+    uint8_t have_id;
+    uint8_t have_order;
+    uint8_t plain;
+    uint8_t esc;
     uint8_t ok;
     uint8_t c;
-    uint8_t hit;
-    uint8_t last;
-    uint8_t prev;
-    uint64_t v;
-    unsigned digits;
-    size_t i;
+    uint8_t bad;
     int rc;
 
     *found = 0u;
     if (cat_clip_child_path(cat, dir_name, VDOG_CATALOG_ACTIVE_NAME, path,
                             sizeof(path)) != 0) {
-        return VDOG_OK; /* not representable => it claims nothing            */
+        return VDOG_OK; /* not representable => it claims nothing             */
     }
     rc = cs_open(&st, cat->sd, path, &exists);
     if (rc != VDOG_OK || exists == 0u) {
@@ -1446,134 +1772,191 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
         (void)cs_close(&st);                                                \
         return VDOG_OK; /* structurally not a claim: nothing moves          */\
     } while (0)
+#define ACTIVE_STEP(call)                                                   \
+    do {                                                                    \
+        rc = (call);                                                        \
+        if (rc != VDOG_OK) {                                                \
+            (void)cs_close(&st); /* the SD verdict stays primary            */\
+            return rc;                                                      \
+        }                                                                   \
+    } while (0)
 
-    /* 1) a JSON object opens the record.                                     */
-    rc = cs_get(&st, &c, &ok);
-    if (rc != VDOG_OK) {
-        (void)cs_close(&st);
-        return rc;
-    }
+    p.st = &st;
+    p.have = 0u;
+    have_id = 0u;
+    have_order = 0u;
+    v = 0ull;
+
+    /* The document is exactly one object, and nothing but that object.    */
+    ACTIVE_STEP(cj_ws(&p, &c, &ok));
     if (ok == 0u || c != (uint8_t)'{') {
         ACTIVE_REFUSE();
     }
-    /* 2) IDENTITY: "clip_id":"<this directory>" — a record copied from
-     * another clip (or forged) can never speak for this one [R2-4].        */
-    rc = cs_seek_needle(&st, CAT_ACTIVE_CLIP_NEEDLE, &hit);
-    if (rc != VDOG_OK) {
-        (void)cs_close(&st);
-        return rc;
-    }
-    if (hit == 0u) {
-        ACTIVE_REFUSE();
-    }
-    for (i = 0u; i < VDOG_SEG_ID_CHARS; ++i) {
-        rc = cs_get(&st, &c, &ok);
-        if (rc != VDOG_OK) {
-            (void)cs_close(&st);
-            return rc;
-        }
-        if (ok == 0u || c != (uint8_t)dir_name[i]) {
-            ACTIVE_REFUSE();
-        }
-    }
-    rc = cs_get(&st, &c, &ok);
-    if (rc != VDOG_OK) {
-        (void)cs_close(&st);
-        return rc;
-    }
-    if (ok == 0u || c != (uint8_t)'"' || dir_name[VDOG_SEG_ID_CHARS] != '\0') {
-        ACTIVE_REFUSE();
-    }
-    /* 3) the order claim itself.                                             */
-    rc = cs_seek_needle(&st, CAT_ACTIVE_NEEDLE, &hit);
-    if (rc != VDOG_OK) {
-        (void)cs_close(&st);
-        return rc;
-    }
-    if (hit == 0u) {
-        ACTIVE_REFUSE();
-    }
-    /* canonical decimal "0" | [1-9][0-9]*, then a REAL delimiter — EOF after
-     * the digits is a torn record and claims nothing [R2-4].               */
-    v = 0ull;
-    digits = 0u;
-    rc = cs_get(&st, &c, &ok);
-    if (rc != VDOG_OK) {
-        (void)cs_close(&st);
-        return rc;
-    }
-    if (ok == 0u) {
-        ACTIVE_REFUSE();
-    }
-    if (c == (uint8_t)'0') {
-        digits = 1u; /* "0" alone is the whole number                        */
-        rc = cs_get(&st, &c, &ok);
-        if (rc != VDOG_OK) {
-            (void)cs_close(&st);
-            return rc;
-        }
-        if (ok == 0u) {
-            ACTIVE_REFUSE();
-        }
-    } else {
-        for (;;) {
-            if (c < (uint8_t)'0' || c > (uint8_t)'9') {
-                break;
-            }
-            if (v > (CAT_UINT53 / 10ull)) {
-                v = CAT_UINT53 + 1ull; /* nonsense: refuse the claim         */
-                break;
-            }
-            v = v * 10ull + (uint64_t)(c - (uint8_t)'0');
-            if (v > CAT_UINT53) {
-                v = CAT_UINT53 + 1ull;
-                break;
-            }
-            digits++;
-            rc = cs_get(&st, &c, &ok);
-            if (rc != VDOG_OK) {
-                (void)cs_close(&st);
-                return rc;
-            }
-            if (ok == 0u) {
-                ACTIVE_REFUSE(); /* digits ran into EOF: torn record         */
-            }
-        }
-    }
-    if (digits == 0u || v > CAT_UINT53) {
-        ACTIVE_REFUSE();
-    }
-    if (c != (uint8_t)',' && c != (uint8_t)'}') {
-        ACTIVE_REFUSE(); /* not a JSON delimiter after the number            */
-    }
-    /* 4) the record must be COMPLETE: its last byte is '}' (LF optional).
-     * The delimiter the number check just consumed IS part of the record, so
-     * it seeds the tail: `...77}` with nothing after it is a complete object,
-     * not a torn one (the writer's own spelling has more fields behind the
-     * number, but a shorter canonical spelling must not lose its claim).    */
-    last = c;
-    prev = 0u;
+    kind[0] = (uint8_t)'O';
+    seen[0] = 0u;
+    depth = 1u;
+    phase = CJ_ELEM;
+
     for (;;) {
-        rc = cs_get(&st, &c, &ok);
-        if (rc != VDOG_OK) {
-            (void)cs_close(&st);
-            return rc;
+        if (st.total > CAT_ACTIVE_MAX) {
+            ACTIVE_REFUSE(); /* past the writer's ceiling: not its record    */
         }
-        if (ok == 0u) {
+        if (depth == 0u) {
+            /* The object closed: at most ONE '\n' may follow, then EOF. Any
+             * other byte is trailing garbage, even one whose last byte is
+             * '}' - a second object is not one record.                    */
+            ACTIVE_STEP(cj_get(&p, &c, &ok));
+            if (ok == 0u) {
+                break; /* the file ended exactly where its object ended      */
+            }
+            if (c != (uint8_t)'\n') {
+                ACTIVE_REFUSE();
+            }
+            ACTIVE_STEP(cj_get(&p, &c, &ok));
+            if (ok != 0u) {
+                ACTIVE_REFUSE();
+            }
             break;
         }
-        prev = last;
-        last = c;
-        if (st.total > CAT_ACTIVE_MAX) {
-            ACTIVE_REFUSE();
+        if (phase == CJ_SEP) {
+            /* an element just ended: exactly one separator has to follow   */
+            ACTIVE_STEP(cj_ws(&p, &c, &ok));
+            if (ok == 0u) {
+                ACTIVE_REFUSE(); /* a value ran into EOF: still open         */
+            }
+            if (c == (uint8_t)',') {
+                phase = CJ_ELEM;
+                continue;
+            }
+            if (c == (uint8_t)'}' && kind[depth - 1u] == (uint8_t)'O') {
+                --depth;
+                phase = CJ_SEP; /* the closed container was the parent's
+                                 * element: its own separator comes next    */
+                continue;
+            }
+            if (c == (uint8_t)']' && kind[depth - 1u] == (uint8_t)'A') {
+                --depth;
+                phase = CJ_SEP;
+                continue;
+            }
+            ACTIVE_REFUSE(); /* "1 2", a bad bracket, junk after a value    */
+        }
+        if (kind[depth - 1u] == (uint8_t)'O') {
+            /* an object position: "key" : value, or the '}' that closes it */
+            ACTIVE_STEP(cj_ws(&p, &c, &ok));
+            if (ok == 0u) {
+                ACTIVE_REFUSE();
+            }
+            if (c == (uint8_t)'}') {
+                if (seen[depth - 1u] != 0u) {
+                    ACTIVE_REFUSE(); /* a comma then a close: not JSON       */
+                }
+                --depth;
+                phase = CJ_SEP;
+                continue;
+            }
+            if (c != (uint8_t)'"') {
+                ACTIVE_REFUSE(); /* unquoted keys are not JSON               */
+            }
+            ACTIVE_STEP(cj_string(&p, key, sizeof(key), &n, &esc, &bad));
+            if (bad != 0u) {
+                ACTIVE_REFUSE();
+            }
+            ACTIVE_STEP(cj_ws(&p, &c, &ok));
+            if (ok == 0u || c != (uint8_t)':') {
+                ACTIVE_REFUSE(); /* a member without its colon               */
+            }
+            seen[depth - 1u] = 1u; /* whatever follows, this frame has one
+                                    * member: a bare close is no longer legal */
+            if (depth != 1u || esc != 0u || n >= sizeof(key)) {
+                /* Not a captured member: its name and value are still fully
+                 * validated, then skipped. Anything nested in here - an
+                 * object or array carrying its own clip_id and
+                 * capture_order - is deliberately NOT read as a claim.    */
+                ACTIVE_STEP(cj_value(&p, kind, seen, &depth, &pushed, &bad));
+                if (bad != 0u) {
+                    ACTIVE_REFUSE();
+                }
+                phase = (pushed != 0u) ? CJ_ELEM : CJ_SEP;
+            } else if (strcmp(key, "clip_id") == 0) {
+                /* IDENTITY: this directory, spelled plainly [R2-4].        */
+                if (have_id != 0u) {
+                    ACTIVE_REFUSE(); /* emitted exactly once by the writer  */
+                }
+                ACTIVE_STEP(cj_ws(&p, &c, &ok));
+                if (ok == 0u || c != (uint8_t)'"') {
+                    ACTIVE_REFUSE(); /* clip_id is a string, never a number */
+                }
+                ACTIVE_STEP(cj_string(&p, val, sizeof(val), &n, &esc, &bad));
+                if (bad != 0u || esc != 0u) {
+                    ACTIVE_REFUSE();
+                }
+                if (n != VDOG_SEG_ID_CHARS || strcmp(val, dir_name) != 0) {
+                    ACTIVE_REFUSE(); /* another clip cannot speak for this  */
+                }
+                have_id = 1u;
+                phase = CJ_SEP;
+            } else if (strcmp(key, "capture_order") == 0) {
+                /* THE CLAIM: canonical unsigned decimal, bounded, at the
+                 * top level only [R3-2].                                    */
+                if (have_order != 0u) {
+                    ACTIVE_REFUSE(); /* which one would we believe?         */
+                }
+                ACTIVE_STEP(cj_ws(&p, &c, &ok));
+                if (ok == 0u) {
+                    ACTIVE_REFUSE();
+                }
+                if (c != (uint8_t)'-' && cj_is_digit(c) == 0) {
+                    ACTIVE_REFUSE(); /* an order is a number, never a string */
+                }
+                ACTIVE_STEP(cj_number(&p, c, &v, &plain, &bad));
+                if (bad != 0u || plain == 0u || v > CAT_UINT53) {
+                    ACTIVE_REFUSE();
+                }
+                have_order = 1u;
+                phase = CJ_SEP;
+            } else {
+                ACTIVE_STEP(cj_value(&p, kind, seen, &depth, &pushed, &bad));
+                if (bad != 0u) {
+                    ACTIVE_REFUSE();
+                }
+                phase = (pushed != 0u) ? CJ_ELEM : CJ_SEP;
+            }
+        } else {
+            /* an array position: any value, or the ']' that closes it      */
+            ACTIVE_STEP(cj_ws(&p, &c, &ok));
+            if (ok == 0u) {
+                ACTIVE_REFUSE();
+            }
+            if (c == (uint8_t)']') {
+                if (seen[depth - 1u] != 0u) {
+                    ACTIVE_REFUSE(); /* a comma then a close: not JSON       */
+                }
+                --depth;
+                phase = CJ_SEP;
+                continue;
+            }
+            cj_unget(&p, c);
+            seen[depth - 1u] = 1u; /* this frame has an element now (the
+                                    * frame index is taken BEFORE a push)   */
+            ACTIVE_STEP(cj_value(&p, kind, seen, &depth, &pushed, &bad));
+            if (bad != 0u) {
+                ACTIVE_REFUSE();
+            }
+            phase = (pushed != 0u) ? CJ_ELEM : CJ_SEP;
         }
     }
-    if (!(last == (uint8_t)'}' ||
-          (last == (uint8_t)'\n' && prev == (uint8_t)'}'))) {
-        ACTIVE_REFUSE();
-    }
 #undef ACTIVE_REFUSE
-    (void)cs_close(&st);
+#undef ACTIVE_STEP
+    rc = cs_close(&st);
+    if (rc != VDOG_OK) {
+        return rc; /* "it claims this order" requires the read to have ended
+                    * cleanly: a close that failed proves nothing [R2-8]     */
+    }
+    if (have_id == 0u || have_order == 0u) {
+        return VDOG_OK; /* a well-formed object that is not about this clip,
+                         * or carries no order, moves nothing                 */
+    }
     *out = v;
     *found = 1u;
     return VDOG_OK;
@@ -1584,8 +1967,11 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
     char dir[VDOG_SD_PATH_MAX + 1u];
     vdog_sd_dir_t d;
     vdog_sd_dirent_t e;
+    vdog_sd_stats_t stats0;
+    vdog_sd_stats_t stats;
     uint8_t found;
     uint32_t examined = 0u; /* [R2-3] EVERY entry, not only the useful ones  */
+    uint32_t raw;           /* [R3-3] raw driver yields this scan cost       */
     uint8_t exhausted;
     int rc;
     int crc;
@@ -1603,6 +1989,18 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
     if (rc != VDOG_OK) {
         return rc; /* fail CLOSED: an unknown card is not a zero claim       */
     }
+    /* [R3-3] Budget the RAW work, not the filtered view. vdog_sd_dir_read()
+     * refuses entries INSIDE the driver (overlong / non-canonical names,
+     * "." / "..") and never shows them to this loop, so counting only what
+     * it hands back understates what a hostile card costs: it can spend the
+     * whole enumeration on names the core throws away and this scan still
+     * believes it examined almost nothing. The driver counts EVERY raw
+     * entry it looked at into stats.dir_entries, so the delta is the work
+     * actually done — and the budget that has to cover it.                 */
+    if (vdog_sd_stats(cat->sd, &stats0) != VDOG_OK) {
+        (void)vdog_sd_dir_close(cat->sd, &d);
+        return VDOG_ERR_DRIVER; /* no meter: the scan cannot be bounded      */
+    }
     exhausted = 0u;
     for (;;) {
         uint64_t order = 0ull;
@@ -1615,6 +2013,17 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
         }
         if (found == 0u) {
             break; /* TRUE EOF: everything the tree holds has been weighed   */
+        }
+        if (vdog_sd_stats(cat->sd, &stats) != VDOG_OK) {
+            (void)vdog_sd_dir_close(cat->sd, &d);
+            return VDOG_ERR_DRIVER;
+        }
+        raw = stats.dir_entries - stats0.dir_entries;
+        if (raw > VDOG_CATALOG_ACTIVE_SCAN_MAX) {
+            exhausted = 1u; /* [R3-3] the RAW walk outran the budget: the
+                             * entries still behind it were never weighed,
+                             * so nothing may be committed on this answer    */
+            break;
         }
         /* [R2-3] The budget is about WORK on a hostile card, so it counts
          * every entry the driver hands us — regular files, overlong names,

@@ -452,6 +452,12 @@ typedef struct {
     /* Stage 1.6 [M4]: dir_read entries refused by the core re-validation
      * (overlong or non-canonical names) — skip-and-count, never fatal. */
     uint32_t dir_bad_names;
+    /* [R3-3] EVERY raw entry the driver yielded through dir_read — filtered
+     * or accepted, including "." / ".." and the entries refused above. This
+     * is the WORK a scan actually did, so a caller that budgets an
+     * enumeration (the catalog's active.json seed) can bound the raw reads
+     * and not merely the entries it was allowed to see. */
+    uint32_t dir_entries;
 } vdog_sd_stats_t;
 
 /* Public handle: a VALUE the core stamps and the caller keeps. The core
@@ -541,6 +547,11 @@ typedef struct {
         uint32_t gen;
         uint32_t session;
         vdog_sd_dir_id_t did;
+        /* [R3-3] RAW entries this enumeration has taken from the driver —
+         * filtered ones included. The per-call scan guard bounds ONE call;
+         * this bounds the WHOLE handle, so a card that hides work in names
+         * the core refuses cannot make an enumeration run forever.          */
+        uint32_t raw;
         char path[VDOG_SD_PATH_MAX + 1u];
     } dirs[VDOG_SD_MAX_DIRS];
 } vdog_sd_t;
