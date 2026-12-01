@@ -430,3 +430,105 @@ void test_dirs_hygiene_refuses_fatfs_alias_spellings(void)
     TEST_ASSERT_TRUE(fake_sd_dir_exists(DIR_ROOT "/clips/sub9"));
     TEST_ASSERT_EQUAL_UINT(dm + 1u, FAKE_SD.dir_make_calls);
 }
+
+/* ==================== [R5-2] normalization-complete hygiene ============== */
+
+void test_dirs_hygiene_refuses_space_and_control_aliases(void)
+{
+    /* The pinned ff.c normalizes a component BEFORE resolving it: "Snip
+     * off trailing spaces and dots if exist" (ff.c:2940) and "Remove
+     * leading spaces" (ff.c:2949), while IsTerminator() (ff.c:53/2915)
+     * ends the name at ANY byte below ' '. So "live.bin", "live.bin ",
+     * " live.bin", "live.bin." and "live\tbin" ALL name the same
+     * directory entry — and with FF_FS_LOCK = 0 only the case-folded
+     * STRING comparison of the open-path ledger stands between such an
+     * alias and renaming an OPEN recording. Hygiene refuses every one of
+     * those spellings with ZERO driver calls. (Round 4 refused the dot
+     * and tilde faces; this closes the space and control-byte faces.) */
+    uint8_t payload[4] = {1u, 2u, 3u, 4u};
+    vdog_sd_handle_t hv;
+    vdog_sd_handle_t *h = &hv;
+    vdog_sd_handle_t bad; /* cell for the refused alias opens            */
+    unsigned dm, rn, del;
+
+    dup_mount();
+    seed_clips();
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir(DIR_C1));
+    seed(DIR_C1 "/live.bin", payload, 4u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_open_recording(&D_SD, DIR_C1 "/live.bin",
+                                                 0u, 1u, h)); /* open for write */
+    dm = FAKE_SD.dir_make_calls;
+    rn = FAKE_SD.file_rename_calls;
+    del = FAKE_SD.file_remove_calls;
+
+    /* trailing spaces alias the plain name                              */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_remove(&D_SD, DIR_C1 "/live.bin "));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_remove(&D_SD, DIR_C1 "/live.bin   "));
+    /* leading spaces alias it too                                        */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_C1 "/ live.bin",
+                                         DIR_C1 "/gone.bin"));
+    /* mixed dot+space tails (normalization strips BOTH)                  */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_C1 "/fresh.bin",
+                                         DIR_C1 "/live.bin. "));
+    /* control bytes terminate the FatFs name: "live\tbin" == "live"      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_remove(&D_SD, DIR_C1 "/live\tbin"));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_mkdir(&D_SD, DIR_ROOT "/logs\t"));
+    /* directory-component aliases aim at the OPEN recording's own dir    */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_mkdir(&D_SD, DIR_ROOT "/clips /sub"));
+    /* the open side too: an alias can never BECOME a recording           */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_open_recording(&D_SD, DIR_C1 "/live.bin ",
+                                                 1u, 1u, &bad));
+    /* a refused open leaves its out-cell cleared — never a live handle   */
+    TEST_ASSERT_EQUAL_UINT(0u, (unsigned)bad.magic);
+
+    /* every refusal answered with ZERO driver calls, recording intact    */
+    TEST_ASSERT_EQUAL_UINT(dm, FAKE_SD.dir_make_calls);
+    TEST_ASSERT_EQUAL_UINT(rn, FAKE_SD.file_rename_calls);
+    TEST_ASSERT_EQUAL_UINT(del, FAKE_SD.file_remove_calls);
+    TEST_ASSERT_TRUE(fake_sd_file_exists(DIR_C1 "/live.bin"));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&D_SD, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}
+
+void test_dirs_ensure_prefix_refuses_alias_spellings(void)
+{
+    /* The configured prefix walks the SAME canonical-name rules as every
+     * path entry point [R5-2]: a component FatFs would normalize is a
+     * CONFIGURATION alias that could name the very directory an open
+     * recording lives in, so the pure pass refuses it with INVALID_ARG
+     * and zero dir_make — never a half-created alias tree. */
+    static const char *const alias[] = {
+        "/vdog/v1 /",     /* trailing space on the last component         */
+        "/vdog/ v1/",     /* leading space                                */
+        "/vdog/v1./",     /* trailing dot (Round 4 face, same rule set)   */
+        "/vdog/LOGS~1/",  /* 8.3 short-name alias                         */
+        "/vdog/v\t1/"     /* control byte terminates the FatFs name       */
+    };
+    unsigned i;
+    for (i = 0u; i < sizeof(alias) / sizeof(alias[0]); ++i) {
+        unsigned before;
+        dup_mount_cfg(alias[i], NULL, NULL);
+        before = FAKE_SD.dir_make_calls;
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_sd_ensure_prefix(&D_SD));
+        TEST_ASSERT_EQUAL_UINT(before, FAKE_SD.dir_make_calls);
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&D_SD));
+        TEST_ASSERT_FALSE(fake_sd_dir_exists("/vdog")); /* nothing half-made */
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+    }
+    /* the canonical spelling still works through the same walk           */
+    dup_mount_cfg("/vdog/v1/", NULL, NULL);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_ensure_prefix(&D_SD));
+    TEST_ASSERT_TRUE(fake_sd_dir_exists("/vdog"));
+    TEST_ASSERT_TRUE(fake_sd_dir_exists(DIR_ROOT));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
+}

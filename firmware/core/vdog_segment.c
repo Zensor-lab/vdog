@@ -887,6 +887,7 @@ int vdog_segment_begin(vdog_segment_t *w)
     w->index_bytes = 0u;
     w->persisted_frames = 0u;
     w->persisted_index_bytes = 0u;
+    w->idx_stage_n = 0u; /* [R5-1] a fresh segment stages nothing yet     */
     w->sync_fail_streak = 0u;
     w->have_last_sync = 0u;
     w->have_unpersisted = 0u;
@@ -913,6 +914,48 @@ int vdog_segment_begin(vdog_segment_t *w)
 
 /* ---- sync pass ------------------------------------------------------------ */
 
+/* [R5-1] Commit the staged index lines into the index handle. Called ONLY
+ * after the payload flush of the same pass answered OK, so every line this
+ * writes names bytes the medium already holds — Media v1 §5.3 becomes an
+ * invariant of the ordering rather than something a cleanup close has to
+ * undo. A partial emit rolls the handle back to w->persisted_index_bytes
+ * and restores the digest snapshot; the records STAY staged, so a retry
+ * re-emits them byte-for-byte and the acknowledgement never advances past
+ * what the card actually holds. (Rolling back is hygiene, not safety: at
+ * this point the payload is durable, so even a committing close could not
+ * name bytes that do not exist.) */
+static int index_emit_staged(vdog_segment_t *w)
+{
+    const vdog_sha256_t save = w->index_sha; /* O(1) struct-copy snapshot  */
+    uint32_t i;
+
+    for (i = 0u; i < w->idx_stage_n; ++i) {
+        const vdog_seg_idx_rec_t *r = &w->idx_stage[i];
+        char line[VDOG_SEG_LINE_MAX];
+        uint32_t wr = 0u;
+        const uint32_t n = build_index_line(line, (uint32_t)sizeof(line),
+                                            r->seq, r->offset, r->size,
+                                            r->rel_t_us, r->crc32);
+        if (n == 0u) {
+            (void)vdog_sd_truncate(w->sd, &w->ih, w->persisted_index_bytes);
+            (void)vdog_sd_seek(w->sd, &w->ih, w->persisted_index_bytes);
+            w->index_sha = save;
+            return VDOG_ERR_SEG_CONFIG; /* unrepresentable: never staged   */
+        }
+        if (vdog_sd_write(w->sd, &w->ih, (const uint8_t *)line, n, &wr) !=
+                VDOG_OK ||
+            wr != n) {
+            (void)vdog_sd_truncate(w->sd, &w->ih, w->persisted_index_bytes);
+            (void)vdog_sd_seek(w->sd, &w->ih, w->persisted_index_bytes);
+            w->index_sha = save; /* the digest never saw the ghost bytes    */
+            return VDOG_ERR_SEG_WRITE;
+        }
+        vdog_sha256_update(&w->index_sha, (const uint8_t *)line, n);
+    }
+    w->idx_stage_n = 0u;
+    return VDOG_OK;
+}
+
 /* One payload-then-index sync pass (plan v2 M4/B2 ordering: payload
  * bytes are durable before the index line that names them). Returns
  * VDOG_OK or VDOG_ERR_SEG_SYNC. [R1-H1] A session that left QUALIFIED
@@ -920,21 +963,27 @@ int vdog_segment_begin(vdog_segment_t *w)
  * [R3-H2] Media v1 §5.3 ordering is STRICT: "flush the media file and
  * synchronize it, THEN flush and synchronize the index". A payload sync
  * that fails (retryably, card still QUALIFIED) aborts the pass WITHOUT
- * touching the index — syncing the index anyway would let power loss
- * leave a durable index record naming a JPEG the card never got.
- * [R4-F2] The card is written FIRST and the writer clock sampled only
- * on COMPLETION: a dead clock must never skip flushes the medium could
- * still take. An unstampable pass keeps every prior acknowledgement
- * byte-for-byte ([R1-H2]: no burned sync_passes, no reset streak, no
- * rewritten persisted_frames) and leaves the pending window armed, so
- * the durability budget stays fail-safe.
+ * touching the index — and since [R5-1] the un-acked lines are not even
+ * in the index file to be synced, because index_emit_staged() only runs
+ * once this flush has answered OK.
+ * [R4-F2] The card is written FIRST and the writer clock is sampled on
+ * COMPLETION for the durability verdict: a dead clock must never skip
+ * flushes the medium could still take. An unstampable pass keeps every
+ * prior acknowledgement byte-for-byte ([R1-H2]: no burned sync_passes, no
+ * reset streak, no rewritten persisted_frames) and leaves the pending
+ * window armed, so the durability budget stays fail-safe.
  * [R4-F4] The completion stamp is the DEADLINE clock: a pass that starts
  * inside the window but finishes past the deadline is a breach, so the
  * verdict is latched from the post-flush sample before anything is
- * cleared. */
+ * cleared. [R5-4] It is NOT the cadence anchor: the next-due clock is the
+ * pass START sample, so a slow flush cannot stretch the following
+ * interval beyond sync_period_us (media §5.3 "at least once a second"). */
 static int do_sync_pass(vdog_segment_t *w)
 {
+    uint64_t start = 0u;
     uint64_t now = 0u;
+    int have_start;
+    int have_now;
 
     if (vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED) {
         w->m.sync_failures += 1u;
@@ -942,11 +991,24 @@ static int do_sync_pass(vdog_segment_t *w)
         enter_fault(w);
         return VDOG_ERR_SEG_SYNC;
     }
+    have_start = (w->cfg.now_us(w->cfg.now_ctx, &start) == VDOG_OK);
+    if (!have_start) {
+        w->m.clock_failures += 1u; /* [R5-4] no anchor: the pass is still
+                                    * worth running, the ack below is not  */
+    }
     if (w->ph_open) {
         if (vdog_sd_flush(w->sd, &w->ph) != VDOG_OK) {
-            /* [R3-H2] The index is NOT synced on this leg: it still names
-             * bytes that are not durable, and the ack below must not
-             * advance. */
+            /* [R3-H2] The index is NOT synced on this leg — and nothing
+             * un-acked is even in the file to sync [R5-1]. The ack below
+             * must not advance. */
+            w->m.sync_failures += 1u;
+            w->sync_fail_streak += 1u;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    if (w->ih_open && w->idx_stage_n != 0u) {
+        /* The payload is durable now: name it. */
+        if (index_emit_staged(w) != VDOG_OK) {
             w->m.sync_failures += 1u;
             w->sync_fail_streak += 1u;
             return VDOG_ERR_SEG_SYNC;
@@ -959,14 +1021,17 @@ static int do_sync_pass(vdog_segment_t *w)
             return VDOG_ERR_SEG_SYNC;
         }
     }
-    /* [R4-F2] The clock is the LAST thing this pass needs: everything the
-     * medium could take is already committed. A failure here costs the
-     * acknowledgement, never the flush. */
-    if (w->cfg.now_us(w->cfg.now_ctx, &now) != VDOG_OK) {
+    /* [R4-F2] The completion clock is the LAST thing this pass needs:
+     * everything the medium could take is already committed. A failure
+     * here costs the acknowledgement, never the flush. */
+    have_now = (w->cfg.now_us(w->cfg.now_ctx, &now) == VDOG_OK);
+    if (!have_now) {
         w->m.clock_failures += 1u;
+    }
+    if (!have_start || !have_now) {
         w->m.sync_failures += 1u;
         w->sync_fail_streak += 1u;
-        return VDOG_ERR_SEG_SYNC;
+        return VDOG_ERR_SEG_SYNC; /* committed, NOT acknowledged          */
     }
     /* [R4-F4] Deadline check on the COMPLETION time, latched before the
      * pending state is cleared: both callers read it in durability_check. */
@@ -978,12 +1043,15 @@ static int do_sync_pass(vdog_segment_t *w)
     w->m.sync_passes += 1u;
     w->sync_fail_streak = 0u;
     w->persisted_frames = w->seq; /* frames 0..N-1 acknowledged           */
-    /* The index length this pass made durable: the finalize cleanup
-     * [R4-F1] shrinks the buffered file back to this line boundary.    */
+    /* Everything staged went into the file and was synced by this pass.  */
     w->persisted_index_bytes = w->index_bytes;
     w->have_unpersisted = 0u;
     w->have_dirty = 0u;
-    w->last_sync_us = now;
+    /* [R5-4] The cadence clock is the pass START: anchoring it on the
+     * completion stamp made the gap between sync STARTS grow by the prior
+     * flush duration (plus the wait to the next append), silently pushing
+     * the "at least once a second" guarantee past one second. */
+    w->last_sync_us = start;
     w->have_last_sync = 1u;
     return VDOG_OK;
 }
@@ -1106,6 +1174,7 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     uint64_t last_t;
     uint64_t measured = 0u;
     uint64_t frame_us;
+    int breach_latched = 0; /* [R5-3] budget blown during the final flushes  */
 
     /* The handoff identity block: every fact 1.6 needs, straight from
      * the live segment (plan v2 H4). */
@@ -1130,17 +1199,26 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
      * later stage may rename or remove anything. */
     if (w->ph_open) {
         if (vdog_sd_flush(w->sd, &w->ph) != VDOG_OK) {
-            /* [R4-F1] The payload never went durable — and a production
-             * close may still sync whatever the INDEX buffer holds, which
-             * would name exactly the bytes this flush refused. Shrink the
-             * buffered index back to the last acknowledged line boundary
-             * BEFORE any close runs: the closing sync can then only ever
-             * re-commit lines whose payload is already durable. (The
-             * payload's own failing close is harmless the other way: a
-             * payload ahead of the index is always a legal state.) */
-            if (w->ih_open) {
-                (void)vdog_sd_truncate(w->sd, &w->ih, w->persisted_index_bytes);
-            }
+            /* [R5-1] Nothing has to be undone here: the un-acked index
+             * lines were never written (index_emit_staged() runs only
+             * after THIS flush answers OK), so the index handle still
+             * holds nothing beyond w->persisted_index_bytes and the
+             * production close — which SYNCS a wrote handle — can only
+             * re-commit bytes whose payload is already durable. That is
+             * why this path no longer depends on a truncate answering:
+             * the invariant is structural, not a cleanup. (A payload
+             * ahead of the index is always a legal state.) */
+            (void)close_handles(w, 0u);
+            w->m.sync_failures += 1u;
+            w->state = VDOG_SEGMENT_FAULT;
+            return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    /* [R5-1] The payload is durable: this is the ONLY place the staged
+     * index lines enter the index handle, so §5.3 holds even if every
+     * later step dies or the session is torn down from here. */
+    if (w->ih_open && w->idx_stage_n != 0u) {
+        if (index_emit_staged(w) != VDOG_OK) {
             (void)close_handles(w, 0u);
             w->m.sync_failures += 1u;
             w->state = VDOG_SEGMENT_FAULT;
@@ -1171,6 +1249,42 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
             w->m.sync_failures += 1u;
             enter_fault(w); /* idempotent closes + prefix re-walk           */
             return VDOG_ERR_SEG_SYNC;
+        }
+    }
+    /* [R5-3] The final flushes are a durability verdict exactly like a
+     * cadence pass's, so the shared finalization path enforces the
+     * unpersisted budget before it clears the pending state: a window that
+     * blew max_unpersisted_us while the last flushes ran must never be
+     * recorded under the CALLER's reason (SHUTDOWN / DURATION / SIZE /
+     * SETTINGS / CLOCK_CHANGE / OTA). Same fail-closed rule as
+     * do_sync_pass/durability_check — an unknown window start or an
+     * unstampable completion cannot PROVE the budget was met, so it is a
+     * breach — and the verdict carries the reason the budget owns:
+     * storage_fault. The record is still produced (durability facts are
+     * not lost by a breach) and the writer faults, mirroring
+     * durability_check's fault-close. */
+    if (w->cfg.max_unpersisted_us != 0u && w->have_dirty != 0u) {
+        uint64_t done = 0u;
+        int breach = 0;
+
+        if (w->unpersisted_unknown != 0u || w->have_unpersisted == 0u) {
+            breach = 1; /* no start point / no stamp: unprovable window    */
+        } else if (w->cfg.now_us(w->cfg.now_ctx, &done) != VDOG_OK) {
+            w->m.clock_failures += 1u;
+            breach = 1; /* the budget can never depend on a clock that lied */
+        } else if (done >= w->unpersisted_since_us &&
+                   (done - w->unpersisted_since_us) >=
+                       w->cfg.max_unpersisted_us) {
+            breach = 1;
+        }
+        if (breach != 0) {
+            w->m.sync_failures += 1u;
+            w->unpersisted_breach = 1u;
+            /* The record is still produced — but under the reason the
+             * budget owns. Normal flow continues; the tail turns this
+             * into a fault-close with VDOG_ERR_SEG_SYNC.                */
+            reason = VDOG_SEG_CLOSE_STORAGE_FAULT;
+            breach_latched = 1;
         }
     }
     /* [R4-F5] Every byte this segment ever buffered is now flush- AND
@@ -1244,6 +1358,13 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     w->made_payload = 0u;
     w->made_index = 0u;
     w->made_tmp = 0u;
+    if (breach_latched != 0) {
+        /* [R5-3] The record exists (durability facts are never lost by a
+         * breach), but the writer FAULTS and the caller gets the budget
+         * error — mirroring durability_check's fault-close.              */
+        w->state = VDOG_SEGMENT_FAULT;
+        return VDOG_ERR_SEG_SYNC;
+    }
     w->state = VDOG_SEGMENT_FINALIZED;
     return VDOG_OK;
 }
@@ -1327,22 +1448,24 @@ int vdog_segment_abort(vdog_segment_t *w)
  * index lines and the digests never saw the failed attempt. If the
  * repair itself fails, or the sd has left QUALIFIED (the session died
  * under us), that is FAULT territory. */
+/* Repair after a frame whose PAYLOAD write failed. [R5-1] The index needs
+ * no undo here: an index line only ever leaves the staging records after
+ * its payload write answered OK, so a frame that failed on the payload
+ * never reached the index file or the index digest at all. The payload is
+ * truncated+seeked back to its pre-frame boundary, the payload digest is
+ * restored, and the writer stays ACTIVE (plan v2 B1: a failed frame leaves
+ * no trace in the media, the index or the digests). */
 static int repair_frame(vdog_segment_t *w, uint64_t pay_before,
-                        uint64_t idx_before, const vdog_sha256_t *p_save,
-                        const vdog_sha256_t *i_save, int failed_rc)
+                        const vdog_sha256_t *p_save, int failed_rc)
 {
-    int t1, t2, t3, t4;
+    int t1, t2;
 
-    t1 = vdog_sd_truncate(w->sd, &w->ih, idx_before);
-    t2 = vdog_sd_seek(w->sd, &w->ih, idx_before);
-    t3 = vdog_sd_truncate(w->sd, &w->ph, pay_before);
-    t4 = vdog_sd_seek(w->sd, &w->ph, pay_before);
+    t1 = vdog_sd_truncate(w->sd, &w->ph, pay_before);
+    t2 = vdog_sd_seek(w->sd, &w->ph, pay_before);
     w->payload_bytes = pay_before;
-    w->index_bytes = idx_before;
     w->payload_sha = *p_save;
-    w->index_sha = *i_save;
     w->m.write_repairs += 1u;
-    if (t1 != VDOG_OK || t2 != VDOG_OK || t3 != VDOG_OK || t4 != VDOG_OK ||
+    if (t1 != VDOG_OK || t2 != VDOG_OK ||
         vdog_sd_state(w->sd) != VDOG_SD_QUALIFIED ||
         failed_rc == VDOG_ERR_SD_HANDLE ||
         failed_rc == VDOG_ERR_SD_NOT_QUALIFIED) {
@@ -1355,39 +1478,49 @@ static int repair_frame(vdog_segment_t *w, uint64_t pay_before,
 }
 
 /* Commit one validated frame into the CURRENT published segment. The
- * streaming digests see the bytes ONLY after the write that carries
- * them has answered OK; any append-path failure truncates BOTH files
- * back to their pre-frame boundaries and restores both digest states,
- * so a repaired frame leaves no trace in the media, the index, or the
- * digests (plan v2 B1). The caller keeps buffer ownership throughout. */
+ * streaming payload digest sees the bytes ONLY after the write that
+ * carries them has answered OK; a payload-write failure truncates the
+ * payload back to its pre-frame boundary and restores that digest, so a
+ * repaired frame leaves no trace in the media, the index, or the digests
+ * (plan v2 B1). [R5-1] The index line is NOT written here: it is STAGED as
+ * a record and reaches the index handle only from index_emit_staged(),
+ * after a sync pass has made this frame's payload durable. That ordering
+ * is what keeps Media v1 §5.3 true through a fatal flush or an error
+ * teardown, where the driver's close syncs whatever the handles hold.
+ * The caller keeps buffer ownership throughout. */
 static int write_frame(vdog_segment_t *w, const uint8_t *data, uint32_t len,
-                       const char *line, uint32_t line_len)
+                       const vdog_seg_idx_rec_t *rec, uint32_t line_len)
 {
     vdog_sha256_t p_save;
-    vdog_sha256_t i_save;
     const uint64_t pay_before = w->payload_bytes;
-    const uint64_t idx_before = w->index_bytes;
     uint32_t wr = 0u;
     int rc;
 
+    /* Fixed memory: the stage cannot grow past the cap. Its entries all
+     * describe frames whose payload is already written, so committing a
+     * pass here is always meaningful — and if that pass fails, nothing of
+     * THIS frame touched the card yet and the caller simply retries. */
+    if (w->idx_stage_n >= VDOG_SEG_IDX_STAGE_MAX) {
+        rc = do_sync_pass(w);
+        if (rc != VDOG_OK) {
+            return (w->state == VDOG_SEGMENT_FAULT) ? VDOG_ERR_SEG_FAULTED
+                                                    : VDOG_ERR_SEG_SYNC;
+        }
+    }
+
     p_save = w->payload_sha; /* struct-copy snapshot: O(1), tiny          */
-    i_save = w->index_sha;
 
     rc = vdog_sd_write(w->sd, &w->ph, data, len, &wr);
     if (rc != VDOG_OK || wr != len) {
-        return repair_frame(w, pay_before, idx_before, &p_save, &i_save, rc);
+        return repair_frame(w, pay_before, &p_save, rc);
     }
     vdog_sha256_update(&w->payload_sha, data, len); /* ONLY after OK     */
     w->payload_bytes = pay_before + (uint64_t)len;
 
-    rc = vdog_sd_write(w->sd, &w->ih, (const uint8_t *)line, line_len, &wr);
-    if (rc != VDOG_OK || wr != line_len) {
-        /* The index line names bytes that must never exist without it:
-         * roll BOTH files back to the pre-frame boundary (B1).        */
-        return repair_frame(w, pay_before, idx_before, &p_save, &i_save, rc);
-    }
-    vdog_sha256_update(&w->index_sha, (const uint8_t *)line, line_len);
-    w->index_bytes = idx_before + (uint64_t)line_len;
+    /* Staged, byte-reproducible: nothing in the index file yet. */
+    w->idx_stage[w->idx_stage_n] = *rec;
+    w->idx_stage_n += 1u;
+    w->index_bytes += (uint64_t)line_len;
     w->seq += 1u;
     w->m.frames_retained += 1u;
     if (w->persisted_frames < w->seq && w->have_dirty == 0u) {
@@ -1586,7 +1719,19 @@ int vdog_segment_append(vdog_segment_t *w, const uint8_t *data, size_t len,
         w->state = VDOG_SEGMENT_IDLE;
         return VDOG_ERR_SEG_STATE;
     }
-    rc = write_frame(w, data, (uint32_t)len, line, n);
+    {
+        /* [R5-1] The staging record carries EXACTLY the fields the line
+         * above was built from, so index_emit_staged() regenerates the
+         * byte-for-byte same line (the G-series fixtures pin that format)
+         * when — and only when — this frame's payload is durable. */
+        vdog_seg_idx_rec_t rec;
+        rec.seq = w->seq;
+        rec.offset = w->payload_bytes;
+        rec.size = (uint32_t)len;
+        rec.rel_t_us = (w->have_ts != 0u) ? (t_us - w->base_abs_t_us) : 0u;
+        rec.crc32 = crc;
+        rc = write_frame(w, data, (uint32_t)len, &rec, n);
+    }
     if (rc != VDOG_OK) {
         /* Clean repair (v2 B1): both files sit back at the pre-frame
          * boundary, the digests never saw the ghost bytes, state stays

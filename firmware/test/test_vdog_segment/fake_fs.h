@@ -90,6 +90,10 @@ extern unsigned FFS_now_calls;
  * by FFS_clock_bump_us — the "time burned DURING the flush" script. */
 extern int FFS_clock_bump_at_sync;
 extern uint64_t FFS_clock_bump_us;
+/* [R5-4] Steady flush cost: EVERY successful sync advances FFS_clock by
+ * this many microseconds (0 = off). Cadence anchoring is only observable
+ * when a flush takes measurable time. */
+extern uint64_t FFS_clock_bump_every_us;
 extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
 extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
                                     * memory / chunking assertion)      */

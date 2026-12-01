@@ -765,6 +765,48 @@ static int scratch_family_match(const char *path, const char *base)
 
 /* ---- path hygiene (plan v2 F4) ------------------------------------------ */
 
+/* [R5-2] ONE canonical-name rule set, shared by path_is_clean AND the
+ * configured-prefix walk so no entry point is looser than another. The
+ * pinned ff.c normalizes a path component BEFORE it looks the entry up:
+ * "Snip off trailing spaces and dots if exist" (ff.c:2940-2942) and
+ * "Remove leading spaces" (ff.c:2949), while IsTerminator() treats every
+ * byte below ' ' as end-of-name (ff.c:53/2915) and the generated 8.3 form
+ * folds "FOO~1EXT" onto the same entry (ff.c:2934/3034). So all of
+ * "foo", "foo.", "foo  ", " foo", "foo\tx" and "FOO~1TXT" resolve to the
+ * SAME directory entry — and with FF_FS_LOCK = 0 the open-path ledger and
+ * the self-rename guard are the only protection, both of which compare
+ * case-folded STRINGS. An alias that reaches the driver could therefore
+ * rename or remove an OPEN recording past those guards, so every alias
+ * spelling is refused at hygiene with zero driver calls, and every name
+ * the volume can resolve stays distinct in the ledger. */
+static int name_elem_is_canonical(const char *s, size_t start, size_t end)
+{
+    const size_t elen = end - start;
+    size_t k;
+
+    if (elen == 0u) {
+        return 0;                                  /* empty element / "//" */
+    }
+    if (elen == 1u && s[start] == '.') {
+        return 0;                                                  /* "."  */
+    }
+    if (elen == 2u && s[start] == '.' && s[start + 1u] == '.') {
+        return 0;                                                 /* ".." */
+    }
+    if (s[start] == ' ' || s[end - 1u] == ' ' || s[end - 1u] == '.') {
+        return 0;                    /* leading space / trailing space|dot */
+    }
+    for (k = start; k < end; ++k) {
+        if ((unsigned char)s[k] < (unsigned char)' ') {
+            return 0;                       /* FatFs name terminator       */
+        }
+        if (s[k] == '~') {
+            return 0;                         /* "FOO~1EXT" 8.3 alias      */
+        }
+    }
+    return 1;
+}
+
 static int path_is_clean(const vdog_sd_t *sd, const char *path)
 {
     size_t len = 0u;
@@ -786,37 +828,13 @@ static int path_is_clean(const vdog_sd_t *sd, const char *path)
     if (path[0] != '/') {
         return 0; /* absolute in-volume paths only                     */
     }
-    /* Element scan: reject empty, "." and ".." elements (traversal), and
-     * [R4-F3] every FatFs alias spelling: a TRAILING DOT and the 8.3
-     * short-name TILDE. The pinned ff.c (FF_FS_LOCK=0) folds "foo." and
-     * the generated "FOO~1EXT" alias onto the SAME directory entry, while
-     * the open-path ledger and self-rename guard below can only compare
-     * case-folded STRINGS — an alias reaching the driver would rename or
-     * remove an OPEN recording past those guards. Refusing the alias
-     * spellings at hygiene keeps every name the volume can resolve
-     * distinct in the ledger (zero driver calls, as every hygiene rule). */
+    /* Element scan: every component must answer the SAME canonical-name
+     * rules the pinned FatFs applies before it resolves a path [R5-2]. */
     elem_start = 1u;
     for (i = 1u; i <= len; ++i) {
         if (i == len || path[i] == '/') {
-            const size_t elen = i - elem_start;
-            size_t k;
-            if (elen == 0u) {
-                return 0;                       /* empty element / //    */
-            }
-            if (elen == 1u && path[elem_start] == '.') {
-                return 0;                       /* "." element           */
-            }
-            if (elen == 2u && path[elem_start] == '.' &&
-                path[elem_start + 1u] == '.') {
-                return 0;                       /* ".." traversal        */
-            }
-            if (path[i - 1u] == '.') {
-                return 0;                       /* "foo." aliases "foo"  */
-            }
-            for (k = elem_start; k < i; ++k) {
-                if (path[k] == '~') {
-                    return 0; /* "FOO~1EXT" aliases the entry [R4-F3]    */
-                }
+            if (!name_elem_is_canonical(path, elem_start, i)) {
+                return 0;
             }
             elem_start = i + 1u;
         }
@@ -2035,11 +2053,14 @@ int vdog_sd_ensure_prefix(vdog_sd_t *sd)
             n++;
         }
         elen = (n + 1u) - start;
-        if (elen == 0u || (elen == 1u && pfx[start] == '.') ||
-            (elen == 2u && pfx[start] == '.' &&
-             pfx[start + 1u] == '.') ||
+        /* [R5-2] The SAME canonical-name rules as every other entry
+         * point: a prefix component that FatFs would normalize is a
+         * CONFIGURATION alias (it could name the very directory an open
+         * recording lives in), so the pure pass refuses it with zero
+         * driver calls exactly like path_is_clean does for a path. */
+        if (!name_elem_is_canonical(pfx, start, n + 1u) ||
             w + 1u + elen > VDOG_SD_PATH_MAX) {
-            return VDOG_ERR_INVALID_ARG; /* traversal / overflow          */
+            return VDOG_ERR_INVALID_ARG; /* traversal / overflow / alias   */
         }
         walk[w] = '/';
         memcpy(walk + w + 1u, pfx + start, elen);

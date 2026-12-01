@@ -29,6 +29,7 @@ unsigned FFS_wnow_calls;
 int FFS_wfail_at;
 int FFS_clock_bump_at_sync;   /* [R4-F4] "clock advances during flush" */
 uint64_t FFS_clock_bump_us;
+uint64_t FFS_clock_bump_every_us; /* [R5-4] us added on EVERY sync commit */
 unsigned FFS_open_file_violations;
 uint32_t FFS_max_write_len;
 
@@ -459,6 +460,14 @@ static int f_file_sync(void *ctx, vdog_sd_file_id_t id)
         FFS_clock += FFS_clock_bump_us;
         FFS_clock_bump_at_sync = 0;
     }
+    /* [R5-4] Steady flush cost: EVERY successful sync advances the clock
+     * by this many microseconds (0 = off). This is what makes a cadence
+     * ANCHOR bug observable: if the writer anchors "next due" on the pass
+     * COMPLETION stamp instead of the pass START, the gap between sync
+     * starts silently grows by the flush duration. */
+    if (FFS_clock_bump_every_us != 0ull) {
+        FFS_clock += FFS_clock_bump_every_us;
+    }
     return VDOG_SD_DRV_OK;
 }
 
@@ -733,6 +742,7 @@ void ffs_reset(void)
     FFS_wfail_at = 0;
     FFS_clock_bump_at_sync = 0;
     FFS_clock_bump_us = 0ull;
+    FFS_clock_bump_every_us = 0ull;
     FFS_open_file_violations = 0u;
     FFS_max_write_len = 0u;
     s_present = 0u;

@@ -93,6 +93,8 @@ extern void test_dirs_ensure_prefix_bad_config_zero_side_effects(void);
 extern void test_dirs_ensure_prefix_prequalified_refuses(void);
 extern void test_dirs_ensure_prefix_exists_ok(void);
 extern void test_dirs_ensure_prefix_missing_vtable(void);
+extern void test_dirs_hygiene_refuses_space_and_control_aliases(void);
+extern void test_dirs_ensure_prefix_refuses_alias_spellings(void);
 extern void test_dirs_sdk_face_drive_scoped(void);
 extern void test_dirs_parent_required_for_create(void);
 extern void test_dirs_hygiene_refuses_fatfs_alias_spellings(void);
@@ -2579,6 +2581,8 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_dirs_ensure_prefix_prequalified_refuses);                         \
     RUN_TEST(test_dirs_ensure_prefix_exists_ok);                                    \
     RUN_TEST(test_dirs_ensure_prefix_missing_vtable);                               \
+    RUN_TEST(test_dirs_hygiene_refuses_space_and_control_aliases); \
+    RUN_TEST(test_dirs_ensure_prefix_refuses_alias_spellings); \
     RUN_TEST(test_dirs_sdk_face_drive_scoped);                                      \
     RUN_TEST(test_dirs_parent_required_for_create);                               \
     RUN_TEST(test_dirs_hygiene_refuses_fatfs_alias_spellings);                    \

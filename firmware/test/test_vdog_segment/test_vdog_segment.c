@@ -68,6 +68,13 @@ void test_f_finalize_payload_flush_and_close_fail_pair(void);
 void test_f_clock_failure_still_flushes_before_the_ack(void);
 void test_f_deadline_breached_during_the_flush(void);
 void test_f_finalize_advances_the_persisted_ack(void);
+void test_f_fatal_payload_flush_leaves_no_dangling_index_line(void);
+void test_f_finalize_flush_fail_safe_with_failing_truncates(void);
+void test_f_stage_overflow_drains_through_a_pass(void);
+void test_f_finalize_deadline_breach_records_storage_fault(void);
+void test_f_finalize_within_budget_keeps_caller_reason(void);
+void test_f_cutover_deadline_breach_records_storage_fault(void);
+void test_f_sync_cadence_anchored_at_pass_start(void);
 void test_cutover_index_cap_frame0_form(void);
 void test_g_baseline_payload_index_bytes(void);
 void test_g_index_line_exact(void);
@@ -548,6 +555,13 @@ void test_t_uint53_hook_order(void)
     X(test_f_clock_failure_still_flushes_before_the_ack)                      \
     X(test_f_deadline_breached_during_the_flush)                              \
     X(test_f_finalize_advances_the_persisted_ack)                             \
+    X(test_f_fatal_payload_flush_leaves_no_dangling_index_line)                                                            \
+    X(test_f_finalize_flush_fail_safe_with_failing_truncates)                                                            \
+    X(test_f_stage_overflow_drains_through_a_pass)                                                            \
+    X(test_f_finalize_deadline_breach_records_storage_fault)                                                            \
+    X(test_f_finalize_within_budget_keeps_caller_reason)                                                            \
+    X(test_f_cutover_deadline_breach_records_storage_fault)                                                            \
+    X(test_f_sync_cadence_anchored_at_pass_start)                                                            \
     X(test_cutover_index_cap_frame0_form)                                     \
     X(test_g_baseline_payload_index_bytes)                                    \
     X(test_g_index_line_exact)                                                \
