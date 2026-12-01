@@ -95,6 +95,8 @@ extern void test_dirs_ensure_prefix_exists_ok(void);
 extern void test_dirs_ensure_prefix_missing_vtable(void);
 extern void test_dirs_sdk_face_drive_scoped(void);
 extern void test_dirs_parent_required_for_create(void);
+extern void test_dirs_hygiene_refuses_fatfs_alias_spellings(void);
+extern void test_adapter_dirs_seam_forwards_the_production_vtable(void);
 
 static vdog_sd_t SD;
 static vdog_sd_config_t CFG;
@@ -2578,7 +2580,9 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_dirs_ensure_prefix_exists_ok);                                    \
     RUN_TEST(test_dirs_ensure_prefix_missing_vtable);                               \
     RUN_TEST(test_dirs_sdk_face_drive_scoped);                                      \
-    RUN_TEST(test_dirs_parent_required_for_create);
+    RUN_TEST(test_dirs_parent_required_for_create);                               \
+    RUN_TEST(test_dirs_hygiene_refuses_fatfs_alias_spellings);                    \
+    RUN_TEST(test_adapter_dirs_seam_forwards_the_production_vtable);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

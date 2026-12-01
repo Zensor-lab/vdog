@@ -64,6 +64,10 @@ void test_f_durable_pair_matches_durable_acks(void);
 void test_f_unpersisted_unknown_start_faults(void);
 void test_f_unpersisted_window_from_first_dirty_frame(void);
 void test_f_unpersisted_late_completion_faults(void);
+void test_f_finalize_payload_flush_and_close_fail_pair(void);
+void test_f_clock_failure_still_flushes_before_the_ack(void);
+void test_f_deadline_breached_during_the_flush(void);
+void test_f_finalize_advances_the_persisted_ack(void);
 void test_cutover_index_cap_frame0_form(void);
 void test_g_baseline_payload_index_bytes(void);
 void test_g_index_line_exact(void);
@@ -540,6 +544,10 @@ void test_t_uint53_hook_order(void)
     X(test_f_unpersisted_unknown_start_faults)                                \
     X(test_f_unpersisted_window_from_first_dirty_frame)                       \
     X(test_f_unpersisted_late_completion_faults)                              \
+    X(test_f_finalize_payload_flush_and_close_fail_pair)                      \
+    X(test_f_clock_failure_still_flushes_before_the_ack)                      \
+    X(test_f_deadline_breached_during_the_flush)                              \
+    X(test_f_finalize_advances_the_persisted_ack)                             \
     X(test_cutover_index_cap_frame0_form)                                     \
     X(test_g_baseline_payload_index_bytes)                                    \
     X(test_g_index_line_exact)                                                \

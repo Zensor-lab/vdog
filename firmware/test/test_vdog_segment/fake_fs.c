@@ -27,6 +27,8 @@ int FFS_now_fail_at;
 unsigned FFS_now_calls;
 unsigned FFS_wnow_calls;
 int FFS_wfail_at;
+int FFS_clock_bump_at_sync;   /* [R4-F4] "clock advances during flush" */
+uint64_t FFS_clock_bump_us;
 unsigned FFS_open_file_violations;
 uint32_t FFS_max_write_len;
 
@@ -448,6 +450,15 @@ static int f_file_sync(void *ctx, vdog_sd_file_id_t id)
     }
     n->synced = n->size;
     n->ever_flushed = 1u;
+    /* [R4-F4] Script the clock to advance DURING the flush: after the Nth
+     * successful sync commit, FFS_clock jumps once by FFS_clock_bump_us.
+     * This is what tells a pre-flush clock sample apart from a completion
+     * sample — a deadline judged before the flush never sees the jump. */
+    if (FFS_clock_bump_at_sync > 0 &&
+        (int)FFS_calls[FFS_OP_SYNC] == FFS_clock_bump_at_sync) {
+        FFS_clock += FFS_clock_bump_us;
+        FFS_clock_bump_at_sync = 0;
+    }
     return VDOG_SD_DRV_OK;
 }
 
@@ -720,6 +731,8 @@ void ffs_reset(void)
     FFS_now_calls = 0u;
     FFS_wnow_calls = 0u;
     FFS_wfail_at = 0;
+    FFS_clock_bump_at_sync = 0;
+    FFS_clock_bump_us = 0ull;
     FFS_open_file_violations = 0u;
     FFS_max_write_len = 0u;
     s_present = 0u;
@@ -852,6 +865,7 @@ void ffs_rebase_scripts(void)
     memset(FFS_calls, 0, sizeof(FFS_calls));
     FFS_now_calls = 0u;
     FFS_wnow_calls = 0u;
+    FFS_clock_bump_at_sync = 0; /* the bump counts SYNC calls from HERE */
 }
 
 void ffs_power_loss(void)

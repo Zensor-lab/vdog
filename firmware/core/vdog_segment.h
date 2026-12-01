@@ -316,6 +316,12 @@ typedef struct {
     vdog_seg_clock_t clock_snap; /* resolved for THIS segment (H2)            */
     /* persistence (plan v2 M4) */
     uint32_t persisted_frames;   /* frames 0..N-1 acked by a full sync        */
+    /* [R4-F1] Index length made durable by that same acknowledgement: when
+     * finalize's payload flush fails, the buffered index is shrunk back to
+     * this line boundary BEFORE any close runs — production close syncs
+     * dirty bytes, and a close may otherwise persist an index line naming
+     * an unsynced JPEG (Media v1 §5.3 payload-before-index).            */
+    uint64_t persisted_index_bytes;
     uint32_t sync_fail_streak;
     uint64_t last_sync_us;
     uint8_t have_last_sync;

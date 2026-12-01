@@ -86,6 +86,10 @@ extern int FFS_quiesce_calls;
 extern uint64_t FFS_clock;       /* the injected now_us() value         */
 extern int FFS_now_fail_at;      /* >0: the Nth clock call returns err  */
 extern unsigned FFS_now_calls;
+/* [R4-F4] >0: after the Nth successful sync commit the clock jumps once
+ * by FFS_clock_bump_us — the "time burned DURING the flush" script. */
+extern int FFS_clock_bump_at_sync;
+extern uint64_t FFS_clock_bump_us;
 extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
 extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
                                     * memory / chunking assertion)      */

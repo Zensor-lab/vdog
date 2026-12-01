@@ -377,3 +377,56 @@ void test_dirs_parent_required_for_create(void)
     FAKE_SD.require_dirs = 0;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&D_SD));
 }
+
+/* ==================== [R4-F3] FatFs alias spellings ====================== */
+
+void test_dirs_hygiene_refuses_fatfs_alias_spellings(void)
+{
+    /* The pinned ff.c (FF_FS_LOCK=0) folds "foo." and the generated
+     * 8.3 "FOO~1EXT" alias onto the SAME directory entry — spellings the
+     * case-folded string comparison in the open-path ledger and the
+     * self-rename guard cannot tell apart. Hygiene therefore refuses
+     * every alias notation with ZERO driver calls, so no alias can ever
+     * rename or remove an open recording past those guards. */
+    uint8_t payload[4] = {1u, 2u, 3u, 4u};
+    vdog_sd_handle_t hv;
+    vdog_sd_handle_t *h = &hv;
+    unsigned dm, rn, del;
+
+    dup_mount();
+    seed_clips(); /* the tree above c1, exactly as the rename cases seed  */
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir(DIR_C1));
+    seed(DIR_C1 "/live.bin", payload, 4u);
+    dm = FAKE_SD.dir_make_calls;
+    rn = FAKE_SD.file_rename_calls;
+    del = FAKE_SD.file_remove_calls;
+
+    /* trailing-dot elements alias the plain name on the volume          */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_remove(&D_SD, DIR_C1 "/live."));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_C1 "/live.", DIR_C1 "/gone.bin"));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_rename(&D_SD, DIR_C1 "/fresh.bin", DIR_C1 "/live."));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_mkdir(&D_SD, DIR_ROOT "/logs."));
+    /* 8.3 short-name tilde spellings alias the generated 8x3 entry      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_remove(&D_SD, DIR_C1 "/LIVE~1BIN"));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_mkdir(&D_SD, DIR_ROOT "/CLIPS~1"));
+    /* the open side too: an alias can never BECOME a recording          */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_open_recording(&D_SD, DIR_C1 "/live.", 1u, 1u, h));
+
+    /* every refusal above answered with ZERO driver calls               */
+    TEST_ASSERT_EQUAL_UINT(dm, FAKE_SD.dir_make_calls);
+    TEST_ASSERT_EQUAL_UINT(rn, FAKE_SD.file_rename_calls);
+    TEST_ASSERT_EQUAL_UINT(del, FAKE_SD.file_remove_calls);
+    TEST_ASSERT_TRUE(fake_sd_file_exists(DIR_C1 "/live.bin"));
+
+    /* canonical spellings are untouched by the new rules                */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mkdir(&D_SD, DIR_ROOT "/clips/sub9"));
+    TEST_ASSERT_TRUE(fake_sd_dir_exists(DIR_ROOT "/clips/sub9"));
+    TEST_ASSERT_EQUAL_UINT(dm + 1u, FAKE_SD.dir_make_calls);
+}

@@ -886,6 +886,7 @@ int vdog_segment_begin(vdog_segment_t *w)
     w->payload_bytes = 0u;
     w->index_bytes = 0u;
     w->persisted_frames = 0u;
+    w->persisted_index_bytes = 0u;
     w->sync_fail_streak = 0u;
     w->have_last_sync = 0u;
     w->have_unpersisted = 0u;
@@ -916,17 +917,21 @@ int vdog_segment_begin(vdog_segment_t *w)
  * bytes are durable before the index line that names them). Returns
  * VDOG_OK or VDOG_ERR_SEG_SYNC. [R1-H1] A session that left QUALIFIED
  * under us is an immediate fatal breach, never a retryable pass.
- * [R1-H2] The clock is sampled BEFORE any bookkeeping mutates: an
- * unstampable pass must not burn sync_passes, must not reset the retry
- * streak, and must not wipe previously acknowledged persisted_frames.
  * [R3-H2] Media v1 §5.3 ordering is STRICT: "flush the media file and
  * synchronize it, THEN flush and synchronize the index". A payload sync
  * that fails (retryably, card still QUALIFIED) aborts the pass WITHOUT
  * touching the index — syncing the index anyway would let power loss
  * leave a durable index record naming a JPEG the card never got.
- * [R3-M1] The unpersisted budget is judged THROUGH this pass: a pass that
- * completes after the deadline is a breach even though it clears the
- * pending state, so the verdict is latched before anything is cleared. */
+ * [R4-F2] The card is written FIRST and the writer clock sampled only
+ * on COMPLETION: a dead clock must never skip flushes the medium could
+ * still take. An unstampable pass keeps every prior acknowledgement
+ * byte-for-byte ([R1-H2]: no burned sync_passes, no reset streak, no
+ * rewritten persisted_frames) and leaves the pending window armed, so
+ * the durability budget stays fail-safe.
+ * [R4-F4] The completion stamp is the DEADLINE clock: a pass that starts
+ * inside the window but finishes past the deadline is a breach, so the
+ * verdict is latched from the post-flush sample before anything is
+ * cleared. */
 static int do_sync_pass(vdog_segment_t *w)
 {
     uint64_t now = 0u;
@@ -935,12 +940,6 @@ static int do_sync_pass(vdog_segment_t *w)
         w->m.sync_failures += 1u;
         w->sync_fail_streak += 1u;
         enter_fault(w);
-        return VDOG_ERR_SEG_SYNC;
-    }
-    if (w->cfg.now_us(w->cfg.now_ctx, &now) != VDOG_OK) {
-        w->m.clock_failures += 1u;
-        w->m.sync_failures += 1u;
-        w->sync_fail_streak += 1u;
         return VDOG_ERR_SEG_SYNC;
     }
     if (w->ph_open) {
@@ -960,7 +959,16 @@ static int do_sync_pass(vdog_segment_t *w)
             return VDOG_ERR_SEG_SYNC;
         }
     }
-    /* [R3-M1] Deadline check on the COMPLETION time, latched before the
+    /* [R4-F2] The clock is the LAST thing this pass needs: everything the
+     * medium could take is already committed. A failure here costs the
+     * acknowledgement, never the flush. */
+    if (w->cfg.now_us(w->cfg.now_ctx, &now) != VDOG_OK) {
+        w->m.clock_failures += 1u;
+        w->m.sync_failures += 1u;
+        w->sync_fail_streak += 1u;
+        return VDOG_ERR_SEG_SYNC;
+    }
+    /* [R4-F4] Deadline check on the COMPLETION time, latched before the
      * pending state is cleared: both callers read it in durability_check. */
     if (w->cfg.max_unpersisted_us != 0u && w->have_unpersisted != 0u &&
         now >= w->unpersisted_since_us &&
@@ -970,6 +978,9 @@ static int do_sync_pass(vdog_segment_t *w)
     w->m.sync_passes += 1u;
     w->sync_fail_streak = 0u;
     w->persisted_frames = w->seq; /* frames 0..N-1 acknowledged           */
+    /* The index length this pass made durable: the finalize cleanup
+     * [R4-F1] shrinks the buffered file back to this line boundary.    */
+    w->persisted_index_bytes = w->index_bytes;
     w->have_unpersisted = 0u;
     w->have_dirty = 0u;
     w->last_sync_us = now;
@@ -1119,6 +1130,17 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
      * later stage may rename or remove anything. */
     if (w->ph_open) {
         if (vdog_sd_flush(w->sd, &w->ph) != VDOG_OK) {
+            /* [R4-F1] The payload never went durable — and a production
+             * close may still sync whatever the INDEX buffer holds, which
+             * would name exactly the bytes this flush refused. Shrink the
+             * buffered index back to the last acknowledged line boundary
+             * BEFORE any close runs: the closing sync can then only ever
+             * re-commit lines whose payload is already durable. (The
+             * payload's own failing close is harmless the other way: a
+             * payload ahead of the index is always a legal state.) */
+            if (w->ih_open) {
+                (void)vdog_sd_truncate(w->sd, &w->ih, w->persisted_index_bytes);
+            }
             (void)close_handles(w, 0u);
             w->m.sync_failures += 1u;
             w->state = VDOG_SEGMENT_FAULT;
@@ -1127,6 +1149,9 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
     }
     if (w->ih_open) {
         if (vdog_sd_flush(w->sd, &w->ih) != VDOG_OK) {
+            /* The payload above answered OK: it is durable, so the index
+             * close may sync whatever survived without ever naming bytes
+             * the medium never received. */
             (void)close_handles(w, 0u);
             w->m.sync_failures += 1u;
             w->state = VDOG_SEGMENT_FAULT;
@@ -1148,6 +1173,14 @@ static int finalize_segment(vdog_segment_t *w, vdog_seg_close_reason_t reason,
             return VDOG_ERR_SEG_SYNC;
         }
     }
+    /* [R4-F5] Every byte this segment ever buffered is now flush- AND
+     * close-durable: the acknowledgement must say so, or a finalized clip
+     * would report the older cadence ack and a power-loss verdict could
+     * doubt frames the card actually holds. */
+    w->persisted_frames = w->seq;
+    w->persisted_index_bytes = w->index_bytes;
+    w->have_unpersisted = 0u;
+    w->have_dirty = 0u;
 
     /* Duration (plan v2 Q4 + M3): measured close span when the clock
      * is honest and ahead, else the non-inflating fallback from the

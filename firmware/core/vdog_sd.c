@@ -786,11 +786,20 @@ static int path_is_clean(const vdog_sd_t *sd, const char *path)
     if (path[0] != '/') {
         return 0; /* absolute in-volume paths only                     */
     }
-    /* Element scan: reject empty, "." and ".." elements (traversal). */
+    /* Element scan: reject empty, "." and ".." elements (traversal), and
+     * [R4-F3] every FatFs alias spelling: a TRAILING DOT and the 8.3
+     * short-name TILDE. The pinned ff.c (FF_FS_LOCK=0) folds "foo." and
+     * the generated "FOO~1EXT" alias onto the SAME directory entry, while
+     * the open-path ledger and self-rename guard below can only compare
+     * case-folded STRINGS — an alias reaching the driver would rename or
+     * remove an OPEN recording past those guards. Refusing the alias
+     * spellings at hygiene keeps every name the volume can resolve
+     * distinct in the ledger (zero driver calls, as every hygiene rule). */
     elem_start = 1u;
     for (i = 1u; i <= len; ++i) {
         if (i == len || path[i] == '/') {
             const size_t elen = i - elem_start;
+            size_t k;
             if (elen == 0u) {
                 return 0;                       /* empty element / //    */
             }
@@ -800,6 +809,14 @@ static int path_is_clean(const vdog_sd_t *sd, const char *path)
             if (elen == 2u && path[elem_start] == '.' &&
                 path[elem_start + 1u] == '.') {
                 return 0;                       /* ".." traversal        */
+            }
+            if (path[i - 1u] == '.') {
+                return 0;                       /* "foo." aliases "foo"  */
+            }
+            for (k = elem_start; k < i; ++k) {
+                if (path[k] == '~') {
+                    return 0; /* "FOO~1EXT" aliases the entry [R4-F3]    */
+                }
             }
             elem_start = i + 1u;
         }
