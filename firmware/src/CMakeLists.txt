@@ -14,11 +14,20 @@
 # main.c itself still contains ZERO camera and ZERO SD call sites:
 # link-only, exactly the 0.2 esp32-camera precedent — Part A initializes
 # no pin, runs no capture and no storage I/O (plan §6/§8).
+#
+# esp_driver_usb_serial_jtag is a build-time requirement for the boot-summary
+# console path only: main.c reads usb_serial_jtag_is_connected() from
+# driver/usb_serial_jtag.h to bound its startup wait and to notice a host that
+# attaches after boot. The component is already in the graph (esp_stdio pulls
+# in the console driver and force-links its connection monitor whenever
+# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED); naming it here is what puts its
+# public header on this component's include path.
 idf_component_register(
     SRCS "main.c"
     INCLUDE_DIRS "."
     REQUIRES vdog_core vdog_board vdog_camera vdog_sd esp32-camera
     PRIV_REQUIRES app_update esp_system esp_timer log unity
+                  esp_driver_usb_serial_jtag
 )
 
 # Stage 0.9 packet A: generated build-identity header directory

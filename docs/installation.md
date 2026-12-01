@@ -116,7 +116,17 @@ Open a serial monitor at the configured 115200 baud, using the current port:
 pio device monitor --port /dev/cu.usbmodemXXXX --baud 115200
 ```
 
-Press RESET with BOOT released to capture startup messages. The current source
+The console is the ESP32-S3 **USB-Serial/JTAG** port (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`):
+one persistent USB device (`303A:1001`) carries the application output, and the
+macOS bench report observed the ROM bootloader output — including the
+`boot:0x..` strap line — on that same path, with no re-enumeration when the app
+starts. The baud rate is a formality on that link.
+
+Press RESET with BOOT released to capture startup messages. If the monitor was
+opened only after the boot, press **Enter** instead: `app_main()` waits a
+bounded ~2.5 s for a USB host before printing, then keeps the summary and
+reprints it verbatim on a newline or when a host attaches late — no chip query
+and no OTA check-in is re-run by a reprint. The current source
 logs `vdog firmware ... (0.2 proto build)`, the build identity line
 `build identity: build_id=... source_sha=...` (for a source build without CI
 context that reads `build_id=local source_sha=local`), the Stage 1.1 board

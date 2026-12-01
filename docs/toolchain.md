@@ -155,7 +155,7 @@ output.
 | `CONFIG_SPIRAM` | `y` | `True` | `config/sdkconfig.json` |
 | `CONFIG_SPIRAM_MODE_OCT` | `y` | `True` (octal/OPI PSRAM) | `config/sdkconfig.json` |
 | `CONFIG_SPIRAM_SPEED_80M` | `y` | `SPIRAM_SPEED=80` | `config/sdkconfig.json` |
-| `CONFIG_ESP_CONSOLE_USB_CDC` | `y` | `True` | `config/sdkconfig.json`. In v6.1.0 this selects the **ROM CDC driver on the USB-OTG port** (the XIAO USB-C; mutually exclusive with TinyUSB, which vdog does not use) — the native-USB console of the plan |
+| `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` | `y` | `True` | `config/sdkconfig.json`. In v6.1.0 this routes stdio through the **USB-Serial/JTAG** peripheral: one persistent USB device (`303A:1001`) from the ROM bootloader through app boot, so the ROM `boot:0x..` strap lines and the `app_main()` summary stay on the same port and no TX is dropped when no host is attached. `CONFIG_ESP_CONSOLE_USB_CDC` is deliberately NOT used — it selects the ROM CDC driver on the USB-OTG peripheral, which switches the PHY mid-boot (re-enumeration), loses the ROM strap lines and discards `app_main()` TX with no host attached (`esp_usb_cdc_rom_console/vfs_cdcacm.c:82-103`); it is also mutually exclusive with TinyUSB, which vdog does not use |
 | `CONFIG_ESP_CONSOLE_SECONDARY_NONE` | `y` | `True` | `config/sdkconfig.json` |
 | `CONFIG_PARTITION_TABLE_CUSTOM` | `y` | `True` | `config/sdkconfig.json` |
 | `CONFIG_PARTITION_TABLE_CUSTOM_FILENAME` | `"partitions/vdog_8mb_two_ota.csv"` | as set (matches `board_build.partitions`) | `config/sdkconfig.json`; build generated `partitions.bin` and `ota_data_initial.bin` from that CSV |

@@ -34,7 +34,10 @@ specific code + field (host-proven, plan 1.2 acceptance 2).
 The boot console emits the two lines below per boot (`firmware/src/main.c`,
 after the 1.1 board line). They are the ONLY identity data this firmware
 logs: the identity struct is structurally unable to hold a full MAC, eFuse
-raw values or serial numbers.
+raw values or serial numbers. The whole summary is cached at boot and
+reprinted verbatim on a newline (or when a USB host attaches late), so a
+monitor opened after RESET can still capture it; a reprint re-renders the
+cache and re-runs no chip query and no OTA check-in.
 
 ```text
 mem: flash_size=8MB[measured] flash_mode=qio[configured] flash_freq=80m[configured] psram=8MB[measured:init-ok] psram_mode=opi[configured] psram_speed=80m[configured]

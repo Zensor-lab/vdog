@@ -250,18 +250,48 @@ app-only or OTA installs are not offered.
 
 ## 8. Confirm the startup identity
 
-Press **RESET** (with BOOT released) and open the console at **115200** baud.
-Confirm the port again — it can change:
+Confirm the port first — it can change:
 
 ```sh
 sh ./install.sh ports
 ```
 
-Any serial terminal works, for example:
+The console is the board's **USB-Serial/JTAG** port, not a UART and not the
+USB-OTG CDC console: one persistent USB serial device (`303A:1001`) carries the
+application summary and — on this board, per the macOS bench report — the ROM
+bootloader output including the `boot:0x..` strap line, all on the same path
+you just installed to. Nothing re-enumerates when the app starts, so a terminal
+that is already open on that path sees the whole boot, ROM stage included.
+(The verbatim boot-mode transcript is still recorded by the Stage 1.2 Part B
+session; nothing here is claimed as DEVICE evidence by this document.)
+
+Open the console on the current path; any serial terminal works, for example:
 
 ```sh
 python -m serial.tools.miniterm /dev/cu.usbmodem123 115200
 ```
+
+`115200` is the configured `monitor_speed`; the USB-Serial/JTAG link ignores
+baud, so the value only has to be accepted by the terminal. Close any other
+program holding the port first (a second monitor, a stale `pio device monitor`,
+an IDE serial plotter) — one process at a time.
+
+Then press **RESET** (with BOOT released). Two behaviours make the startup
+summary reliable to capture (macOS bench report, Item #57):
+
+- **Attached before the reset:** the summary appears by itself. `app_main()`
+  waits briefly — strictly bounded at about 2.5 s — for the USB host, so the
+  lines are not lost in the first milliseconds of boot.
+- **Attached after the boot already happened (or after that bounded wait
+  elapsed with no host attached):** press **Enter** in the terminal. The
+  firmware keeps the boot summary and reprints it verbatim on a newline, and
+  reprints it once by itself when a host attaches; no reset is needed.
+  Reprinting changes nothing — no chip query and no OTA check-in is re-run.
+
+ROM output is different: the ROM bootloader emits its lines (including
+`boot:0x..`) once, during the ROM stage, and they are **not** replayed. To
+record them, open the terminal first and then press RESET; the ROM banner, the
+`boot:0x..` strap line and the application summary all arrive on that one port.
 
 Expected startup lines (the exact identity values come from *your* bundle's
 `VERSION.json` / `manifest.json`; the `board:`, `mem:` and `identity:` lines
@@ -277,6 +307,23 @@ I (xxx) vdog: mem: flash_size=8MB[measured] flash_mode=qio[configured] flash_fre
 I (xxx) vdog: identity: chip=esp32s3 rev=0.2 mem=8MB-flash/8MB-psram[opi-configured] mac=**:**:**:**:<xx>:<xx>
 I (xxx) vdog: esp32-camera linked: yes
 ```
+
+The summary ends with one more line, the health-gated OTA check-in. It has
+three forms and the wording is exact:
+
+```text
+I (xxx) vdog: ota=confirmed (board+memory health gate passed)
+I (xxx) vdog: ota=not-confirmed (board_ok=<yes|no> memory_ok=<yes|no> running_is_selected=<yes|no> pending_verify=<yes|no>) — rollback NOT cancelled, pending record left as-is
+E (xxx) vdog: OTA confirmation failed: <esp_err name>
+```
+
+After a fresh USB install the expected line is the `ota=not-confirmed` form
+with `pending_verify=no`: the record this installer writes is not a
+pending-verify trial record, so there is nothing to cancel — the documented
+normal state, not a failure (see the OTA behaviour record in
+`hardware-identity.md` §2.1). `ota=confirmed` is what a boot whose own
+record *is* pending-verify prints. Only the `E`-prefixed
+`OTA confirmation failed:` line is a stop here.
 
 The `board:` line (Stage 1.1) renders this image's own board profile; the
 `mem:` line (Stage 1.2) tags each field `measured` (read from the chip) or
@@ -318,6 +365,7 @@ other device function — that verification is still outstanding.
 | An install failed partway | **Stop first.** If it failed before any write (connection or classification stage), rerunning the same validated command is safe. If it failed during or after a write, do NOT blindly rerun: verify the physical board is the one you plugged in and that an interrupted vdog install actually happened — rerun only what you are sure was your own failed session |
 | `port … disappeared mid-session` | The installer holds ONE verified connection for the whole run (classification, consent, writes, read-back, reset), so the native USB port should not move; if the connection drops it never continues and never follows a renumbered path. Run `sh ./install.sh ports` and rerun with the **current** path |
 | `on-device partition table is unreadable/unknown` (exit 3) | **Stop — do not rerun to force it through.** A generic unknown-table refusal is never routed into an overwrite: verify the physical board is the expected XIAO ESP32S3 Sense and whether an interrupted vdog install actually happened. If (and only if) confirmed, recovery uses the separately authorized route (re-flash from a source build per [installation.md](installation.md), which writes the table from scratch); otherwise leave the device untouched and investigate |
+| `refusing: NVS partition contains settings` (exit 3) | **Stop — the read-only classification found non-erased bytes in the NVS partition (`0x9000..0xEFFF`) and refused before writing anything.** Blankness has to be provable across the **whole** partition, so this fires even when the on-device partition table matches the bundle byte-for-byte. Two readings qualify and the installer cannot tell them apart: the board is provisioned/paired, **or** those bytes are leftovers from earlier non-vdog firmware (a factory test image, an Arduino sketch or any other ESP-IDF build all write NVS). The refusal deliberately does not claim which. Rerunning changes nothing. If the owner confirms the unit is a disposable development board and that nothing in its NVS is worth keeping, the one-time recovery happens **outside this installer** — which never erases and never touches NVS — with the qualified esptool 5.4.0: back the region up first (`esptool --chip esp32s3 --port <current port> read-flash 0x9000 0x6000 nvs-backup.bin`), then blank exactly that region (`esptool --chip esp32s3 --port <current port> erase-region 0x9000 0x6000`) and rerun `sh ./install.sh inspect --port <current port>`; the source-build upload route ([installation.md](installation.md), `pio run -d firmware -e vdog_xiao_sense_proto -t upload`) is the other authorized path. That erase destroys anything the board was configured with, so it is never a reflex, and a device that may have been paired goes to the separately qualified preservation route instead. From Stage 1.9 on the firmware itself owns NVS (`nvs_flash_init()`); until a package adds NVS-aware empty-page inspection (erased-but-initialized pages are not "settings") or the qualified preservation route, this refusal stays this strict |
 | `uv: command not found` | Install `uv`, or export `VDOG_INSTALLER_UV=/path/to/uv`, then rerun |
 
 ## 10. What the installer will never do
