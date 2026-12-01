@@ -283,6 +283,22 @@ static bool vdog_console_rx_start(void)
     return true;
 }
 
+/* One bounded sink-drain chunk: up to VDOG_CONSOLE_DRAIN_MAX bytes taken
+ * from the RX ring with ZERO-timeout reads and discarded — never fed to the
+ * delimiter parser, never replaying. Returns the bytes consumed; 0 proves
+ * the ring empty at this instant. Only ever called once the driver is
+ * installed (rx_ok). */
+static size_t vdog_console_sink_chunk(void)
+{
+    uint8_t sink = 0u;
+    size_t got = 0u;
+    while (got < VDOG_CONSOLE_DRAIN_MAX &&
+           usb_serial_jtag_read_bytes(&sink, 1u, 0u) == 1) {
+        ++got;
+    }
+    return got;
+}
+
 /* Console service loop: keeps the cached summary reachable. Reprints once
  * when USB bus activity shows a host attaching after the initial print, and
  * once per drained burst that contains at least one Enter keypress — CR, LF
@@ -297,13 +313,17 @@ static bool vdog_console_rx_start(void)
  * cap, can never keep the loop fed without a blocked read, and a continuous
  * input stream can never defer the Idle tasks or the Task WDT. While
  * DISCONNECTED nothing is ever parsed or replayed: the ring is sink-drained
- * bounded (stale pre-disconnect bytes must not re-arm the delimiter state
- * or fire replays) and the loop yields with the idle poll delay. Never
+ * in bounded chunks with a tick yield per non-empty chunk, and only a
+ * zero-byte chunk (ring proven empty) permits the idle poll — otherwise a
+ * reconnect during that sleep would hand the remaining pre-disconnect
+ * backlog to the parser. Across reconnect the flush continues before any
+ * parse, bounded by the per-flush ring-capacity ceiling
+ * (VDOG_CONSOLE_FLUSH_CAP) so a streaming host cannot livelock it. Never
  * returns. */
 static void vdog_console_service_loop(bool attached_at_boot)
 {
     const bool rx_ok = vdog_console_rx_start();
-    vdog_console_rx_t rx = {.pending_cr = false};
+    vdog_console_rx_t rx = {.pending_cr = false, .stale_backlog = false};
     /* Start from the pre-print sample, not a fresh one: an attach during
      * the initial print must still produce the late-attach reprint. */
     bool was_connected = attached_at_boot;
@@ -311,38 +331,58 @@ static void vdog_console_service_loop(bool attached_at_boot)
     for (;;) {
         const bool connected = usb_serial_jtag_is_connected();
         if (connected && !was_connected) {
-            /* New delimiter session begins clean, then the late-attach
-             * replay runs. (The reset also happens on every disconnect
-             * observation below; this is the session-start guarantee.) */
-            vdog_console_rx_session_reset(&rx);
+            /* Attach edge: the ring may still hold previous-session bytes
+             * (it is not cleared across SOF transitions), so mark it stale —
+             * the flush gate below must run before the new session parses
+             * anything — then replay once for the newly attached host. */
+            vdog_console_rx_mark_stale(&rx);
             vdog_boot_report_print(); /* host attached after boot */
         }
         was_connected = connected;
 
         if (vdog_console_rx_step(connected) == VDOG_CONSOLE_STEP_DISCARD) {
-            /* Disconnected: close the delimiter session AND sink-drain the
-             * ring. The SOF monitor does not clear the driver RX ring, so
-             * bytes typed before the disconnect (a lone CR included) would
-             * otherwise sit there, re-arm pending_cr on the next iteration,
-             * swallow the new session's first lone LF, and let a stale
-             * Enter fire a replay. Discard never feeds the parser and never
-             * replays; it is bounded by VDOG_CONSOLE_DRAIN_MAX per iteration
-             * with the same tick yield any consuming batch gets. */
-            vdog_console_rx_session_reset(&rx);
-            if (rx_ok) {
-                uint8_t sink = 0u;
-                size_t discarded = 0u;
-                while (discarded < VDOG_CONSOLE_DRAIN_MAX &&
-                       usb_serial_jtag_read_bytes(&sink, 1u, 0u) == 1) {
-                    ++discarded;
-                }
-                if (vdog_console_rx_yield_after(discarded) ==
-                    VDOG_CONSOLE_YIELD_TICK) {
-                    vTaskDelay(1u);
-                }
+            /* Disconnected: mark the ring stale AND sink-drain it in one
+             * bounded chunk. The SOF monitor does not clear the driver RX
+             * ring, so pre-disconnect bytes (a lone CR included) would
+             * otherwise sit there, get parsed after a reconnect, and let a
+             * stale Enter fire a replay. A non-empty chunk proves more
+             * backlog MAY remain: yield one tick and keep discarding on the
+             * next iteration immediately (re-sampling the connection
+             * meanwhile) instead of sleeping — a reconnect during a 500 ms
+             * sleep must not hand the remainder to the parser. Only a
+             * zero-byte chunk proves the ring empty, and only then is the
+             * idle poll taken. */
+            vdog_console_rx_mark_stale(&rx);
+            const size_t chunk = rx_ok ? vdog_console_sink_chunk() : 0u;
+            if (vdog_console_rx_yield_after(chunk) == VDOG_CONSOLE_YIELD_TICK) {
+                vTaskDelay(1u);
+                continue; /* backlog proven non-empty: keep discarding */
             }
+            vdog_console_rx_flush_done(&rx); /* ring provably empty */
             vTaskDelay(pdMS_TO_TICKS(VDOG_CONSOLE_POLL_IDLE_MS));
             continue;
+        }
+
+        if (vdog_console_rx_need_flush(&rx)) {
+            /* Reconnect (or a still-unfinished disconnect-time discard):
+             * finish flushing the stale ring in bounded chunks, one tick
+             * yield per chunk, BEFORE parsing anything of the new session.
+             * The strict per-flush ceiling (VDOG_CONSOLE_FLUSH_CAP = the
+             * driver's RX ring capacity) bounds this loop even if the new
+             * host is streaming continuously, so the flush can never
+             * livelock; bytes beyond the ceiling belong to the live session
+             * and may be parsed. Completing the flush also clears
+             * pending_cr for the new session. */
+            size_t flushed = 0u;
+            while (flushed < VDOG_CONSOLE_FLUSH_CAP) {
+                const size_t chunk = rx_ok ? vdog_console_sink_chunk() : 0u;
+                if (chunk == 0u) {
+                    break; /* ring empty */
+                }
+                flushed += chunk;
+                vTaskDelay(1u); /* one tick yield per bounded chunk */
+            }
+            vdog_console_rx_flush_done(&rx);
         }
 
         if (!rx_ok) {

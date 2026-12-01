@@ -32,6 +32,11 @@ typedef struct {
      * drains; only consuming another byte (the LF itself included) clears
      * it. */
     bool pending_cr;
+    /* True from any disconnect observation (or the attach edge) until the
+     * ring has been sink-flushed: the driver RX ring survives SOF
+     * transitions, so bytes typed before the disconnect may still be
+     * queued and MUST NOT reach the parser of the new session. */
+    bool stale_backlog;
 } vdog_console_rx_t;
 
 /* One Enter keypress closed by this byte (a CR, or an LF not completing a
@@ -126,6 +131,47 @@ typedef enum {
 static inline vdog_console_step_t vdog_console_rx_step(bool connected)
 {
     return connected ? VDOG_CONSOLE_STEP_PARSE : VDOG_CONSOLE_STEP_DISCARD;
+}
+
+/* Stale-backlog tracking (PR #14 round 5, P2). The driver's default RX ring
+ * is 256 bytes (USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT) and is NOT cleared
+ * across SOF transitions, so discarding only one bounded chunk and then
+ * sleeping can hand the REMAINDER of a previous session's backlog to the
+ * new session's parser if the host reconnects during the sleep (a stale CR
+ * then replays and arms pending_cr against a later, independent LF). The
+ * service loop therefore marks the ring stale on every disconnect
+ * observation AND on the attach edge, and sink-flushes it in bounded
+ * VDOG_CONSOLE_DRAIN_MAX chunks — with a tick yield per non-empty chunk —
+ * to completion BEFORE parsing anything: while disconnected it keeps
+ * discarding immediately (only the 500 ms idle poll waits for a proven
+ * empty ring), and across reconnect it flushes until a zero-timeout read
+ * returns 0 bytes or the strict per-flush ceiling below is reached. The
+ * ceiling equals the RX ring capacity, so a continuously streaming new host
+ * can never livelock the flush; bytes beyond the ceiling belong to the
+ * live session and may be parsed. */
+#define VDOG_CONSOLE_FLUSH_CAP 256u
+
+/* Disconnect/attach-edge marker: closes the delimiter session AND flags the
+ * ring as possibly holding previous-session bytes. */
+static inline void vdog_console_rx_mark_stale(vdog_console_rx_t *rx)
+{
+    rx->stale_backlog = true;
+    rx->pending_cr = false;
+}
+
+/* True while a sink-flush still has to run before the parser may touch the
+ * ring. */
+static inline bool vdog_console_rx_need_flush(const vdog_console_rx_t *rx)
+{
+    return rx->stale_backlog;
+}
+
+/* Flush complete (ring proven empty by a zero-byte read, or the per-flush
+ * ceiling reached): the next session starts with a clean parser state. */
+static inline void vdog_console_rx_flush_done(vdog_console_rx_t *rx)
+{
+    rx->stale_backlog = false;
+    rx->pending_cr = false;
 }
 
 #ifdef __cplusplus
