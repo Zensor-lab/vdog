@@ -187,6 +187,40 @@ typedef struct {
  * it back unchanged). */
 typedef uint32_t vdog_sd_file_id_t;
 
+/* ---- Stage 1.6 additive types (this plan D2; all OPTIONAL-ops) --------
+ * Directory-enumeration and path-probe identities, mirroring the file
+ * id discipline. The core owns the open-dir table; these ids are the
+ * driver-side opaque tokens returned by dir_open. */
+typedef uint32_t vdog_sd_dir_id_t;
+
+#define VDOG_SD_NAME_MAX 64u /* one path element, NUL-terminated; longer
+                              * names (LFN reaches 255) are FLAGGED and
+                              * SKIPPED by the core, never truncated    */
+
+typedef struct {
+    char name[VDOG_SD_NAME_MAX]; /* NUL-terminated entry name; the driver
+                                  * MUST NOT yield "." or ".." (the core
+                                  * filters them defensively anyway)      */
+    uint8_t is_dir;              /* 1 directory, 0 regular file           */
+    uint8_t overlong;            /* [R1-14] 1 = the volume's name does not
+                                  * fit name[] (LFN reaches 255): the name
+                                  * bytes are NOT authoritative, the core
+                                  * counts the entry into stats.dir_bad_names
+                                  * and skips it — a driver that never
+                                  * truncates sets 0 and leaves the count to
+                                  * the core's own length check           */
+    uint64_t size;               /* file bytes; 0 for directories         */
+} vdog_sd_dirent_t;
+
+typedef struct {
+    uint8_t exists;              /* 0 => absent path, other fields void;
+                                  * a MISS is a successful stat, NOT an
+                                  * error (enumeration probes manifests
+                                  * this way)                             */
+    uint8_t is_dir;
+    uint64_t size;               /* file bytes; 0 for directories         */
+} vdog_sd_stat_t;
+
 /* The driver boundary. NO raw write and NO format entry exists at all —
  * their absence is the mechanical no-format invariant (plan v2 F3). File
  * reads/writes carry EXPLICIT uint64 offsets (no hidden driver position);
@@ -269,6 +303,34 @@ typedef struct vdog_sd_driver {
      * with no file-lock enforcement). */
     int (*dir_make)(void *ctx, const char *path);
     int (*file_rename)(void *ctx, const char *path_old, const char *path_new);
+    /* ---- Stage 1.6 additive enumeration/probe primitives (this plan D2)
+     * ALL OPTIONAL (NULL allowed → the core wrappers answer
+     * VDOG_ERR_SD_NO_ENTRY with ZERO driver calls; pre-1.6 drivers keep
+     * working byte-for-byte). [R1-12] They are PAIRED: dir_open, dir_read
+     * and dir_close must ALL be present or vdog_sd_dir_open refuses with
+     * VDOG_ERR_SD_NO_ENTRY and zero calls — an openable-but-uncloseable
+     * handle would strand a slot for the session. Same rules as every
+     * path-taking entry: volume-qualified paths only, after the core's
+     * hygiene + prefix + QUALIFIED gates. dir_open yields a driver-side
+     * id; dir_read fills ONE entry per call and answers *out_found = 0 at
+     * end of listing (repeatable after EOF); "." / ".." must not be
+     * yielded; [R1-14] a name too long for vdog_sd_dirent_t is yielded
+     * with overlong = 1 (never silently dropped, never truncated into a
+     * WRONG name) so the core counts it into stats.dir_bad_names; the
+     * core RE-VALIDATES every yielded name (canonical charset, < NAME_MAX)
+     * and skips + counts refusals — a hostile foreign card degrades,
+     * never bricks. dir_close releases the id and answers like
+     * file_close. file_stat on an absent path is a SUCCESS with
+     * exists = 0, and a FATAL stat face must surface as a fatal driver
+     * answer, never as a miss [R1-13]. Opening/closing dirs never holds a
+     * file lock (the pinned target builds with none), so the core
+     * additionally refuses rename/remove of any path that IS or lives
+     * UNDER a live-open dir. */
+    int (*dir_open)(void *ctx, const char *path, vdog_sd_dir_id_t *out_id);
+    int (*dir_read)(void *ctx, vdog_sd_dir_id_t id,
+                    vdog_sd_dirent_t *out_entry, uint8_t *out_found);
+    int (*dir_close)(void *ctx, vdog_sd_dir_id_t id);
+    int (*file_stat)(void *ctx, const char *path, vdog_sd_stat_t *out);
 } vdog_sd_driver_t;
 
 /* The committed-byte verdict could not be established: the driver left
@@ -387,6 +449,15 @@ typedef struct {
     uint32_t refused_prequal;   /* recording opens refused pre-QUALIFIED   */
     uint32_t handle_rejects;    /* forged/stale/closed handle attempts     */
     uint32_t mounts_ok;         /* successful qualifications               */
+    /* Stage 1.6 [M4]: dir_read entries refused by the core re-validation
+     * (overlong or non-canonical names) — skip-and-count, never fatal. */
+    uint32_t dir_bad_names;
+    /* [R3-3] EVERY raw entry the driver yielded through dir_read — filtered
+     * or accepted, including "." / ".." and the entries refused above. This
+     * is the WORK a scan actually did, so a caller that budgets an
+     * enumeration (the catalog's active.json seed) can bound the raw reads
+     * and not merely the entries it was allowed to see. */
+    uint32_t dir_entries;
 } vdog_sd_stats_t;
 
 /* Public handle: a VALUE the core stamps and the caller keeps. The core
@@ -412,6 +483,22 @@ typedef struct {
 
 #define VDOG_SD_MAX_HANDLES 8u
 
+/* Stage 1.6 open-dir handles [H6]: the same stamped VALUE discipline as
+ * vdog_sd_handle_t — magic/slot/gen/session validated against the LIVE
+ * dir table, so a close (or unmount/teardown) bumps the generation and
+ * poisons every outstanding copy; a forged/stale answer is
+ * VDOG_ERR_SD_HANDLE with zero driver calls. */
+#define VDOG_SD_DIR_MAGIC 0x53444431u /* "SDD1" */
+typedef struct {
+    uint32_t magic;
+    uint32_t gen;
+    uint32_t session;
+    uint16_t slot;
+    uint16_t _reserved;   /* always zero; part of the forged-copy net     */
+} vdog_sd_dir_t;
+
+#define VDOG_SD_MAX_DIRS 8u
+
 typedef struct {
     vdog_sd_config_t cfg;
     vdog_sd_state_t state;
@@ -428,6 +515,13 @@ typedef struct {
     unsigned scratch_n;                /* candidates probed THIS mount     */
     int scratch_mine;                  /* index we exclusively created     */
     uint8_t last_error;                /* last vdog_sd_drv_t seen          */
+    uint8_t prefix_clean;              /* [R1-9] the CONFIGURED recording
+                                        * prefix passed the canonical-name
+                                        * rules at init: the prefix-equality
+                                        * fast paths of dir_open/stat answer
+                                        * ONLY while this is set, so a
+                                        * malformed configured prefix can
+                                        * never reach the driver          */
     uint32_t session;                  /* monotonic id from init (see the
                                         * handle stamp in vdog_sd_handle_t) */
     struct {
@@ -443,6 +537,23 @@ typedef struct {
          * flush + close first is the contract). Empty while unused.    */
         char path[VDOG_SD_PATH_MAX + 1u];
     } slots[VDOG_SD_MAX_HANDLES];
+    /* Stage 1.6 open-dir table [H6]: mirrors the file-handle slot
+     * discipline. `used` + gen + session stamp the live entry; the
+     * driver-side id is remembered so teardown can release it; `path`
+     * backs the rename/remove ancestor guard (a mutation touching this
+     * path or anything under it is refused while the dir is open). */
+    struct {
+        uint8_t used;
+        uint32_t gen;
+        uint32_t session;
+        vdog_sd_dir_id_t did;
+        /* [R3-3] RAW entries this enumeration has taken from the driver —
+         * filtered ones included. The per-call scan guard bounds ONE call;
+         * this bounds the WHOLE handle, so a card that hides work in names
+         * the core refuses cannot make an enumeration run forever.          */
+        uint32_t raw;
+        char path[VDOG_SD_PATH_MAX + 1u];
+    } dirs[VDOG_SD_MAX_DIRS];
 } vdog_sd_t;
 
 /* ---- pin/claim gate (plan A1, vdog_straps.h claim API) ---------------- */
@@ -555,6 +666,37 @@ int vdog_sd_remove(vdog_sd_t *sd, const char *path);
  * The prefix may never collide with the qualification scratch family
  * (refused before any driver call). Requires QUALIFIED. */
 int vdog_sd_ensure_prefix(vdog_sd_t *sd);
+
+/* ---- Stage 1.6 additive enumeration/probe (this plan §3) ---------------
+ * Same discipline as every other path-taking entry: hygiene + prefix gate
+ * FIRST (zero driver calls from ANY state), then the QUALIFIED gate
+ * (counted), then exactly one OPTIONAL driver entry (NULL →
+ * VDOG_ERR_SD_NO_ENTRY, zero calls). Unlike the MUTATING ops (mkdir/
+ * rename/remove, which demand a STRICT descendant of the prefix),
+ * dir_open and stat ALSO accept the prefix directory itself (with or
+ * without a trailing '/'), so the catalog can enumerate `<prefix>clips/`
+ * and stat `<prefix>catalog.jsonl` without any gate weakening [B3-1].
+ * [R1-9] That prefix-equality answer requires the CONFIGURED prefix itself
+ * to pass the canonical-name hygiene: a malformed configured prefix (a
+ * trailing space, a control byte, an 8.3 tilde alias…) reaches NEITHER the
+ * driver nor the volume — it answers VDOG_ERR_INVALID_ARG with zero calls,
+ * exactly like a malformed path.
+ * [R1-12] Enumeration is a PAIRED capability: vdog_sd_dir_open refuses
+ * with VDOG_ERR_SD_NO_ENTRY and zero driver calls unless the driver
+ * supplies dir_open, dir_read AND dir_close — a handle that could be
+ * opened but never closed would strand a slot for the session.
+ * The dir handle is a stamped VALUE (magic/gen/slot/session) validated
+ * against the live dir table; a forged/stale copy is VDOG_ERR_SD_HANDLE
+ * with zero driver calls. While a dir is open, rename/remove of that
+ * path or anything under it is refused (open-dir ledger, [H6]) — the
+ * enumeration closes before the publish pipeline mutates [§3.3]. */
+int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out);
+int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
+                     vdog_sd_dirent_t *out_entry, uint8_t *out_found);
+int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d);
+int vdog_sd_stat(vdog_sd_t *sd, const char *path, vdog_sd_stat_t *out);
+/* Live open-dir count (a value query; never touches the driver). */
+uint8_t vdog_sd_dir_open_count(const vdog_sd_t *sd);
 
 /* ---- queries ------------------------------------------------------------ */
 

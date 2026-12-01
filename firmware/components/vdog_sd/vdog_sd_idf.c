@@ -125,6 +125,19 @@ typedef struct {
 
 static vdog_sd_file_slot_t s_files[VDOG_SD_IDF_MAX_FILES];
 
+/* Stage 1.6 (this plan D2): open-directory slots + open-stat probe, on
+ * the SAME stamped (slot+1, generation) id discipline as s_files so the
+ * core's open-dir ledger can never alias a recycled enumeration. Bounded:
+ * the catalog opens at most one dir at a time; the table is generous. */
+#define VDOG_SD_IDF_MAX_DIRS 4u
+typedef struct {
+    FF_DIR dir;   /* pinned IDF ff.h names the dir object FF_DIR */
+    uint8_t used;
+    uint32_t gen;                /* dir ids are (slot+1, generation)       */
+} vdog_sd_dir_slot_t;
+
+static vdog_sd_dir_slot_t s_dirs[VDOG_SD_IDF_MAX_DIRS];
+
 /* ---- CONFIGURED profile (pin-map.csv rows; Part B measures the pads) --- */
 
 static const vdog_sd_pin_map_t s_configured_pins = {
@@ -1322,6 +1335,196 @@ static int drv_file_rename(void *ctx, const char *path_old,
     return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_open(fr);
 }
 
+/* Stage 1.6 (this plan D2): the enumeration/probe surface. f_opendir is
+ * ff.c-faithful (pinned lines 4791-4811): FR_NO_PATH answers for BOTH a
+ * missing path AND a regular file — so on FR_NO_PATH we probe ONE stat to
+ * tell the two apart (a regular file is a bounded DENIED refusal, a miss
+ * stays NOT_FOUND; never INVALID_ARG post-gate, [H1]). f_readdir never
+ * yields "." / ".."; names too long for vdog_sd_dirent_t are SKIPPED and
+ * counted here (the volume carries up to _MAX_LFN) so no overlong name
+ * can reach the core — which re-validates defensively anyway [M4]. The
+ * dir table follows the stamped (slot+1, generation) id discipline.  */
+
+#define DIR_ID_MAKE(slot, gen)                                               \
+    (((uint32_t)(gen) << 8) | (uint32_t)((slot) + 1))
+#define DIR_ID_SLOT(id) ((int)(((id) & 0xFFu) - 1u))
+#define DIR_ID_GEN(id) ((uint32_t)((id) >> 8))
+
+static vdog_sd_dir_slot_t *dir_slot(vdog_sd_dir_id_t id)
+{
+    int slot = DIR_ID_SLOT(id);
+
+    if (slot < 0 || slot >= (int)VDOG_SD_IDF_MAX_DIRS) {
+        return NULL;
+    }
+    if (!s_dirs[slot].used || s_dirs[slot].gen != DIR_ID_GEN(id)) {
+        return NULL;
+    }
+    return &s_dirs[slot];
+}
+
+static int drv_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out_id)
+{
+    char full[VDOG_SD_PATH_MAX + 16u];
+    FILINFO info;
+    FRESULT fr;
+    unsigned i;
+    (void)ctx;
+    if (path == NULL || out_id == NULL ||
+        fat_path(path, full, sizeof(full)) != 0) {
+        return VDOG_SD_DRV_STATE;
+    }
+    for (i = 0u; i < VDOG_SD_IDF_MAX_DIRS; ++i) {
+        if (!s_dirs[i].used) {
+            break;
+        }
+    }
+    if (i == VDOG_SD_IDF_MAX_DIRS) {
+        return VDOG_SD_DRV_DENIED; /* table full: bounded, no leak          */
+    }
+    fr = f_opendir(&s_dirs[i].dir, full);
+    s_diag.last_file_err = (int)fr;
+    if (fr == FR_NO_PATH) {
+        /* ff.c collapses missing-path AND regular-file to FR_NO_PATH for
+         * opendir; ONE bounded stat tells them apart [H1]. [R1-13] That
+         * stat's OWN verdict is load-bearing: a fatal face (disk layer,
+         * transport, write-protect, corrupt FS) must surface as the fault
+         * it is and may NEVER be laundered into NOT_FOUND — "the clips
+         * tree is not here" is exactly the lie that lets a page report an
+         * EMPTY card while the volume is actually dying. Only an honest
+         * second "also not there" keeps the opendir answer.            */
+        const FRESULT sfr = f_stat(full, &info);
+
+        s_diag.last_file_err = (int)sfr;
+        if (sfr != FR_OK) {
+            const int src = map_fr_file(sfr);
+
+            if (src != VDOG_SD_DRV_NOT_FOUND) {
+                return src; /* fatal / refused: the core's fail-closed path */
+            }
+        } else if ((info.fattrib & AM_DIR) == 0u) {
+            return VDOG_SD_DRV_DENIED; /* a file, not a directory          */
+        }
+    }
+    if (fr != FR_OK) {
+        return map_fr_open(fr);
+    }
+    s_dirs[i].used = 1u;
+    s_dirs[i].gen += 1u;
+    *out_id = DIR_ID_MAKE(i, s_dirs[i].gen);
+    return VDOG_SD_DRV_OK;
+}
+
+static int drv_dir_read(void *ctx, vdog_sd_dir_id_t id,
+                        vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+{
+    vdog_sd_dir_slot_t *s;
+    FILINFO info;
+    FRESULT fr;
+    unsigned guard;
+    (void)ctx;
+    s = dir_slot(id);
+    if (s == NULL || out_entry == NULL || out_found == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    /* Skip-and-continue over "." / ".." and overlong LFN names: none can
+     * be represented in vdog_sd_dirent_t (name[64]) without truncation,
+     * and truncation would fabricate a WRONG name. Bounded guard so a
+     * pathological listing cannot spin here. */
+    for (guard = 0u; guard < 4096u; ++guard) {
+        memset(&info, 0, sizeof(info));
+        fr = f_readdir(&s->dir, &info);
+        s_diag.last_file_err = (int)fr;
+        if (fr != FR_OK) {
+            return map_fr_file(fr);
+        }
+        if (info.fname[0] == '\0') {
+            *out_found = 0u; /* repeatable EOF (ff.c)                       */
+            return VDOG_SD_DRV_OK;
+        }
+        if (info.fname[0] == '.' &&
+            (info.fname[1] == '\0' ||
+             (info.fname[1] == '.' && info.fname[2] == '\0'))) {
+            continue; /* the pinned ff.c never yields these anyway          */
+        }
+        if (strlen(info.fname) >= (size_t)VDOG_SD_NAME_MAX) {
+            /* [R1-14] An LFN this struct cannot hold (FatFs reaches 255):
+             * the name bytes are NOT authoritative, so they are never
+             * handed out as a usable name — but the entry IS real and the
+             * core must be able to COUNT it. Yield it with overlong = 1
+             * (a truncated prefix, NUL-terminated, never matched by the
+             * core) instead of swallowing the evidence of a hostile card. */
+            size_t k;
+
+            for (k = 0u; k + 1u < (size_t)VDOG_SD_NAME_MAX; ++k) {
+                if (info.fname[k] == '\0') {
+                    break;
+                }
+                out_entry->name[k] = info.fname[k];
+            }
+            out_entry->name[k] = '\0';
+            out_entry->overlong = 1u;
+            out_entry->is_dir = ((info.fattrib & AM_DIR) != 0u) ? 1u : 0u;
+            out_entry->size = (uint64_t)info.fsize;
+            s_diag.last_file_err = -1; /* skipped-overlong (observability) */
+            *out_found = 1u;
+            return VDOG_SD_DRV_OK;
+        }
+        strcpy(out_entry->name, info.fname); /* fits: length proved above   */
+        out_entry->overlong = 0u;
+        out_entry->is_dir = ((info.fattrib & AM_DIR) != 0u) ? 1u : 0u;
+        out_entry->size = (uint64_t)info.fsize;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+    return VDOG_SD_DRV_STATE; /* pathological listing: bounded refusal      */
+}
+
+static int drv_dir_close(void *ctx, vdog_sd_dir_id_t id)
+{
+    vdog_sd_dir_slot_t *s;
+    FRESULT fr;
+    (void)ctx;
+    s = dir_slot(id);
+    if (s == NULL) {
+        return VDOG_SD_DRV_STATE; /* already closed / forged: idempotent-OK */
+    }
+    fr = f_closedir(&s->dir);
+    s_diag.last_file_err = (int)fr;
+    /* The slot ALWAYS frees — no dir leak even when the driver grumbles.  */
+    s->used = 0u;
+    s->gen += 1u;
+    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
+}
+
+static int drv_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
+{
+    char full[VDOG_SD_PATH_MAX + 16u];
+    FILINFO info;
+    FRESULT fr;
+    (void)ctx;
+    if (path == NULL || out == NULL ||
+        fat_path(path, full, sizeof(full)) != 0) {
+        return VDOG_SD_DRV_STATE;
+    }
+    memset(&info, 0, sizeof(info));
+    fr = f_stat(full, &info);
+    s_diag.last_file_err = (int)fr;
+    if (fr == FR_NO_FILE || fr == FR_NO_PATH || fr == FR_INVALID_NAME) {
+        out->exists = 0u; /* a MISS is a successful probe [§3.3]            */
+        out->is_dir = 0u;
+        out->size = 0ull;
+        return VDOG_SD_DRV_OK;
+    }
+    if (fr != FR_OK) {
+        return map_fr_file(fr);
+    }
+    out->exists = 1u;
+    out->is_dir = ((info.fattrib & AM_DIR) != 0u) ? 1u : 0u;
+    out->size = (uint64_t)info.fsize;
+    return VDOG_SD_DRV_OK;
+}
+
 /* Session quiesce (reviews 1.4 R3-4 + R4-3): the core calls this LAST on
  * every session teardown — after every handle close (each may flush dirty
  * bytes to the medium), after the filesystem unmount, and after the card
@@ -1370,6 +1573,13 @@ static const vdog_sd_driver_t s_driver = {
     drv_session_quiesce,
     drv_dir_make,    /* stage 1.5 optional entries (plan 1.5 D1)            */
     drv_file_rename,
+    /* stage 1.6 (this plan D2): enumeration/probe entries — completing the
+     * vtable also ends the 4 -Wmissing-field-initializers warnings the
+     * partial 1.5 initializers produced (embedded _test links now).     */
+    drv_dir_open,
+    drv_dir_read,
+    drv_dir_close,
+    drv_file_stat,
 };
 
 const vdog_sd_driver_t *vdog_sd_idf_driver(void)
@@ -1462,6 +1672,8 @@ int vdog_sd_idf_shutdown(vdog_sd_idf_t *a)
     }
     raw_rollback_partial();
     memset(s_files, 0, sizeof(s_files));
+    memset(s_dirs, 0, sizeof(s_dirs)); /* 1.6: no enumeration survives a
+                                        * setup rollback either             */
     a->setup_done = 0u;
     if (s_owner == a) {
         s_owner = NULL; /* releases the physical socket for the next owner  */

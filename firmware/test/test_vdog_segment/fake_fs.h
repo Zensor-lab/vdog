@@ -30,11 +30,24 @@
 
 #include "vdog_sd.h"
 
+#ifdef ESP_PLATFORM
 #define FFS_MAX_NODES 28u /* peak live nodes across the battery is ~24;
                             * kept lean so the embedded (xtensa) test-app
                             * link fits 320 KB internal DRAM [nodes carry
                             * a FFS_FILE_CAP data[] each]               */
+#else
+#define FFS_MAX_NODES 64u /* the host build has no DRAM budget, and the
+                           * §6.2 soak + the catalog batteries need real
+                           * headroom to exercise eviction/aging         */
+#endif
 #define FFS_FILE_CAP  8192u /* test payload sizes stay far below this  */
+/* The ONE oversized file the host soak needs (a 1000-line catalog
+ * journal is ~200 KB, far past FFS_FILE_CAP). It lives in a host-only
+ * arena — the embedded test-app is build-only and must stay inside the
+ * ESP32-S3 DRAM budget [M6], so ffs_promote_big() simply declines there. */
+#ifndef ESP_PLATFORM
+#define FFS_BIG_CAP 393216u /* >= the [M6] soak's 1000 journal lines     */
+#endif
 #define FFS_PATH_MAX  128u
 #define FFS_LOG_N     160u
 
@@ -42,12 +55,20 @@ typedef enum {
     FFS_OP_PROBE = 0, FFS_OP_READBLK, FFS_OP_MOUNT, FFS_OP_UMOUNT,
     FFS_OP_DEINIT, FFS_OP_OPEN, FFS_OP_READ, FFS_OP_WRITE, FFS_OP_SIZE,
     FFS_OP_SYNC, FFS_OP_TRUNC, FFS_OP_CLOSE, FFS_OP_REMOVE, FFS_OP_MKDIR,
-    FFS_OP_RENAME, FFS_OP_COUNT
+    FFS_OP_RENAME,
+    /* Stage 1.6 (this plan D2): enumeration/probe classes (appended — the
+     * existing numeric scripts keep their meaning). */
+    FFS_OP_DIR_OPEN, FFS_OP_DIR_READ, FFS_OP_DIR_CLOSE, FFS_OP_STAT,
+    FFS_OP_COUNT
 } ffs_op_t;
 
 typedef struct {
     char path[FFS_PATH_MAX];
     uint8_t data[FFS_FILE_CAP];
+    uint8_t *ext;      /* the host-only big-file arena (NULL = data[])     */
+    uint32_t ext_cap;  /* bytes behind ext (0 when ext == NULL)             */
+    uint32_t born;     /* creation stamp: eviction recycles the OLDEST first */
+    uint8_t pinned;    /* [M6] a node the test still needs: never recycled  */
     uint32_t size;    /* current bytes including unflushed ones       */
     uint32_t synced;  /* bytes committed by the last sync/close       */
     uint8_t exists;
@@ -97,6 +118,31 @@ extern uint64_t FFS_clock_bump_every_us;
 extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
 extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
                                     * memory / chunking assertion)      */
+/* [M6] Embedded-DRAM recycling for the 1000-segment soak: when enabled,
+ * a full table evicts the OLDEST closed, already-flushed node to make
+ * room (never an open one, never an unflushed one — a test that still
+ * asserts on a file must flush/close it first, as production does).
+ * OFF by default: the table-full DENIED face stays intact for every
+ * existing case. */
+extern int FFS_reclaim_enabled;
+/* [1.6 R2-3] >0: the next N dir_read calls hand out a SYNTHETIC regular-file
+ * entry ("zz-pad") before the enumeration admits EOF — the hostile card with
+ * far more entries than the node table can hold (the catalog's seed budget is
+ * about work done, so files count too). Cleared by ffs_reset(). */
+extern unsigned FFS_dir_extra;
+/* [1.6 R3-3] >0: the next N dir_read calls hand out a SYNTHETIC entry the core
+ * filters INTERNALLY (overlong name, [R1-14]) — the caller never sees it, yet
+ * the card was walked for it. Together with FFS_dir_extra this prices the raw
+ * work of a mixed directory: >4,096 raw reads with fewer than 4,096 entries
+ * the caller is allowed to see. Cleared by ffs_reset(). */
+extern unsigned FFS_dir_bad;
+/* [1.6 R4-2] THE FILTERED SUFFIX: yielded only AFTER the directory's real
+ * listing is exhausted — the dir_read call that ANSWERS EOF then spends its
+ * whole internal scan on names the core filters away, which is the run a
+ * scan that charges only after a delivered entry would never bill. Must
+ * stay below the 4,096 per-call scan guard so that call answers EOF rather
+ * than the guard. Cleared by ffs_reset(). */
+extern unsigned FFS_dir_tail_bad;
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);
@@ -115,9 +161,22 @@ void ffs_scenario_fat32(uint32_t total_sectors); /* superfloppy FAT32    */
 ffs_node_t *ffs_find(const char *path);
 int ffs_seed_dir(const char *path);
 int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len);
+/* [1.6 R4-1/R4-5] Seeds (replacing a CLOSED leftover) a file of exactly
+ * head_len + fill_len + tail_len bytes from a SMALL caller buffer, filling the
+ * middle with `fill`. The oversized-token and 16-KiB-boundary faces need files
+ * past 32 KiB without putting that much into a test TU's .bss (the embedded
+ * test image pays for every static byte); it promotes to the host-only arena
+ * exactly like ffs_seed_file. */
+int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
+                    uint8_t fill, uint32_t fill_len, const uint8_t *tail,
+                    uint32_t tail_len);
 int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 */
 unsigned ffs_node_count(void);              /* every surviving node     */
 unsigned ffs_call_count(ffs_op_t op);
+/* Pin an EXISTING node against [M6] recycling (the soak's static tree:
+ * the catalog never recreates these, so recycling them would fake a
+ * corruption the product never causes). Resets with the world.          */
+void ffs_pin_node(const char *path);
 void ffs_counters_snapshot(unsigned snap[FFS_OP_COUNT]);
 int ffs_any_call_since(const unsigned snap[FFS_OP_COUNT]); /* driver used? */
 /* log inspection: first index of (op, path) at-or-after from, or -1    */
@@ -125,6 +184,10 @@ int ffs_log_find(ffs_op_t op, const char *path, unsigned from);
 int ffs_log_path_used(const char *path);    /* any op touched path?     */
 
 void ffs_power_loss(void);                  /* drop unflushed state     */
+/* Promotes a file to the ONE host-only oversized arena (the §6.2 soak's
+ * journal). 0 on success, -1 impossible, -2 the arena is already taken.
+ * Always fails on the embedded target, which has no DRAM for it [M6].  */
+int ffs_promote_big(const char *path);
 /* Zero the per-op counters so fail_at/short_at/silent_at count from
  * THIS point (post-mount: the qualification scratch's calls excluded). */
 void ffs_rebase_scripts(void);

@@ -32,6 +32,31 @@ uint64_t FFS_clock_bump_us;
 uint64_t FFS_clock_bump_every_us; /* [R5-4] us added on EVERY sync commit */
 unsigned FFS_open_file_violations;
 uint32_t FFS_max_write_len;
+int FFS_reclaim_enabled;
+/* [1.6 R2-3] See f_dir_read: the number of EXTRA (synthetic, regular-file)
+ * entries the next enumeration hands out before it admits EOF. */
+unsigned FFS_dir_extra;
+unsigned FFS_dir_bad;
+unsigned FFS_dir_tail_bad;
+static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
+#ifndef ESP_PLATFORM
+/* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
+ * of the embedded test-app entirely: that build is a link qualification and
+ * must stay inside the ESP32-S3 320 KB DRAM budget [M6]. */
+static uint8_t s_big_arena[FFS_BIG_CAP];
+#endif
+
+/* One node's bytes: the host-only big-file arena when promoted, the inline
+ * data[] otherwise (so EVERY existing case behaves exactly as before).    */
+static uint8_t *node_buf(const ffs_node_t *n)
+{
+    return (n->ext != NULL) ? n->ext : (uint8_t *)n->data;
+}
+
+static uint32_t node_cap(const ffs_node_t *n)
+{
+    return (n->ext != NULL) ? n->ext_cap : (uint32_t)FFS_FILE_CAP;
+}
 
 /* card geometry (scenario) */
 static uint8_t s_present;
@@ -137,12 +162,38 @@ static ffs_node_t *node_at(const char *path)
 static ffs_node_t *free_slot(void)
 {
     unsigned i;
+    ffs_node_t *pick = NULL;
+
     for (i = 0u; i < FFS_MAX_NODES; ++i) {
         if (!FFS_nodes[i].exists) {
-            return &FFS_nodes[i];
+            pick = &FFS_nodes[i];
+            break;
         }
     }
-    return NULL;
+    if (pick == NULL && FFS_reclaim_enabled != 0) {
+        /* [M6] the OLDEST- Born node gives its slot back (a true age order,
+         * so a file the test still needs — created moments ago — is never
+         * the one recycled). Never an OPEN node, never an UNFLUSHED one
+         * (a writer that forgot flush→close must still be caught
+         * structurally), and never the big-file arena. */
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (!FFS_nodes[i].exists || FFS_nodes[i].open_count != 0u ||
+                /* dirs carry no bytes: "unflushed" never applies to them  */
+                (FFS_nodes[i].ever_flushed == 0u && !FFS_nodes[i].is_dir) ||
+                FFS_nodes[i].ext != NULL || FFS_nodes[i].pinned) {
+                continue;
+            }
+            if (pick == NULL || FFS_nodes[i].born < pick->born) {
+                pick = &FFS_nodes[i];
+            }
+        }
+    }
+    if (pick == NULL) {
+        return NULL;
+    }
+    memset(pick, 0, sizeof(*pick));
+    pick->born = ++s_born;
+    return pick;
 }
 
 /* Parent directory of path ("/a/b" -> "/a", "/a" -> "/"). NULL if the
@@ -308,6 +359,7 @@ static int f_file_open(void *ctx, const char *path, uint32_t opts,
         }
         memset(n, 0, sizeof(*n));
         n->exists = 1u;
+        n->born = ++s_born; /* [M6] age stamp for the recycler */
         memcpy(n->path, path, strlen(path) + 1u);
     } else {
         if (n == NULL || n->is_dir) {
@@ -345,7 +397,7 @@ static int f_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     if (offset + take > n->size) {
         take = (uint32_t)(n->size - offset);
     }
-    memcpy(dst, n->data + offset, take);
+    memcpy(dst, node_buf(n) + offset, take);
     if (got != NULL) {
         *got = take;
     }
@@ -393,14 +445,14 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         commit = (want < len) ? want : len;
         FFS_write_short_at = 0; /* one-shot face                           */
     }
-    if (offset + commit > FFS_FILE_CAP) {
+    if (offset + commit > node_cap(n)) {
         return VDOG_SD_DRV_OUT_OF_SPACE; /* medium bound, silent face     */
     }
     if (offset > n->size) {
-        memset(n->data + n->size, 0, (size_t)(offset - n->size));
+        memset(node_buf(n) + n->size, 0, (size_t)(offset - n->size));
     }
     if (commit != 0u) {
-        memcpy(n->data + offset, src, commit);
+        memcpy(node_buf(n) + offset, src, commit);
     }
     if (offset + commit > n->size) {
         n->size = (uint32_t)(offset + commit);
@@ -485,11 +537,11 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
     if (n == NULL) {
         return VDOG_SD_DRV_STATE;
     }
-    if (size > FFS_FILE_CAP) {
+    if (size > node_cap(n)) {
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (size > n->size) {
-        memset(n->data + n->size, 0, (size_t)(size - n->size));
+        memset(node_buf(n) + n->size, 0, (size_t)(size - n->size));
     }
     n->size = (uint32_t)size;
     /* [R1-L6] A truncate is NOT a durability event: real FatFs answers
@@ -581,6 +633,7 @@ static int f_dir_make(void *ctx, const char *path)
     }
     memset(n, 0, sizeof(*n));
     n->exists = 1u;
+    n->born = ++s_born; /* [M6] age stamp for the recycler */
     n->is_dir = 1u;
     memcpy(n->path, path, strlen(path) + 1u);
     return VDOG_SD_DRV_OK;
@@ -617,6 +670,223 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     return VDOG_SD_DRV_OK;
 }
 
+/* ---- stage 1.6 driver entries: enumeration/probe (this plan D2) --------
+ * Over the SAME node table the file ops use. ids follow the model's
+ * (slot+1, generation) idiom. "." / ".." never exist as nodes; overlong
+ * names are skipped + counted; EOF is repeatable. */
+
+#define FFS_DIR_ID_MAKE(slot, gen)                                           \
+    (((uint32_t)(gen) << 8) | ((uint32_t)(slot) + 1u))
+#define FFS_DIR_ID_SLOT(id) ((int)((((uint32_t)(id)) & 0xFFu) - 1u))
+#define FFS_DIR_ID_GEN(id) ((uint32_t)(((uint32_t)(id)) >> 8))
+
+static struct {
+    int used;
+    uint32_t gen;
+    char path[FFS_PATH_MAX];
+    unsigned idx;
+} s_ffs_dirs[4];
+
+static int f_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out_id)
+{
+    ffs_node_t *n;
+    unsigned i;
+    int rc;
+
+    (void)ctx;
+    rc = scripted(FFS_OP_DIR_OPEN);
+    log_rec(FFS_OP_DIR_OPEN, path);
+    if (rc != VDOG_SD_DRV_OK) {
+        return rc;
+    }
+    if (path == NULL || out_id == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    n = node_at(path);
+    if (n == NULL || !n->is_dir) {
+        return VDOG_SD_DRV_NOT_FOUND; /* missing OR a regular file [H1]     */
+    }
+    for (i = 0u; i < 4u; ++i) {
+        if (!s_ffs_dirs[i].used) {
+            break;
+        }
+    }
+    if (i == 4u) {
+        return VDOG_SD_DRV_DENIED; /* table full: bounded, no leak          */
+    }
+    s_ffs_dirs[i].used = 1;
+    s_ffs_dirs[i].gen += 1u;
+    s_ffs_dirs[i].idx = 0u;
+    memcpy(s_ffs_dirs[i].path, path, strlen(path) + 1u);
+    *out_id = FFS_DIR_ID_MAKE(i, s_ffs_dirs[i].gen);
+    return VDOG_SD_DRV_OK;
+}
+
+static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
+                      vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+{
+    int slot;
+    const char *dir;
+    size_t dl;
+    unsigned seen = 0u;
+    unsigned i;
+    int rc;
+
+    (void)ctx;
+    rc = scripted(FFS_OP_DIR_READ);
+    if (rc != VDOG_SD_DRV_OK) {
+        return rc;
+    }
+    if (out_entry == NULL || out_found == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    slot = FFS_DIR_ID_SLOT(id);
+    if (slot < 0 || slot >= 4 || !s_ffs_dirs[slot].used ||
+        s_ffs_dirs[slot].gen != FFS_DIR_ID_GEN(id)) {
+        return VDOG_SD_DRV_STATE;
+    }
+    /* [1.6 R3-3] THE FILTERED-ENTRY FACE. An entry the core refuses internally
+     * (a name the volume could not represent, [R1-14]) is never handed to the
+     * caller — but the card was still walked for it, and a hostile card can
+     * bury a scan in such names. The ONLY way to price the RAW work a bounded
+     * scan really did is to let the driver yield them: they count into
+     * vdog_sd_stats_t.dir_entries and dir_bad_names and surface as nothing. */
+    if (FFS_dir_bad != 0u) {
+        FFS_dir_bad--;
+        memset(out_entry, 0, sizeof(*out_entry));
+        strcpy(out_entry->name, "zz-filtered");
+        out_entry->is_dir = 0u;
+        out_entry->overlong = 1u;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+    /* [1.6 R2-3] THE HOSTILE-CARD FACE. The node table caps a real world far
+     * below the catalog's seed budget, so the ONLY way to price the budget
+     * path is to let an enumeration hand out entries the table does not
+     * hold: FFS_dir_extra many synthetic REGULAR FILES (they must be counted
+     * too — the budget is about WORK, not about useful claims). */
+    if (FFS_dir_extra != 0u) {
+        FFS_dir_extra--;
+        memset(out_entry, 0, sizeof(*out_entry));
+        strcpy(out_entry->name, "zz-pad");
+        out_entry->is_dir = 0u;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+    dir = s_ffs_dirs[slot].path;
+    dl = strcmp(dir, "/") == 0 ? 0u : strlen(dir);
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        const char *nm;
+        size_t nl;
+        size_t k;
+
+        if (!FFS_nodes[i].exists) {
+            continue;
+        }
+        nm = FFS_nodes[i].path;
+        if (dl == 0u) {
+            if (nm[0] != '/' || nm[1] == '\0') {
+                continue;
+            }
+        } else {
+            if (!path_ieq_n(nm, dir, dl) || nm[dl] != '/' ||
+                nm[dl + 1u] == '\0') {
+                continue;
+            }
+        }
+        nl = strlen(nm + dl + 1u);
+        for (k = 0u; k < nl; ++k) {
+            if (nm[dl + 1u + k] == '/') {
+                break; /* deeper descendant: not a direct child             */
+            }
+        }
+        if (k < nl) {
+            continue;
+        }
+        if (seen < s_ffs_dirs[slot].idx) {
+            seen++;
+            continue; /* already yielded                                     */
+        }
+        seen++;
+        if (nl == 0u || (nl == 1u && nm[dl + 1u] == '.') ||
+            (nl == 2u && nm[dl + 1u] == '.' && nm[dl + 2u] == '.')) {
+            continue; /* never present anyway                                */
+        }
+        if (nl >= VDOG_SD_NAME_MAX) {
+            continue; /* overlong: skipped, NEVER truncated [M4]            */
+        }
+        memcpy(out_entry->name, nm + dl + 1u, nl + 1u);
+        out_entry->is_dir = FFS_nodes[i].is_dir ? 1u : 0u;
+        out_entry->size = FFS_nodes[i].is_dir ? 0ull : FFS_nodes[i].size;
+        s_ffs_dirs[slot].idx = seen;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+    /* [1.6 R4-2] THE FILTERED SUFFIX: yielded only AFTER this directory's
+     * real listing is exhausted — the dir_read call that ANSWERS EOF then
+     * spends its whole internal scan on names the core filters away, which
+     * is the run a scan that charges only after a delivered entry would
+     * never bill. */
+    if (FFS_dir_tail_bad != 0u) {
+        FFS_dir_tail_bad--;
+        memset(out_entry, 0, sizeof(*out_entry));
+        strcpy(out_entry->name, "zz-suffix");
+        out_entry->is_dir = 0u;
+        out_entry->overlong = 1u;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+    *out_found = 0u; /* repeatable EOF                                       */
+    return VDOG_SD_DRV_OK;
+}
+
+static int f_dir_close(void *ctx, vdog_sd_dir_id_t id)
+{
+    int slot;
+    int rc;
+
+    (void)ctx;
+    rc = scripted(FFS_OP_DIR_CLOSE);
+    if (rc != VDOG_SD_DRV_OK) {
+        return rc;
+    }
+    slot = FFS_DIR_ID_SLOT(id);
+    if (slot < 0 || slot >= 4 || !s_ffs_dirs[slot].used ||
+        s_ffs_dirs[slot].gen != FFS_DIR_ID_GEN(id)) {
+        return VDOG_SD_DRV_STATE;
+    }
+    s_ffs_dirs[slot].used = 0;
+    s_ffs_dirs[slot].gen += 1u;
+    return VDOG_SD_DRV_OK;
+}
+
+static int f_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
+{
+    ffs_node_t *n;
+    int rc;
+
+    (void)ctx;
+    rc = scripted(FFS_OP_STAT);
+    log_rec(FFS_OP_STAT, path);
+    if (rc != VDOG_SD_DRV_OK) {
+        return rc;
+    }
+    if (out == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    n = node_at(path);
+    if (n == NULL) {
+        out->exists = 0u; /* a MISS is a successful probe                    */
+        out->is_dir = 0u;
+        out->size = 0ull;
+        return VDOG_SD_DRV_OK;
+    }
+    out->exists = 1u;
+    out->is_dir = n->is_dir ? 1u : 0u;
+    out->size = n->is_dir ? 0ull : n->size;
+    return VDOG_SD_DRV_OK;
+}
+
 static void f_session_quiesce(void *ctx)
 {
     (void)ctx;
@@ -641,6 +911,11 @@ static const vdog_sd_driver_t s_fake_fs_driver = {
     f_session_quiesce,
     f_dir_make,
     f_file_rename,
+    /* stage 1.6 (this plan D2): enumeration/probe entries */
+    f_dir_open,
+    f_dir_read,
+    f_dir_close,
+    f_file_stat,
 };
 
 const vdog_sd_driver_t *fake_fs_driver(void)
@@ -745,6 +1020,12 @@ void ffs_reset(void)
     FFS_clock_bump_every_us = 0ull;
     FFS_open_file_violations = 0u;
     FFS_max_write_len = 0u;
+    FFS_reclaim_enabled = 0;
+    FFS_dir_extra = 0u;
+    FFS_dir_bad = 0u;
+    FFS_dir_tail_bad = 0u;
+    s_born = 0u; /* [M6] aging restarts with the world                      */
+    memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;
     s_total_sectors = 0ull;
     s_fs_total = 0ull;
@@ -764,7 +1045,13 @@ int ffs_seed_dir(const char *path)
 {
     ffs_node_t *n = node_at(path);
     if (n != NULL) {
-        return n->is_dir ? 0 : -1;
+        if (n->is_dir && n->open_count == 0u) {
+            return 0;
+        }
+        if (n->open_count != 0u) {
+            return -1; /* never re-shape a file the code under test holds  */
+        }
+        memset(n, 0, sizeof(*n)); /* a leftover regular file: replace it    */
     }
     n = free_slot();
     if (n == NULL) {
@@ -772,8 +1059,87 @@ int ffs_seed_dir(const char *path)
     }
     memset(n, 0, sizeof(*n));
     n->exists = 1u;
+    n->born = ++s_born; /* [M6] age stamp for the recycler */
     n->is_dir = 1u;
     memcpy(n->path, path, strlen(path) + 1u);
+    return 0;
+}
+
+/* Promotes a file's bytes to the ONE host-only big arena so the §6.2 soak
+ * can grow a journal far past FFS_FILE_CAP without putting 256 KB into the
+ * embedded (build-only) test image's DRAM budget [M6]. Promoted nodes are
+ * never recycled, and only one node may hold the arena at a time. */
+int ffs_promote_big(const char *path)
+{
+    ffs_node_t *n = node_at(path);
+    unsigned i;
+
+    if (n == NULL || n->is_dir) {
+        return -1;
+    }
+#ifdef ESP_PLATFORM
+    (void)i;
+    return -1; /* the embedded test-app has no room for an arena [M6]      */
+#else
+    if (n->ext != NULL) {
+        return 0; /* already promoted                                        */
+    }
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].ext != NULL) {
+            return -2; /* the ONE arena is taken                            */
+        }
+    }
+    if (n->size > FFS_BIG_CAP) {
+        return -1;
+    }
+    memcpy(s_big_arena, node_buf(n), n->size);
+    n->ext = s_big_arena;
+    n->ext_cap = FFS_BIG_CAP;
+    return 0;
+#endif
+}
+
+int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
+                    uint8_t fill, uint32_t fill_len, const uint8_t *tail,
+                    uint32_t tail_len)
+{
+    uint32_t len = head_len + fill_len + tail_len;
+    ffs_node_t *n = node_at(path);
+
+    if (n != NULL) {
+        if (n->open_count != 0u) {
+            return -1; /* a file the code under test holds stays off limits */
+        }
+        memset(n, 0, sizeof(*n));
+    } else {
+        if (!parent_ok(path)) {
+            return -1;
+        }
+        n = free_slot();
+        if (n == NULL) {
+            return -1;
+        }
+        memset(n, 0, sizeof(*n));
+    }
+    n->exists = 1u;
+    n->born = ++s_born;
+    memcpy(n->path, path, strlen(path) + 1u);
+    if (len > FFS_FILE_CAP && ffs_promote_big(path) != 0) {
+        memset(n, 0, sizeof(*n));
+        return -1; /* embedded target: no arena, fail CLOSED [M6]           */
+    }
+    if (head_len != 0u && head != NULL) {
+        memcpy(node_buf(n), head, head_len);
+    }
+    if (fill_len != 0u) {
+        memset(node_buf(n) + head_len, fill, fill_len);
+    }
+    if (tail_len != 0u && tail != NULL) {
+        memcpy(node_buf(n) + head_len + fill_len, tail, tail_len);
+    }
+    n->size = len;
+    n->synced = len;
+    n->ever_flushed = 1u;
     return 0;
 }
 
@@ -783,7 +1149,7 @@ int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len)
     if (n != NULL) {
         return -1;
     }
-    if (!parent_ok(path) || len > FFS_FILE_CAP) {
+    if (!parent_ok(path)) {
         return -1;
     }
     n = free_slot();
@@ -792,9 +1158,20 @@ int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len)
     }
     memset(n, 0, sizeof(*n));
     n->exists = 1u;
+    n->born = ++s_born; /* [M6] age stamp for the recycler */
     memcpy(n->path, path, strlen(path) + 1u);
+    if (len > FFS_FILE_CAP) {
+        /* A test needs a file bigger than the inline data[] (the [H2]
+         * manifest-size ceiling, the §6.2 soak journal): take the ONE
+         * host-only arena. On the embedded target this fails closed, so
+         * no test silently depends on it [M6].                            */
+        if (ffs_promote_big(path) != 0) {
+            memset(n, 0, sizeof(*n));
+            return -1;
+        }
+    }
     if (len != 0u && data != NULL) {
-        memcpy(n->data, data, len);
+        memcpy(node_buf(n), data, len);
     }
     n->size = len;
     n->synced = len;
@@ -811,7 +1188,7 @@ int ffs_read_back(const char *path, uint8_t *out, uint32_t cap)
     if (n->size > cap) {
         return -1;
     }
-    memcpy(out, n->data, n->size);
+    memcpy(out, node_buf(n), n->size);
     return (int)n->size;
 }
 
@@ -825,6 +1202,14 @@ unsigned ffs_node_count(void)
         }
     }
     return n;
+}
+
+void ffs_pin_node(const char *path)
+{
+    ffs_node_t *n = node_at(path);
+    if (n != NULL) {
+        n->pinned = 1u;
+    }
 }
 
 unsigned ffs_call_count(ffs_op_t op)

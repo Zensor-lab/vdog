@@ -756,6 +756,134 @@ int fake_sd_dir_exists(const char *path)
     return fsd_dir_lookup(path) >= 0;
 }
 
+/* ---- Stage 1.6 (this plan D2): enumeration/probe support for the host
+ * FatFs mirror. Direct children only (the segment after dir + '/', no
+ * further '/'); "." / ".." are never synthesized, exactly like the pinned
+ * ff.c. Root ("/") lists the top-level entries. */
+static int fsd_child_slot(const char *dir, unsigned idx, int *count_out)
+{
+    unsigned seen = 0u;
+    unsigned i;
+    size_t n;
+
+    if (dir == NULL) {
+        return -1;
+    }
+    n = strcmp(dir, "/") == 0 ? 0u : strlen(dir);
+    for (i = 0u; i < FAKE_SD_MAX_FILES; ++i) {
+        const char *nm;
+        size_t len;
+        unsigned k;
+
+        if (!FAKE_SD.files[i].exists) {
+            continue;
+        }
+        nm = FAKE_SD.files[i].name;
+        if (n == 0u) {
+            if (nm[0] != '/' || nm[1] == '\0') {
+                continue; /* root entry */
+            }
+        } else {
+            if (strncmp(nm, dir, n) != 0 || nm[n] != '/' ||
+                nm[n + 1u] == '\0') {
+                continue;
+            }
+        }
+        len = strlen(nm + n + 1u);
+        for (k = 0u; k < len; ++k) {
+            if (nm[n + 1u + k] == '/') {
+                break; /* deeper descendant, not a direct child */
+            }
+        }
+        if (k < len) {
+            continue;
+        }
+        if (seen == idx) {
+            return (int)i;
+        }
+        seen++;
+    }
+    if (count_out != NULL) {
+        *count_out = (int)seen;
+    }
+    return -1;
+}
+
+unsigned fsd_dir_child_count(const char *dir)
+{
+    int c = 0;
+    (void)fsd_child_slot(dir, 0u, &c);
+    return (unsigned)c;
+}
+
+int fsd_dir_child_at(const char *dir, unsigned idx, char *nm, size_t cap,
+                     uint64_t *size, uint8_t *is_dir)
+{
+    const char *child;
+    size_t clen;
+    size_t n;
+    int s = fsd_child_slot(dir, idx, NULL);
+
+    if (s < 0) {
+        return -1;
+    }
+    n = (dir != NULL && strcmp(dir, "/") == 0) ? 0u : strlen(dir);
+    child = FAKE_SD.files[s].name + n + 1u;
+    clen = strlen(child);
+    if (clen + 1u > cap) {
+        return -2; /* cannot represent: caller flags it, NEVER truncates  */
+    }
+    memcpy(nm, child, clen + 1u);
+    if (size != NULL) {
+        *size = (FAKE_SD.files[s].is_dir != 0u)
+                    ? 0ull
+                    : (uint64_t)FAKE_SD.files[s].size;
+    }
+    if (is_dir != NULL) {
+        *is_dir = FAKE_SD.files[s].is_dir;
+    }
+    return 0;
+}
+
+int fsd_stat_any(const char *path, uint8_t *is_dir, uint64_t *size)
+{
+    int s;
+
+    if (path == NULL) {
+        return -1;
+    }
+    s = fsd_file_lookup(path);
+    if (s >= 0) {
+        if (is_dir != NULL) {
+            *is_dir = 0u;
+        }
+        if (size != NULL) {
+            *size = (uint64_t)FAKE_SD.files[s].size;
+        }
+        return 0;
+    }
+    s = fsd_dir_lookup(path);
+    if (s >= 0) {
+        if (is_dir != NULL) {
+            *is_dir = 1u;
+        }
+        if (size != NULL) {
+            *size = 0ull;
+        }
+        return 0;
+    }
+    if (strcmp(path, "/") == 0) {
+        if (is_dir != NULL) {
+            *is_dir = 1u;
+        }
+        if (size != NULL) {
+            *size = 0ull;
+        }
+        return 0;
+    }
+    return -1;
+}
+
 unsigned fake_sd_count_under(const char *dir_prefix)
 {
     size_t n;
@@ -814,9 +942,27 @@ void fake_sd_clear_files(void)
 
 /* ---- default reset: 32 GB FAT32 card, MBR at LBA 0 ---------------------- */
 
+/* ---- stage 1.6 driver entries: enumeration/probe (this plan D2) ---------
+ * Same stamped (slot+1, generation) id discipline as the production
+ * adapter, over the same fsd model the file ops use. */
+#define FV_MAX_DIRS 8u /* >= VDOG_SD_MAX_DIRS: the core-side
+                                    * table-full face stays testable  */
+static struct {
+    int used;
+    uint32_t gen;
+    char dir[128];
+    unsigned idx;
+} s_fv_dirs[FV_MAX_DIRS];
+
+#define FV_DIR_ID_MAKE(slot, gen)                                            \
+    (((uint32_t)(gen) << 8) | ((uint32_t)(slot) + 1u))
+#define FV_DIR_ID_SLOT(id) ((int)(((id) & 0xFFu) - 1u))
+#define FV_DIR_ID_GEN(id) ((uint32_t)((id) >> 8))
+
 void fake_sd_reset(void)
 {
     memset(&FAKE_SD, 0, sizeof(FAKE_SD));
+    memset(s_fv_dirs, 0, sizeof(s_fv_dirs)); /* no enumeration leaks       */
     s_bpb_hidd = 0u; /* never leak a scripted geometry across scenarios     */
     FAKE_NOW = 0u;
     FAKE_STEP_US = 1000u;
@@ -1255,6 +1401,159 @@ void fake_sd_bind_core(vdog_sd_t *sd)
     s_qcore = sd;
 }
 
+/* ---- stage 1.6 driver entries: dir_open/dir_read/dir_close/file_stat ---
+ * (this plan D2; over the same fsd model — "." / ".." never exist as
+ * nodes, overlong names are skipped and counted exactly like the
+ * production adapter, and the hostile raw face (dir_read_raw_overlong)
+ * fills the whole name buffer WITHOUT a NUL to prove the CORE's own
+ * skip+count [M4].) */
+
+static int fv_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out_id)
+{
+    uint8_t is_dir = 0u;
+    uint64_t sz = 0ull;
+    unsigned i;
+
+    (void)ctx;
+    FAKE_SD.dir_open_calls++;
+    FAKE_SD.file_op_total++;
+    if (fsd_media_gone()) {
+        return VDOG_SD_DRV_NO_CARD;
+    }
+    if (FAKE_SD.dir_open_rc != 0) {
+        return FAKE_SD.dir_open_rc;
+    }
+    if (path == NULL || out_id == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    if (fsd_stat_any(path, &is_dir, &sz) != 0 || is_dir == 0u) {
+        return VDOG_SD_DRV_NOT_FOUND; /* missing OR a regular file [H1]     */
+    }
+    for (i = 0u; i < FV_MAX_DIRS; ++i) {
+        if (!s_fv_dirs[i].used) {
+            break;
+        }
+    }
+    if (i == FV_MAX_DIRS) {
+        return VDOG_SD_DRV_DENIED; /* table full: bounded, no leak          */
+    }
+    s_fv_dirs[i].used = 1;
+    s_fv_dirs[i].gen += 1u;
+    s_fv_dirs[i].idx = 0u;
+    strncpy(s_fv_dirs[i].dir, path, sizeof(s_fv_dirs[i].dir) - 1u);
+    s_fv_dirs[i].dir[sizeof(s_fv_dirs[i].dir) - 1u] = '\0';
+    *out_id = FV_DIR_ID_MAKE(i, s_fv_dirs[i].gen);
+    return VDOG_SD_DRV_OK;
+}
+
+static int fv_dir_read(void *ctx, vdog_sd_dir_id_t id,
+                       vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+{
+    char nm[300];
+    uint8_t is_dir = 0u;
+    uint64_t size = 0ull;
+    int slot;
+
+    (void)ctx;
+    FAKE_SD.dir_read_calls++;
+    FAKE_SD.file_op_total++;
+    if (fsd_media_gone()) {
+        return VDOG_SD_DRV_NO_CARD;
+    }
+    if (FAKE_SD.dir_read_rc != 0) {
+        return FAKE_SD.dir_read_rc;
+    }
+    if (out_entry == NULL || out_found == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    slot = FV_DIR_ID_SLOT(id);
+    if (slot < 0 || slot >= (int)FV_MAX_DIRS || !s_fv_dirs[slot].used ||
+        s_fv_dirs[slot].gen != FV_DIR_ID_GEN(id)) {
+        return VDOG_SD_DRV_STATE;
+    }
+    /* Hostile-volume face: a raw entry whose name fills the buffer with
+     * no terminator — only the CORE's bounded scan may keep this honest. */
+    if (FAKE_SD.dir_read_raw_overlong > 0 &&
+        (int)FAKE_SD.dir_read_calls == FAKE_SD.dir_read_raw_overlong) {
+        memset(out_entry->name, 'x', VDOG_SD_NAME_MAX); /* deliberately
+                                                            unterminated   */
+        out_entry->is_dir = 0u;
+        out_entry->size = 0ull;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+    for (;;) {
+        if (fsd_dir_child_at(s_fv_dirs[slot].dir, s_fv_dirs[slot].idx, nm,
+                             sizeof(nm), &size, &is_dir) != 0) {
+            *out_found = 0u; /* repeatable EOF                              */
+            return VDOG_SD_DRV_OK;
+        }
+        s_fv_dirs[slot].idx++;
+        if (nm[0] == '.' &&
+            (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue; /* never synthesized anyway                            */
+        }
+        if (strlen(nm) >= VDOG_SD_NAME_MAX) {
+            FAKE_SD.dir_overlong_skipped++; /* adapter-side skip [M4]       */
+            continue;
+        }
+        strcpy(out_entry->name, nm); /* fits: length proved above            */
+        out_entry->is_dir = is_dir;
+        out_entry->size = size;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
+}
+
+static int fv_dir_close(void *ctx, vdog_sd_dir_id_t id)
+{
+    int slot;
+
+    (void)ctx;
+    FAKE_SD.dir_close_calls++;
+    FAKE_SD.file_op_total++;
+    if (FAKE_SD.dir_close_rc != 0) {
+        return FAKE_SD.dir_close_rc;
+    }
+    slot = FV_DIR_ID_SLOT(id);
+    if (slot < 0 || slot >= (int)FV_MAX_DIRS || !s_fv_dirs[slot].used ||
+        s_fv_dirs[slot].gen != FV_DIR_ID_GEN(id)) {
+        return VDOG_SD_DRV_STATE;
+    }
+    s_fv_dirs[slot].used = 0;
+    s_fv_dirs[slot].gen += 1u;
+    return VDOG_SD_DRV_OK;
+}
+
+static int fv_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
+{
+    uint8_t is_dir = 0u;
+    uint64_t size = 0ull;
+
+    (void)ctx;
+    FAKE_SD.stat_calls++;
+    FAKE_SD.file_op_total++;
+    if (fsd_media_gone()) {
+        return VDOG_SD_DRV_NO_CARD;
+    }
+    if (FAKE_SD.stat_rc != 0) {
+        return FAKE_SD.stat_rc;
+    }
+    if (path == NULL || out == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    if (fsd_stat_any(path, &is_dir, &size) != 0) {
+        out->exists = 0u; /* a MISS is a successful probe                    */
+        out->is_dir = 0u;
+        out->size = 0ull;
+        return VDOG_SD_DRV_OK;
+    }
+    out->exists = 1u;
+    out->is_dir = is_dir;
+    out->size = size;
+    return VDOG_SD_DRV_OK;
+}
+
 /* Contract mirror of the adapter's hook (review 1.4 R4-3): called LAST,
  * after every close/unmount/card_deinit, it brings the pad token down
  * (unless the keep-reservation face is armed). Observability for the
@@ -1284,6 +1583,9 @@ static const vdog_sd_driver_t s_fake_driver = {
     fv_session_quiesce,
     /* stage 1.5 (designated: they trail session_quiesce in the vtable) */
     .dir_make = fv_dir_make, .file_rename = fv_file_rename,
+    /* stage 1.6 (this plan D2): enumeration/probe entries */
+    .dir_open = fv_dir_open, .dir_read = fv_dir_read,
+    .dir_close = fv_dir_close, .file_stat = fv_file_stat,
 };
 
 static const vdog_sd_driver_t s_fake_driver_nq = {
@@ -1293,6 +1595,8 @@ static const vdog_sd_driver_t s_fake_driver_nq = {
     fv_file_close, fv_file_remove,
     NULL, /* no session_quiesce: core-side plain-release fallback (R4-3)  */
     .dir_make = fv_dir_make, .file_rename = fv_file_rename,
+    .dir_open = fv_dir_open, .dir_read = fv_dir_read,
+    .dir_close = fv_dir_close, .file_stat = fv_file_stat,
 };
 
 const vdog_sd_driver_t *fake_sd_driver_no_quiesce(void)

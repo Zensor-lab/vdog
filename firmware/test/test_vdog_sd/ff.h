@@ -46,6 +46,25 @@ typedef struct {
                        * does this model.                                    */
 } FATFS;
 
+/* Stage 1.6 host mirror (this plan D2): the enumeration/stat surface the
+ * adapter adds. Enum semantics mirror the pinned ff.c exactly — in
+ * particular f_opendir answers FR_NO_PATH for BOTH a missing path AND a
+ * regular file (ff.c:4791-4811), and f_readdir never yields "." / "..". */
+#define AM_DIR  0x10
+#define _MAX_LFN 255
+
+typedef struct {
+    int dir_slot;    /* emulated dir slot (-1 once closed)                  */
+    unsigned idx;    /* next child index to yield                           */
+    char path[160];  /* stripped dir path captured at open                  */
+} FF_DIR;
+
+typedef struct {
+    FSIZE_t fsize;
+    BYTE fattrib;     /* AM_DIR for directories, 0 for files                 */
+    char fname[_MAX_LFN + 1];
+} FILINFO;
+
 FRESULT f_open(FIL *fp, const char *path, BYTE mode);
 FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br);
 FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw);
@@ -58,6 +77,10 @@ FRESULT f_close(FIL *fp);
 FRESULT f_unlink(const char *path);
 FRESULT f_mkdir(const char *path);   /* stage 1.5 (1.4 cases never call it) */
 FRESULT f_rename(const char *path_old, const char *path_new);
+FRESULT f_opendir(FF_DIR *dp, const char *path);   /* stage 1.6 (this plan D2) */
+FRESULT f_readdir(FF_DIR *dp, FILINFO *fp);
+FRESULT f_closedir(FF_DIR *dp);
+FRESULT f_stat(const char *path, FILINFO *fp);
 FRESULT f_mount(FATFS *fs, const char *path, BYTE opt); /* rollback: NULL force-unmount */
 FRESULT f_getfree(const char *path, DWORD *nclst, FATFS **fat);
 #endif

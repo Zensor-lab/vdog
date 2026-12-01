@@ -20,6 +20,10 @@ extern int esp_sd_stub_f_truncate_rc;
 extern int esp_sd_stub_f_close_rc;
 extern int esp_sd_stub_f_mkdir_rc; /* stage 1.5 scripted faces (0 = off)  */
 extern int esp_sd_stub_f_rename_rc;
+extern int esp_sd_stub_f_opendir_rc; /* stage 1.6 scripted faces (0=off)   */
+extern int esp_sd_stub_f_readdir_rc;
+extern int esp_sd_stub_f_closedir_rc;
+extern int esp_sd_stub_f_stat_rc;
 extern int esp_sd_stub_f_unlink_rc;
 extern int esp_sd_stub_f_lseek_rc;
 extern int esp_sd_stub_getfree_rc;

@@ -16,6 +16,8 @@
 #include "vdog_fixture_baseline.h"
 #include "vdog_board.h"
 #include "vdog_capture.h"
+#include "vdog_catalog.h"
+#include "vdog_finalizer.h"
 #include "vdog_hash.h"
 #include "vdog_mem.h"
 #include "vdog_sd.h"
@@ -425,10 +427,27 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_SD_DENIED, VDOG_ERR_SD_LOCK, VDOG_ERR_SD_WRITE_UNKNOWN,
         VDOG_ERR_DRIVER, VDOG_ERR_SD_NO_ENTRY,
     };
+    /* Stage 1.6 [M1]: the finalizer + catalog block lives in its OWN
+     * reserved range -100..-119 and is pairwise distinct from every code
+     * that landed before it (and from each other).                        */
+    static const int fin[] = {
+        VDOG_ERR_FIN_NO_DIR, VDOG_ERR_FIN_PRECHECK, VDOG_ERR_FIN_TOO_LONG,
+        VDOG_ERR_FIN_REPUBLISH_MISMATCH, VDOG_ERR_FIN_STATE,
+    };
+    static const int cat[] = {
+        VDOG_ERR_CAT_LINE_TOO_LONG, VDOG_ERR_CAT_CRC,
+        VDOG_ERR_CAT_CURSOR_EXPIRED, VDOG_ERR_CAT_FULL,
+        VDOG_ERR_CAT_SCAN_INCOMPLETE, /* [R2-3] the seed scan gave up        */
+    };
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
-    size_t i, j;
+    const size_t nf = sizeof(fin) / sizeof(fin[0]);
+    const size_t nc = sizeof(cat) / sizeof(cat[0]);
+    size_t i, j, k;
+
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
+    TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nf);
+    TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nc);
     for (i = 0u; i < ns; ++i) {
         TEST_ASSERT_TRUE(seg[i] <= -84);
         TEST_ASSERT_TRUE(seg[i] >= -97);
@@ -439,6 +458,57 @@ void test_p_error_code_pairwise_distinct(void)
             TEST_ASSERT_NOT_EQUAL(seg[i], pre[j]);
         }
     }
+    for (i = 0u; i < nf; ++i) {
+        TEST_ASSERT_TRUE(fin[i] <= -100);
+        TEST_ASSERT_TRUE(fin[i] >= -119);
+        for (j = i + 1u; j < nf; ++j) {
+            TEST_ASSERT_NOT_EQUAL(fin[i], fin[j]);
+        }
+        for (j = 0u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(fin[i], cat[j]); /* the two new blocks
+                                                    * never collide         */
+        }
+        for (j = 0u; j < ns; ++j) {
+            TEST_ASSERT_NOT_EQUAL(fin[i], seg[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(fin[i], pre[j]);
+        }
+    }
+    for (i = 0u; i < nc; ++i) {
+        TEST_ASSERT_TRUE(cat[i] <= -100);
+        TEST_ASSERT_TRUE(cat[i] >= -119);
+        for (j = i + 1u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(cat[i], cat[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(cat[i], pre[j]);
+        }
+    }
+    /* the frozen spellings of the [M1] block (a renumber is a contract
+     * break: the backend maps these codes)                                 */
+    TEST_ASSERT_EQUAL_INT(-100, VDOG_ERR_FIN_NO_DIR);
+    TEST_ASSERT_EQUAL_INT(-101, VDOG_ERR_FIN_PRECHECK);
+    TEST_ASSERT_EQUAL_INT(-102, VDOG_ERR_FIN_TOO_LONG);
+    TEST_ASSERT_EQUAL_INT(-103, VDOG_ERR_FIN_REPUBLISH_MISMATCH);
+    TEST_ASSERT_EQUAL_INT(-104, VDOG_ERR_FIN_STATE);
+    TEST_ASSERT_EQUAL_INT(-110, VDOG_ERR_CAT_LINE_TOO_LONG);
+    TEST_ASSERT_EQUAL_INT(-111, VDOG_ERR_CAT_CRC);
+    TEST_ASSERT_EQUAL_INT(-112, VDOG_ERR_CAT_CURSOR_EXPIRED);
+    TEST_ASSERT_EQUAL_INT(-113, VDOG_ERR_CAT_FULL);
+    /* nothing in the reserved gap -98..-99 is claimed (future blocks)      */
+    for (i = 0u; i < nf; ++i) {
+        for (k = 98u; k <= 99u; ++k) {
+            TEST_ASSERT_NOT_EQUAL((int)(-(int)k), fin[i]);
+        }
+    }
+    for (i = 0u; i < nc; ++i) {
+        for (k = 98u; k <= 99u; ++k) {
+            TEST_ASSERT_NOT_EQUAL((int)(-(int)k), cat[i]);
+        }
+    }
+    /* and the 1.6 headers are visible to THIS TU (the block is public API) */
+    TEST_ASSERT_TRUE(VDOG_ERR_CAT_FULL < -99);
 }
 
 void test_segment_cpp_smoke(void)
