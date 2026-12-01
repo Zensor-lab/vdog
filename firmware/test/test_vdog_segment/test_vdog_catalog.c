@@ -13,11 +13,19 @@
 
 #include "fake_fs.h"
 #include "vdog_catalog.h"
+#include "vdog_finalizer.h"
 #include "vdog_fixture_manifests.h"
 #include "vdog_hash.h"
 #include "vdog_pub_fixture.h"
 #include "vdog_sd.h"
 #include "vdog_segment.h"
+
+/* The embedded build links this suite into the ESP32-S3 test image, where
+ * DRAM is the binding constraint, so the clip-file scratch buffers are ONE
+ * pair shared by every test that reads a clip artifact back (tests never
+ * overlap; the forgery test is the only case that needs two at once).    */
+static uint8_t cat_scratch_a[1024];
+static uint8_t cat_scratch_b[1024];
 
 /* ---- an INDEPENDENT sealer ----------------------------------------------
  * The framing (exactly which bytes the crc covers) is pinned HERE against
@@ -118,6 +126,76 @@ static void append_ok(vdog_catalog_t *cat, const vdog_segment_final_t *f)
     TEST_ASSERT_EQUAL_INT(
         VDOG_OK, vdog_catalog_append(seg_sd(), cat, f,
                                      f->payload_bytes + f->index_bytes));
+}
+
+#define CAT_FW "1.6.0"
+#define CAT_HW "sense-rev-b"
+
+/* [R1-3] Builds the enumeration world the way the PRODUCT does: a real
+ * publication of a real record (media renames, journal line, and the ONE
+ * canonical manifest the finalizer composes). A page now proves the
+ * manifest's GRAMMAR AND IDENTITY and both media files' declared sizes, so
+ * a filler-byte manifest is precisely what must NOT appear — seeding text
+ * that was never composed could only ever test the parser, never the
+ * proof. `drop` names an artifact to remove AFTER the publication, which
+ * is how a row becomes "journaled but incomplete". */
+static void publish_real(vdog_catalog_t *cat, const vdog_segment_final_t *f,
+                         const char *drop)
+{
+    vdog_publish_job_t job;
+    vdog_publish_result_t res;
+    char path[VDOG_SD_PATH_MAX + 32u];
+
+    pub_seed_handoff(f, 1);
+    memset(&job, 0, sizeof(job));
+    job.final = f;
+    job.firmware_version = CAT_FW;
+    job.hardware_revision = CAT_HW;
+    job.dropped_frames_total = f->dropped_frames;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_publish_clip(seg_sd(), cat, &job,
+                                                     &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    if (drop != NULL) {
+        pub_path(path, sizeof(path), f->clip_dir, drop);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(seg_sd(), path));
+    }
+}
+
+/* Seeds n clips through the catalog and, per the 0/1 array, a proven
+ * manifest.json (or none) for each. */
+static void build_card(vdog_catalog_t *cat, unsigned n, const uint8_t *proven)
+{
+    vdog_segment_final_t f;
+    unsigned i;
+
+    for (i = 0u; i < n; ++i) {
+        pub_final_simple(&f, i, i, (uint64_t)i);
+        publish_real(cat, &f,
+                     (proven != NULL && proven[i] == 0u) ? "manifest.json"
+                                                          : NULL);
+    }
+}
+
+/* Reads back one of the clip's artifacts; -1 when absent. */
+static int clip_read(const vdog_segment_final_t *f, const char *name,
+                     uint8_t *out, uint32_t cap)
+{
+    char path[VDOG_SD_PATH_MAX + 32u];
+
+    pub_path(path, sizeof(path), f->clip_dir, name);
+    return ffs_read_back(path, out, cap);
+}
+
+/* Overwrites one published clip's manifest with `len` filler bytes: the
+ * shape of a file that is NOT the finalizer's composition, at a size the
+ * caller chooses [R1-3]. */
+static void spoil_manifest(const vdog_segment_final_t *f, const uint8_t *b,
+                           uint32_t len)
+{
+    char path[VDOG_SD_PATH_MAX + 32u];
+
+    pub_path(path, sizeof(path), f->clip_dir, "manifest.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, b, len));
 }
 
 /* ---- I — init + reservation cursor ------------------------------------- */
@@ -390,46 +468,259 @@ void test_cat_append_rejects_bad_claims(void)
                           vdog_catalog_append(seg_sd(), &cat, NULL, 1ull));
 }
 
-void test_cat_append_heals_torn_tail(void)
+/* [R1-4] A torn tail is NOT healed into a second record: it is DISCARDED
+ * by truncating back to the last '\n' boundary BEFORE the append. A half
+ * line is permanently untrusted, and healing it with a leading newline
+ * leaves a residue that a later reader can re-join into a FAKE second copy
+ * of a real record. The whole journal, rescanned, must therefore hold each
+ * record exactly once.                                                    */
+void test_cat_append_discards_torn_tail(void)
 {
-    static const char residue[] =
-        "{\"v\":1,\"op\":\"reserve\",\"capture_order\":0,";
     vdog_catalog_t cat;
-    vdog_segment_final_t f;
     char text[4096];
-    size_t cut;
+    char good[128];
+    char torn[128];
+    char *seen;
+    uint64_t o = 99ull;
     uint32_t n;
 
     pub_up_root(NULL);
-    pub_seed_journal(residue);
-    /* a crash's residue: bytes with NO terminating newline               */
-    cut = strlen(residue);
+    reserve_line(good, 3ull);   /* a claim the writer WAS told about        */
+    /* then the crash's residue: a PREFIX of a reserve line for order 9,
+     * with NO terminating newline — the shape that used to be "healed"     */
+    reserve_line(torn, 9ull);
+    torn[30] = '\0';
+    memset(text, 0, sizeof(text));
+    strcat(text, good);
+    strcat(text, torn);
+    pub_seed_journal(text);
+
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
-    pub_final_simple(&f, 4u, 0u, 1ull);
-    append_ok(&cat, &f);
-    pub_seed_manifest(&f, (const uint8_t *)"m", 400u); /* [H2] proof        */
+    /* the residue claims nothing: only the COMPLETE line seeds the cursor  */
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.have_order);
+    TEST_ASSERT_EQUAL_UINT64(4ull, cat.next_order);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(4ull, o);
+
     n = pub_journal_read(text, sizeof(text));
     TEST_ASSERT_EQUAL_UINT32((uint32_t)strlen(text), n);
+    TEST_ASSERT_EQUAL_UINT(2u, journal_lines());        /* good + ours      */
     TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.torn_lines);
-    /* the residue stays ONE bad line and our line starts on its own line */
-    TEST_ASSERT_EQUAL_UINT(2u, journal_lines());
-    TEST_ASSERT_EQUAL_CHAR('\n', text[cut]);      /* the heal            */
-    TEST_ASSERT_EQUAL_CHAR('{', text[cut + 1u]);  /* our line starts fresh */
-    /* and the page still never emits the torn line [H2]                   */
+    /* the residue is GONE, not healed: no line carries its order any more  */
+    seen = strstr(text, "\"capture_order\":9");
+    TEST_ASSERT_NULL(seen);
+    /* and rescanning the WHOLE journal finds each claim exactly once       */
     {
-        vdog_catalog_entry_t e[4];
-        vdog_catalog_page_info_t pi;
+        unsigned hits = 0u;
+        char *p = text;
 
-        memset(e, 0, sizeof(e));
-        TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                              vdog_catalog_page(seg_sd(), &cat, NULL, 4u, e, 4u,
-                                                &pi));
-        TEST_ASSERT_EQUAL_UINT(1u, pi.n);
-        /* the residue is counted once by the init seed and once by the
-         * page scan: every scan reports what it walked, never silently     */
-        TEST_ASSERT_EQUAL_UINT64(2ull, cat.metrics.bad_lines);
+        while ((p = strstr(p, "\"capture_order\":4")) != NULL) {
+            hits++;
+            p++;
+        }
+        TEST_ASSERT_EQUAL_UINT(1u, hits);
     }
+    /* a retry pass after the heal changes nothing: no duplicate, no growth */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(5ull, o);
+    TEST_ASSERT_EQUAL_UINT(3u, journal_lines());
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT64(6ull, cat.next_order);
+}
+
+/* [R1-2] A size probe that cannot answer is NOT permission to truncate.
+ * Before the fix, a failed vdog_sd_size left `pre` at 0 and the failure
+ * rollback truncated the journal to ZERO bytes — erasing every durable
+ * reservation and every published clip line. Nothing may be truncated
+ * before the first WRITE.                                                 */
+void test_cat_append_size_failure_never_zeroes_journal(void)
+{
+    vdog_catalog_t cat;
+    char path[VDOG_SD_PATH_MAX + 8u];
+    char text[4096];
+    uint64_t o = 99ull;
+    uint64_t before = 0ull;
+    ffs_node_t *node;
+    int rc;
+
+    pub_up_root(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(0ull, o);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(1ull, o);
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    before = node->size;
+    TEST_ASSERT_TRUE(before > 0ull); /* two durable lines are on the card   */
+    TEST_ASSERT_EQUAL_UINT32(2u, pub_journal_read(text, sizeof(text)) == 0u
+                                     ? 0u
+                                     : journal_lines());
+
+    /* the NEXT size call — the one cat_append_line makes for the new line —
+     * cannot answer: a bounded refusal, the card stays QUALIFIED.          */
+    FFS_fail_at[FFS_OP_SIZE] = (int)(ffs_call_count(FFS_OP_SIZE) + 1u);
+    FFS_fail_rc[FFS_OP_SIZE] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_reserve_order(&cat, &o);
+    FFS_fail_at[FFS_OP_SIZE] = 0;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, rc);
+    /* NOTHING was lost: the journal is byte-for-byte what it was           */
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_EQUAL_UINT64(before, node->size);
+    TEST_ASSERT_EQUAL_UINT(2u, journal_lines());
+    /* the refused order is REUSABLE (never handed out twice) and the next
+     * append still works on the intact journal                             */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(2ull, o);
+    TEST_ASSERT_EQUAL_UINT(3u, journal_lines());
+    /* and a re-init seeds from the SURVIVING lines, not from zero          */
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT64(3ull, cat.next_order);
+}
+
+/* [R1-5] The blank-card shape: the catalog is initialised BEFORE the
+ * writer has created anything, so the very first reservation meets a
+ * missing parent tree. The journal is the catalog's OWN file, so creating
+ * its root is its birth — through the sd core's configured-prefix primitive
+ * and exactly one retry of the exclusive create. It is still never a
+ * publication mkdir [M3]: no clip directory is ever created here.          */
+void test_cat_reserve_creates_its_own_root(void)
+{
+    vdog_catalog_t cat;
+    char path[VDOG_SD_PATH_MAX + 8u];
+    uint64_t o = 99ull;
+    unsigned snap[FFS_OP_COUNT];
+
+    pub_up_root_bare(&cat);
+    TEST_ASSERT_NULL(ffs_find("/vdog"));           /* NOTHING exists        */
+    TEST_ASSERT_NULL(ffs_find("/vdog/v1"));
+    TEST_ASSERT_NULL(ffs_find("/vdog/v1/clips"));
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(0ull, o);
+    TEST_ASSERT_NOT_EQUAL(0, ffs_any_call_since(snap)); /* real birth       */
+    /* the tree exists now, and the journal holds the claim                 */
+    TEST_ASSERT_NOT_NULL(ffs_find("/vdog"));
+    TEST_ASSERT_NOT_NULL(ffs_find("/vdog/v1"));
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    TEST_ASSERT_EQUAL_UINT(1u, journal_lines());
+    /* the next reservation needs no further mkdir at all                   */
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_EQUAL_UINT64(1ull, o);
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_calls[FFS_OP_MKDIR] -
+                                  snap[FFS_OP_MKDIR]);
+    /* and the whole thing survives a re-init (the card was really built)   */
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT64(2ull, cat.next_order);
+}
+
+/* [R1-6] §4.3's second source: a live active.json is the writer's own
+ * durable claim on a capture_order. With the journal gone (or that line
+ * damaged) the order must STILL never be reissued.                        */
+void test_cat_seed_honours_live_active_json(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    char path[VDOG_SD_PATH_MAX + 8u];
+    ffs_node_t *node;
+    uint64_t order = 99ull;
+
+    pub_up_card(&cat);
+    pub_capture(1u, 2u, 400u); /* one handoff: reserve line + active.json   */
+    memset(&f, 0, sizeof(f));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &f));
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+    TEST_ASSERT_NOT_NULL(ffs_find(path));  /* the writer's claim is LIVE    */
+
+    /* the journal (with its reserve line) never made it: the [R1-6]
+     * question is what survives when the JOURNAL cannot answer            */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    if (node != NULL) {
+        node->exists = 0u;
+    }
+
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    /* the order it carries is still claimed: the cursor sits ABOVE it       */
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.have_order);
+    TEST_ASSERT_EQUAL_UINT64(f.capture_order + 1ull, cat.next_order);
+    TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.active_seed_claims);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+    TEST_ASSERT_EQUAL_UINT64(f.capture_order + 1ull, order);
+
+    /* with NO live claim either (the clip is gone too), the cursor
+     * honestly starts at zero: the seed never INVENTS a claim.             */
+    pub_path(path, sizeof(path), f.clip_dir, "active.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->exists = 0u; /* active.json gone with the clip                    */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    if (node != NULL) {
+        node->exists = 0u;
+    }
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.have_order);
+    TEST_ASSERT_EQUAL_UINT64(0ull, cat.next_order);
+}
+
+/* [R1-10] A scan that cannot CLOSE what it opened has not read the journal
+ * truthfully: the close verdict propagates instead of being swallowed, on
+ * both the journal handle and a manifest handle.                          */
+void test_cat_page_propagates_close_failure(void)
+{
+    vdog_catalog_t cat;
+    vdog_catalog_entry_t e[8];
+    vdog_catalog_page_info_t pi;
+    vdog_segment_final_t f;
+    int rc;
+
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    publish_real(&cat, &f, NULL);
+
+    /* the journal's OWN close (the first close of the scan) fails          */
+    FFS_fail_at[FFS_OP_CLOSE] = (int)(ffs_call_count(FFS_OP_CLOSE) + 1u);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u, &pi);
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, rc);
+
+    /* and a manifest that will not close propagates too                    */
+    FFS_fail_at[FFS_OP_CLOSE] = (int)(ffs_call_count(FFS_OP_CLOSE) + 2u);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u, &pi);
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, rc);
+    /* and a CLEAN page over a fresh world still leaves nothing open: the
+     * fault injections above refused to close, they did not teach the
+     * catalog to leak (the fake counts a refused close, the core cannot
+     * close what the driver will not close).                              */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    publish_real(&cat, &f, NULL);
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(1u, pi.n);
+    TEST_ASSERT_EQUAL_UINT(0u, pub_node_open_total()); /* no leaked handles */
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_sd_dir_open_count(seg_sd()));
 }
 
 void test_cat_append_survives_power_loss_shape(void)
@@ -459,31 +750,6 @@ void test_cat_append_survives_power_loss_shape(void)
 
 /* ---- K — pages: manifest proof, ordering, cursor ----------------------- */
 
-/* Seeds n clips through the catalog and, per the 0/1 array, a proven
- * manifest.json (or none) for each. */
-#ifdef ESP_PLATFORM
-#define PUB_BODY_BUF 512u /* the embedded app is a BUILD qualification only
-                           * [M6]: keep the one large scratch buffer small  */
-#else
-#define PUB_BODY_BUF (VDOG_CATALOG_MANIFEST_MAX + 1u)
-#endif
-
-static void build_card(vdog_catalog_t *cat, unsigned n, const uint8_t *proven,
-                       uint32_t manifest_len)
-{
-    static uint8_t body[PUB_BODY_BUF];
-    vdog_segment_final_t f;
-    unsigned i;
-
-    memset(body, 'm', sizeof(body));
-    for (i = 0u; i < n; ++i) {
-        pub_final_simple(&f, i, i, (uint64_t)i);
-        append_ok(cat, &f);
-        if (proven == NULL || proven[i] != 0u) {
-            pub_seed_manifest(&f, body, manifest_len);
-        }
-    }
-}
 
 void test_cat_page_requires_manifest_proof(void)
 {
@@ -494,7 +760,7 @@ void test_cat_page_requires_manifest_proof(void)
     vdog_segment_final_t w;
 
     pub_up_root(&cat);
-    build_card(&cat, 6u, proven, 400u);
+    build_card(&cat, 6u, proven);
     memset(e, 0, sizeof(e));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
@@ -514,6 +780,8 @@ void test_cat_page_requires_manifest_proof(void)
     TEST_ASSERT_EQUAL_UINT64(1002ull + 200ull, e[1].bytes);
     TEST_ASSERT_EQUAL_UINT64(3ull, e[0].frame_count);
     TEST_ASSERT_EQUAL_STRING("2026-04-05T06:07:08.900Z", e[0].start_utc);
+    /* [R1-3] every refusal is COUNTED, never silently dropped             */
+    TEST_ASSERT_EQUAL_UINT64(4ull, cat.metrics.unproven_rows);
 }
 
 void test_cat_page_bytes_match_the_frozen_backend_fixture(void)
@@ -522,15 +790,12 @@ void test_cat_page_bytes_match_the_frozen_backend_fixture(void)
     vdog_catalog_entry_t e[4];
     vdog_catalog_page_info_t pi;
     vdog_segment_final_t f;
-    static uint8_t body[1024];
 
     /* contracts/fixtures/backend/valid/clips-page-response-200.json pins
      * bytes = 1997 = 1712 (video.mjpg) + 285 (frames.jsonl) [B4].         */
-    memset(body, 'm', sizeof(body));
     pub_up_root(&cat);
     pub_final_baseline(&f);
-    append_ok(&cat, &f);
-    pub_seed_manifest(&f, body, 748u);
+    publish_real(&cat, &f, NULL);
     memset(e, 0, sizeof(e));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_catalog_page(seg_sd(), &cat, NULL, 4u, e, 4u,
@@ -539,6 +804,7 @@ void test_cat_page_bytes_match_the_frozen_backend_fixture(void)
     TEST_ASSERT_EQUAL_UINT64(1997ull, e[0].bytes);
     TEST_ASSERT_EQUAL_UINT64(266667ull, e[0].duration_us);
     TEST_ASSERT_EQUAL_UINT64(4ull, e[0].frame_count);
+    TEST_ASSERT_EQUAL_UINT64(0ull, cat.metrics.unproven_rows);
 }
 
 void test_cat_page_manifest_size_window(void)
@@ -546,36 +812,265 @@ void test_cat_page_manifest_size_window(void)
     vdog_catalog_t cat;
     vdog_catalog_entry_t e[8];
     vdog_catalog_page_info_t pi;
-    static const uint8_t all[1] = { 1u };
+    vdog_segment_final_t f;
+    uint8_t *body = cat_scratch_a;
+    const size_t cap = sizeof(cat_scratch_a);
 
-    /* below 128 B is never a real manifest; above 16 384 B is not either  */
+    /* A REAL publication pages (it sits inside the frozen window); a
+     * foreign file of any other size does not, and neither does a
+     * same-length one — that is the [R1-3] point: size NEVER substitutes
+     * for the grammar, it only bounds the walk [H2].                      */
+    memset(body, 'm', cap);
     pub_up_root(&cat);
-    build_card(&cat, 1u, all, VDOG_CATALOG_MANIFEST_MIN - 1u);
-    memset(e, 0, sizeof(e));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
-                                            &pi));
-    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
-
-    pub_up_root(&cat);
-    build_card(&cat, 1u, all, VDOG_CATALOG_MANIFEST_MAX + 1u);
-    memset(e, 0, sizeof(e));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
-                                            &pi));
-    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
-
-    /* both boundaries themselves ARE proven                               */
-    pub_up_root(&cat);
-    build_card(&cat, 1u, all, VDOG_CATALOG_MANIFEST_MIN);
+    pub_final_baseline(&f);
+    publish_real(&cat, &f, NULL);
     memset(e, 0, sizeof(e));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
                                             &pi));
     TEST_ASSERT_EQUAL_UINT(1u, pi.n);
-    /* and the frozen window itself                                        */
+
+    /* below 128 B is never a real manifest                                 */
+    spoil_manifest(&f, body, VDOG_CATALOG_MANIFEST_MIN - 1u);
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
+
+    /* above 16 384 B is not either                                         */
+    spoil_manifest(&f, body, VDOG_CATALOG_MANIFEST_MAX + 1u);
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
+
+    /* and the frozen window itself                                         */
     TEST_ASSERT_EQUAL_UINT32(128u, VDOG_CATALOG_MANIFEST_MIN);
     TEST_ASSERT_EQUAL_UINT32(16384u, VDOG_CATALOG_MANIFEST_MAX);
+}
+
+void test_cat_page_refuses_same_size_forgery(void)
+{
+    vdog_catalog_t cat;
+    vdog_catalog_entry_t e[8];
+    vdog_catalog_page_info_t pi;
+    vdog_segment_final_t f;
+    uint8_t *body = cat_scratch_a;
+    uint8_t *orig = cat_scratch_b;
+    const size_t cap = sizeof(cat_scratch_a);
+    int n;
+
+    /* THE [R1-3] regression (the Reviewer's page half): a byte-for-byte
+     * SAME-LENGTH manifest whose identity is wrong must page ZERO rows.
+     * Under the old size-window proof this file WAS a clip.               */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    publish_real(&cat, &f, NULL);
+    n = clip_read(&f, "manifest.json", body, cap);
+    TEST_ASSERT_TRUE(n > 0);
+    TEST_ASSERT_EQUAL_CHAR('\n', body[n - 1u]); /* the canonical tail        */
+    body[n] = '\0';
+    memcpy(orig, body, (size_t)n);
+    {
+        static const char needle[] = "\"clip_id\":\"";
+        char *p = strstr((char *)body, needle);
+
+        TEST_ASSERT_NOT_NULL(p);
+        /* ONE byte of the IDENTITY and nothing else: the same length, the
+         * same grammar, a manifest that describes a DIFFERENT clip.        */
+        p += sizeof(needle) - 1u + VDOG_SEG_ID_CHARS - 1u;
+        *p = (*p == '0') ? '1' : '0';
+    }
+    spoil_manifest(&f, body, (uint32_t)n);
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
+    TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.unproven_rows);
+    /* ... and the SAME size with the identity intact pages again: the
+     * refusal was the forgery, never the length.                          */
+    spoil_manifest(&f, orig, (uint32_t)n);
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(1u, pi.n);
+}
+
+/* ---- [R1-3b] a legal row SPLIT across the 512-byte window edge --------- */
+
+static unsigned cat_digits_of(uint64_t v)
+{
+    unsigned k = 1u;
+
+    while (v >= 10ull) {
+        v /= 10ull;
+        k++;
+    }
+    return k;
+}
+
+static uint64_t cat_pow10(unsigned k)
+{
+    uint64_t r = 1ull;
+
+    while (k > 1u) {
+        r *= 10ull;
+        k--;
+    }
+    return r;
+}
+
+static uint64_t cat_shift(unsigned *left, uint64_t value, unsigned extra)
+{
+    unsigned take;
+
+    if (*left == 0u || extra == 0u) {
+        return value;
+    }
+    take = (*left > extra) ? extra : *left;
+    *left -= take;
+    return cat_pow10(cat_digits_of(value) + take);
+}
+
+/* The canonical walk gives a failed probe's bytes BACK so the next
+ * candidate starts at the same offset. Inside the ONE 512-byte window that
+ * is a decrement; AT the window edge those bytes live in the PREVIOUS
+ * chunk, and a rollback that cannot cross the edge hands the matcher the
+ * first byte of the new chunk instead of the last byte of the old one —
+ * the row of a perfectly legal clip would then be refused because its
+ * bytes happened to land on a boundary.
+ *
+ * This does not hope the case occurs. PASS 1 publishes a `settings` clip
+ * and finds where its close_reason VALUE begins; the enum probe against
+ * that value mis-compares "size" on the value's SECOND character, so a
+ * value starting on the last byte of chunk 1 forces a two-byte rollback
+ * across the edge. PASS 2 buys exactly that many extra digits on the
+ * decimal fields BEFORE it (the composition is fixed-width elsewhere) and
+ * ASSERTS the value straddles 511/512 before the page is asked to prove
+ * the row.                                                              */
+void test_cat_page_proves_a_row_split_across_the_chunk_edge(void)
+{
+    static const char needle[] = "\"close_reason\":\"";
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_catalog_entry_t e[4];
+    vdog_catalog_page_info_t pi;
+    uint8_t *body = cat_scratch_a;
+    const size_t cap = sizeof(cat_scratch_a);
+    unsigned i, need, left;
+    int n;
+
+    pub_up_root(&cat);
+    /* PASS 1 — the canonical bytes as they come                            */
+    pub_final_simple(&f, 5u, 0u, 1ull);
+    f.close_reason = VDOG_SEG_CLOSE_SETTINGS;
+    publish_real(&cat, &f, NULL);
+    n = clip_read(&f, "manifest.json", body, cap);
+    TEST_ASSERT_TRUE(n > 560);
+    body[n] = '\0';
+    {
+        char *q = strstr((char *)body, needle);
+
+        TEST_ASSERT_NOT_NULL(q);
+        i = (unsigned)(q - (char *)body) + (unsigned)(sizeof(needle) - 1u);
+    }
+    TEST_ASSERT_EQUAL_CHAR('s', (char)body[i]); /* the "settings" value     */
+    TEST_ASSERT_TRUE(i < 512u);
+    TEST_ASSERT_TRUE(i >= 463u); /* inside the digit knobs' headroom        */
+    need = 511u - i;             /* land the value's FIRST byte on byte 511 */
+
+    /* PASS 2 — the same clip shape with `need` more decimal digits BEFORE
+     * the value, which lands its first character on byte 511.              */
+    pub_final_simple(&f, 6u, 1u, 2ull);
+    f.close_reason = VDOG_SEG_CLOSE_SETTINGS;
+    left = need;
+    /* Every knob stays INSIDE the canonical range that field is proven
+     * against (uint53, DIM_MAX, the 120 s measured close), so a refusal
+     * can only ever come from the split itself, never from a value this
+     * test pushed out of range.                                            */
+    f.capture_order = cat_shift(&left, f.capture_order, 14u);
+    f.dropped_frames = cat_shift(&left, f.dropped_frames, 14u);
+    f.clock.uncertainty_ms = cat_shift(&left, f.clock.uncertainty_ms, 12u);
+    f.start_boot_us = cat_shift(&left, f.start_boot_us, 8u);
+    f.duration_us = cat_shift(&left, f.duration_us, 2u);
+    f.width = (uint16_t)cat_shift(&left, f.width, 1u);
+    f.height = (uint16_t)cat_shift(&left, f.height, 1u);
+    TEST_ASSERT_EQUAL_UINT(0u, left); /* the fields had the headroom        */
+    publish_real(&cat, &f, NULL);
+    n = clip_read(&f, "manifest.json", body, cap);
+    TEST_ASSERT_TRUE(n > 560);
+    /* THE forced edge: the value's first byte is the LAST byte of chunk 1
+     * and its second byte opens chunk 2, so the "size" probe gives back
+     * one byte from each window.                                           */
+    body[n] = '\0';
+    TEST_ASSERT_EQUAL_CHAR('s', (char)body[511u]);
+    TEST_ASSERT_EQUAL_CHAR('e', (char)body[512u]);
+    /* and the split row is PROVEN, not silently refused                    */
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 4u, e, 4u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(2u, pi.n);
+    TEST_ASSERT_EQUAL_UINT64(0ull, cat.metrics.unproven_rows);
+    TEST_ASSERT_EQUAL_UINT64(0ull, cat.metrics.bad_lines);
+    /* and both split rows page as the distinct clips they are              */
+    TEST_ASSERT_TRUE(e[0].clip_id[0] != '\0');
+    TEST_ASSERT_TRUE(e[1].clip_id[0] != '\0');
+    TEST_ASSERT_TRUE(0 != strcmp(e[0].clip_id, e[1].clip_id));
+    TEST_ASSERT_EQUAL_UINT(0u, pub_node_open_total()); /* nothing leaked    */
+}
+
+void test_cat_page_requires_both_media_at_declared_size(void)
+{
+    vdog_catalog_t cat;
+    vdog_catalog_entry_t e[8];
+    vdog_catalog_page_info_t pi;
+    vdog_segment_final_t f;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    ffs_node_t *node;
+
+    /* [R1-3] The manifest's declared sizes are CHECKED against the volume:
+     * a clip whose video.mjpg or frames.jsonl is missing (or the wrong
+     * length) is journaled but NOT complete, so it stays invisible.       */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    publish_real(&cat, &f, NULL);
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(1u, pi.n);
+
+    pub_path(path, sizeof(path), f.clip_dir, "video.mjpg");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->size = 1711ull; /* one byte short of the manifest's word         */
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
+    node->size = 1712ull;
+
+    pub_path(path, sizeof(path), f.clip_dir, "frames.jsonl");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->exists = 0u; /* the index never made it                             */
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(0u, pi.n);
+    node->exists = 1u;
+    memset(e, 0, sizeof(e));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 8u, e, 8u,
+                                            &pi));
+    TEST_ASSERT_EQUAL_UINT(1u, pi.n);
 }
 
 void test_cat_page_manifest_may_not_be_a_directory(void)
@@ -606,7 +1101,7 @@ void test_cat_page_paging_and_cursor(void)
     vdog_catalog_cursor_t cur;
 
     pub_up_root(&cat);
-    build_card(&cat, 5u, NULL, 400u);
+    build_card(&cat, 5u, NULL);
     /* page 1: two of five                                                  */
     memset(e, 0, sizeof(e));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
@@ -716,7 +1211,7 @@ void test_cat_cursor_expired_is_distinct(void)
     vdog_segment_final_t f;
 
     pub_up_root(&cat);
-    build_card(&cat, 2u, NULL, 400u);
+    build_card(&cat, 2u, NULL);
     memset(&cur, 0, sizeof(cur));
     /* well-formed grammar, but no such line in THIS journal [H3]          */
     pub_final_simple(&f, 21u, 7u, 99ull);
@@ -752,8 +1247,7 @@ void test_cat_page_survives_garbage_lines(void)
 
     pub_up_root(&cat);
     pub_final_simple(&f, 5u, 0u, 0ull);
-    append_ok(&cat, &f);
-    pub_seed_manifest(&f, (const uint8_t *)"m", 400u);
+    publish_real(&cat, &f, NULL); /* the one good row, published for real   */
     /* now poison the tail with hostile foreign content                     */
     (void)pub_journal_read(text, sizeof(text));
     memset(junk, 'x', sizeof(junk) - 1u);
@@ -781,7 +1275,7 @@ void test_cat_no_handle_or_dir_leaks(void)
     uint64_t o;
 
     pub_up_root(&cat);
-    build_card(&cat, 3u, NULL, 400u);
+    build_card(&cat, 3u, NULL);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
     memset(e, 0, sizeof(e));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,

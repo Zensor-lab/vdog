@@ -109,9 +109,14 @@ extern void test_enum_driver_that_never_ends_is_driver_error(void);
 extern void test_enum_forged_and_stale_handles_zero_calls(void);
 extern void test_enum_mutation_refused_under_open_dir(void);
 extern void test_enum_stat_verdicts(void);
+extern void test_enum_partial_vtable_is_no_entry(void);
+extern void test_enum_overlong_flag_counts_and_skips(void);
+extern void test_enum_malformed_configured_prefix_zero_calls(void);
 extern void test_enum_scripted_driver_faces(void);
 extern void test_enum_teardown_releases_open_dirs(void);
 extern void test_adapter_enum_seam_forwards_the_production_vtable(void);
+extern void test_adapter_enum_overlong_counts_through_vtable(void);
+extern void test_adapter_dir_open_propagates_fatal_stat(void);
 extern void test_dirs_sdk_face_drive_scoped(void);
 extern void test_dirs_parent_required_for_create(void);
 extern void test_dirs_hygiene_refuses_fatfs_alias_spellings(void);
@@ -2616,9 +2621,14 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_enum_forged_and_stale_handles_zero_calls); \
     RUN_TEST(test_enum_mutation_refused_under_open_dir); \
     RUN_TEST(test_enum_stat_verdicts); \
+    RUN_TEST(test_enum_partial_vtable_is_no_entry); \
+    RUN_TEST(test_enum_overlong_flag_counts_and_skips); \
+    RUN_TEST(test_enum_malformed_configured_prefix_zero_calls); \
     RUN_TEST(test_enum_scripted_driver_faces); \
     RUN_TEST(test_enum_teardown_releases_open_dirs); \
-    RUN_TEST(test_adapter_enum_seam_forwards_the_production_vtable);
+    RUN_TEST(test_adapter_enum_seam_forwards_the_production_vtable); \
+    RUN_TEST(test_adapter_enum_overlong_counts_through_vtable); \
+    RUN_TEST(test_adapter_dir_open_propagates_fatal_stat);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

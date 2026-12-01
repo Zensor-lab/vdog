@@ -58,7 +58,8 @@ static int fin_id_matches_dir(const vdog_segment_final_t *f)
     return f->clip_dir[dl - il - 1u] == '/';
 }
 
-static int fin_validate(const vdog_publish_job_t *job, uint64_t *total_out)
+static int fin_validate(const vdog_publish_job_t *job,
+                        const vdog_catalog_t *cat, uint64_t *total_out)
 {
     const vdog_segment_final_t *f;
     uint64_t sum;
@@ -92,6 +93,20 @@ static int fin_validate(const vdog_publish_job_t *job, uint64_t *total_out)
     }
     if (!fin_id_matches_dir(f)) {
         return VDOG_ERR_INVALID_ARG;
+    }
+    /* [R1-8] The record must name THE directory this catalog reads —
+     * <catalog_root>clips/<clip_id>, spelled exactly as the catalog derives
+     * it. A sibling directory (a different root, a different depth, another
+     * tree) publishes bytes no page will ever prove, so it refuses with
+     * VDOG_ERR_INVALID_ARG and ZERO driver calls, before any mutation.    */
+    if (cat != NULL) {
+        char want[VDOG_SD_PATH_MAX + 1u];
+
+        if (vdog_catalog_clip_dir_path(cat, f->clip_id, want,
+                                       sizeof(want)) != 0 ||
+            strcmp(f->clip_dir, want) != 0) {
+            return VDOG_ERR_INVALID_ARG;
+        }
     }
     /* Digests: the writer streamed them; the manifest only repeats them.  */
     for (i = 0u; i < VDOG_SHA256_HEX_CHARS; ++i) {
@@ -392,7 +407,7 @@ int vdog_manifest_measure(const vdog_publish_job_t *job, uint32_t *out_len)
     if (job == NULL || out_len == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = fin_validate(job, &total);
+    rc = fin_validate(job, NULL, &total); /* composition-only: no catalog   */
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -566,39 +581,47 @@ static int fin_publish_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
                                              * harmless (never re-published) */
         return VDOG_OK;
     }
-    /* Absent: reuse a tmp whose bytes already match, otherwise (re)write
-     * it from the SAME canonical composition.                               */
+    /* Absent. [R1-1] A PRE-EXISTING manifest.json.tmp is NEVER trusted. The
+     * probe below decides only whether a SWEEP is needed — never whether
+     * the bytes may be reused: a same-size corrupt residue from a crash
+     * would otherwise be renamed straight into the clip and become the
+     * immutable completion record. Any residue is REMOVED (fail CLOSED if
+     * the card will not clear it) and the canonical bytes are written
+     * fresh, synced and closed, so the file the rename publishes is
+     * byte-for-byte the composition THIS call streamed. An exclusive create
+     * closes the probe/remove race: an incumbent answers EXISTS and is
+     * swept again, and NOTHING is ever written over a file this call did
+     * not create.                                                          */
     rc = fin_stat(sd, tmp_path, &te, &td, &tsz);
     if (rc != VDOG_OK) {
         return rc;
     }
-    if (te != 0u && (td != 0u || tsz != (uint64_t)measured)) {
+    if (te != 0u) {
+        rc = vdog_sd_remove(sd, tmp_path);
+        if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
+            return rc; /* an uncleareable residue: publish NOTHING          */
+        }
+    }
+    rc = vdog_sd_open_recording(sd, tmp_path, 1u, 1u, &h);
+    if (rc == VDOG_ERR_SD_EXISTS) { /* raced in since the probe: drop and
+                                     * re-create once, never truncate        */
         rc = vdog_sd_remove(sd, tmp_path);
         if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
             return rc;
         }
-        te = 0u;
-    }
-    if (te == 0u) {
         rc = vdog_sd_open_recording(sd, tmp_path, 1u, 1u, &h);
-        if (rc == VDOG_ERR_SD_EXISTS) { /* raced since the probe: drop and
-                                         * re-probe once, never truncate      */
-            rc = vdog_sd_remove(sd, tmp_path);
-            if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
-                return rc;
-            }
-            rc = vdog_sd_open_recording(sd, tmp_path, 1u, 1u, &h);
-        }
-        if (rc != VDOG_OK) {
-            return rc;
-        }
+    }
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    {
         mo_init(&out, FIN_SINK_WRITE, sd, &h);
         fin_compose(&out, job, total);
         if (out.err == VDOG_OK) {
             out.err = mo_flush(&out);
         }
         if (out.err == VDOG_OK) {
-            out.err = vdog_sd_flush(sd, &h);
+            out.err = vdog_sd_flush(sd, &h); /* synced BEFORE the rename    */
         }
         rc = vdog_sd_close(sd, &h);
         if (out.err == VDOG_OK) {
@@ -662,7 +685,7 @@ int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
     if (sd == NULL || cat == NULL || cat->sd != sd) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = fin_validate(job, &total);
+    rc = fin_validate(job, cat, &total);
     if (rc != VDOG_OK) {
         fin_fail(&res, out, VDOG_PUB_AT_VALIDATE, rc);
         return rc;
@@ -809,7 +832,22 @@ int vdog_catalog_drain(vdog_segment_t *w, vdog_sd_t *sd,
         job.final = &f;
         job.firmware_version = firmware_version;
         job.hardware_revision = hardware_revision;
-        job.dropped_frames_total = f.dropped_frames + capture_drops;
+        /* [R1-7] The merged drop total is SNAPSHOTED per clip_id for the
+         * life of the queue entry. A live capture-drop counter that moves
+         * between drain passes must not be able to change the canonical
+         * manifest bytes of a clip whose steps 4-5 already published —
+         * otherwise the byte comparison rejects its OWN record and the
+         * entry strands forever. The snapshot clears when the record is
+         * consumed, or when the queue head moves on without it.            */
+        if (cat->have_drops != 0u && strcmp(cat->drain_id, f.clip_id) != 0) {
+            cat->have_drops = 0u; /* abandoned: recompute honestly          */
+        }
+        if (cat->have_drops == 0u) {
+            memcpy(cat->drain_id, f.clip_id, sizeof(cat->drain_id));
+            cat->drain_drops = f.dropped_frames + capture_drops;
+            cat->have_drops = 1u;
+        }
+        job.dropped_frames_total = cat->drain_drops;
         for (attempt = 0u; attempt <= max_retries; ++attempt) {
             /* [Q8] The card leaving QUALIFIED aborts the WHOLE drain at
              * once: a retry against a dead card can only lie.              */
@@ -830,7 +868,8 @@ int vdog_catalog_drain(vdog_segment_t *w, vdog_sd_t *sd,
         }
         vdog_segment_finalized_consume(w); /* ONLY after the WHOLE record
                                             * is published [§6.1]            */
+        cat->have_drops = 0u; /* [R1-7] entry consumed: snapshot released   */
+        cat->drain_id[0] = '\0';
     }
     return VDOG_OK; /* the caller's budget is spent; the queue is unchanged */
 }
-

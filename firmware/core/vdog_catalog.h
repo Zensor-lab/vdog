@@ -17,10 +17,21 @@
  *    "close_reason":S,"recovered":false,"crc32":"xxxxxxxx"}
  *
  * Read-time rule that enforces the plan's acceptance line "incomplete
- * clips never appear": a page emits a clip line ONLY when the clip's
- * manifest.json is proven present (a regular file within the frozen size
- * window [128, 16384]); reserve/malformed/bad-crc lines are skipped and
- * counted, never emitted, never fatal. Ordering is journal append order
+ * clips never appear": a page emits a clip line ONLY when the clip is
+ * proven COMPLETE on the card [R1-3] —
+ *   1. manifest.json is a regular file inside the frozen size window
+ *      [128, 16384] AND streams through the canonical media-v1 grammar,
+ *      with the identity the journal line claims (v, clip_id, boot_id
+ *      prefix, capture_order, frame_count, recovered=false) and file
+ *      sizes whose sum is the journal's "bytes" [B4]; then
+ *   2. BOTH media files exist as regular NON-DIRECTORY files with exactly
+ *      the byte counts the manifest declares (video.mjpg = payload,
+ *      frames.jsonl = index).
+ * NO media rehash happens on a page read (firmware.md:108 — the digests
+ * are the writer's streamed facts, validated once at publication); a page
+ * therefore proves presence + declared size, never content.
+ * Reserve/malformed/bad-crc lines are skipped and counted, never emitted,
+ * never fatal. Ordering is journal append order
  * (publication order) — device-v1.yaml promises no between-pages
  * stability, so clients dedupe by immutable IDs; the cursor matches the
  * EXACT clip_id position (never strcmp-ordering: <32hex-boot>-<seq> is
@@ -51,6 +62,10 @@ extern "C" {
 #define VDOG_CATALOG_CLIPS_DIR    "clips"
 #define VDOG_CATALOG_MANIFEST_NAME "manifest.json"
 #define VDOG_CATALOG_ACTIVE_NAME   "active.json"
+/* The two media files a page proves beside the manifest [R1-3] (the frozen
+ * media-v1 names; the finalizer renames exactly these into place). */
+#define VDOG_CATALOG_PAYLOAD_NAME  "video.mjpg"
+#define VDOG_CATALOG_INDEX_NAME    "frames.jsonl"
 
 /* Frozen-contract bounds (this plan §4.3 [H2]). */
 #define VDOG_CATALOG_PAGE_DEFAULT 50u  /* device-v1.yaml LimitDevice default */
@@ -59,6 +74,10 @@ extern "C" {
 #define VDOG_CATALOG_MANIFEST_MAX 16384u /* media-format.md manifest ceiling */
 #define VDOG_CATALOG_LINE_MAX     512u /* one journal line incl. newline     */
 #define VDOG_CATALOG_CHUNK        512u /* the one RAM window for all scans   */
+/* [R1-6] Bound on the number of <root>clips/ entries the reservation seed
+ * probes for a live active.json. The scan is O(1) RAM (one chunk window,
+ * one dirent at a time) and this bounds its TIME on a pathological card. */
+#define VDOG_CATALOG_ACTIVE_SCAN_MAX 4096u
 
 /* Disjoint Stage 1.6 error block [M1]: -100..-119 (verified disjoint
  * against every landed -1..-97 code; the pairwise-distinct host test
@@ -71,12 +90,18 @@ extern "C" {
 typedef struct {
     uint64_t journal_append_fails; /* write/sync failures (truncated back) */
     uint64_t journal_pending;      /* published-but-unjournaled outcomes   */
-    uint64_t torn_lines;           /* journal tails healed by '\n' prepend */
+    uint64_t torn_lines;           /* [R1-4] torn (no-LF) tails DISCARDED by
+                                    * truncating back to the last '\n' — a
+                                    * torn fragment never becomes a line    */
     uint64_t bad_lines;            /* malformed / bad-crc lines SKIPPED     */
     uint64_t cursor_expired;       /* cursors no longer in the journal      */
     uint64_t stale_active_count;   /* non-fatal active.json remove failures */
     uint64_t publishes;            /* full publications completed           */
     uint64_t republishes;          /* idempotent re-publications absorbed   */
+    uint64_t active_seed_claims;   /* [R1-6] orders the active.json fallback
+                                    * raised the reservation cursor by      */
+    uint64_t unproven_rows;        /* [R1-3] journal rows the page scan
+                                    * refused: no valid manifest/media      */
 } vdog_catalog_metrics_t;
 
 /* Caller-owned instance (zero-initialize or vdog_catalog_init). */
@@ -85,6 +110,15 @@ typedef struct {
     char prefix[VDOG_SD_PATH_MAX + 1u]; /* storage root, trailing '/' kept  */
     uint64_t next_order;   /* valid only when have_order != 0               */
     uint8_t  have_order;
+    uint8_t  root_ready;   /* [R1-5] the storage root is known to exist     */
+    /* [R1-7] The per-clip merged drop total SNAPSHOTED for the queue head,
+     * so a live capture-drop counter that moves between drain passes can
+     * never change the canonical manifest bytes of an ALREADY-published
+     * clip (steps 4-5 would reject it and strand the record). Keyed by
+     * clip_id; cleared when the head is consumed or abandoned.            */
+    char     drain_id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t drain_drops;
+    uint8_t  have_drops;
     vdog_catalog_metrics_t metrics;
 } vdog_catalog_t;
 
@@ -137,16 +171,21 @@ int vdog_catalog_reserve_order(void *ctx, uint64_t *out_order);
 
 /* Append the clip's journal line AFTER its manifest is published
  * (finalizer step 6; the order is part of the crash contract). [B6]:
- * write/sync failure truncates back to the pre-append size; a prior
- * crash's torn tail (last byte not '\n') is healed with a leading
- * newline; a clip line already committed for this clip_id is absorbed
- * (whole-job retry never duplicates a line). total_bytes MUST be
- * payload_bytes + index_bytes (overflow-checked [B4]). */
+ * write/sync failure truncates back to the pre-append size (and ONLY then
+ * — [R1-2] a failed size probe before any mutation truncates NOTHING, the
+ * journal keeps every byte); a prior crash's torn tail (last byte not
+ * '\n') is DISCARDED by truncating back to the last '\n' boundary BEFORE
+ * the append, so [R1-4] a torn fragment can never be healed into a second
+ * valid copy of a record; a clip line already committed for this clip_id
+ * is absorbed (whole-job retry never duplicates a line). total_bytes MUST
+ * be payload_bytes + index_bytes (overflow-checked [B4]). */
 int vdog_catalog_append(vdog_sd_t *sd, vdog_catalog_t *cat,
                         const vdog_segment_final_t *final,
                         uint64_t total_bytes);
 
-/* One bounded, manifest-proven page [H2][H3][Q2a]. limit 0 or >
+/* One bounded, COMPLETENESS-proven page [H2][H3][Q2a][R1-3]: every row
+ * requires the canonical manifest (identity-matched to the journal line)
+ * AND both media files at the declared sizes. limit 0 or >
  * VDOG_CATALOG_PAGE_MAX, or cap < limit, refuse with
  * VDOG_ERR_INVALID_ARG before any I/O; a cursor whose syntax is not a
  * clip_id refuses the same way BEFORE any I/O; a well-formed cursor no
@@ -159,6 +198,15 @@ int vdog_catalog_page(vdog_sd_t *sd, vdog_catalog_t *cat,
 /* Convenience for the §9.2 gate + tests: the exact journal path. */
 int vdog_catalog_journal_path(const vdog_catalog_t *cat, char *out,
                               size_t cap);
+
+/* The ONE canonical clip directory this catalog reads
+ * (<root>clips/<clip_id>/, no trailing separator). [R1-8] The finalizer
+ * validates a publication against THIS builder before it touches the disk:
+ * a record naming any sibling directory could never be read back by a
+ * page, so it refuses with VDOG_ERR_INVALID_ARG and zero driver calls.
+ * 0 on success, -1 when the derivation would not fit cap. */
+int vdog_catalog_clip_dir_path(const vdog_catalog_t *cat, const char *clip_id,
+                               char *out, size_t cap);
 
 #ifdef __cplusplus
 }

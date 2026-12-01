@@ -44,6 +44,23 @@ static inline void pub_up_root(vdog_catalog_t *cat)
     }
 }
 
+/* The [R1-5] BLANK-CARD shape: the card is up and QUALIFIED and the catalog
+ * is initialised, but NOTHING under the storage root has ever been created
+ * — no /vdog, no /vdog/v1, no clips/. The catalog must still be able to give
+ * its first durable reservation, and it may create its own journal's root
+ * ONLY through the sd core's configured-prefix primitive (never a mkdir of a
+ * clip directory [M3]). */
+static inline void pub_up_root_bare(vdog_catalog_t *cat)
+{
+    ffs_reset();
+    seg_up_card_mode(PUB_ROOT_PREFIX);
+    if (cat != NULL) {
+        memset(cat, 0, sizeof(*cat));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_catalog_init(cat, seg_sd(), PUB_ROOT_PREFIX));
+    }
+}
+
 static inline void pub_journal(char *out, size_t cap)
 {
     TEST_ASSERT_TRUE(strlen(PUB_ROOT_PREFIX) + strlen("catalog.jsonl") + 1u <=
@@ -92,10 +109,9 @@ static void pub_fill_common(vdog_segment_final_t *f, const char *boot,
     memcpy(f->clip_id, boot, 32u);
     f->clip_id[32] = '-';
     for (i = 0u; i < 8u; ++i) {
-        hex[7u - i] = (char)('0' + (char)((seq / (1u << (4u * i))) % 16u));
-        if (hex[7u - i] > '9') {
-            hex[7u - i] = (char)(hex[7u - i] - '0' + 'a');
-        }
+        unsigned d = (seq / (1u << (4u * i))) % 16u;
+
+        hex[7u - i] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
     }
     memcpy(&f->clip_id[33], hex, 8u);
     f->clip_id[41] = '\0';

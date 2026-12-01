@@ -868,6 +868,53 @@ static int path_is_clean(const vdog_sd_t *sd, const char *path)
     return 1;
 }
 
+/* [R1-9] The CONFIGURED prefix gets the SAME canonical-name hygiene every
+ * caller-supplied path gets: a component the pinned FatFs normalizes
+ * ("vdog ", "vdog.", " vdog", "FOO~1", a control byte) is a CONFIGURATION
+ * alias, and the prefix-EQUALITY fast paths of dir_open/stat compare
+ * strings — without this check a malformed config would hand the driver a
+ * name the open-path ledger could not recognise later. vdog_sd_ensure_prefix
+ * runs the identical walk before it creates anything [R1-M1]. */
+static int prefix_is_canonical(const char *pfx)
+{
+    size_t n;
+
+    if (pfx == NULL || pfx[0] != '/') {
+        return 0;
+    }
+    for (n = 0u; pfx[n] != '\0'; ++n) {
+        if (pfx[n] == '\\') {
+            return 0; /* no backslash faces */
+        }
+    }
+    if (n > (size_t)VDOG_SD_PATH_MAX) {
+        return 0;
+    }
+    n = 0u;
+    while (pfx[n] != '\0') {
+        size_t start;
+
+        if (pfx[n] != '/') {
+            return 0; /* absolute only */
+        }
+        if (pfx[n + 1u] == '\0') {
+            break; /* trailing separator: the walk is complete */
+        }
+        if (pfx[n + 1u] == '/') {
+            return 0; /* empty element "//" */
+        }
+        start = n + 1u;
+        while (pfx[n + 1u] != '\0' && pfx[n + 1u] != '/') {
+            n++;
+        }
+        if (!name_elem_is_canonical(pfx, start, n + 1u)) {
+            return 0;
+        }
+        n++; /* step over the separator (or finish) */
+    }
+    return 1;
+}
+
 static int path_under_prefix(const vdog_sd_t *sd, const char *path)
 {
     const char *pfx = sd->cfg.record_prefix;
@@ -1033,6 +1080,14 @@ int vdog_sd_init(vdog_sd_t *sd, const vdog_sd_config_t *cfg)
     if (sd->cfg.record_prefix == NULL) {
         sd->cfg.record_prefix = VDOG_SD_RECORD_PREFIX;
     }
+    /* [R1-9] ONE pure verdict per session: every driver-facing path that
+     * could otherwise be answered by prefix EQUALITY (dir_open, stat)
+     * requires it, so a malformed configured prefix never reaches the
+     * driver. A malformed prefix still configures (the [R1-M1] pinned
+     * contract: it refuses at USE with zero side effects), it simply gets
+     * no fast path. */
+    sd->prefix_clean =
+        (uint8_t)(prefix_is_canonical(sd->cfg.record_prefix) != 0 ? 1u : 0u);
     vdog_sd_led_init(&sd->led);
     sd->state = VDOG_SD_READY;
     return VDOG_OK;
@@ -2304,6 +2359,11 @@ static int path_eq_prefix(const vdog_sd_t *sd, const char *path)
      * case-insensitive — canonicalise both sides by stripping trailing
      * '/' and compare the whole string (an early stop at '/' would make
      * every absolute prefix match only the empty path).                    */
+    if (sd->prefix_clean == 0u) {
+        return 0; /* [R1-9] a malformed configured prefix gets NO
+                   * prefix-equality fast path: it falls through to the
+                   * strict hygiene + descendant gate and refuses there.  */
+    }
     pfx = sd->cfg.record_prefix;
     a = strlen(pfx);
     while (a > 0u && pfx[a - 1u] == '/') {
@@ -2432,7 +2492,12 @@ int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out)
         sd->stats.refused_prequal += 1u;
         return VDOG_ERR_SD_NOT_QUALIFIED;
     }
-    if (sd->cfg.drv->dir_open == NULL) {
+    if (sd->cfg.drv->dir_open == NULL || sd->cfg.drv->dir_read == NULL ||
+        sd->cfg.drv->dir_close == NULL) {
+        /* [R1-12] Enumeration is PAIRED: opening a handle the driver can
+         * never close would strand a slot (and its ledger path, which
+         * blocks rename/remove) for the rest of the session. Zero driver
+         * calls, and the table stays untouched.                          */
         return VDOG_ERR_SD_NO_ENTRY; /* no faked enumeration primitive     */
     }
     for (i = 0u; i < VDOG_SD_MAX_DIRS; ++i) {
@@ -2509,6 +2574,15 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
          * (a driver that forgot the NUL cannot overrun), drop "." / "..",
          * then the SAME canonical-element rule the path hygiene gate uses
          * — a foreign card's hostile names degrade to skip-and-count.    */
+        if (e.overlong != 0u) {
+            /* [R1-14] The adapter/volume could not represent this entry's
+             * name in name[] (LFN reaches 255). The bytes are NOT
+             * authoritative, so they are never matched, returned or
+             * truncated into a WRONG name — but the entry still counts:
+             * the card is hostile, and the count is the evidence.        */
+            sd->stats.dir_bad_names += 1u;
+            continue;
+        }
         n = 0u;
         while (n < VDOG_SD_NAME_MAX && e.name[n] != '\0') {
             n++;

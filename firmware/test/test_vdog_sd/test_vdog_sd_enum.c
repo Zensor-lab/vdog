@@ -41,6 +41,12 @@ static void enum_mount(void)
     TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&E_SD));
 }
 
+static void enum_down(void)
+{
+    (void)vdog_sd_unmount(&E_SD); /* idempotent from every state           */
+    (void)vdog_sd_shutdown(&E_SD);
+}
+
 /* re-point the ALREADY-INITED core at a mutated copy of the fake's
  * vtable (the core snapshots cfg at init, so E_CFG alone changes nothing). */
 typedef void (*drv_mutator)(vdog_sd_driver_t *);
@@ -549,4 +555,185 @@ void test_enum_teardown_releases_open_dirs(void)
     /* and the stale handles are dead afterwards                           */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_HANDLE,
                           vdog_sd_dir_read(&E_SD, &d[0], &e, &found));
+}
+
+/* ===================== [R1-12] enumeration is PAIRED =================== */
+/* A driver that can open a dir but can never close it would strand a slot
+ * (and the ledger path that blocks rename/remove) for the rest of the
+ * session, so vdog_sd_dir_open requires dir_open AND dir_read AND dir_close
+ * to exist — and refuses with VDOG_ERR_SD_NO_ENTRY and ZERO driver calls.  */
+
+static void no_dir_open(vdog_sd_driver_t *d) { d->dir_open = NULL; }
+static void no_dir_read(vdog_sd_driver_t *d) { d->dir_read = NULL; }
+static void no_dir_close(vdog_sd_driver_t *d) { d->dir_close = NULL; }
+
+static void expect_unpaired_refusal(drv_mutator mut)
+{
+    vdog_sd_dir_t d;
+    unsigned opens, closes;
+
+    use_drv(mut);
+    opens = FAKE_SD.dir_open_calls;
+    closes = FAKE_SD.dir_close_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_ENTRY,
+                          vdog_sd_dir_open(&E_SD, E_CLIPS, &d));
+    /* ZERO driver traffic, no slot taken, the card is still usable.       */
+    TEST_ASSERT_EQUAL_UINT(opens, FAKE_SD.dir_open_calls);
+    TEST_ASSERT_EQUAL_UINT(closes, FAKE_SD.dir_close_calls);
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&E_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&E_SD));
+    use_drv(amputate); /* the stock table enumerates again                  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&E_SD, E_CLIPS, &d));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&E_SD, &d));
+}
+
+void test_enum_partial_vtable_is_no_entry(void)
+{
+    /* ONE mount, three amputations: the fake volume persists across a
+     * re-mount, so re-seeding it mid-case is not the contract here.       */
+    enum_mount();
+    seed_tree();
+    expect_unpaired_refusal(no_dir_open);
+    expect_unpaired_refusal(no_dir_read);
+    expect_unpaired_refusal(no_dir_close);
+}
+
+/* ================== [R1-14] the overlong flag is carried =============== */
+/* The adapter cannot fit a 255-byte LFN into vdog_sd_dirent_t's name[64].
+ * It must NOT silently drop the entry (the count is the evidence that the
+ * volume is hostile) and must NOT hand out a truncated lie: it yields the
+ * entry with overlong = 1, and the CORE skips and counts it.              */
+
+static unsigned ov_index;
+static unsigned ov_reads;
+
+static int ov_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out)
+{
+    (void)ctx;
+    (void)path;
+    ov_index = 0u;
+    ov_reads = 0u;
+    *out = 7u;
+    return VDOG_SD_DRV_OK;
+}
+
+static int ov_dir_read(void *ctx, vdog_sd_dir_id_t id,
+                       vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+{
+    static char junk[VDOG_SD_NAME_MAX];
+    size_t i;
+
+    (void)ctx;
+    (void)id;
+    ov_reads++;
+    if (ov_index >= 2u) {
+        *out_found = 0u; /* EOF after the two unrepresentable entries       */
+        return VDOG_SD_DRV_OK;
+    }
+    for (i = 0u; i < sizeof(junk); ++i) {
+        junk[i] = (char)('a' + (int)((i + ov_index) % 26u));
+    }
+    memcpy(out_entry->name, junk, sizeof(junk)); /* a 63-byte LIE           */
+    out_entry->overlong = 1u;
+    out_entry->is_dir = (ov_index == 0u) ? 1u : 0u;
+    out_entry->size = 12345ull;
+    ov_index++;
+    *out_found = 1u;
+    return VDOG_SD_DRV_OK;
+}
+
+static int ov_dir_close(void *ctx, vdog_sd_dir_id_t id)
+{
+    (void)ctx;
+    (void)id;
+    return VDOG_SD_DRV_OK;
+}
+
+static void overlong_drv(vdog_sd_driver_t *d)
+{
+    d->dir_open = ov_dir_open;
+    d->dir_read = ov_dir_read;
+    d->dir_close = ov_dir_close;
+}
+
+void test_enum_overlong_flag_counts_and_skips(void)
+{
+    vdog_sd_dir_t dir;
+    vdog_sd_dirent_t e;
+    vdog_sd_stats_t m0, m1;
+    uint8_t found;
+    unsigned reads;
+
+    enum_mount();
+    seed_tree();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&E_SD, &m0));
+    use_drv(overlong_drv);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&E_SD, E_CLIPS, &dir));
+    (void)reads;
+    ov_reads = 0u;
+    /* every raw entry is an overlong lie: the core skips and counts them
+     * inside its bounded scan and answers the honest EOF.                  */
+    found = 0xFFu;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_read(&E_SD, &dir, &e, &found));
+    TEST_ASSERT_EQUAL_UINT(0u, found);
+    TEST_ASSERT_TRUE(ov_reads >= 3u); /* two lies + the honest EOF          */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&E_SD, &dir));
+    use_drv(amputate);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&E_SD, &m1));
+    TEST_ASSERT_EQUAL_UINT32(m0.dir_bad_names + 2u, m1.dir_bad_names);
+}
+
+/* ================== [R1-9] a malformed configured prefix ================ */
+/* dir_open and vdog_sd_stat are the two ops that also accept the prefix
+ * directory ITSELF, comparing the caller's path to the CONFIGURED prefix.
+ * The configured prefix therefore gets the same canonical-name verdict
+ * every caller path gets: a malformed one reaches neither the driver nor
+ * the volume — and the read ops keep answering refusals with ZERO calls.  */
+
+void test_enum_malformed_configured_prefix_zero_calls(void)
+{
+    vdog_sd_dir_t d;
+    vdog_sd_stat_t st;
+    unsigned opens, stats, makes;
+
+    enum_down();
+    memset(&E_SD, 0, sizeof(E_SD));
+    memset(&E_CFG, 0, sizeof(E_CFG));
+    fake_sd_fill_config(&E_CFG, 1024u);
+    E_CFG.record_prefix = "/vdog/v~1/"; /* an 8.3 alias: FatFs would
+                                         * normalize it — a configuration
+                                         * lie, not a recording directory    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&E_SD, &E_CFG));
+    fake_sd_bind_core(&E_SD);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&E_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&E_SD));
+    /* the verdict itself: exactly one pure walk happened at init           */
+    TEST_ASSERT_EQUAL_UINT8(0u, E_SD.prefix_clean);
+
+    opens = FAKE_SD.dir_open_calls;
+    stats = FAKE_SD.stat_calls;
+    makes = FAKE_SD.dir_make_calls;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_dir_open(&E_SD, "/vdog/v~1", &d));
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+                          vdog_sd_dir_open(&E_SD, "/vdog/v~1/clips", &d));
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_stat(&E_SD, "/vdog/v~1", &st));
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+                          vdog_sd_stat(&E_SD, "/vdog/v~1/catalog.jsonl", &st));
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sd_ensure_prefix(&E_SD));
+    TEST_ASSERT_EQUAL_UINT(opens, FAKE_SD.dir_open_calls);   /* ZERO driver */
+    TEST_ASSERT_EQUAL_UINT(stats, FAKE_SD.stat_calls);
+    TEST_ASSERT_EQUAL_UINT(makes, FAKE_SD.dir_make_calls);   /* nothing made*/
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&E_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&E_SD));
+
+    /* POSITIVE control: the same calls on a CLEAN prefix do reach the
+     * driver — the refusal above is the prefix verdict, not a broken op.  */
+    enum_down();
+    enum_mount();
+    seed_tree();
+    opens = FAKE_SD.dir_open_calls;
+    TEST_ASSERT_EQUAL_UINT8(1u, E_SD.prefix_clean);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&E_SD, E_ROOT, &d));
+    TEST_ASSERT_EQUAL_UINT(opens + 1u, FAKE_SD.dir_open_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&E_SD, &d));
 }

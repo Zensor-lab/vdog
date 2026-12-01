@@ -1386,8 +1386,23 @@ static int drv_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out_id)
     s_diag.last_file_err = (int)fr;
     if (fr == FR_NO_PATH) {
         /* ff.c collapses missing-path AND regular-file to FR_NO_PATH for
-         * opendir; ONE bounded stat tells them apart [H1]. */
-        if (f_stat(full, &info) == FR_OK && (info.fattrib & AM_DIR) == 0u) {
+         * opendir; ONE bounded stat tells them apart [H1]. [R1-13] That
+         * stat's OWN verdict is load-bearing: a fatal face (disk layer,
+         * transport, write-protect, corrupt FS) must surface as the fault
+         * it is and may NEVER be laundered into NOT_FOUND — "the clips
+         * tree is not here" is exactly the lie that lets a page report an
+         * EMPTY card while the volume is actually dying. Only an honest
+         * second "also not there" keeps the opendir answer.            */
+        const FRESULT sfr = f_stat(full, &info);
+
+        s_diag.last_file_err = (int)sfr;
+        if (sfr != FR_OK) {
+            const int src = map_fr_file(sfr);
+
+            if (src != VDOG_SD_DRV_NOT_FOUND) {
+                return src; /* fatal / refused: the core's fail-closed path */
+            }
+        } else if ((info.fattrib & AM_DIR) == 0u) {
             return VDOG_SD_DRV_DENIED; /* a file, not a directory          */
         }
     }
@@ -1432,11 +1447,31 @@ static int drv_dir_read(void *ctx, vdog_sd_dir_id_t id,
              (info.fname[1] == '.' && info.fname[2] == '\0'))) {
             continue; /* the pinned ff.c never yields these anyway          */
         }
-        if (strlen(info.fname) >= VDOG_SD_NAME_MAX) {
+        if (strlen(info.fname) >= (size_t)VDOG_SD_NAME_MAX) {
+            /* [R1-14] An LFN this struct cannot hold (FatFs reaches 255):
+             * the name bytes are NOT authoritative, so they are never
+             * handed out as a usable name — but the entry IS real and the
+             * core must be able to COUNT it. Yield it with overlong = 1
+             * (a truncated prefix, NUL-terminated, never matched by the
+             * core) instead of swallowing the evidence of a hostile card. */
+            size_t k;
+
+            for (k = 0u; k + 1u < (size_t)VDOG_SD_NAME_MAX; ++k) {
+                if (info.fname[k] == '\0') {
+                    break;
+                }
+                out_entry->name[k] = info.fname[k];
+            }
+            out_entry->name[k] = '\0';
+            out_entry->overlong = 1u;
+            out_entry->is_dir = ((info.fattrib & AM_DIR) != 0u) ? 1u : 0u;
+            out_entry->size = (uint64_t)info.fsize;
             s_diag.last_file_err = -1; /* skipped-overlong (observability) */
-            continue;
+            *out_found = 1u;
+            return VDOG_SD_DRV_OK;
         }
         strcpy(out_entry->name, info.fname); /* fits: length proved above   */
+        out_entry->overlong = 0u;
         out_entry->is_dir = ((info.fattrib & AM_DIR) != 0u) ? 1u : 0u;
         out_entry->size = (uint64_t)info.fsize;
         *out_found = 1u;

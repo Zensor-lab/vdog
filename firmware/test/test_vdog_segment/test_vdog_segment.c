@@ -531,7 +531,14 @@ void test_cat_reserve_needs_qualified(void);
 void test_cat_append_line_is_canonical_and_dedupes(void);
 void test_cat_append_clock_unknown_line(void);
 void test_cat_append_rejects_bad_claims(void);
-void test_cat_append_heals_torn_tail(void);
+void test_cat_append_discards_torn_tail(void);
+void test_cat_append_size_failure_never_zeroes_journal(void);
+void test_cat_reserve_creates_its_own_root(void);
+void test_cat_seed_honours_live_active_json(void);
+void test_cat_page_refuses_same_size_forgery(void);
+void test_cat_page_proves_a_row_split_across_the_chunk_edge(void);
+void test_cat_page_requires_both_media_at_declared_size(void);
+void test_cat_page_propagates_close_failure(void);
 void test_cat_append_survives_power_loss_shape(void);
 void test_cat_page_requires_manifest_proof(void);
 void test_cat_page_bytes_match_the_frozen_backend_fixture(void);
@@ -560,6 +567,10 @@ void test_fin_step_seven_remove_failure_is_nonfatal(void);
 void test_fin_catalog_failure_then_retry(void);
 void test_fin_drain_publishes_the_whole_queue(void);
 void test_fin_drain_retry_budget_is_bounded_and_retains(void);
+void test_fin_never_trusts_same_size_tmp_residue(void);
+void test_fin_refuses_noncanonical_clip_dir(void);
+void test_fin_drain_snapshots_drops_per_clip(void);
+void test_fin_publish_reads_track_journal_size(void);
 void test_fin_drain_aborts_when_card_not_qualified(void);
 void test_fin_publish_needs_a_qualified_card(void);
 void test_fin_publish_op_count_is_pinned(void);
@@ -666,17 +677,24 @@ void test_catalog_cpp_smoke(void);
     X(test_cat_append_line_is_canonical_and_dedupes)                          \
     X(test_cat_append_clock_unknown_line)                                     \
     X(test_cat_append_rejects_bad_claims)                                     \
-    X(test_cat_append_heals_torn_tail)                                        \
+    X(test_cat_append_discards_torn_tail)                                     \
+    X(test_cat_append_size_failure_never_zeroes_journal)                      \
+    X(test_cat_reserve_creates_its_own_root)                                  \
+    X(test_cat_seed_honours_live_active_json)                                 \
     X(test_cat_append_survives_power_loss_shape)                              \
     X(test_cat_page_requires_manifest_proof)                                  \
     X(test_cat_page_bytes_match_the_frozen_backend_fixture)                   \
     X(test_cat_page_manifest_size_window)                                     \
+    X(test_cat_page_refuses_same_size_forgery)                                \
+    X(test_cat_page_proves_a_row_split_across_the_chunk_edge)                 \
+    X(test_cat_page_requires_both_media_at_declared_size)                     \
     X(test_cat_page_manifest_may_not_be_a_directory)                          \
     X(test_cat_page_paging_and_cursor)                                        \
     X(test_cat_page_arg_refusals_zero_io)                                     \
     X(test_cat_cursor_expired_is_distinct)                                    \
     X(test_cat_page_survives_garbage_lines)                                   \
     X(test_cat_no_handle_or_dir_leaks)                                        \
+    X(test_cat_page_propagates_close_failure)                                 \
     X(test_cat_journal_path_and_names)                                        \
     X(test_fin_manifest_matches_baseline_fixture)                             \
     X(test_fin_manifest_matches_clock_unknown_fixture)                        \
@@ -695,6 +713,10 @@ void test_catalog_cpp_smoke(void);
     X(test_fin_catalog_failure_then_retry)                                    \
     X(test_fin_drain_publishes_the_whole_queue)                               \
     X(test_fin_drain_retry_budget_is_bounded_and_retains)                     \
+    X(test_fin_never_trusts_same_size_tmp_residue)                            \
+    X(test_fin_refuses_noncanonical_clip_dir)                                 \
+    X(test_fin_drain_snapshots_drops_per_clip)                                \
+    X(test_fin_publish_reads_track_journal_size)                              \
     X(test_fin_drain_aborts_when_card_not_qualified)                          \
     X(test_fin_publish_needs_a_qualified_card)                                \
     X(test_fin_publish_op_count_is_pinned)                                                          \

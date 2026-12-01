@@ -1738,6 +1738,113 @@ void test_adapter_enum_seam_forwards_the_production_vtable(void)
     esp_sd_stub_f_stat_rc = 0;
 }
 
+/* [R1-14] through the PRODUCTION seam: an LFN the dirent struct cannot
+ * hold is never silently dropped by the adapter (the count is the evidence
+ * that the volume is hostile) and never handed out truncated. The adapter
+ * yields it with overlong = 1; the core skips it and counts it.           */
+void test_adapter_enum_overlong_counts_through_vtable(void)
+{
+    vdog_sd_dir_t d;
+    vdog_sd_dirent_t e;
+    vdog_sd_stats_t m;
+    uint8_t found;
+    int n = 0;
+    int saw_good = 0;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/recordings"));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/recordings/clips"));
+    TEST_ASSERT_TRUE(fake_sd_seed_file("/recordings/clips/keep.bin",
+                                       (const uint8_t *)"k", 1u) >= 0);
+    /* 70 and 100 bytes: both beyond VDOG_SD_NAME_MAX (64), both inside the
+     * 255-byte LFN the pinned FatFs model serves.                          */
+    TEST_ASSERT_TRUE(fake_sd_seed_file(
+                         "/recordings/clips/"
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+                         (const uint8_t *)"x", 2u) >= 0);
+    TEST_ASSERT_TRUE(fake_sd_seed_file(
+                         "/recordings/clips/"
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                         "bbbbbbbbbbbbbb.bin",
+                         (const uint8_t *)"y", 3u) >= 0);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&A.core, &m));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&A.core,
+                                                    "/recordings/clips", &d));
+    for (;;) {
+        found = 0xFFu;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_sd_dir_read(&A.core, &d, &e, &found));
+        if (found == 0u) {
+            break;
+        }
+        TEST_ASSERT_TRUE(++n < 8);
+        TEST_ASSERT_EQUAL_UINT(0u, e.overlong); /* the core never yields one */
+        if (strcmp(e.name, "keep.bin") == 0) {
+            saw_good = 1;
+        } else {
+            TEST_FAIL_MESSAGE("an unrepresentable name was yielded");
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&A.core, &d));
+    TEST_ASSERT_TRUE(saw_good);
+    TEST_ASSERT_EQUAL_INT(1, n); /* the two lies never reached a caller     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&A.core, &m));
+    TEST_ASSERT_EQUAL_UINT32(2u, m.dir_bad_names); /* and BOTH were COUNTED */
+}
+
+/* [R1-13] drv_dir_open's FR_NO_PATH disambiguation must not launder a
+ * FAILING volume into "that directory is not here": the one bounded f_stat
+ * that tells a file from a missing path carries its own verdict, and a
+ * fatal face propagates as the fault it is.                               */
+void test_adapter_dir_open_propagates_fatal_stat(void)
+{
+    vdog_sd_dir_t d;
+    const vdog_sd_idf_diag_t *diag;
+    unsigned st_pre;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/recordings"));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/recordings/clips"));
+
+    /* an HONEST second "also not there": the opendir answer stands and the
+     * session keeps its qualification.                                     */
+    esp_sd_stub_f_opendir_rc = FR_NO_PATH;
+    esp_sd_stub_f_stat_rc = FR_NO_FILE;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NOT_FOUND,
+                          vdog_sd_dir_open(&A.core, "/recordings/clips", &d));
+    esp_sd_stub_f_opendir_rc = 0;
+    esp_sd_stub_f_stat_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&A.core));
+
+    /* the dying-card face: FR_NO_PATH from opendir AND a fatal f_stat.    */
+    st_pre = FAKE_SD.stat_calls;
+    esp_sd_stub_f_opendir_rc = FR_NO_PATH;
+    esp_sd_stub_f_stat_rc = FR_DISK_ERR;
+    {
+        const int rc = vdog_sd_dir_open(&A.core, "/recordings/clips", &d);
+        esp_sd_stub_f_opendir_rc = 0;
+        esp_sd_stub_f_stat_rc = 0;
+        TEST_ASSERT_NOT_EQUAL(VDOG_OK, rc);
+        /* NOT a miss, NOT a bounded refusal: the volume is failing and the
+         * caller must hear about it (a page that believed "nothing here"
+         * would report an EMPTY card over a dead volume).                  */
+        TEST_ASSERT_NOT_EQUAL(VDOG_ERR_SD_NOT_FOUND, rc);
+        TEST_ASSERT_NOT_EQUAL(VDOG_ERR_SD_DENIED, rc);
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_IO_FAULT, vdog_sd_state(&A.core));
+    }
+    TEST_ASSERT_EQUAL_UINT(st_pre + 1u, FAKE_SD.stat_calls); /* one probe   */
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&A.core)); /* no slot */
+    diag = vdog_sd_idf_diag();
+    TEST_ASSERT_NOT_NULL(diag);
+    TEST_ASSERT_EQUAL_INT((int)FR_DISK_ERR, diag->last_file_err);
+}
+
 #else /* ESP_PLATFORM: compile-only qualification (never run on target). */
 
 void test_adapter_second_owner_refused(void);
@@ -1813,5 +1920,7 @@ void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void) {}
 void test_adapter_aliased_unmount_pins_and_recycles_card(void) {}
 void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void) {}
 void test_adapter_enum_seam_forwards_the_production_vtable(void) {}
+void test_adapter_enum_overlong_counts_through_vtable(void) {}
+void test_adapter_dir_open_propagates_fatal_stat(void) {}
 
 #endif /* ESP_PLATFORM */

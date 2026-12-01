@@ -643,6 +643,96 @@ void test_fin_catalog_failure_then_retry(void)
     TEST_ASSERT_EQUAL_UINT(1u, journal_line_count());
 }
 
+/* ---- [R1-1] a leftover tmp is NEVER trusted, size included ------------- */
+
+void test_fin_never_trusts_same_size_tmp_residue(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_publish_result_t res;
+    FIN_RD_DECL(buf, 2048u);
+    char path[VDOG_SD_PATH_MAX + 32u];
+    int n;
+
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    /* THE [R1-1] regression: the crash left `manifest.json.tmp` holding
+     * EXACTLY the canonical length with ONE hex digit of the payload
+     * digest corrupted — same size, same grammar, a completion record for
+     * bytes that are not this clip's. Size equality is not evidence, so
+     * the residue is swept and the canonical bytes are written fresh; a
+     * pipeline that trusted the incumbent would rename the LIE into the
+     * clip as its immutable completion record.                            */
+    memcpy(buf, VDOG_FIX_MANIFEST_BASELINE, VDOG_FIX_MANIFEST_BASELINE_LEN);
+    {
+        static const char needle[] = "\"sha256\":\"";
+        char *q = strstr((char *)buf, needle);
+
+        TEST_ASSERT_NOT_NULL(q); /* the FIRST digest is the payload's       */
+        q += sizeof(needle) - 1u;
+        *q = (*q == '0') ? '1' : '0';
+    }
+    pub_path(path, sizeof(path), f.clip_dir, "manifest.json.tmp");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_file(path, buf,
+                                           VDOG_FIX_MANIFEST_BASELINE_LEN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    TEST_ASSERT_EQUAL_UINT32(VDOG_PUB_STEP_ALL, res.steps);
+    n = clip_read(&f, "manifest.json", buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT((int)VDOG_FIX_MANIFEST_BASELINE_LEN, n);
+    TEST_ASSERT_EQUAL_MEMORY(VDOG_FIX_MANIFEST_BASELINE, buf,
+                             VDOG_FIX_MANIFEST_BASELINE_LEN);
+    /* the residue is gone (nothing is renamed out of it, nothing keeps it) */
+    TEST_ASSERT_EQUAL_UINT(0u, clip_exists(&f, "manifest.json.tmp"));
+    TEST_ASSERT_EQUAL_UINT(1u, journal_line_count());
+    /* and the same clip re-runs clean: the tmp was never a prerequisite    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    TEST_ASSERT_EQUAL_UINT(1u, journal_line_count());
+}
+
+/* ---- [R1-8] the record must name THIS catalog's canonical directory ---- */
+
+void test_fin_refuses_noncanonical_clip_dir(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+
+    pub_up_root(&cat);
+    /* A SIBLING tree: the basename is still the clip_id, so the identity
+     * check alone passes, yet no page of THIS catalog can ever prove those
+     * bytes — the publication is refused before a single driver call.     */
+    pub_final_baseline(&f);
+    strcpy(f.clip_dir, "/vdog/v1/old/");
+    strcat(f.clip_dir, f.clip_id);
+    expect_refused(&cat, &f, 0ull, VDOG_ERR_INVALID_ARG);
+    /* another DEPTH under the same root is the same lie                    */
+    pub_final_baseline(&f);
+    strcpy(f.clip_dir, "/vdog/v1/clips/prev/");
+    strcat(f.clip_dir, f.clip_id);
+    expect_refused(&cat, &f, 0ull, VDOG_ERR_INVALID_ARG);
+    /* and the canonical spelling of ANOTHER catalog root: the verdict is
+     * against THIS catalog's derivation, not a global pattern.            */
+    pub_final_baseline(&f);
+    strcpy(f.clip_dir, "/vdog/v2/clips/");
+    strcat(f.clip_dir, f.clip_id);
+    expect_refused(&cat, &f, 0ull, VDOG_ERR_INVALID_ARG);
+    /* trailing separator: the derivation carries none                      */
+    pub_final_baseline(&f);
+    strcat(f.clip_dir, "/");
+    expect_refused(&cat, &f, 0ull, VDOG_ERR_INVALID_ARG);
+    /* POSITIVE control: the canonical derivation publishes.                */
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    {
+        vdog_publish_result_t res;
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+        TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    }
+}
+
 /* ---- D — the incremental cutover drain (§6.1, [Q8]) --------------------- */
 
 void test_fin_drain_publishes_the_whole_queue(void)
@@ -718,6 +808,53 @@ void test_fin_drain_retry_budget_is_bounded_and_retains(void)
                                                      0ull, 4u, 3u));
     TEST_ASSERT_EQUAL_UINT(1u, pub_queue_empty());
     TEST_ASSERT_EQUAL_UINT(1u, journal_line_count());
+}
+
+void test_fin_drain_snapshots_drops_per_clip(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    FIN_RD_DECL(buf, 2048u);
+    unsigned base;
+    int n;
+
+    pub_up_card(&cat);
+    pub_capture(1u, 2u, 400u); /* ONE handoff: manifest carries drops 0    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &f));
+    /* Pass 1: the manifest PUBLISHES (steps 4-5) and the journal append
+     * (step 6) dies, so the record is RETAINED with real bytes on the
+     * card. The merged total for this entry is captured drops + 5.        */
+    base = ffs_call_count(FFS_OP_WRITE);
+    FFS_fail_at[FFS_OP_WRITE] = (int)(base + 3u); /* the journal line      */
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_DENIED;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED,
+                          vdog_catalog_drain(seg_writer(), seg_sd(), &cat,
+                                             FIN_FW, FIN_HW, 5ull, 4u, 0u));
+    FFS_fail_at[FFS_OP_WRITE] = 0;
+    TEST_ASSERT_EQUAL_UINT(0u, pub_queue_empty());   /* RETAINED            */
+    TEST_ASSERT_EQUAL_UINT(1u, clip_exists(&f, "manifest.json"));
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.have_drops);     /* the snapshot is ON  */
+    n = clip_read(&f, "manifest.json", buf, sizeof(buf));
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"dropped_frames\":5"));
+    /* Pass 2: the LIVE drop counter has MOVED (5 -> 9). Re-deriving the
+     * total would compose "dropped_frames":9 against the bytes already on
+     * the card, the byte comparison would reject the clip's OWN record as
+     * a republish mismatch, and the entry would strand forever. The
+     * per-clip snapshot pins the first pass's total instead.              */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_drain(seg_writer(), seg_sd(), &cat,
+                                             FIN_FW, FIN_HW, 9ull, 4u, 3u));
+    TEST_ASSERT_EQUAL_UINT(1u, pub_queue_empty());   /* published + drained */
+    TEST_ASSERT_EQUAL_UINT8(0u, cat.have_drops);     /* released on consume */
+    TEST_ASSERT_EQUAL_UINT(1u, journal_line_count()); /* NEVER a second line */
+    n = clip_read(&f, "manifest.json", buf, sizeof(buf));
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"dropped_frames\":5"));
+    TEST_ASSERT_NULL(strstr((char *)buf, "\"dropped_frames\":9"));
+    TEST_ASSERT_EQUAL_UINT64(1ull, cat.metrics.publishes);
 }
 
 void test_fin_drain_aborts_when_card_not_qualified(void)
@@ -843,6 +980,117 @@ void test_fin_publish_op_count_is_pinned(void)
     pub_up_root(&cat);
     publish_sized(&cat, 7u, 7u, 7ull, 1007ull, 200ull, NULL);
     publish_sized(&cat, 8u, 8u, 8ull, 2000ull, 1500ull, t_steady);
+}
+
+/* ---- [R1-11] the ONLY journal-size dependence is the bounded scan ------ */
+/* A publication walks the journal TWICE through the ONE 512-byte window:
+ * the dedupe scan (ceil(bytes/512) chunk reads plus the chunk read that
+ * answers EOF) and the pre-append last-byte torn-tail probe. That is the
+ * whole growth law — reads = ceil(bytes/512) + 2 above an empty journal,
+ * ZERO reads when the journal does not exist yet — and every OTHER op is
+ * invariant, which is what keeps the cutover gap O(1) in the CLIP and
+ * linear (not quadratic) in the journal. bench_cutover_gap.py models this
+ * same law; the golden line length below is the second half of that
+ * contract (the bench's per-line byte count).                             */
+#define FIN_JOURNAL_LINE_BYTES 268u
+#define FIN_JOURNAL_CHUNK      512u
+
+void test_fin_publish_reads_track_journal_size(void)
+{
+    vdog_catalog_t cat;
+    char jpath[VDOG_SD_PATH_MAX + 8u];
+    unsigned snap[FFS_OP_COUNT];
+    uint32_t prev_pre = 0u; /* the journal size BEFORE the previous pass   */
+    unsigned k;
+#ifdef ESP_PLATFORM
+    const unsigned n = 8u; /* inline-file budget: the embedded image is
+                            * build-only here [M6]                          */
+#else
+    const unsigned n = 33u; /* crosses several 512 B boundaries             */
+#endif
+    /* the [§8] steady table; READ is the one class the journal moves.     */
+    static const unsigned t_steady[9] = {3u, 3u, 3u, 1u, 2u, 3u, 1u, 3u, 10u};
+    static const unsigned t_virgin[9] = {4u, 0u, 3u, 1u, 2u, 2u, 1u, 3u, 10u};
+
+    pub_up_card(&cat);
+    FFS_reclaim_enabled = 1; /* the clips recycle; the journal is pinned    */
+    for (k = 0u; k < n; ++k) {
+        vdog_segment_final_t f;
+        vdog_publish_result_t res;
+        ffs_node_t *jn;
+        uint32_t pre = 0u;
+        unsigned reads_want;
+
+        pub_final_simple(&f, k, k, (uint64_t)k);
+        pub_seed_handoff(&f, 1);
+        pub_journal(jpath, sizeof(jpath));
+        jn = ffs_find(jpath);
+        if (jn != NULL) {
+            pre = jn->size;
+        }
+        if (k == 0u) {
+            ffs_pin_node("/vdog");
+            ffs_pin_node("/vdog/v1");
+            ffs_pin_node("/vdog/v1/clips");
+        } else {
+            /* The bench models the journal as LINES x a PINNED nominal
+             * line; the ONE honest golden is the canonical first line
+             * (a single-digit order, all fields at their fixed width).
+             * Every other line only has to stay inside the pinned record
+             * window, which is what keeps the model's slope honest.      */
+            const uint32_t delta = pre - prev_pre;
+
+            if (k == 1u) {
+                TEST_ASSERT_EQUAL_UINT(FIN_JOURNAL_LINE_BYTES, pre);
+            }
+            TEST_ASSERT_TRUE(delta > 0u);
+            TEST_ASSERT_TRUE(delta <= VDOG_CATALOG_LINE_MAX + 1u);
+        }
+        reads_want = (pre == 0u)
+                         ? 0u
+                         : (pre + FIN_JOURNAL_CHUNK - 1u) / FIN_JOURNAL_CHUNK +
+                               2u;
+        ffs_counters_snapshot(snap);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+        TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+        if (k == 0u) {
+            /* the journal exists NOW: move it to the host-only arena so
+             * the scan can grow past the inline file cap [M6]             */
+#ifndef ESP_PLATFORM
+            TEST_ASSERT_EQUAL_INT(0, ffs_promote_big(jpath));
+#endif
+        }
+        {
+            unsigned after[FFS_OP_COUNT];
+            const unsigned *t = (pre == 0u) ? t_virgin : t_steady;
+
+            ffs_counters_snapshot(after);
+            /* the ONE journal-driven class, exactly                          */
+            TEST_ASSERT_EQUAL_UINT(reads_want,
+                                   after[FFS_OP_READ] - snap[FFS_OP_READ]);
+            /* and EVERY other class pinned at the table, at ANY size         */
+#define D(op) (after[op] - snap[op])
+            TEST_ASSERT_EQUAL_UINT(t[0], D(FFS_OP_OPEN));
+            TEST_ASSERT_EQUAL_UINT(t[2], D(FFS_OP_WRITE));
+            TEST_ASSERT_EQUAL_UINT(t[3], D(FFS_OP_SIZE));
+            TEST_ASSERT_EQUAL_UINT(t[4], D(FFS_OP_SYNC));
+            TEST_ASSERT_EQUAL_UINT(t[5], D(FFS_OP_CLOSE));
+            TEST_ASSERT_EQUAL_UINT(t[6], D(FFS_OP_REMOVE));
+            TEST_ASSERT_EQUAL_UINT(t[7], D(FFS_OP_RENAME));
+            TEST_ASSERT_EQUAL_UINT(t[8], D(FFS_OP_STAT));
+            TEST_ASSERT_EQUAL_UINT(0u, D(FFS_OP_MKDIR));
+            TEST_ASSERT_EQUAL_UINT(0u, D(FFS_OP_TRUNC));
+            TEST_ASSERT_EQUAL_UINT(0u, D(FFS_OP_DIR_OPEN));
+            TEST_ASSERT_EQUAL_UINT(0u, D(FFS_OP_DIR_READ));
+#undef D
+        }
+        prev_pre = pre;
+    }
+    FFS_reclaim_enabled = 0;
+    /* the scan is bounded RAM no matter how big the journal grew: the ONE
+     * window never exceeded a chunk (the fake records the widest write,
+     * and the scan's reads are all chunk-sized)                            */
+    TEST_ASSERT_TRUE(FFS_max_write_len <= FIN_JOURNAL_CHUNK);
 }
 
 /* ---- I — [§6.2] soak + starvation invariants --------------------------- */
