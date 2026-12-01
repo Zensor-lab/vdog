@@ -1,12 +1,13 @@
 {
   "name": "vdog-core",
-  "version": "1.5.0",
-  "description": "vdog portable pure-C core modules (version, board identity gate, memory baseline with evidence tags, recovery/identity sanitizer, strap table, sensor identity model, capture validator/queue/telemetry, SD storage qualification with GPIO21 CS/LED arbitration, indexed media-v1 segment writer with incremental CRC-32/SHA-256 integrity), host-tested and shared verbatim with the ESP-IDF component builds",
-  "keywords": "vdog,core,version,board,mem,recovery,straps,sensor,capture,sd,storage,segment,media-w1,crc32,sha256",
+  "version": "1.6.0",
+  "description": "vdog portable pure-C core modules (version, board identity gate, memory baseline with evidence tags, recovery/identity sanitizer, strap table, sensor identity model, capture validator/queue/telemetry, SD storage qualification with GPIO21 CS/LED arbitration, indexed media-v1 segment writer with incremental CRC-32/SHA-256 integrity, atomic clip finalizer/publisher and the append-only card catalog with manifest-proven clip pages), host-tested and shared verbatim with the ESP-IDF component builds",
+  "keywords": "vdog,core,version,board,mem,recovery,straps,sensor,capture,sd,storage,segment,media-w1,crc32,sha256,finalizer,catalog",
   "license": "MIT",
   "frameworks": "*",
   "platforms": "*",
   "headers": ["vdog_core.h", "vdog_board.h", "vdog_mem.h", "vdog_recovery.h",
               "vdog_straps.h", "vdog_sensor.h", "vdog_capture.h",
-              "vdog_sd.h", "vdog_sd_led.h", "vdog_hash.h", "vdog_segment.h"]
+              "vdog_sd.h", "vdog_sd_led.h", "vdog_hash.h", "vdog_segment.h",
+              "vdog_finalizer.h", "vdog_catalog.h"]
 }

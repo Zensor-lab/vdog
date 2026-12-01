@@ -133,7 +133,7 @@ void seg_default_cfg(vdog_segment_config_t *c)
     c->now_ctx = NULL;
 }
 
-void seg_up_card(void)
+void seg_up_card_mode(const char *record_prefix)
 {
     ffs_scenario_fat32(4u * 1024u * 1024u);
     (void)vdog_sd_shutdown(&SD); /* idempotent from every state           */
@@ -144,7 +144,10 @@ void seg_up_card(void)
     CFG.cs_pull_up = 1u;
     CFG.chunk_max = 512u;
     CFG.stall_timeout_us = 1000000u;
-    CFG.record_prefix = VDOG_SEG_CLIP_PREFIX;
+    /* [B3-2] Stage 1.6 runs the same harness on the STORAGE ROOT
+     * ("/vdog/v1/"); Stage 1.5 keeps the clips tree untouched. */
+    CFG.record_prefix = (record_prefix != NULL) ? record_prefix
+                                                : VDOG_SEG_CLIP_PREFIX;
     CFG.now_us = ffs_now_us;
     CFG.now_ctx = NULL;
     CFG.drv = fake_fs_driver();
@@ -154,6 +157,11 @@ void seg_up_card(void)
 
     seg_default_cfg(&SCFG);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+}
+
+void seg_up_card(void)
+{
+    seg_up_card_mode(VDOG_SEG_CLIP_PREFIX);
 }
 
 vdog_sd_t *seg_sd(void) { return &SD; }
@@ -510,7 +518,59 @@ void test_t_uint53_hook_order(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&W));
 }
 
+/* Stage 1.6 finalizer + catalog batteries (cases live in
+ * test_vdog_finalizer.c / test_vdog_catalog.c; the runner stays
+ * here so the whole package runs as one app). */
+void test_cat_init_refuses_bad_roots(void);
+void test_cat_init_zero_calls_on_empty_card(void);
+void test_cat_init_seeds_from_foreign_journal(void);
+void test_cat_init_seed_counts_clip_orders_too(void);
+void test_cat_reserve_durable_monotonic(void);
+void test_cat_reserve_failure_rolls_back_and_reuses(void);
+void test_cat_reserve_needs_qualified(void);
+void test_cat_append_line_is_canonical_and_dedupes(void);
+void test_cat_append_clock_unknown_line(void);
+void test_cat_append_rejects_bad_claims(void);
+void test_cat_append_heals_torn_tail(void);
+void test_cat_append_survives_power_loss_shape(void);
+void test_cat_page_requires_manifest_proof(void);
+void test_cat_page_bytes_match_the_frozen_backend_fixture(void);
+void test_cat_page_manifest_size_window(void);
+void test_cat_page_manifest_may_not_be_a_directory(void);
+void test_cat_page_paging_and_cursor(void);
+void test_cat_page_arg_refusals_zero_io(void);
+void test_cat_cursor_expired_is_distinct(void);
+void test_cat_page_survives_garbage_lines(void);
+void test_cat_no_handle_or_dir_leaks(void);
+void test_cat_journal_path_and_names(void);
+void test_fin_manifest_matches_baseline_fixture(void);
+void test_fin_manifest_matches_clock_unknown_fixture(void);
+void test_fin_manifest_measure_agrees(void);
+void test_fin_validation_matrix(void);
+void test_fin_argument_gates(void);
+void test_fin_publish_step_order_is_pinned(void);
+void test_fin_never_mkdirs(void);
+void test_fin_chunking_stays_bounded(void);
+void test_fin_close_reasons_render(void);
+void test_fin_republish_is_idempotent(void);
+void test_fin_republish_mismatch_fails_closed(void);
+void test_fin_recovers_from_partial_state(void);
+void test_fin_ambiguous_state_refuses(void);
+void test_fin_step_seven_remove_failure_is_nonfatal(void);
+void test_fin_catalog_failure_then_retry(void);
+void test_fin_drain_publishes_the_whole_queue(void);
+void test_fin_drain_retry_budget_is_bounded_and_retains(void);
+void test_fin_drain_aborts_when_card_not_qualified(void);
+void test_fin_publish_needs_a_qualified_card(void);
+void test_fin_publish_op_count_is_pinned(void);
+void test_fin_soak_steady_state_1000(void);
+void test_fin_starvation_evicts_oldest_and_keeps_it_recoverable(void);
+void test_fin_interleaved_drain_bounds_the_queue(void);
+void test_finalizer_cpp_smoke(void);
+void test_catalog_cpp_smoke(void);
+
 /* ---- runner ---------------------------------------------------------------- */
+
 
 #define SEG_TEST_LIST(X)                                                      \
     X(test_seg_begin_writes_zero_bytes)                                       \
@@ -595,8 +655,54 @@ void test_t_uint53_hook_order(void)
     X(test_p_chunking_bounded_window)                                         \
     X(test_p_zero_driver_calls_finalized)                                     \
     X(test_p_hooks_order_and_clock_map)                                       \
-    X(test_p_error_code_pairwise_distinct)
-
+    X(test_p_error_code_pairwise_distinct)                                     \
+    X(test_cat_init_refuses_bad_roots)                                        \
+    X(test_cat_init_zero_calls_on_empty_card)                                 \
+    X(test_cat_init_seeds_from_foreign_journal)                               \
+    X(test_cat_init_seed_counts_clip_orders_too)                              \
+    X(test_cat_reserve_durable_monotonic)                                     \
+    X(test_cat_reserve_failure_rolls_back_and_reuses)                         \
+    X(test_cat_reserve_needs_qualified)                                       \
+    X(test_cat_append_line_is_canonical_and_dedupes)                          \
+    X(test_cat_append_clock_unknown_line)                                     \
+    X(test_cat_append_rejects_bad_claims)                                     \
+    X(test_cat_append_heals_torn_tail)                                        \
+    X(test_cat_append_survives_power_loss_shape)                              \
+    X(test_cat_page_requires_manifest_proof)                                  \
+    X(test_cat_page_bytes_match_the_frozen_backend_fixture)                   \
+    X(test_cat_page_manifest_size_window)                                     \
+    X(test_cat_page_manifest_may_not_be_a_directory)                          \
+    X(test_cat_page_paging_and_cursor)                                        \
+    X(test_cat_page_arg_refusals_zero_io)                                     \
+    X(test_cat_cursor_expired_is_distinct)                                    \
+    X(test_cat_page_survives_garbage_lines)                                   \
+    X(test_cat_no_handle_or_dir_leaks)                                        \
+    X(test_cat_journal_path_and_names)                                        \
+    X(test_fin_manifest_matches_baseline_fixture)                             \
+    X(test_fin_manifest_matches_clock_unknown_fixture)                        \
+    X(test_fin_manifest_measure_agrees)                                       \
+    X(test_fin_validation_matrix)                                             \
+    X(test_fin_argument_gates)                                                \
+    X(test_fin_publish_step_order_is_pinned)                                  \
+    X(test_fin_never_mkdirs)                                                  \
+    X(test_fin_chunking_stays_bounded)                                        \
+    X(test_fin_close_reasons_render)                                          \
+    X(test_fin_republish_is_idempotent)                                       \
+    X(test_fin_republish_mismatch_fails_closed)                               \
+    X(test_fin_recovers_from_partial_state)                                   \
+    X(test_fin_ambiguous_state_refuses)                                       \
+    X(test_fin_step_seven_remove_failure_is_nonfatal)                         \
+    X(test_fin_catalog_failure_then_retry)                                    \
+    X(test_fin_drain_publishes_the_whole_queue)                               \
+    X(test_fin_drain_retry_budget_is_bounded_and_retains)                     \
+    X(test_fin_drain_aborts_when_card_not_qualified)                          \
+    X(test_fin_publish_needs_a_qualified_card)                                \
+    X(test_fin_publish_op_count_is_pinned)                                                          \
+    X(test_fin_soak_steady_state_1000)                                                          \
+    X(test_fin_starvation_evicts_oldest_and_keeps_it_recoverable)                                                          \
+    X(test_fin_interleaved_drain_bounds_the_queue)                                                          \
+    X(test_finalizer_cpp_smoke)                                               \
+    X(test_catalog_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in
  * this stage: no card, no pins, no storage I/O). */

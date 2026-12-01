@@ -263,7 +263,14 @@ int vdog_segment_init(vdog_segment_t *w, vdog_sd_t *sd,
     if (vdog_sd_state(sd) == VDOG_SD_UNINIT || sd->cfg.record_prefix == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (!seg_ieq(sd->cfg.record_prefix, VDOG_SEG_CLIP_PREFIX)) {
+    /* [B3-2] (lead-ratified): the recording prefix may be EITHER the
+     * storage root "/vdog/v1/" — the Stage 1.6 mode, where the catalog
+     * owns <root>catalog.jsonl and the writer keeps the clips tree — OR
+     * today's clips tree "/vdog/v1/clips/" (100 % of the Stage 1.5
+     * suites keep running unchanged). Anything else is a foreign tree
+     * and the writer refuses to emit media-v1 paths into it. */
+    if (!seg_ieq(sd->cfg.record_prefix, VDOG_SEG_CLIP_PREFIX) &&
+        !seg_ieq(sd->cfg.record_prefix, "/vdog/v1/")) {
         return VDOG_ERR_SEG_CONFIG; /* foreign prefix: not a media tree   */
     }
     if (cfg->now_us == NULL) {
@@ -672,6 +679,33 @@ static int publish_active(vdog_segment_t *w, uint64_t start_boot_us)
         if (rc != VDOG_OK) {
             return (rc == VDOG_ERR_SD_NOT_QUALIFIED) ? VDOG_ERR_SEG_STATE
                                                       : VDOG_ERR_SEG_ACTIVE_PUBLISH;
+        }
+        /* [B3-2] Storage-root mode: the recording gate is the ROOT
+         * ("/vdog/v1/"), so the clips tree is the one directory this
+         * writer must create before a clip dir can exist beneath it. The
+         * pinned mkdir primitive is non-recursive and the parent is not
+         * guaranteed by the gate, so create it explicitly; EXISTS is the
+         * ordinary answer from the second segment onward [v2 B3]. The
+         * name is the clip dir's own parent — derived from the frozen
+         * builder's output, never from string guessing. */
+        if (!seg_ieq(w->sd->cfg.record_prefix, VDOG_SEG_CLIP_PREFIX)) {
+            char clips[VDOG_SD_PATH_MAX + 1u];
+            size_t dl = seg_strlen(w->clip_dir);
+            size_t par = dl;
+
+            while (par > 0u && w->clip_dir[par - 1u] != '/') {
+                par--;
+            }
+            if (par < 2u || par - 1u > VDOG_SD_PATH_MAX) {
+                return VDOG_ERR_SEG_ACTIVE_PUBLISH; /* unrepresentable */
+            }
+            memcpy(clips, w->clip_dir, par - 1u);
+            clips[par - 1u] = '\0';
+            rc = vdog_sd_mkdir(w->sd, clips);
+            if (rc != VDOG_OK && rc != VDOG_ERR_SD_EXISTS) {
+                return (rc == VDOG_ERR_SD_NOT_QUALIFIED) ? VDOG_ERR_SEG_STATE
+                                                          : VDOG_ERR_SEG_ACTIVE_PUBLISH;
+            }
         }
         w->prefix_ready = 1u;
     }

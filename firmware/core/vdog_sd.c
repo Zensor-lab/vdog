@@ -217,6 +217,21 @@ static void teardown_resources(vdog_sd_t *sd)
             }
         }
     }
+    /* Stage 1.6 [H6]: every OPEN directory is closed and poisoned BEFORE
+     * the filesystem unmount — a dangling enumeration id across an unmount
+     * is driver contract corruption the pinned target never objects to,
+     * so the core owns the guarantee. */
+    for (i = 0u; i < VDOG_SD_MAX_DIRS; ++i) {
+        if (sd->dirs[i].used) {
+            const vdog_sd_dir_id_t did = sd->dirs[i].did;
+            sd->dirs[i].used = 0u;
+            sd->dirs[i].gen += 1u;
+            sd->dirs[i].path[0] = '\0'; /* open-dir ledger cleared        */
+            if (sd->cfg.drv != NULL && sd->cfg.drv->dir_close != NULL) {
+                (void)sd->cfg.drv->dir_close(sd->cfg.drv->ctx, did);
+            }
+        }
+    }
     if (sd->mounted && sd->cfg.drv != NULL &&
         sd->cfg.drv->fs_unmount != NULL) {
         (void)sd->cfg.drv->fs_unmount(sd->cfg.drv->ctx);
@@ -1899,6 +1914,11 @@ int vdog_sd_close(vdog_sd_t *sd, const vdog_sd_handle_t *h)
  * same bounded/fatal rules. The OPTIONAL vtable entries make the whole
  * surface a no-op with VDOG_ERR_SD_NO_ENTRY on pre-1.5 drivers.      */
 
+/* Stage 1.6 helpers defined in the §3 block below the queries; forward
+ * declared so rename/remove can consult the open-dir ledger [H6]. */
+static int path_strict_under_ici(const char *anc, const char *desc);
+static int any_dir_overlaps(const vdog_sd_t *sd, const char *path);
+
 /* Any live-open slot whose path equals `path` (case-insensitively, as
  * the volume compares names)? */
 static int any_slot_has_path(const vdog_sd_t *sd, const char *path)
@@ -2019,8 +2039,11 @@ int vdog_sd_rename(vdog_sd_t *sd, const char *path_old, const char *path_new)
      * parent strands every open child under an unresolvable name. */
     if (any_slot_has_path(sd, path_old) || any_slot_has_path(sd, path_new) ||
         any_slot_under_path(sd, path_old) ||
-        any_slot_under_path(sd, path_new)) {
-        return VDOG_ERR_INVALID_ARG;
+        any_slot_under_path(sd, path_new) ||
+        any_dir_overlaps(sd, path_old) ||
+        any_dir_overlaps(sd, path_new)) {
+        return VDOG_ERR_INVALID_ARG; /* [H6]: or collides with a live-open
+                                      * directory (FF_FS_LOCK = 0 discipline) */
     }
     if (sd->cfg.drv->file_rename == NULL) {
         return VDOG_ERR_SD_NO_ENTRY;
@@ -2050,9 +2073,11 @@ int vdog_sd_remove(vdog_sd_t *sd, const char *path)
         sd->stats.refused_prequal += 1u;
         return VDOG_ERR_SD_NOT_QUALIFIED;
     }
-    if (any_slot_has_path(sd, path) || any_slot_under_path(sd, path)) {
-        return VDOG_ERR_INVALID_ARG; /* remove of a live-open file, or of
-                                      * a directory CONTAINING one [R6-3] */
+    if (any_slot_has_path(sd, path) || any_slot_under_path(sd, path) ||
+        any_dir_overlaps(sd, path)) {
+        return VDOG_ERR_INVALID_ARG; /* remove of a live-open file, of a
+                                      * directory CONTAINING one [R6-3], or
+                                      * colliding with a live-open dir [H6] */
     }
     rc = sd->cfg.drv->file_remove(sd->cfg.drv->ctx, path);
     if (rc != VDOG_SD_DRV_OK) {
@@ -2249,4 +2274,356 @@ int vdog_sd_led_effect_end(vdog_sd_t *sd, vdog_sd_led_token_t token)
         return VDOG_ERR_INVALID_ARG;
     }
     return vdog_sd_led_end_effect(&sd->led, token);
+}
+
+/* ==== Stage 1.6 additive enumeration/probe (this plan §3) ================
+ * Same discipline as every path-taking entry above: hygiene + prefix gate
+ * FIRST (zero driver calls from ANY state), then the QUALIFIED gate
+ * (measured), then exactly one OPTIONAL driver entry. [B3-1]: dir_open
+ * and stat ALSO accept the EXACT prefix directory (the catalog lists the
+ * clips tree and stats its journal there), while every MUTATING op keeps
+ * the strict-under rule — no gate weakening for destructive paths.     */
+
+#define VDOG_SD_DIR_SCAN_GUARD 4096u /* driver contract: the listing must
+                                      * answer EOF within a bounded number
+                                      * of yields; one is a corruption
+                                      * caught, not hung on.               */
+
+/* `path` case-insensitively equals the configured prefix minus its
+ * trailing '/'? ("/vdog/v1" for "/vdog/v1/", "/vdog/v1/clips" for
+ * "/vdog/v1/clips/"). */
+static int path_eq_prefix(const vdog_sd_t *sd, const char *path)
+{
+    const char *pfx;
+    size_t a, b;
+
+    if (sd == NULL || sd->cfg.record_prefix == NULL || path == NULL) {
+        return 0;
+    }
+    /* [B3-1] EXACT prefix directory, WITH or WITHOUT trailing separators,
+     * case-insensitive — canonicalise both sides by stripping trailing
+     * '/' and compare the whole string (an early stop at '/' would make
+     * every absolute prefix match only the empty path).                    */
+    pfx = sd->cfg.record_prefix;
+    a = strlen(pfx);
+    while (a > 0u && pfx[a - 1u] == '/') {
+        a--;
+    }
+    b = strlen(path);
+    while (b > 0u && path[b - 1u] == '/') {
+        b--;
+    }
+    if (a != b) {
+        return 0;
+    }
+    while (a > 0u) {
+        char ca = pfx[a - 1u];
+        char cb = path[a - 1u];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (char)(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return 0;
+        }
+        a--;
+    }
+    return 1;
+}
+
+/* Case-folded strict-ancestor test: `desc` begins with `anc` + '/'? */
+static int path_strict_under_ici(const char *anc, const char *desc)
+{
+    size_t n = 0u;
+
+    for (; anc[n] != '\0'; ++n) {
+        char a = anc[n];
+        char b = desc[n];
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return desc[n] == '/';
+}
+
+/* [H6] Does `path` collide with a live-open directory — IS it, lives
+ * UNDER it, or CONTAINS it? Any yes is silent enumeration corruption on
+ * a volume with no lock enforcement, so rename/remove refuse with zero
+ * driver calls (the same no-open-during-mutation rule that keeps the
+ * writer's renames honest). */
+static int any_dir_overlaps(const vdog_sd_t *sd, const char *path)
+{
+    unsigned i;
+
+    for (i = 0u; i < VDOG_SD_MAX_DIRS; ++i) {
+        if (!sd->dirs[i].used || sd->dirs[i].path[0] == '\0') {
+            continue;
+        }
+        if (sd_str_ieq(sd->dirs[i].path, path) ||
+            path_strict_under_ici(sd->dirs[i].path, path) ||
+            path_strict_under_ici(path, sd->dirs[i].path)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int validate_dir(vdog_sd_t *sd, const vdog_sd_dir_t *d)
+{
+    if (sd == NULL || d == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (d->magic != VDOG_SD_DIR_MAGIC || d->slot >= VDOG_SD_MAX_DIRS ||
+        d->_reserved != 0u) {
+        sd->stats.handle_rejects += 1u;
+        return VDOG_ERR_SD_HANDLE; /* forged or corrupted value             */
+    }
+    if (!sd->dirs[d->slot].used || sd->dirs[d->slot].gen != d->gen ||
+        sd->dirs[d->slot].session != d->session) {
+        sd->stats.handle_rejects += 1u; /* closed, recycled, or from an
+                                         * earlier session                 */
+        return VDOG_ERR_SD_HANDLE;
+    }
+    return VDOG_OK;
+}
+
+int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out)
+{
+    vdog_sd_dir_id_t did = 0u;
+    char canon[VDOG_SD_PATH_MAX + 1u];
+    size_t cl;
+    unsigned i;
+    int rc;
+
+    if (sd == NULL || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out)); /* never a live value on refusal         */
+    /* The EXACT prefix (any trailing-slash spelling) is the configured
+     * root itself: hygiene-tested against the config, not the element
+     * scan (a trailing '/' would otherwise read as an empty element).
+     * Everything else must be a CLEAN strict descendant. [B3-1]           */
+    if (path_eq_prefix(sd, path)) {
+        /* FatFs treats the trailing separators as equivalent; canonicalise
+         * to the separator-free spelling BEFORE the driver call AND the
+         * ledger copy, so one root never exists under two spellings.      */
+        cl = strlen(path);
+        if (cl > VDOG_SD_PATH_MAX) {
+            return VDOG_ERR_INVALID_ARG;
+        }
+        while (cl > 0u && path[cl - 1u] == '/') {
+            cl--;
+        }
+        memcpy(canon, path, cl);
+        canon[cl] = '\0';
+        path = canon;
+    } else if (!(path_is_clean(sd, path) && path_under_prefix(sd, path))) {
+        return VDOG_ERR_INVALID_ARG; /* zero driver calls, ANY state       */
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->dir_open == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY; /* no faked enumeration primitive     */
+    }
+    for (i = 0u; i < VDOG_SD_MAX_DIRS; ++i) {
+        if (!sd->dirs[i].used) {
+            break;
+        }
+    }
+    if (i == VDOG_SD_MAX_DIRS) {
+        return VDOG_ERR_SD_HANDLE; /* table full: bounded, no leak          */
+    }
+    rc = sd->cfg.drv->dir_open(sd->cfg.drv->ctx, path, &did);
+    if (rc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)rc;
+        if (driver_failure_is_fatal(rc)) {
+            return fail_session(sd, rc);
+        }
+        return bounded_drv_err(sd, rc); /* NOT_FOUND family stays bounded;
+                                         * a regular file the volume reports
+                                         * as no-path answers NOT_FOUND too
+                                         * [H1] — never INVALID_ARG post-gate */
+    }
+    sd->dirs[i].used = 1u;
+    sd->dirs[i].gen += 1u;
+    sd->dirs[i].session = sd->session;
+    sd->dirs[i].did = did;
+    memcpy(sd->dirs[i].path, path, strlen(path) + 1u); /* proven <= MAX   */
+    out->magic = VDOG_SD_DIR_MAGIC;
+    out->gen = sd->dirs[i].gen;
+    out->session = sd->session;
+    out->slot = (uint16_t)i;
+    out->_reserved = 0u;
+    return VDOG_OK;
+}
+
+int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
+                     vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+{
+    vdog_sd_dirent_t e;
+    uint8_t found = 0u;
+    unsigned guard;
+    size_t n;
+    int rc;
+
+    if (out_entry == NULL || out_found == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = validate_dir(sd, d);
+    if (rc != VDOG_OK) {
+        return rc; /* forged/stale: driver never touched                    */
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->dir_read == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    *out_found = 0u;
+    for (guard = 0u; guard < VDOG_SD_DIR_SCAN_GUARD; ++guard) {
+        memset(&e, 0, sizeof(e));
+        rc = sd->cfg.drv->dir_read(sd->cfg.drv->ctx, sd->dirs[d->slot].did,
+                                   &e, &found);
+        if (rc != VDOG_SD_DRV_OK) {
+            sd->last_error = (uint8_t)rc;
+            if (driver_failure_is_fatal(rc)) {
+                return fail_session(sd, rc);
+            }
+            return bounded_drv_err(sd, rc);
+        }
+        if (found == 0u) {
+            return VDOG_OK; /* repeatable EOF                                 */
+        }
+        /* Core re-validation [M4][Q6]: bound the name BEFORE measuring it
+         * (a driver that forgot the NUL cannot overrun), drop "." / "..",
+         * then the SAME canonical-element rule the path hygiene gate uses
+         * — a foreign card's hostile names degrade to skip-and-count.    */
+        n = 0u;
+        while (n < VDOG_SD_NAME_MAX && e.name[n] != '\0') {
+            n++;
+        }
+        if (n >= VDOG_SD_NAME_MAX) {
+            sd->stats.dir_bad_names += 1u; /* overlong, NEVER truncated    */
+            continue;
+        }
+        if (n == 0u || (n == 1u && e.name[0] == '.') ||
+            (n == 2u && e.name[0] == '.' && e.name[1] == '.')) {
+            continue; /* "." / ".." (driver contract forbids; belt)        */
+        }
+        if (!name_elem_is_canonical(e.name, 0u, n)) {
+            sd->stats.dir_bad_names += 1u;
+            continue;
+        }
+        *out_entry = e;
+        *out_found = 1u;
+        return VDOG_OK;
+    }
+    return VDOG_ERR_DRIVER; /* never yields EOF: contract corruption        */
+}
+
+int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)
+{
+    vdog_sd_dir_id_t did;
+    int rc = validate_dir(sd, d);
+    int drc;
+
+    if (rc != VDOG_OK) {
+        return rc; /* double close lands here: slot already free            */
+    }
+    if (sd->cfg.drv->dir_close == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    did = sd->dirs[d->slot].did;
+    /* The slot ALWAYS frees — no dir leak even when the driver grumbles.  */
+    sd->dirs[d->slot].used = 0u;
+    sd->dirs[d->slot].gen += 1u;
+    sd->dirs[d->slot].path[0] = '\0';
+    drc = sd->cfg.drv->dir_close(sd->cfg.drv->ctx, did);
+    if (drc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)drc;
+        if (driver_failure_is_fatal(drc)) {
+            return fail_session(sd, drc);
+        }
+        return bounded_drv_err(sd, drc);
+    }
+    return VDOG_OK;
+}
+
+int vdog_sd_stat(vdog_sd_t *sd, const char *path, vdog_sd_stat_t *out)
+{
+    vdog_sd_stat_t st;
+    char canon[VDOG_SD_PATH_MAX + 1u];
+    size_t cl;
+    int rc;
+
+    if (sd == NULL || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    /* prefix-exact OR clean strict descendant — the dir_open gate; the
+     * prefix spelling is canonicalised like the driver would. [B3-1]      */
+    if (path_eq_prefix(sd, path)) {
+        cl = strlen(path);
+        if (cl > VDOG_SD_PATH_MAX) {
+            return VDOG_ERR_INVALID_ARG;
+        }
+        while (cl > 0u && path[cl - 1u] == '/') {
+            cl--;
+        }
+        memcpy(canon, path, cl);
+        canon[cl] = '\0';
+        path = canon;
+    } else if (!(path_is_clean(sd, path) && path_under_prefix(sd, path))) {
+        return VDOG_ERR_INVALID_ARG; /* zero driver calls, ANY state       */
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->file_stat == NULL) {
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    memset(&st, 0, sizeof(st));
+    rc = sd->cfg.drv->file_stat(sd->cfg.drv->ctx, path, &st);
+    if (rc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)rc;
+        if (driver_failure_is_fatal(rc)) {
+            return fail_session(sd, rc);
+        }
+        return bounded_drv_err(sd, rc);
+    }
+    if (st.exists == 0u) {
+        return VDOG_OK; /* a MISS is a successful probe, not an error      */
+    }
+    out->exists = 1u;
+    out->is_dir = (st.is_dir != 0u) ? 1u : 0u;
+    out->size = st.size;
+    return VDOG_OK;
+}
+
+uint8_t vdog_sd_dir_open_count(const vdog_sd_t *sd)
+{
+    uint8_t n = 0u;
+    unsigned i;
+
+    if (sd == NULL) {
+        return 0u;
+    }
+    for (i = 0u; i < VDOG_SD_MAX_DIRS; ++i) {
+        if (sd->dirs[i].used) {
+            n += 1u;
+        }
+    }
+    return n;
 }

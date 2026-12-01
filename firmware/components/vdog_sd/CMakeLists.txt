@@ -38,10 +38,17 @@
 #      gc-sections placement enough to re-lay-out the whole image (175k
 #      bytes vs the byte-identical baseline gate, plan v2 verification).
 #      Folding into vdog_sd keeps the link order exactly baseline-identical.
+# Package 1.6 (this plan, ruling B5): the finalize/publish/enumerate layer
+# (core/vdog_finalizer.c + core/vdog_catalog.c) registers HERE for the same
+# two reasons the 1.5 writer does — main.c references neither, so the
+# release image extracts none of these members, and a NEW component would
+# perturb IDF's link order away from the byte-identical baseline gate.
 idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd_led.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_segment.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_hash.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_finalizer.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_catalog.c"
                             "vdog_sd_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
                        REQUIRES vdog_core vdog_board fatfs sdmmc

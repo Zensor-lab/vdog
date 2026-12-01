@@ -58,6 +58,12 @@ fsd_op_r fsd_rename(const char *from, const char *to);
 fsd_op_r fsd_remove_entry(const char *path);
 int fake_sd_seed_dir(const char *path);
 int fake_sd_dir_exists(const char *path);
+/* Stage 1.6 (this plan D2): enumeration/stat helpers over the same table,
+ * backing the host FatFs mirror's f_opendir/f_readdir/f_stat. */
+unsigned fsd_dir_child_count(const char *dir);
+int fsd_dir_child_at(const char *dir, unsigned idx, char *nm, size_t cap,
+                     uint64_t *size, uint8_t *is_dir);
+int fsd_stat_any(const char *path, uint8_t *is_dir, uint64_t *size);
 unsigned fake_sd_count_under(const char *dir_prefix);/* entries under dir   */
 int fake_sd_file_is_open_test(const char *path); /* open_cnt>0 observability */
 int fake_sd_file_exists(const char *path);   /* file node present           */
@@ -99,6 +105,10 @@ typedef struct {
     int file_open_rc, file_write_rc, file_read_rc, file_sync_rc,
         file_truncate_rc, file_close_rc, file_remove_rc;
     int dir_make_rc, file_rename_rc; /* scripted 1.5 faces (0 = OK)         */
+    int dir_open_rc, dir_read_rc, dir_close_rc, stat_rc; /* 1.6 faces       */
+    int dir_read_raw_overlong; /* >0: the Nth dir_read fills the whole name
+                                * buffer WITHOUT a NUL (hostile-volume face
+                                * proving the CORE's skip+count [M4])       */
     int require_dirs;      /* 1: CREATE under a missing parent refuses      */
     unsigned rename_open_violations; /* rename-of-OPEN reached the driver:
                                       * structural [v2 B2] — must stay 0    */
@@ -134,6 +144,11 @@ typedef struct {
              file_write_calls, file_read_calls, file_sync_calls,
              file_truncate_calls, file_close_calls, file_remove_calls,
              dir_make_calls, file_rename_calls;
+    /* Stage 1.6 (this plan D2): enumeration/probe evidence. */
+    unsigned dir_open_calls, dir_read_calls, dir_close_calls, stat_calls;
+    unsigned dir_overlong_skipped; /* entries the driver skipped (adapter-
+                                    * side face); core-side skips count in
+                                    * vdog_sd_stats_t.dir_bad_names         */
     unsigned file_op_total;    /* running count of file ops                 */
     unsigned file_exist_hits;  /* exclusive CREATE met an incumbent (R1-4)  */
     unsigned getfree_calls;    /* f_getfree probes (rollback drive hunt)    */

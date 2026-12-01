@@ -30,6 +30,8 @@ int esp_sd_stub_f_open_rc, esp_sd_stub_f_write_rc, esp_sd_stub_f_read_rc,
     esp_sd_stub_f_unlink_rc, esp_sd_stub_f_lseek_rc, esp_sd_stub_getfree_rc;
 int esp_sd_stub_f_mkdir_rc;  /* stage 1.5 scripted faces (0 = off)           */
 int esp_sd_stub_f_rename_rc;
+int esp_sd_stub_f_opendir_rc, esp_sd_stub_f_readdir_rc,
+    esp_sd_stub_f_closedir_rc, esp_sd_stub_f_stat_rc; /* stage 1.6 faces    */
 int esp_sd_stub_fat_info_rc;      /* esp_vfs_fat_info outcome post-mount    */
 int esp_sd_stub_f_write_short;    /* >0: FR_OK + short *bw (pinned ff.c)    */
 int esp_sd_stub_f_lseek_clip;     /* >0: read-only handles clip at EOF      */
@@ -358,6 +360,10 @@ void esp_sd_stub_reset(void)
     esp_sd_stub_f_close_rc = 0;
     esp_sd_stub_f_mkdir_rc = 0;
     esp_sd_stub_f_rename_rc = 0;
+    esp_sd_stub_f_opendir_rc = 0;
+    esp_sd_stub_f_readdir_rc = 0;
+    esp_sd_stub_f_closedir_rc = 0;
+    esp_sd_stub_f_stat_rc = 0;
     esp_sd_stub_f_unlink_rc = 0;
     esp_sd_stub_f_lseek_rc = 0;
     esp_sd_stub_getfree_rc = 0;
@@ -1514,6 +1520,138 @@ FRESULT f_rename(const char *path_old, const char *path_new)
         case FSD_OP_DENIED: return FR_DENIED;
         default:            return FR_DISK_ERR;
     }
+}
+
+/* ---- stage 1.6 SDK-emulation additions (this plan D2): the enumeration
+ * surface. f_opendir is ff.c-faithful (lines 4791-4811 pinned by the
+ * plan check): FR_NO_PATH answers for BOTH a missing path AND a regular
+ * file; f_readdir never yields "." / ".." (the model has no such nodes). */
+
+FRESULT f_opendir(FF_DIR *dp, const char *path)
+{
+    int drive = -1;
+    uint8_t is_dir = 0u;
+    uint64_t size = 0ull;
+    const char *vol;
+
+    FAKE_SD.dir_open_calls++;
+    if (dp == NULL || path == NULL) {
+        return FR_INT_ERR;
+    }
+    dp->dir_slot = -1;
+    dp->idx = 0u;
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    vol = strip_drive(path, &drive);
+    if (vol == NULL) {
+        return FR_NO_PATH;
+    }
+    if (drive != stub_file_drive()) {
+        return FR_INVALID_DRIVE;
+    }
+    if (esp_sd_stub_f_opendir_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_opendir_rc;
+    }
+    if (fsd_stat_any(vol, &is_dir, &size) != 0 || is_dir == 0u) {
+        return FR_NO_PATH; /* missing OR a regular file — both [H1]       */
+    }
+    dp->dir_slot = 0; /* host model: enumeration needs no live slot       */
+    dp->idx = 0u;
+    strncpy(dp->path, vol, sizeof(dp->path) - 1u);
+    dp->path[sizeof(dp->path) - 1u] = '\0';
+    return FR_OK;
+}
+
+FRESULT f_readdir(FF_DIR *dp, FILINFO *fp)
+{
+    char nm[260];
+    uint8_t is_dir = 0u;
+    uint64_t size = 0ull;
+
+    FAKE_SD.dir_read_calls++;
+    if (dp == NULL || fp == NULL || dp->dir_slot < 0) {
+        return FR_INVALID_OBJECT;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    if (esp_sd_stub_f_readdir_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_readdir_rc;
+    }
+    /* The directory path was captured at open; one DIR enumerates one
+     * path and is closed before any rename/remove (the core owns that
+     * ordering — FF_FS_LOCK = 0 mirror). */
+    if (fsd_dir_child_at(dp->path, dp->idx, nm, sizeof(nm), &size,
+                         &is_dir) != 0) {
+        fp->fname[0] = '\0'; /* repeatable EOF (ff.c semantics)            */
+        fp->fsize = 0;
+        fp->fattrib = 0;
+        return FR_OK;
+    }
+    dp->idx++;
+    fp->fname[sizeof(fp->fname) - 1u] = '\0';
+    {
+        size_t k = 0u;
+        while (k + 1u < sizeof(fp->fname) && nm[k] != '\0') {
+            fp->fname[k] = nm[k];
+            k++;
+        }
+        fp->fname[k] = '\0';
+        if (nm[k] != '\0') {
+            return FR_INT_ERR; /* overlong even for FILINFO: never truncate */
+        }
+    }
+    fp->fattrib = (is_dir != 0u) ? AM_DIR : 0u;
+    fp->fsize = (FSIZE_t)size;
+    return FR_OK;
+}
+
+FRESULT f_closedir(FF_DIR *dp)
+{
+    FAKE_SD.dir_close_calls++;
+    if (dp == NULL || dp->dir_slot < 0) {
+        return FR_INVALID_OBJECT;
+    }
+    if (esp_sd_stub_f_closedir_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_closedir_rc;
+    }
+    dp->dir_slot = -1;
+    dp->idx = 0u;
+    return FR_OK;
+}
+
+FRESULT f_stat(const char *path, FILINFO *fp)
+{
+    int drive = -1;
+    uint8_t is_dir = 0u;
+    uint64_t size = 0ull;
+    const char *vol;
+
+    FAKE_SD.stat_calls++;
+    if (path == NULL || fp == NULL) {
+        return FR_INT_ERR;
+    }
+    if (!FAKE_SD.present) {
+        return FR_DISK_ERR;
+    }
+    vol = strip_drive(path, &drive);
+    if (vol == NULL) {
+        return FR_NO_PATH;
+    }
+    if (drive != stub_file_drive()) {
+        return FR_INVALID_DRIVE;
+    }
+    if (esp_sd_stub_f_stat_rc != 0) {
+        return (FRESULT)esp_sd_stub_f_stat_rc;
+    }
+    if (fsd_stat_any(vol, &is_dir, &size) != 0) {
+        return FR_NO_FILE;
+    }
+    fp->fattrib = (is_dir != 0u) ? AM_DIR : 0u;
+    fp->fsize = (FSIZE_t)size;
+    fp->fname[0] = '\0';
+    return FR_OK;
 }
 
 #endif /* !ESP_PLATFORM */
