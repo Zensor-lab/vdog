@@ -317,7 +317,7 @@ def test_nvs_refusal_names_the_range_and_both_readings(installed_package) -> Non
     transport = _install_expect(
         installed_package, support.FakeTransport(flash_map=flash_map),
         inst.EXIT_REFUSED,
-        "NVS partition contains settings", "0x9000..0xefff",
+        "NVS partition contains settings", "0x9000..0xEFFF",
         "provisioned/paired", "non-vdog", "does not claim the board is paired",
         "never erases", "troubleshooting",
     )

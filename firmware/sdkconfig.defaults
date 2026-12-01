@@ -27,8 +27,15 @@ CONFIG_SPIRAM_SPEED_80M=y
 # ---- Console on the native USB port (XIAO USB-C) ----
 # CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG routes stdio through the ESP32-S3
 # USB-Serial/JTAG peripheral: ONE persistent USB device (0x303A:0x1001) from
-# the ROM bootloader through app boot, so the ROM "boot:0x.." strap lines stay
-# observable on the same port and app_main() TX is never silently dropped.
+# the ROM bootloader through app boot, so the ROM "boot:0x.." strap lines and
+# the application summary share one port with no mid-boot re-enumeration —
+# the persistent-path and live-delivery behaviour is an EXPECTATION pending
+# Stage 1.2 Part B device verification, not a proven property: the pinned
+# IDF's USJ VFS still returns EIO from write() while its connection monitor
+# reports no host, and the driver-backed TX ring drops bytes the host never
+# drains (usb_serial_jtag_vfs.c, TX_FLUSH_TIMEOUT_US). What is deterministic
+# in the app is src/main.c's retained boot-summary cache and its Enter /
+# late-attach reprint.
 #
 # CONFIG_ESP_CONSOLE_USB_CDC is deliberately NOT used: in ESP-IDF v6.1 it
 # selects the ROM CDC driver on the USB-OTG peripheral, which switches the USB

@@ -1711,7 +1711,7 @@ def classify_device(transport: EsptoolTransport, port: str, manifest: dict[str, 
         nvs_lo, nvs_hi = nvs["offset"], nvs["offset"] + nvs["size"] - 1
         raise InstallerError(
             f"refusing: NVS partition contains settings — non-erased bytes were "
-            f"found across the NVS partition (0x{nvs_lo:x}..0x{nvs_hi:x}). That "
+            f"found across the NVS partition (0x{nvs_lo:04X}..0x{nvs_hi:04X}). That "
             "partition holds settings, so the two admissible readings are a "
             "provisioned/paired device OR leftover data from earlier non-vdog "
             "firmware (a factory, Arduino or other ESP-IDF image writes NVS too); "

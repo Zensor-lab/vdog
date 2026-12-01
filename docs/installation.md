@@ -120,7 +120,11 @@ The console is the ESP32-S3 **USB-Serial/JTAG** port (`CONFIG_ESP_CONSOLE_USB_SE
 one persistent USB device (`303A:1001`) carries the application output, and the
 macOS bench report observed the ROM bootloader output — including the
 `boot:0x..` strap line — on that same path, with no re-enumeration when the app
-starts. The baud rate is a formality on that link.
+starts. The baud rate is a formality on that link. The persistent-path and
+live-delivery behaviour is an expectation pending the Stage 1.2 Part B
+transcript — the pinned IDF console write path reports `EIO` while the
+connection monitor sees no host and drops undrained bytes — so what the
+firmware actually guarantees is the retained summary cache and its reprint.
 
 Press RESET with BOOT released to capture startup messages. If the monitor was
 opened only after the boot, press **Enter** instead: `app_main()` waits a

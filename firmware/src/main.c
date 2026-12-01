@@ -14,7 +14,12 @@
  * after RESET saw nothing at all. The lines are now captured once while the
  * boot values are computed, printed after a strictly bounded wait for a
  * USB-Serial/JTAG host, and reprinted (from the cache, with no recomputation)
- * when a host connects late or presses Enter.
+ * when a host connects late or presses Enter. The Enter path consumes raw
+ * bytes from the USB-Serial/JTAG driver RX ring through an explicitly
+ * installed driver (nothing else in this image installs one: esp_stdio's
+ * own install runs only through the console component, which vdog does not
+ * use) and collapses CR / LF / CRLF — whole or split across polls — into
+ * exactly one replay per keypress via vdog_console_rx.h.
  */
 #include "sdkconfig.h"
 
@@ -24,12 +29,12 @@
 #include <stdio.h>
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
-#include <fcntl.h>
-#include <unistd.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+
+#include "vdog_console_rx.h"
 #endif
 
 #include "esp_err.h"
@@ -215,58 +220,119 @@ static void vdog_boot_report_print(void)
 #define VDOG_USB_POLL_MS 50u
 #define VDOG_CONSOLE_POLL_MS 100u
 #define VDOG_CONSOLE_POLL_IDLE_MS 500u
+#define VDOG_CONSOLE_DRAIN_MAX 32u /* hard cap on ring bytes consumed (and
+                                    * therefore state-machine work done) per
+                                    * service-loop iteration: the Idle/Task
+                                    * WDT is never more than one 32-byte
+                                    * batch + one tick behind, even under a
+                                    * continuous input stream */
 
-static void vdog_usb_host_wait(void)
+/* Returns the connection sample as last observed before returning, so the
+ * service loop can start from it and still notice a host that arrives while
+ * the lines are being printed (P2: never resample fresh here after the
+ * print, or that edge is lost). usb_serial_jtag_is_connected() tracks USB
+ * bus ACTIVITY — SOF packets from an enumerated host — not whether a
+ * terminal program has the port open; the monitor starts optimistic and is
+ * corrected by the SOF tick hook
+ * (esp_driver_usb_serial_jtag/src/usb_serial_jtag_connection_monitor.c),
+ * which is why sampling begins only after the settle window. Every poll
+ * yields with vTaskDelay, so the Idle tasks and the Task WDT are never
+ * starved, and the loop is bounded by construction. */
+static bool vdog_usb_host_wait(void)
 {
-    /* usb_serial_jtag_is_connected() starts optimistic — the connection
-     * monitor assumes "connected" until SOF packets say otherwise
-     * (esp_driver_usb_serial_jtag/src/usb_serial_jtag_connection_monitor.c),
-     * so sample only after the tick hook has had a settle window. Every poll
-     * yields with vTaskDelay, so the Idle tasks and the Task WDT are never
-     * starved, and the loop is bounded by construction. */
     vTaskDelay(pdMS_TO_TICKS(VDOG_USB_SETTLE_MS));
     for (unsigned waited = 0u; waited < VDOG_USB_WAIT_MS;
          waited += VDOG_USB_POLL_MS) {
         if (usb_serial_jtag_is_connected()) {
-            return;
+            return true;
         }
         vTaskDelay(pdMS_TO_TICKS(VDOG_USB_POLL_MS));
     }
+    return usb_serial_jtag_is_connected();
 }
 
-/* Console service loop: reprints the cached summary when a host attaches
- * after the initial print, and whenever a newline (miniterm sends CR; the
- * console vfs converts it to LF) arrives on stdin. Non-blocking by
- * construction: if the console will not accept O_NONBLOCK the loop is
- * abandoned and the single boot print stands, because a blocked read in
- * app_main() is never acceptable. Every iteration yields with vTaskDelay. */
-static void vdog_console_service_loop(void)
+/* The Enter path owns its driver install. In pinned ESP-IDF 6.1.0 the
+ * console VFS reads the hardware RX FIFO directly until the driver is
+ * installed, and its O_NONBLOCK read() then reports EWOULDBLOCK even with
+ * Enter queued, because the availability check counts only the driver's RX
+ * ring (usb_serial_jtag_vfs.c: usb_serial_jtag_read ->
+ * usb_serial_jtag_get_read_bytes_available -> is_driver_installed gate).
+ * Nothing else in this image installs the driver: esp_stdio's own
+ * usb_serial_jtag_vfs_dev_port_init() is reached only through the console
+ * component (esp_console_common.c), which vdog does not use — verified by
+ * the release ELF, which before this change did not link
+ * usb_serial_jtag_driver_install at all. Without the driver,
+ * usb_serial_jtag_read_bytes() would dereference the absent driver object,
+ * so it is never called unless this returns true. On install failure the
+ * attach-edge reprint still works and Enter is simply unavailable. */
+static bool vdog_console_rx_start(void)
 {
-    if (fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) != 0 ||
-        (fcntl(STDIN_FILENO, F_GETFL) & O_NONBLOCK) == 0) {
-        return;
+    if (!usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_driver_config_t cfg =
+            USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+        const esp_err_t err = usb_serial_jtag_driver_install(&cfg);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            return false;
+        }
     }
+    /* Keep the console VFS on the same RX ring the ISR now fills, so a
+     * future stdin read() can never silently starve on the no-driver FIFO
+     * backend. TX keeps flowing through stdout/ESP_LOGx on the driver-backed
+     * VFS path exactly as the console examples do. */
+    usb_serial_jtag_vfs_use_driver();
+    return true;
+}
 
-    bool was_connected = usb_serial_jtag_is_connected();
+/* Console service loop: keeps the cached summary reachable. Reprints once
+ * when USB bus activity shows a host attaching after the initial print, and
+ * once per drained burst that contains at least one Enter keypress — CR, LF
+ * or CRLF, whole or split across drains, collapsed by vdog_console_rx.h so
+ * one Enter is exactly one replay. Bounded by construction: the first byte
+ * of a drain waits at most POLL_MS / POLL_IDLE_MS inside the FreeRTOS ring
+ * (a blocking, tick-based yield), the rest are taken without waiting and
+ * capped at VDOG_CONSOLE_DRAIN_MAX bytes per iteration, and a full batch
+ * yields one tick before the next drain — a continuous input stream can
+ * never defer the Idle tasks or the Task WDT. Never returns. */
+static void vdog_console_service_loop(bool attached_at_boot)
+{
+    const bool rx_ok = vdog_console_rx_start();
+    vdog_console_rx_t rx = {.pending_cr = false};
+    /* Start from the pre-print sample, not a fresh one: an attach during
+     * the initial print must still produce the late-attach reprint. */
+    bool was_connected = attached_at_boot;
+
     for (;;) {
-        /* Responsive while a host is listening, cheap while none is: an
-         * unattached (battery) board still notices a late attach, it just
-         * notices it within IDLE_MS instead of POLL_MS. */
-        vTaskDelay(pdMS_TO_TICKS(was_connected ? VDOG_CONSOLE_POLL_MS
-                                               : VDOG_CONSOLE_POLL_IDLE_MS));
-
         const bool connected = usb_serial_jtag_is_connected();
         if (connected && !was_connected) {
             vdog_boot_report_print(); /* host attached after boot */
         }
         was_connected = connected;
 
-        char ch = 0;
-        while (read(STDIN_FILENO, &ch, 1u) == 1) {
-            if (ch == '\r' || ch == '\n') {
-                vdog_boot_report_print();
-                break; /* one reprint per arriving burst */
+        if (!rx_ok) {
+            vTaskDelay(pdMS_TO_TICKS(VDOG_CONSOLE_POLL_IDLE_MS));
+            continue;
+        }
+
+        uint8_t batch[VDOG_CONSOLE_DRAIN_MAX];
+        size_t got = 0u;
+        const TickType_t first_wait = pdMS_TO_TICKS(
+            connected ? VDOG_CONSOLE_POLL_MS : VDOG_CONSOLE_POLL_IDLE_MS);
+        if (usb_serial_jtag_read_bytes(&batch[0], 1u, first_wait) == 1) {
+            got = 1u;
+            while (got < VDOG_CONSOLE_DRAIN_MAX &&
+                   usb_serial_jtag_read_bytes(&batch[got], 1u, 0u) == 1) {
+                ++got;
             }
+        }
+
+        size_t enters = 0u;
+        (void)vdog_console_rx_drain(&rx, batch, got, VDOG_CONSOLE_DRAIN_MAX,
+                                    &enters);
+        if (enters > 0u) {
+            vdog_boot_report_print(); /* pure and idempotent */
+        }
+        if (got == VDOG_CONSOLE_DRAIN_MAX) {
+            vTaskDelay(1u); /* bounded work per yield under a byte storm */
         }
     }
 }
@@ -437,7 +503,12 @@ void app_main(void)
      * milliseconds. The wait is capped, so a battery or headless boot prints
      * the same lines anyway and nothing here depends on a host appearing. */
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
-    vdog_usb_host_wait();
+    /* The wait returns its last connection sample BEFORE the print, and
+     * that exact sample seeds the service loop: if the host appears while
+     * the lines are being written, the loop's first edge check reprints
+     * them (a fresh post-print sample would read "connected" and hide the
+     * edge). */
+    const bool attached_at_boot = vdog_usb_host_wait();
 #endif
     vdog_boot_report_print();
 
@@ -445,6 +516,6 @@ void app_main(void)
      * who presses Enter, gets the identical cached lines again without a
      * reset and without any recomputation. Never returns. */
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
-    vdog_console_service_loop();
+    vdog_console_service_loop(attached_at_boot);
 #endif
 }
