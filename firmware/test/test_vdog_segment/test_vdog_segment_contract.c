@@ -437,6 +437,7 @@ void test_p_error_code_pairwise_distinct(void)
     static const int cat[] = {
         VDOG_ERR_CAT_LINE_TOO_LONG, VDOG_ERR_CAT_CRC,
         VDOG_ERR_CAT_CURSOR_EXPIRED, VDOG_ERR_CAT_FULL,
+        VDOG_ERR_CAT_SCAN_INCOMPLETE, /* [R2-3] the seed scan gave up        */
     };
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
@@ -446,7 +447,7 @@ void test_p_error_code_pairwise_distinct(void)
 
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nf);
-    TEST_ASSERT_EQUAL_UINT(4u, (unsigned)nc);
+    TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nc);
     for (i = 0u; i < ns; ++i) {
         TEST_ASSERT_TRUE(seg[i] <= -84);
         TEST_ASSERT_TRUE(seg[i] >= -97);

@@ -33,6 +33,9 @@ uint64_t FFS_clock_bump_every_us; /* [R5-4] us added on EVERY sync commit */
 unsigned FFS_open_file_violations;
 uint32_t FFS_max_write_len;
 int FFS_reclaim_enabled;
+/* [1.6 R2-3] See f_dir_read: the number of EXTRA (synthetic, regular-file)
+ * entries the next enumeration hands out before it admits EOF. */
+unsigned FFS_dir_extra;
 static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 #ifndef ESP_PLATFORM
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
@@ -740,6 +743,19 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
         s_ffs_dirs[slot].gen != FFS_DIR_ID_GEN(id)) {
         return VDOG_SD_DRV_STATE;
     }
+    /* [1.6 R2-3] THE HOSTILE-CARD FACE. The node table caps a real world far
+     * below the catalog's seed budget, so the ONLY way to price the budget
+     * path is to let an enumeration hand out entries the table does not
+     * hold: FFS_dir_extra many synthetic REGULAR FILES (they must be counted
+     * too — the budget is about WORK, not about useful claims). */
+    if (FFS_dir_extra != 0u) {
+        FFS_dir_extra--;
+        memset(out_entry, 0, sizeof(*out_entry));
+        strcpy(out_entry->name, "zz-pad");
+        out_entry->is_dir = 0u;
+        *out_found = 1u;
+        return VDOG_SD_DRV_OK;
+    }
     dir = s_ffs_dirs[slot].path;
     dl = strcmp(dir, "/") == 0 ? 0u : strlen(dir);
     for (i = 0u; i < FFS_MAX_NODES; ++i) {
@@ -974,6 +990,7 @@ void ffs_reset(void)
     FFS_open_file_violations = 0u;
     FFS_max_write_len = 0u;
     FFS_reclaim_enabled = 0;
+    FFS_dir_extra = 0u;
     s_born = 0u; /* [M6] aging restarts with the world                      */
     memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;

@@ -22,6 +22,7 @@
 #include "vdog_segment.h"
 
 extern vdog_segment_t *seg_writer(void);
+extern void seg_default_cfg(vdog_segment_config_t *c);
 extern uint8_t *seg_frame_buf(void);
 extern void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed);
 
@@ -500,6 +501,111 @@ void test_fin_republish_mismatch_fails_closed(void)
                           publish(&cat, &f, 0ull, &res));
 }
 
+/* ---- [R2] the manifest readback failure matrix -------------------------- */
+
+/* Step 5 is the pipeline's only "prove the bytes the volume ALREADY has are
+ * the canonical bytes" seam, and it has three distinct failure faces. Two of
+ * them pinned a verdict bug: an SD fault during the readback was reported as
+ * VDOG_ERR_FIN_REPUBLISH_MISMATCH — a PERMANENT corruption verdict — on a
+ * card that had merely failed one bounded read or one bounded close. A
+ * half-read file proves NOTHING about its content, and a bounded teardown
+ * failure may never displace the verdict the bytes already gave. */
+void test_fin_manifest_readback_sd_failure_matrix(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_publish_result_t res;
+    ffs_node_t *node;
+    char path[VDOG_SD_PATH_MAX + 32u];
+    int rc;
+
+    /* (a) THE READBACK READ FAILS. The already-published manifest is the
+     * only file this job opens (the renames before it are stat-only), so the
+     * scripted read IS the step-5 read and no other.                        */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    pub_path(path, sizeof(path), f.clip_dir, "manifest.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    {
+        const uint8_t keep = node->data[40];
+
+        /* BOUNDED (state-preserving) driver face: the card refuses THIS op
+         * and stays QUALIFIED, which is the face where "we could not tell"
+         * is the only honest verdict. A fatal face would tear the session
+         * down (a different, already-pinned path).                          */
+        FFS_fail_at[FFS_OP_READ] = (int)(ffs_call_count(FFS_OP_READ) + 1u);
+        FFS_fail_rc[FFS_OP_READ] = VDOG_SD_DRV_DENIED;
+        rc = publish(&cat, &f, 0ull, &res);
+        FFS_fail_at[FFS_OP_READ] = 0;
+        FFS_fail_rc[FFS_OP_READ] = 0;
+        TEST_ASSERT_MESSAGE(rc != VDOG_ERR_FIN_REPUBLISH_MISMATCH,
+                            "an SD read failure was reported as corruption");
+        TEST_ASSERT_NOT_EQUAL(VDOG_OK, rc);
+        TEST_ASSERT_EQUAL_INT(VDOG_PUB_AT_TMP, res.failed_step);
+        TEST_ASSERT_EQUAL_UINT8(0u, res.completed);
+        /* FAIL CLOSED [B6]: a failed proof never rewrites the record.       */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(keep, node->data[40],
+                                       "a failed readback rewrote the manifest");
+    }
+    /* The verdict was RETRYABLE: the same job over a healthy card is the [B6]
+     * idempotent success, so the SD fault decided nothing permanent.        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    TEST_ASSERT_EQUAL_UINT32(VDOG_PUB_STEP_ALL, res.steps);
+
+    /* (b) THE BYTES ARE IDENTICAL BUT THE READBACK CLOSE FAILS. "Already
+     * published" is only a fact if the card also closed the file it just
+     * verified [R2-8]; the bounded teardown verdict propagates instead of
+     * proceeding to journal on a half-verified file.                        */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    FFS_fail_at[FFS_OP_CLOSE] = (int)(ffs_call_count(FFS_OP_CLOSE) + 1u);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED; /* bounded, as above     */
+    rc = publish(&cat, &f, 0ull, &res);
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    FFS_fail_rc[FFS_OP_CLOSE] = 0;
+    TEST_ASSERT_MESSAGE(rc != VDOG_ERR_FIN_REPUBLISH_MISMATCH,
+                        "a teardown failure was reported as corruption");
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8(0u, res.completed);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+
+    /* (c) [R2-7] THE [R1-8] DIRECTORY IDENTITY IS CASE-INSENSITIVE. The
+     * volume compares paths that way (fake_fs states it, FatFs does it), so
+     * a catalog that spells its root in capitals names THE SAME directory
+     * the writer published into — it must not refuse.                       */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    strcpy(cat.prefix, "/VDOG/V1/"); /* the same directory, other case       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    TEST_ASSERT_EQUAL_UINT32(VDOG_PUB_STEP_ALL, res.steps);
+    /* A GENUINELY different root still refuses, before a single driver call:
+     * case-equivalence may not have loosened [R1-8] into anything-goes.     */
+    pub_up_root(&cat);
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    {
+        unsigned snap[FFS_OP_COUNT];
+
+        strcpy(cat.prefix, "/vdog/v2/");
+        ffs_counters_snapshot(snap);
+        rc = publish(&cat, &f, 0ull, &res);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, rc);
+        TEST_ASSERT_EQUAL_INT(VDOG_PUB_AT_VALIDATE, res.failed_step);
+        TEST_ASSERT_EQUAL_UINT8(0u, res.completed);
+        TEST_ASSERT_FALSE_MESSAGE(ffs_any_call_since(snap),
+                                  "a foreign-root publish touched the driver");
+    }
+}
+
 void test_fin_recovers_from_partial_state(void)
 {
     vdog_catalog_t cat;
@@ -959,7 +1065,7 @@ void test_fin_publish_op_count_is_pinned(void)
      * virgin = first publish creating the journal, steady = the journal
      * exists (one line; its chunked dedupe scan is the only READ).      */
     static const unsigned t_virgin[9] = {4u, 0u, 3u, 1u, 2u, 2u, 1u, 3u, 10u};
-    static const unsigned t_steady[9] = {3u, 3u, 3u, 1u, 2u, 3u, 1u, 3u, 10u};
+        static const unsigned t_steady[9] = {3u, 3u, 3u, 1u, 2u, 3u, 1u, 3u, 10u};
 
     /* World 1: literal pin of both regimes.                              */
     pub_up_root(&cat);
@@ -995,6 +1101,10 @@ void test_fin_publish_op_count_is_pinned(void)
 #define FIN_JOURNAL_LINE_BYTES 268u
 #define FIN_JOURNAL_CHUNK      512u
 
+/* The publication table at file scope too: the wired-cutover test reuses it
+ * (and asserts below that it is the SAME table the [§8] pin holds).        */
+static const unsigned t_steady_pub[9] = {3u, 3u, 3u, 1u, 2u, 3u, 1u, 3u, 10u};
+
 void test_fin_publish_reads_track_journal_size(void)
 {
     vdog_catalog_t cat;
@@ -1011,6 +1121,11 @@ void test_fin_publish_reads_track_journal_size(void)
     /* the [§8] steady table; READ is the one class the journal moves.     */
     static const unsigned t_steady[9] = {3u, 3u, 3u, 1u, 2u, 3u, 1u, 3u, 10u};
     static const unsigned t_virgin[9] = {4u, 0u, 3u, 1u, 2u, 2u, 1u, 3u, 10u};
+    unsigned z;
+
+    for (z = 0u; z < 9u; ++z) { /* one table, two spellings: they may not drift */
+        TEST_ASSERT_EQUAL_UINT(t_steady[z], t_steady_pub[z]);
+    }
 
     pub_up_card(&cat);
     FFS_reclaim_enabled = 1; /* the clips recycle; the journal is pinned    */
@@ -1090,6 +1205,143 @@ void test_fin_publish_reads_track_journal_size(void)
     /* the scan is bounded RAM no matter how big the journal grew: the ONE
      * window never exceeded a chunk (the fake records the widest write,
      * and the scan's reads are all chunk-sized)                            */
+    TEST_ASSERT_TRUE(FFS_max_write_len <= FIN_JOURNAL_CHUNK);
+}
+
+/* ---- [R2-9] the wired cutover prices TWO journal lines ----------------- */
+
+/* The [§8] table prices ONE publication. The production cutover ALSO asks
+ * the catalog for its capture_order — cfg.reserve_order is the writer's own
+ * hook (vdog_segment.c:874) — and that append is a SECOND walk of the SAME
+ * append-only journal plus a SECOND line inside it. Pricing only the
+ * publication understated the device shape on both axes: per cutover the
+ * journal grows by a RESERVE line AND a CLIP line, and READ is paid TWICE
+ * (the publication's chunked dedupe scan + tail probe, and the reservation's
+ * own tail probe). These pins are the honest wired model, and
+ * bench_cutover_gap.py parses all of them: the canonical reserve line, the
+ * reservation's own op table, and the growth law across both walks.       */
+#define FIN_JOURNAL_RESERVE_LINE_BYTES 60u
+
+/* ONE durable capture_order reservation (the writer's begin-time hook): the
+ * journal classes it costs, READ excluded (derived from the growth law).  */
+static const unsigned t_reserve[9] = {1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u};
+/* the FIRST reservation also CREATES the journal (an exclusive-create miss
+ * costs the extra open), exactly as the publication has its own virgin
+ * table.                                                                  */
+static const unsigned t_reserve_virgin[9] = {2u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u};
+
+void test_fin_wired_cutover_prices_both_journal_lines(void)
+{
+    vdog_catalog_t cat;
+    char jpath[VDOG_SD_PATH_MAX + 8u];
+    unsigned snap[FFS_OP_COUNT];
+    uint32_t clip_line = 0u;
+    uint32_t last_post = 0u;
+    unsigned k;
+#ifdef ESP_PLATFORM
+    const unsigned n = 6u; /* build-only here [M6]                          */
+#else
+    const unsigned n = 33u; /* crosses several 512 B chunk boundaries        */
+#endif
+
+    pub_up_root(&cat);
+    FFS_reclaim_enabled = 1; /* the clips recycle; the journal is pinned     */
+    pub_journal(jpath, sizeof(jpath));
+    for (k = 0u; k < n; ++k) {
+        vdog_segment_final_t f;
+        vdog_publish_result_t res;
+        ffs_node_t *jn;
+        unsigned after[FFS_OP_COUNT];
+        uint32_t pre;
+        uint32_t mid;
+        uint32_t post;
+        uint64_t order = 99ull;
+
+        jn = ffs_find(jpath);
+        pre = (jn != NULL) ? jn->size : 0u;
+
+        /* (1) THE reservation — exactly what vdog_segment_begin calls.     */
+        ffs_counters_snapshot(snap);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &order));
+        TEST_ASSERT_EQUAL_UINT64((uint64_t)k, order);
+        jn = ffs_find(jpath);
+        TEST_ASSERT_NOT_NULL(jn);
+        mid = jn->size;
+        ffs_counters_snapshot(after);
+#define RD(op) (after[op] - snap[op])
+        const unsigned *tr = (pre == 0u) ? t_reserve_virgin : t_reserve;
+
+        TEST_ASSERT_EQUAL_UINT((pre == 0u) ? 0u : 1u, RD(FFS_OP_READ));
+        TEST_ASSERT_EQUAL_UINT(tr[0], RD(FFS_OP_OPEN));
+        TEST_ASSERT_EQUAL_UINT(tr[2], RD(FFS_OP_WRITE));
+        TEST_ASSERT_EQUAL_UINT(tr[3], RD(FFS_OP_SIZE));
+        TEST_ASSERT_EQUAL_UINT(tr[4], RD(FFS_OP_SYNC));
+        TEST_ASSERT_EQUAL_UINT(tr[5], RD(FFS_OP_CLOSE));
+        TEST_ASSERT_EQUAL_UINT(tr[6], RD(FFS_OP_REMOVE));
+        TEST_ASSERT_EQUAL_UINT(tr[7], RD(FFS_OP_RENAME));
+        TEST_ASSERT_EQUAL_UINT(tr[8], RD(FFS_OP_STAT));
+        TEST_ASSERT_EQUAL_UINT(0u, RD(FFS_OP_MKDIR)); /* [M3] never mkdirs  */
+        TEST_ASSERT_EQUAL_UINT(0u, RD(FFS_OP_TRUNC)); /* clean tail         */
+#undef RD
+        if (k < 10u) { /* capture_order is ONE digit: the canonical record   */
+            TEST_ASSERT_EQUAL_UINT(FIN_JOURNAL_RESERVE_LINE_BYTES, mid - pre);
+        }
+
+        /* (2) THE publication — the drain's step 6 walks the journal again,
+         * now INCLUDING the reserve line this cutover just appended.       */
+        pub_final_simple(&f, k, k, order);
+        pub_seed_handoff(&f, 1);
+        ffs_counters_snapshot(snap);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, publish(&cat, &f, 0ull, &res));
+        TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+        jn = ffs_find(jpath);
+        TEST_ASSERT_NOT_NULL(jn);
+        post = jn->size;
+        last_post = post;
+        ffs_counters_snapshot(after);
+#define PD(op) (after[op] - snap[op])
+        TEST_ASSERT_EQUAL_UINT((mid + FIN_JOURNAL_CHUNK - 1u) /
+                                   FIN_JOURNAL_CHUNK + 2u,
+                               PD(FFS_OP_READ));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[0], PD(FFS_OP_OPEN));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[2], PD(FFS_OP_WRITE));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[3], PD(FFS_OP_SIZE));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[4], PD(FFS_OP_SYNC));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[5], PD(FFS_OP_CLOSE));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[6], PD(FFS_OP_REMOVE));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[7], PD(FFS_OP_RENAME));
+        TEST_ASSERT_EQUAL_UINT(t_steady_pub[8], PD(FFS_OP_STAT));
+        TEST_ASSERT_EQUAL_UINT(0u, PD(FFS_OP_MKDIR));
+        TEST_ASSERT_EQUAL_UINT(0u, PD(FFS_OP_TRUNC));
+        TEST_ASSERT_EQUAL_UINT(0u, PD(FFS_OP_DIR_OPEN));
+        TEST_ASSERT_EQUAL_UINT(0u, PD(FFS_OP_DIR_READ));
+#undef PD
+        if (k == 0u) {
+            clip_line = post - mid; /* the wired clip line's canonical width  */
+            TEST_ASSERT_TRUE(clip_line > 200u);
+            TEST_ASSERT_TRUE(clip_line <= VDOG_CATALOG_LINE_MAX);
+            ffs_pin_node("/vdog");
+            ffs_pin_node("/vdog/v1");
+            ffs_pin_node("/vdog/v1/clips");
+#ifndef ESP_PLATFORM
+            TEST_ASSERT_EQUAL_INT(0, ffs_promote_big(jpath));
+#endif
+        } else if (k < 10u) {
+            TEST_ASSERT_EQUAL_UINT(clip_line, post - mid);
+        }
+    }
+    FFS_reclaim_enabled = 0;
+    /* BOTH line kinds are in the journal, and the whole cutover cost TWO
+     * chunked walks: this is the size the bench must price per cutover.   */
+    /* BOTH line kinds are in the journal for EVERY cutover; past order 9
+     * the decimal fields widen, which is the only slack.                   */
+    TEST_ASSERT_TRUE(last_post >= (uint32_t)n *
+                                   (FIN_JOURNAL_RESERVE_LINE_BYTES +
+                                    FIN_JOURNAL_LINE_BYTES));
+    TEST_ASSERT_EQUAL_UINT(FIN_JOURNAL_LINE_BYTES, clip_line);
+    TEST_ASSERT_TRUE(last_post <=
+                     (uint32_t)n *
+                         (FIN_JOURNAL_RESERVE_LINE_BYTES + clip_line + 8u));
     TEST_ASSERT_TRUE(FFS_max_write_len <= FIN_JOURNAL_CHUNK);
 }
 

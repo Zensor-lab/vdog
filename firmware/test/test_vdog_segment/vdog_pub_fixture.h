@@ -20,6 +20,7 @@
 #include "vdog_segment.h"
 
 extern void seg_up_card_mode(const char *record_prefix);
+extern void seg_default_cfg(vdog_segment_config_t *c);
 extern vdog_sd_t *seg_sd(void);
 
 #define PUB_ROOT_PREFIX   "/vdog/v1/"

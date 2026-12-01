@@ -39,6 +39,37 @@ static const char *fin_clock_source_name(vdog_seg_clock_src_t s)
  * byte is written [B2][M5]. A record that could produce a manifest the
  * 1.3 validator would reject never reaches the card.                      */
 
+/* [R2-7] FatFs paths are ASCII case-INSENSITIVE (that is exactly why
+ * vdog_sd's prefix gate and vdog_segment's prefix check (seg_ieq,
+ * vdog_segment.c:272/829) fold case), so the record's clip_dir must be
+ * compared the SAME way — otherwise a card configured with "/VDOG/V1/" is
+ * refused a publication it can absolutely honour. Folding only A–Z and
+ * demanding equal lengths still rejects every SIBLING directory: two paths
+ * that differ in anything but letter case are different paths.            */
+static int fin_ieq(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        char ca = *a;
+        char cb = *b;
+
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (char)(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 static int fin_id_matches_dir(const vdog_segment_final_t *f)
 {
     size_t dl = fin_strlen(f->clip_dir);
@@ -95,16 +126,18 @@ static int fin_validate(const vdog_publish_job_t *job,
         return VDOG_ERR_INVALID_ARG;
     }
     /* [R1-8] The record must name THE directory this catalog reads —
-     * <catalog_root>clips/<clip_id>, spelled exactly as the catalog derives
-     * it. A sibling directory (a different root, a different depth, another
-     * tree) publishes bytes no page will ever prove, so it refuses with
-     * VDOG_ERR_INVALID_ARG and ZERO driver calls, before any mutation.    */
+     * <catalog_root>clips/<clip_id>, as the catalog derives it — compared
+     * ASCII case-insensitively [R2-7], the way every other path in this
+     * stack is compared. A sibling directory (a different root, a different
+     * depth, another tree) publishes bytes no page will ever prove, so it
+     * refuses with VDOG_ERR_INVALID_ARG and ZERO driver calls, before any
+     * mutation.                                                            */
     if (cat != NULL) {
         char want[VDOG_SD_PATH_MAX + 1u];
 
         if (vdog_catalog_clip_dir_path(cat, f->clip_id, want,
                                        sizeof(want)) != 0 ||
-            strcmp(f->clip_dir, want) != 0) {
+            !fin_ieq(f->clip_dir, want)) {
             return VDOG_ERR_INVALID_ARG;
         }
     }
@@ -266,8 +299,14 @@ static void mo_putc(fin_out_t *o, uint8_t c)
     }
     if (o->kind == FIN_SINK_VERIFY) {
         if (mo_next(o, &want) == 0) {
-            o->err = VDOG_ERR_FIN_REPUBLISH_MISMATCH; /* shorter than the
-                                                       * canonical bytes     */
+            /* [R2-8] mo_next already recorded WHY it stopped: an SD read
+             * error stays an SD error and is never rewritten into a content
+             * mismatch (which would tell the caller the bytes differ when
+             * the card in fact could not answer).                          */
+            if (o->err == 0) {
+                o->err = VDOG_ERR_FIN_REPUBLISH_MISMATCH; /* shorter than the
+                                                           * canonical bytes */
+            }
             return;
         }
         if (want != c) {
@@ -533,13 +572,19 @@ static int fin_verify_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
         uint8_t c;
 
         /* the file must END exactly where the canonical bytes end */
-        if (mo_next(&out, &c) != 0) {
+        if (mo_next(&out, &c) != 0 && out.err == 0) {
             out.err = VDOG_ERR_FIN_REPUBLISH_MISMATCH; /* extra bytes       */
         }
     }
-    (void)vdog_sd_close(sd, &h);
+    /* [R2-8] A re-publication is only "already correct" if the card also
+     * CLOSED the file cleanly: a bounded close failure propagates instead
+     * of proceeding to journaling on a half-verified file.                 */
+    rc = vdog_sd_close(sd, &h);
     if (out.err != VDOG_OK) {
-        return out.err;
+        return out.err; /* the primary verdict wins over teardown noise     */
+    }
+    if (rc != VDOG_OK) {
+        return rc;
     }
     if (out.total != (uint32_t)on_disk) {
         return VDOG_ERR_FIN_REPUBLISH_MISMATCH;
@@ -825,9 +870,6 @@ int vdog_catalog_drain(vdog_segment_t *w, vdog_sd_t *sd,
         if (rc != VDOG_OK) {
             return rc;
         }
-        if (capture_drops > FIN_UINT53 - f.dropped_frames) {
-            return VDOG_ERR_INVALID_ARG; /* the merged total would overflow  */
-        }
         memset(&job, 0, sizeof(job));
         job.final = &f;
         job.firmware_version = firmware_version;
@@ -843,6 +885,14 @@ int vdog_catalog_drain(vdog_segment_t *w, vdog_sd_t *sd,
             cat->have_drops = 0u; /* abandoned: recompute honestly          */
         }
         if (cat->have_drops == 0u) {
+            /* [R2-6] The sum is bounded ONLY when it is first formed. On a
+             * retry after a bounded step-6 failure the latched snapshot is
+             * the answer — a live counter that has since climbed past UINT53
+             * with this clip's own drops must not reject a drain that can
+             * still journal the record whose bytes are already decided.   */
+            if (capture_drops > FIN_UINT53 - f.dropped_frames) {
+                return VDOG_ERR_INVALID_ARG; /* the sum would not be JSON-safe */
+            }
             memcpy(cat->drain_id, f.clip_id, sizeof(cat->drain_id));
             cat->drain_drops = f.dropped_frames + capture_drops;
             cat->have_drops = 1u;

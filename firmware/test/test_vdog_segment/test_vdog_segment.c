@@ -528,6 +528,11 @@ void test_cat_init_seed_counts_clip_orders_too(void);
 void test_cat_reserve_durable_monotonic(void);
 void test_cat_reserve_failure_rolls_back_and_reuses(void);
 void test_cat_reserve_needs_qualified(void);
+void test_cat_seed_scan_budget_fails_closed(void);
+void test_cat_seed_active_rejects_torn_or_foreign(void);
+void test_cat_page_ties_manifest_to_journal_row(void);
+void test_cat_append_repairs_line_missing_final_lf(void);
+void test_cat_blank_card_writer_reserves_durable_order(void);
 void test_cat_append_line_is_canonical_and_dedupes(void);
 void test_cat_append_clock_unknown_line(void);
 void test_cat_append_rejects_bad_claims(void);
@@ -561,6 +566,7 @@ void test_fin_chunking_stays_bounded(void);
 void test_fin_close_reasons_render(void);
 void test_fin_republish_is_idempotent(void);
 void test_fin_republish_mismatch_fails_closed(void);
+void test_fin_manifest_readback_sd_failure_matrix(void);
 void test_fin_recovers_from_partial_state(void);
 void test_fin_ambiguous_state_refuses(void);
 void test_fin_step_seven_remove_failure_is_nonfatal(void);
@@ -571,6 +577,7 @@ void test_fin_never_trusts_same_size_tmp_residue(void);
 void test_fin_refuses_noncanonical_clip_dir(void);
 void test_fin_drain_snapshots_drops_per_clip(void);
 void test_fin_publish_reads_track_journal_size(void);
+void test_fin_wired_cutover_prices_both_journal_lines(void);
 void test_fin_drain_aborts_when_card_not_qualified(void);
 void test_fin_publish_needs_a_qualified_card(void);
 void test_fin_publish_op_count_is_pinned(void);
@@ -675,6 +682,11 @@ void test_catalog_cpp_smoke(void);
     X(test_cat_reserve_failure_rolls_back_and_reuses)                         \
     X(test_cat_reserve_needs_qualified)                                       \
     X(test_cat_append_line_is_canonical_and_dedupes)                          \
+    X(test_cat_seed_scan_budget_fails_closed)                                 \
+    X(test_cat_seed_active_rejects_torn_or_foreign)                           \
+    X(test_cat_page_ties_manifest_to_journal_row)                             \
+    X(test_cat_append_repairs_line_missing_final_lf)                          \
+    X(test_cat_blank_card_writer_reserves_durable_order)                      \
     X(test_cat_append_clock_unknown_line)                                     \
     X(test_cat_append_rejects_bad_claims)                                     \
     X(test_cat_append_discards_torn_tail)                                     \
@@ -707,6 +719,7 @@ void test_catalog_cpp_smoke(void);
     X(test_fin_close_reasons_render)                                          \
     X(test_fin_republish_is_idempotent)                                       \
     X(test_fin_republish_mismatch_fails_closed)                               \
+    X(test_fin_manifest_readback_sd_failure_matrix)                           \
     X(test_fin_recovers_from_partial_state)                                   \
     X(test_fin_ambiguous_state_refuses)                                       \
     X(test_fin_step_seven_remove_failure_is_nonfatal)                         \
@@ -717,6 +730,7 @@ void test_catalog_cpp_smoke(void);
     X(test_fin_refuses_noncanonical_clip_dir)                                 \
     X(test_fin_drain_snapshots_drops_per_clip)                                \
     X(test_fin_publish_reads_track_journal_size)                              \
+    X(test_fin_wired_cutover_prices_both_journal_lines)                             \
     X(test_fin_drain_aborts_when_card_not_qualified)                          \
     X(test_fin_publish_needs_a_qualified_card)                                \
     X(test_fin_publish_op_count_is_pinned)                                                          \

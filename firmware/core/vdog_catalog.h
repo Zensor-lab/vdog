@@ -86,6 +86,12 @@ extern "C" {
 #define VDOG_ERR_CAT_CRC            (-111)
 #define VDOG_ERR_CAT_CURSOR_EXPIRED (-112)
 #define VDOG_ERR_CAT_FULL           (-113)
+#define VDOG_ERR_CAT_SCAN_INCOMPLETE (-114) /* [R2-3] the active.json seed
+                                              * scan ran out of budget before
+                                              * EOF, so it proves NOTHING and
+                                              * seeding refuses rather than
+                                              * committing a cursor that could
+                                              * reissue a live order         */
 
 typedef struct {
     uint64_t journal_append_fails; /* write/sync failures (truncated back) */
@@ -102,6 +108,8 @@ typedef struct {
                                     * raised the reservation cursor by      */
     uint64_t unproven_rows;        /* [R1-3] journal rows the page scan
                                     * refused: no valid manifest/media      */
+    uint64_t active_scan_incomplete; /* [R2-3] seed scans that spent their
+                                      * budget before EOF and failed CLOSED */
 } vdog_catalog_metrics_t;
 
 /* Caller-owned instance (zero-initialize or vdog_catalog_init). */

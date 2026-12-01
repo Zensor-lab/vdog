@@ -1,48 +1,65 @@
 #!/usr/bin/env python3
-"""Cutover-gap bench scaffold — package 1.6 [M2], host side.
+"""Cutover-gap bench — package 1.6 [M2], host side.
 
 WHAT THIS IS
-    A host simulation of the FINALIZE->PUBLISH cutover path. One
-    publication performs a PINNED O(1) driver-op table independent of the
-    clip size (3 renames, tmp create/write/sync/close, journal
-    open/write/sync/close, active.json removal, a fixed run of stats;
-    ZERO rehash/reread of MEDIA bytes — the media READ count is 0 and the
-    only reads are the journal's bounded chunk walk). The table is pinned
-    in the C suite (test_fin_publish_op_count_is_pinned in
-    firmware/test/test_vdog_segment/test_vdog_finalizer.c) and this bench
-    PARSES THE PINNED LITERALS from that file — one source of truth.
+    A host simulation of the FINALIZE->PUBLISH cutover path, priced with the
+    tables the C suite MEASURES (one source of truth: every constant below is
+    PARSED out of
+    firmware/test/test_vdog_segment/test_vdog_finalizer.c and this bench
+    asserts on drift).
 
-    [R1-11] JOURNAL GROWTH IS MODELLED EXPLICITLY. The pinned table is the
-    MEASURED steady state at ONE journal line; the journal is append-only
-    in 1.6 (compaction is Stage 1.7), so the ONE op class that grows with
-    the journal is READ: the dedupe scan plus the pre-append torn-tail
-    probe walk it in 512-byte chunks. The growth law is PINNED IN C —
-      reads(bytes) = 0 (no journal) else ceil(bytes / chunk) + 2
-    with chunk = 512 and the canonical line = 268 B, both parsed from
-    firmware/test/test_vdog_segment/test_vdog_finalizer.c
-    (test_fin_publish_reads_track_journal_size verifies the law against the
-    real code across journal sizes). The sim therefore sweeps the journal
-    from empty to the [M6] soak size and REPORTS the compaction budget: the
-    largest journal that still fits the 2-frame cutover budget per regime.
+    [R2-9] THE WIRED CUT OVER IS PRICED, NOT JUST THE PUBLICATION. In
+    production one cutover is `vdog_segment_begin` (which calls the catalog's
+    `reserve_order` hook — vdog_segment.c:874 — appending a RESERVE line and
+    walking the journal) and then the drain's publication (appending a CLIP
+    line and walking the journal AGAIN). Pricing only the publication
+    understated the device shape on both axes:
 
-    Each driver op carries a per-card-model cost (fast / nominal / slow).
-    "slow" is the calibrated worst-case observed SPI + FatFs class costs
-    for the pinned target (ESP32-S3 SPI @ 40 MHz); "nominal" the typical
-    measured class costs; "fast" a healthy-card best case. The sim runs
-    fixed-fps capture (15 fps => 66.67 ms/frame, a 2-frame cutover budget
-    of 133.3 ms) across >= 20 cutovers per regime and asserts:
+      * the append-only journal grows by TWO lines per cutover
+        (clip 268 B + reserve 60 B = 328 B, both pinned in C);
+      * READ is paid twice per cutover: the publication's chunked dedupe
+        scan (one read per 512 B + the EOF chunk) + its pre-append tail
+        probe, and the reservation's own tail probe — the growth law the C
+        suite verifies is `test_fin_wired_cutover_prices_both_journal_lines`;
+      * every OTHER op class per cutover is the publication's pinned table
+        PLUS the reservation's pinned table (`t_reserve`).
 
-      * fast + nominal: every cutover gap fits inside the 2-frame budget;
-      * slow: the handoff queue stays BOUNDED at depth 2 (the writer's
-        VDOG_SEG_FINAL_Q_DEPTH) — overruns are counted as evictions, the
-        queue never expands;
-      * and the exact op-cost threshold (linear in the table) where the
-        budget holds vs breaches is REPORTED (published in PR evidence).
+    [R2-9] THE GAP IS ARRIVAL-TO-COMPLETION. A cutover honouring the 2-frame
+    budget must be DONE — not merely started and running — so the queueing
+    delay a handoff spends waiting for the single publication server counts:
+    gap = completion - arrival = FIFO wait + service time. The service-only
+    figure is still REPORTED (it is the [SECTION 8] pinned publication claim),
+    but the hold/breach verdict is the honest end-to-end one.
+
+    Each driver op carries a per-card-model cost (fast / nominal / slow):
+    "slow" is the calibrated worst-case SPI + FatFs class cost for the pinned
+    target (ESP32-S3 SPI @ 40 MHz), "nominal" the typical measured class
+    costs, "fast" a healthy-card best case. The sim runs 15 fps capture
+    (66.67 ms/frame, so a 2-frame cutover budget of 133.3 ms) at the tightest
+    legal cutover cadence (a segment every 2 frames) for >= 20 cutovers per
+    regime and asserts:
+
+      * fast + nominal: every cutover completes inside the 2-frame budget
+        end-to-end, with ZERO lost handoffs;
+      * slow: the handoff queue stays BOUNDED at the writer's pinned
+        VDOG_SEG_FINAL_Q_DEPTH — overruns are counted as evictions, never
+        silent, and the latency stays a bounded multiple of one service;
+      * the wired journal growth stays LINEAR in the journal (one extra read
+        per 512 B chunk, never quadratic), and each regime's COMPACTION
+      * BUDGET (the largest journal whose wired cutover still fits) is
+        REPORTED for the Stage 1.7 compaction gate.
 
 WHAT THIS IS NOT
-    The DEVICE gate (physical selected-profile <=2-frame measurement)
-    does NOT land here: it is deferred to a hardware-authorized package.
-    No PR may claim the on-device acceptance line from this scaffold.
+    The DEVICE gate (physical selected-profile <=2-frame measurement) does
+    NOT land here: it is deferred to a hardware-authorized package. No PR may
+    claim the on-device acceptance line from this scaffold.
+
+LIMITS, STATED
+    Line widths are the pinned CANONICAL widths; a capture_order past 9 adds
+    one byte per line per decade (<= 8 B per cutover at the 1000-segment soak
+    size), which cannot move a 512 B chunk boundary more than one read and is
+    ignored. Decimal-field widening is therefore the model's only known
+    understatement, and it is smaller than one chunk read.
 """
 
 from __future__ import annotations
@@ -54,12 +71,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 C_PIN = REPO_ROOT / "firmware/test/test_vdog_segment/test_vdog_finalizer.c"
 
-# ---- the pinned table, cross-checked against the C suite ----------------
-# order: open read write size sync close remove rename stat
-STEADY_TABLE = {"open": 3, "read": 3, "write": 3, "size": 1, "sync": 2,
-                "close": 3, "remove": 1, "rename": 3, "stat": 10}
-VIRGIN_TABLE = {"open": 4, "read": 0, "write": 3, "size": 1, "sync": 2,
-                "close": 2, "remove": 1, "rename": 3, "stat": 10}
 OPS = ("open", "read", "write", "size", "sync", "close", "remove", "rename",
        "stat")
 
@@ -96,60 +107,129 @@ def parse_c_uint(name: str) -> int:
     return int(m.group(1))
 
 
-# The journal-growth constants, ONE source of truth (the C suite).
-JOURNAL_CHUNK = parse_c_uint("FIN_JOURNAL_CHUNK")     # 512 B window
-JOURNAL_LINE_BYTES = parse_c_uint("FIN_JOURNAL_LINE_BYTES")  # canonical line
-
-
-def journal_reads(journal_bytes: int) -> int:
-    """[R1-11] The C-pinned READ growth law of ONE publication.
-
-    The journal is walked twice through the single 512-byte window: the
-    chunked dedupe scan (one read per chunk, plus the chunk read that
-    answers EOF) and the pre-append last-byte torn-tail probe. An absent
-    journal is ZERO reads (the virgin publication never opens it)."""
-    if journal_bytes <= 0:
-        return 0
-    return -(-journal_bytes // JOURNAL_CHUNK) + 2
-
-
-def steady_table_at(journal_bytes: int) -> dict:
-    """The steady table at a journal of `journal_bytes` (READ moves)."""
-    t = dict(STEADY_TABLE)
-    t["read"] = journal_reads(journal_bytes)
-    return t
-
-
 def parse_pinned_table(name: str) -> dict:
     """Read the literal {a,b,...} of a pinned table from the C suite."""
     src = C_PIN.read_text()
     m = re.search(r"static const unsigned %s\[9\] = \{([^}]*)\};" % name, src)
     assert m, "pinned table %s not found in %s" % (name, C_PIN)
-    values = [int(tok.rstrip("u")) for tok in m.group(1).replace(" ", "").split(",")]
-    assert len(values) == 9
+    values = [int(tok.rstrip("u"))
+              for tok in m.group(1).replace(" ", "").split(",")]
+    assert len(values) == 9, name
     return dict(zip(OPS, values))
+
+
+# ---- the pinned tables + journal constants: ONE source of truth (the C) --
+STEADY_TABLE = parse_pinned_table("t_steady")   # one publication, 1 line
+VIRGIN_TABLE = parse_pinned_table("t_virgin")   # first publication, no journal
+RESERVE_TABLE = parse_pinned_table("t_reserve")  # the begin-time reservation
+JOURNAL_CHUNK = parse_c_uint("FIN_JOURNAL_CHUNK")            # 512 B window
+CLIP_LINE_BYTES = parse_c_uint("FIN_JOURNAL_LINE_BYTES")     # canonical clip
+RESERVE_LINE_BYTES = parse_c_uint("FIN_JOURNAL_RESERVE_LINE_BYTES")
+# [R2-9] ONE wired cutover appends BOTH record kinds.
+CUTOVER_LINE_BYTES = CLIP_LINE_BYTES + RESERVE_LINE_BYTES
+
+assert STEADY_TABLE == {"open": 3, "read": 3, "write": 3, "size": 1,
+                        "sync": 2, "close": 3, "remove": 1, "rename": 3,
+                        "stat": 10}, "the pinned publication table changed"
+assert VIRGIN_TABLE == {"open": 4, "read": 0, "write": 3, "size": 1,
+                        "sync": 2, "close": 2, "remove": 1, "rename": 3,
+                        "stat": 10}, "the pinned virgin table changed"
+assert CLIP_LINE_BYTES == 268 and RESERVE_LINE_BYTES == 60, \
+    "the pinned canonical journal line widths changed"
+
+# Everything the wired cutover costs EXCEPT READ (which the growth law moves).
+WIRED_FIXED = {op: STEADY_TABLE[op] + RESERVE_TABLE[op]
+               for op in OPS if op != "read"}
+
+
+def publication_reads(journal_bytes: int) -> int:
+    """READs of ONE publication over a journal of `journal_bytes`.
+
+    Chunked dedupe scan (one read per chunk, plus the chunk read that answers
+    EOF) + the pre-append 1-byte torn-tail probe. An absent journal is ZERO
+    reads (the virgin publication never opens it)."""
+    if journal_bytes <= 0:
+        return 0
+    return -(-journal_bytes // JOURNAL_CHUNK) + 2
+
+
+def reservation_reads(pre_bytes: int) -> int:
+    """READs of ONE begin-time reservation over a journal of `pre_bytes`.
+
+    cat_append_line probes the last byte (one chunk read) before classifying
+    the tail; a journal that does not exist yet is never opened [R2-9]."""
+    return 0 if pre_bytes <= 0 else 1
+
+
+def wired_reads(pre_bytes: int) -> int:
+    """[R2-9] READs of the WHOLE wired cutover: the reservation walks the
+    journal at `pre_bytes`, then the publication walks it again — one reserve
+    line LONGER (test_fin_wired_cutover_prices_both_journal_lines pins
+    exactly this law against the real code at many sizes)."""
+    return (publication_reads(pre_bytes + RESERVE_LINE_BYTES) +
+            reservation_reads(pre_bytes))
+
+
+def publication_table_at(journal_bytes: int) -> dict:
+    t = dict(STEADY_TABLE)
+    t["read"] = publication_reads(journal_bytes)
+    return t
+
+
+def wired_table_at(pre_bytes: int) -> dict:
+    """The per-cutover op table at a journal of `pre_bytes` (READ moves)."""
+    t = dict(WIRED_FIXED)
+    t["read"] = wired_reads(pre_bytes)
+    return t
 
 
 def gap_ms(table: dict, costs: dict) -> float:
     return sum(table[op] * costs[op] for op in OPS)
 
 
-def simulate(regime: str, journal_lines: int = None) -> dict:
-    """One stress run over `CUTOVERS` cutovers.
+def service_ms(regime: str, pre_bytes: int, wired: bool = True) -> float:
+    """One cutover's SERVER TIME at a journal of `pre_bytes`."""
+    costs = REGIMES_MS[regime]
+    if pre_bytes <= 0 and wired:
+        # the virgin cutover: the publication has its own pinned table and
+        # the reservation has its own (it also CREATES the journal).
+        return gap_ms(VIRGIN_TABLE, costs) + gap_ms(RESERVE_TABLE, costs)
+    table = wired_table_at(pre_bytes) if wired else \
+        publication_table_at(pre_bytes)
+    return gap_ms(table, costs)
 
-    `journal_lines` fixes the journal at that many canonical lines for the
-    whole run; None models the DEVICE shape, where the append-only journal
-    GROWS one line per cutover (Stage 1.6 has no compaction)."""
+
+# The journal sizes the sweep walks: 1 cutover (the size the pinned tables
+# were MEASURED at), a short card, a busy day, and the [M6] 1000-segment soak.
+JOURNAL_SWEEP_CUTOVERS = (1, 8, 64, 250, 1000)
+
+
+def simulate(regime: str, journal_cutovers: int = None) -> dict:
+    """One stress run of `CUTOVERS` wired cutovers on a single server.
+
+    `journal_cutovers` fixes the journal at that many cutovers' worth of
+    lines for the whole run; None models the DEVICE shape, where the
+    append-only journal GROWS by a clip line AND a reserve line per cutover
+    (Stage 1.6 has no compaction).
+
+    The reported `gap` is ARRIVAL-TO-COMPLETION [R2-9]: a handoff waits
+    behind whoever the server is already publishing (FIFO), and that wait is
+    part of the cutover the 2-frame budget has to cover. `service` is the
+    server time alone (the [SECTION 8] figure)."""
     costs = REGIMES_MS[regime]
     t_cut = CUTOVER_PERIOD_FRAMES * FRAME_MS
     queue = []                  # arrived-but-unfinished handoffs (arrival t)
     in_service = False          # handoff currently being published
     finish = 0.0
+    arrival_of_serving = 0.0
     server_free = 0.0
     depth_max = 0
     evictions = 0
     gap_max = 0.0
     gap_last = 0.0
+    service_max = 0.0
+    queued_waits = 0
+
     for k in range(CUTOVERS):
         t = k * t_cut
         if in_service and finish <= t:
@@ -162,67 +242,57 @@ def simulate(regime: str, journal_lines: int = None) -> dict:
             evictions += 1
         queue.append(t)
         if not in_service and queue:
-            start = max(t, server_free)
-            if k == 0:
-                table = VIRGIN_TABLE  # the journal does not exist yet
-            elif journal_lines is None:
-                table = steady_table_at((k) * JOURNAL_LINE_BYTES)
+            arrival = queue.pop(0)
+            start = max(arrival, server_free)
+            if start > arrival:
+                queued_waits += 1
+            if journal_cutovers is None:
+                pre = k * CUTOVER_LINE_BYTES       # the journal has GROWN
             else:
-                table = steady_table_at(journal_lines * JOURNAL_LINE_BYTES)
-            g = gap_ms(table, costs)
-            gap_max = max(gap_max, g)
-            gap_last = g
-            finish = start + g
+                pre = journal_cutovers * CUTOVER_LINE_BYTES
+            svc = service_ms(regime, pre)
+            finish = start + svc
             server_free = finish
-            queue.pop(0)
+            arrival_of_serving = arrival
             in_service = True
+            gap = finish - arrival                  # arrival->completion
+            gap_max = max(gap_max, gap)
+            gap_last = gap
+            service_max = max(service_max, svc)
         depth_max = max(depth_max, len(queue) + (1 if in_service else 0))
+
     # drain the backlog after the last cutover (no further arrivals)
-    tail_lines = (CUTOVERS if journal_lines is None else journal_lines)
+    tail_cutovers = CUTOVERS if journal_cutovers is None else journal_cutovers
     while queue:
-        start = max(server_free, queue[0])
-        server_free = start + gap_ms(steady_table_at(
-            tail_lines * JOURNAL_LINE_BYTES), costs)
-        queue.pop(0)
-    return {"gap": gap_last, "gap_max": gap_max,
-            "depth_max": depth_max, "evictions": evictions}
+        arrival = queue.pop(0)
+        start = max(server_free, arrival)
+        svc = service_ms(regime, tail_cutovers * CUTOVER_LINE_BYTES)
+        server_free = start + svc
+        gap = server_free - arrival
+        gap_max = max(gap_max, gap)
+        service_max = max(service_max, svc)
+        if start > arrival:
+            queued_waits += 1
+
+    del arrival_of_serving  # the served handoff's arrival is its own gap base
+    return {"gap": gap_last, "gap_max": gap_max, "service_max": service_max,
+            "depth_max": depth_max, "evictions": evictions,
+            "queued_waits": queued_waits}
 
 
-def budget_hold_lines(regime: str) -> int:
-    """Largest journal (in canonical lines) whose steady publication still
-    fits the 2-frame cutover budget in `regime` — the [R1-11] COMPACTION
-    BUDGET Stage 1.7 has to stay under to keep the cutover claim."""
-    costs = REGIMES_MS[regime]
-    fixed = sum(STEADY_TABLE[op] * costs[op] for op in OPS if op != "read")
-    spare = BUDGET_MS - fixed
-    if spare < journal_reads(1) * costs["read"]:
-        return 0
+def budget_hold_cutovers(regime: str) -> int:
+    """The [R2-9] COMPACTION BUDGET: the largest journal (in wired cutovers)
+    whose WIRED cutover still fits the 2-frame budget in `regime` — the size
+    Stage 1.7 compaction must stay under to keep the cutover claim."""
     n = 0
-    while journal_reads((n + 1) * JOURNAL_LINE_BYTES) * costs["read"] <= spare:
+    while service_ms(regime, (n + 1) * CUTOVER_LINE_BYTES) <= BUDGET_MS:
         n += 1
     return n
 
 
-# The journal sizes the sweep walks: the pinned steady state (1 line, the
-# size the [SECTION 8] table was MEASURED at), a short card, a busy day of
-# cutovers, and the [M6] 1000-segment soak's journal.
-JOURNAL_SWEEP_LINES = (1, 8, 64, 250, 1000)
-
-
 def main() -> int:
-    # One source of truth: the bench table must equal the C-pinned table.
-    assert parse_pinned_table("t_steady") == STEADY_TABLE, \
-        "bench STEADY_TABLE drifted from the C-pinned table"
-    assert parse_pinned_table("t_virgin") == VIRGIN_TABLE, \
-        "bench VIRGIN_TABLE drifted from the C-pinned table"
-    # ... and the growth law must be the one the C suite verifies.
-    assert JOURNAL_CHUNK == 512 and JOURNAL_LINE_BYTES == 268, \
-        "the journal growth constants drifted from the C-pinned ones"
-    assert journal_reads(0) == 0, "an absent journal is never opened"
-    assert journal_reads(1) == 3 and journal_reads(268) == 3, \
-        "a one-line journal costs chunk + EOF + torn-tail probe"
-    assert journal_reads(268 * 2) == 4, "the second chunk adds exactly one"
-    total_ops = sum(STEADY_TABLE[op] for op in OPS)
+    total_ops = sum(WIRED_FIXED[op] for op in OPS if op != "read")
+    failures = []
 
     print("vdog 1.6 cutover-gap bench [M2 scaffold — host model, NOT the "
           "device gate]")
@@ -230,109 +300,127 @@ def main() -> int:
           "cutover every %.1f ms; %d cutovers/regime"
           % (FRAME_MS, BUDGET_FRAMES, BUDGET_MS,
              CUTOVER_PERIOD_FRAMES * FRAME_MS, CUTOVERS))
-    print("  pinned O(1) steady op table: %s  (%d ops, 0 media re-reads)"
-          % (STEADY_TABLE, total_ops))
-    print("  [R1-11] journal growth: reads(bytes) = ceil(bytes/%d) + 2, "
-          "canonical line %d B (pinned in C, verified across sizes by "
-          "test_fin_publish_reads_track_journal_size)"
-          % (JOURNAL_CHUNK, JOURNAL_LINE_BYTES))
+    print("  pinned publication table: %s" % STEADY_TABLE)
+    print("  pinned reservation table: %s" % RESERVE_TABLE)
+    print("  wired cutover: %d ops + READs from the growth law; journal "
+          "grows %d B/cutover (clip %d + reserve %d, both pinned in C)"
+          % (total_ops, CUTOVER_LINE_BYTES, CLIP_LINE_BYTES,
+             RESERVE_LINE_BYTES))
+    print("  [R2-9] wired reads(pre) = [ceil((pre+%d)/%d)+2] + [pre>0 ? 1 : 0]"
+          "  (publication walk + reservation walk; C-verified by "
+          "test_fin_wired_cutover_prices_both_journal_lines)"
+          % (RESERVE_LINE_BYTES, JOURNAL_CHUNK))
+    print("  [R2-9] gap = completion - arrival (FIFO wait + service); the "
+          "service-only figure is reported as service")
 
-    failures = []
+    # ---- the headline regimes: the DEVICE shape (journal grows) ----------
     for regime in ("fast", "nominal", "slow"):
-        r = simulate(regime)  # the DEVICE shape: the journal grows
+        r = simulate(regime)
         holds = r["gap_max"] <= BUDGET_MS
-        print("  %-8s gap %7.1f ms  max %7.1f ms  depth %d  evictions %d  "
-              "budget %s" % (regime, r["gap"], r["gap_max"], r["depth_max"],
-                             r["evictions"], "HOLD" if holds else "BREACH"))
+        print("  %-8s e2e gap %7.1f ms (max %7.1f)  service max %7.1f ms  "
+              "depth %d  evictions %d  waits %d  budget %s"
+              % (regime, r["gap"], r["gap_max"], r["service_max"],
+                 r["depth_max"], r["evictions"], r["queued_waits"],
+                 "HOLD" if holds else "BREACH"))
+        if r["gap_max"] < r["service_max"] - 1e-9:
+            failures.append("%s: end-to-end gap below the service time"
+                            % regime)
         if regime in ("fast", "nominal"):
             if not holds:
                 failures.append("%s regime breached the 2-frame budget"
                                 % regime)
             if r["evictions"] != 0:
                 failures.append("%s regime lost a handoff" % regime)
+            if r["queued_waits"] != 0:
+                failures.append("%s regime queued behind the server at the "
+                                "pinned cadence (e2e is not service)" % regime)
         else:
-            # slow: overruns are permitted but must stay BOUNDED — the
-            # queue depth never expands past VDOG_SEG_FINAL_Q_DEPTH and
-            # every dropped handoff is counted, never silent.
+            # slow: overruns are permitted but must stay BOUNDED — the queue
+            # depth never expands past VDOG_SEG_FINAL_Q_DEPTH and every
+            # dropped handoff is counted, never silent.
             if r["depth_max"] > QUEUE_DEPTH:
                 failures.append("slow regime expanded past depth %d"
                                 % QUEUE_DEPTH)
             if r["gap_max"] > BUDGET_MS and r["evictions"] == 0:
                 failures.append("slow regime overran without counting")
+            if r["gap_max"] > QUEUE_DEPTH * r["service_max"] + \
+                    CUTOVER_PERIOD_FRAMES * FRAME_MS:
+                failures.append("slow regime latency is not bounded by the "
+                                "queue depth")
 
-    # ---- [R1-11] the journal sweep ---------------------------------------
-    # READ is the ONLY class the journal moves, so the gap must grow
-    # LINEARLY in the journal (never quadratically), and every other class
-    # must stay exactly at the pinned table at every size. The sweep also
-    # REPORTS the compaction budget per regime.
-    print("  journal sweep (steady publication, gap ms):")
+    # ---- [R2-9] the journal sweep (wired, both record kinds) -------------
+    print("  wired journal sweep (per-cutover price at each journal size):")
     for regime in ("fast", "nominal", "slow"):
         costs = REGIMES_MS[regime]
         prev_reads = None
-        prev_gap = None
-        for lines in JOURNAL_SWEEP_LINES:
-            nbytes = lines * JOURNAL_LINE_BYTES
-            reads = journal_reads(nbytes)
-            g = gap_ms(steady_table_at(nbytes), costs)
-            r = simulate(regime, journal_lines=lines)
+        prev_service = None
+        for cutovers in JOURNAL_SWEEP_CUTOVERS:
+            pre = cutovers * CUTOVER_LINE_BYTES
+            reads = wired_reads(pre)
+            svc = gap_ms(wired_table_at(pre), costs)
+            r = simulate(regime, journal_cutovers=cutovers)
             if r["depth_max"] > QUEUE_DEPTH:
-                failures.append("%s at %d journal lines expanded past depth "
-                                "%d" % (regime, lines, QUEUE_DEPTH))
-            # LINEARITY: one more chunk costs exactly one more read.
+                failures.append("%s at %d cutovers of journal expanded past "
+                                "depth %d" % (regime, cutovers, QUEUE_DEPTH))
+            # LINEARITY: one more chunk costs exactly one more read, and the
+            # ONLY class the journal moves is READ.
             if prev_reads is not None:
-                want = prev_gap + (reads - prev_reads) * costs["read"]
-                if abs(g - want) > 1e-9:
-                    failures.append(
-                        "%s journal growth is not linear at %d lines (%.3f "
-                        "vs %.3f ms)" % (regime, lines, g, want))
-            prev_reads, prev_gap = reads, g
-            print("    %-8s %5d lines (%7d B, %4d reads): gap %8.1f ms  "
-                  "max %8.1f ms  depth %d  evictions %d  %s"
-                  % (regime, lines, nbytes, reads, g, r["gap_max"],
+                want = prev_service + (reads - prev_reads) * costs["read"]
+                if abs(svc - want) > 1e-9:
+                    failures.append("%s wired journal growth is not linear at "
+                                    "%d cutovers (%.3f vs %.3f ms)"
+                                    % (regime, cutovers, svc, want))
+            prev_reads, prev_service = reads, svc
+            print("    %-8s %5d cutovers (%8d B, %4d reads): service %8.1f ms"
+                  "   e2e max %8.1f ms  depth %d  evictions %d  %s"
+                  % (regime, cutovers, pre, reads, svc, r["gap_max"],
                      r["depth_max"], r["evictions"],
                      "HOLD" if r["gap_max"] <= BUDGET_MS else "BREACH"))
-        budget = budget_hold_lines(regime)
+        budget = budget_hold_cutovers(regime)
         if budget == 0:
-            print("    %-8s compaction budget: none — this card model "
-                  "already breaches with an EMPTY journal, so the op table "
+            print("    %-8s compaction budget: none — this card model already "
+                  "breaches with an EMPTY journal, so the wired op table "
                   "itself (not the journal) dominates" % regime)
         else:
-            print("    %-8s compaction budget: <= %d journal lines (%d B) "
-                  "keeps the %.1f ms budget; above it the append-only "
-                  "journal alone breaches (Stage 1.7 compaction must land "
-                  "before then)"
-                  % (regime, budget, budget * JOURNAL_LINE_BYTES, BUDGET_MS))
-        # The pinned steady state (1 line — the size the table was MEASURED
-        # at) must hold in the two healthy regimes.
+            print("    %-8s compaction budget: <= %d cutovers (%d B, %d "
+                  "journal lines) keeps the %.1f ms budget; above it the "
+                  "append-only journal alone breaches (Stage 1.7 compaction "
+                  "must land before then)"
+                  % (regime, budget, budget * CUTOVER_LINE_BYTES,
+                     2 * budget, BUDGET_MS))
         if regime in ("fast", "nominal"):
-            r1 = simulate(regime, journal_lines=1)
-            if r1["gap_max"] > BUDGET_MS:
-                failures.append("%s regime breached at the pinned 1-line "
-                                "journal" % regime)
             if budget < 1:
                 failures.append("%s regime cannot even afford the pinned "
-                                "1-line journal" % regime)
+                                "1-cutover journal" % regime)
+            r1 = simulate(regime, journal_cutovers=1)
+            if r1["gap_max"] > BUDGET_MS:
+                failures.append("%s regime breached at the pinned 1-cutover "
+                                "journal" % regime)
 
-    # The budget is LINEAR in the op table: at a UNIFORM per-op cost c the
-    # gap is c * total_ops, so the exact hold/breach threshold is
-    # BUDGET_MS / total_ops per op. Equivalently the nominal cost vector
-    # may be scaled by lambda* before breaching.
-    uniform = BUDGET_MS / total_ops
+    # ---- the [SECTION 8] publication-only claim, for the record ----------
+    pub_ops = sum(STEADY_TABLE[op] for op in OPS)
+    uniform = BUDGET_MS / pub_ops
     lambda_star = BUDGET_MS / gap_ms(STEADY_TABLE, REGIMES_MS["nominal"])
-    print("  threshold: budget HOLDS for a uniform op cost <= %.3f ms/op "
-          "(= %.1f ms / %d ops); BREACHES above" % (uniform, BUDGET_MS,
-                                                    total_ops))
-    print("  threshold: the nominal cost vector scales by lambda <= %.3f "
-          "before the budget breaches (slow = %.2fx nominal breaches)"
-          % (lambda_star, REGIMES_MS["slow"]["sync"] / REGIMES_MS["nominal"]["sync"]))
+    print("  publication-only [SECTION 8]: %d ops, nominal %.1f ms; budget "
+          "HOLDS for a uniform op cost <= %.3f ms/op and the nominal vector "
+          "scales by lambda <= %.3f (slow = %.2fx nominal breaches)"
+          % (pub_ops, gap_ms(STEADY_TABLE, REGIMES_MS["nominal"]), uniform,
+             lambda_star,
+             REGIMES_MS["slow"]["sync"] / REGIMES_MS["nominal"]["sync"]))
+    wired_uniform = BUDGET_MS / (total_ops + wired_reads(CUTOVER_LINE_BYTES))
+    print("  wired cutover threshold: budget HOLDS for a uniform op cost <= "
+          "%.3f ms/op (%d ops + %d reads at the pinned size); BREACHES above"
+          % (wired_uniform, total_ops, wired_reads(CUTOVER_LINE_BYTES)))
 
     if failures:
         for f in failures:
             print("FAIL: %s" % f, file=sys.stderr)
         return 1
-    print("  OK: fast+nominal hold every cutover inside 2 frames; slow "
-          "stays bounded at depth 2 with counted evictions; the journal "
-          "grows LINEARLY and each regime's compaction budget is reported")
+    print("  OK: fast+nominal complete every WIRED cutover inside 2 frames "
+          "with zero lost handoffs; slow stays bounded at depth %d with "
+          "counted evictions; the journal grows by BOTH record kinds and "
+          "its READ cost stays LINEAR; compaction budgets reported"
+          % QUEUE_DEPTH)
     return 0
 
 

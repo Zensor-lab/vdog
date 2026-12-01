@@ -528,7 +528,9 @@ static int cat_parse(const char *line, size_t len, uint8_t *is_reserve,
         }
     }
     cw_eat(&w, ",\"duration_us\":");
-    cw_u64(&w, CAT_UINT53, &entry->duration_us);
+    /* [R2-2] media-format.md:108 — a journaled duration is the exclusive
+     * media end: 1..120 s. A row claiming more is not a media-v1 clip.    */
+    cw_u64(&w, VDOG_SEG_DURATION_HARD_MAX, &entry->duration_us);
     cw_eat(&w, ",\"frame_count\":");
     cw_u64(&w, CAT_UINT53, &entry->frame_count);
     cw_eat(&w, ",\"bytes\":");
@@ -786,8 +788,11 @@ static int cs_quoted_label(cat_stream_t *st, uint8_t *shape)
 
 /* One of the frozen enum spellings, quoted (the walk rolls its probe back
  * so the next candidate starts where this one did). */
+/* `which` (optional, may be NULL) reports WHICH spelling matched, 1-based,
+ * so a caller can enforce rules that DEPEND on the enum value — the clock
+ * nullity pairing does [R2-2]. 0 means no spelling matched. */
 static int cs_quoted_one_of(cat_stream_t *st, const char *const *names,
-                            size_t count, uint8_t *shape)
+                            size_t count, uint8_t *shape, uint8_t *which)
 {
     uint8_t c;
     uint8_t ok;
@@ -795,6 +800,9 @@ static int cs_quoted_one_of(cat_stream_t *st, const char *const *names,
     int rc;
 
     *shape = 0u;
+    if (which != NULL) {
+        *which = 0u;
+    }
     rc = cs_get(st, &c, &ok);
     if (rc != VDOG_OK) {
         return rc;
@@ -842,6 +850,9 @@ static int cs_quoted_one_of(cat_stream_t *st, const char *const *names,
         }
         if (ok != 0u && c == (uint8_t)'"') {
             *shape = 1u;
+            if (which != NULL) {
+                *which = (uint8_t)(k + 1u);
+            }
             return VDOG_OK;
         }
         if (ok != 0u) {
@@ -951,13 +962,16 @@ static int cs_null_or_u64(cat_stream_t *st, uint64_t max, uint64_t *out,
 static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
                                   const char *man_path, const char *clip_id,
                                   uint64_t order, uint64_t frame_count,
-                                  uint64_t total_bytes, uint8_t *proven,
+                                  uint64_t total_bytes,
+                                  const char *row_utc, uint64_t row_duration,
+                                  uint8_t *proven,
                                   uint64_t *payload_out,
                                   uint64_t *index_out)
 {
     static const char *const SRC[] = { "unknown", "phone", "sntp" };
     cat_stream_t st;
     uint8_t exists, shape, is_null;
+    uint8_t src = 0u;
     uint64_t v = 0ull;
     uint64_t payload = 0ull;
     uint64_t index = 0ull;
@@ -1019,12 +1033,16 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, ",\"jpeg_quality\":", &shape));
-    CAT_STEP(cs_null_or_u64(&st, 100ull, &v, &is_null, &shape));
-    if (is_null != 0u || v == 0ull) {
+    /* [R2-2][R2-1] media-v1 manifest.schema.json:178 assigns jpeg_quality NO
+     * range but nonnegativity (it is the esp32-camera driver parameter, not
+     * a percentage), and that is what the writer and finalizer emit — so
+     * 0 and anything up to the frozen integer ceiling are LEGAL here.      */
+    CAT_STEP(cs_null_or_u64(&st, CAT_UINT53, &v, &is_null, &shape));
+    if (is_null != 0u) {
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, "},\"clock\":{\"source\":", &shape));
-    CAT_STEP(cs_quoted_one_of(&st, SRC, 3u, &shape));
+    CAT_STEP(cs_quoted_one_of(&st, SRC, 3u, &shape, &src));
     CAT_STEP(cs_lit_s(&st, ",\"start_utc\":", &shape));
     {
         uint8_t utc_null = 0u;
@@ -1041,6 +1059,7 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
             CAT_STEP(cs_lit_s(&st, "null", &shape));
             utc_null = 1u;
         } else {
+            memset(utc, 0, sizeof(utc));
             CAT_STEP(cs_quoted_fixed(&st, NULL, VDOG_SEG_CLOCK_UTC_CHARS, 0,
                                      utc, &shape));
             if (vdog_segment_valid_clock_utc(utc) != 1) {
@@ -1049,9 +1068,34 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         }
         CAT_STEP(cs_lit_s(&st, ",\"uncertainty_ms\":", &shape));
         CAT_STEP(cs_null_or_u64(&st, CAT_UINT53, &v, &is_null, &shape));
-        /* [B1] nullity pairing is part of a VALID completion manifest.     */
-        if (utc_null == 0u && is_null != 0u) {
+        /* [B1][R2-2] the writer's OWN clock rules
+         * (vdog_segment_validate_clock): "unknown" pairs with BOTH null,
+         * "phone"/"sntp" with BOTH present. The enum word alone proves
+         * nothing — a "phone" clock with a null stamp is not a completion
+         * manifest, it is a torn or forged one.                            */
+        if (src == 1u) { /* "unknown" */
+            if (utc_null == 0u || is_null == 0u) {
+                goto done;
+            }
+        } else { /* "phone" or "sntp" */
+            if (utc_null != 0u || is_null != 0u) {
+                goto done;
+            }
+        }
+        /* [R2-2] the manifest must tell the SAME story as the journal row it
+         * is proving: a stamp that differs (or a null where the row has a
+         * string) means this file is not THIS clip's manifest.             */
+        if (row_utc == NULL) {
             goto done;
+        }
+        if (utc_null != 0u) {
+            if (row_utc[0] != '\0') {
+                goto done;
+            }
+        } else {
+            if (row_utc[0] == '\0' || strcmp(utc, row_utc) != 0) {
+                goto done;
+            }
         }
     }
     CAT_STEP(cs_lit_s(&st, "},\"start_boot_us\":", &shape));
@@ -1060,8 +1104,15 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, ",\"duration_us\":", &shape));
-    CAT_STEP(cs_null_or_u64(&st, CAT_UINT53, &v, &is_null, &shape));
-    if (is_null != 0u || v == 0ull) {
+    /* [R2-2] media-format.md:108 / the frozen schema: duration_us is the
+     * exclusive media end, at least 1 and AT MOST 120 s — and it must equal
+     * the row's own word, or the row and the manifest are not the same clip.
+     * An unbounded duration also lets a "clip" describe a day of media no
+     * page could ever serve.                                                */
+    CAT_STEP(cs_null_or_u64(&st, VDOG_SEG_DURATION_HARD_MAX, &v, &is_null,
+                            &shape));
+    if (is_null != 0u || v == 0ull || v > VDOG_SEG_DURATION_HARD_MAX ||
+        v != row_duration) {
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, ",\"frame_count\":", &shape));
@@ -1076,7 +1127,8 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, ",\"close_reason\":", &shape));
-    CAT_STEP(cs_quoted_one_of(&st, CAT_CLOSE_REASONS, CAT_REASON_N, &shape));
+    CAT_STEP(cs_quoted_one_of(&st, CAT_CLOSE_REASONS, CAT_REASON_N, &shape,
+                             NULL));
     CAT_STEP(cs_lit_s(&st, ",\"recovered\":false", &shape));
     CAT_STEP(cs_lit_s(&st, ",\"files\":{\"video.mjpg\":{\"bytes\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, VDOG_SEG_PAYLOAD_MAX, &payload, &is_null,
@@ -1175,7 +1227,8 @@ static int cat_media_proven(const vdog_catalog_t *cat, const char *clip_id,
  * anything the card cannot answer truthfully propagates. */
 static int cat_clip_complete(const vdog_catalog_t *cat, const char *clip_id,
                              uint64_t order, uint64_t frame_count,
-                             uint64_t total_bytes, uint8_t *proven)
+                             uint64_t total_bytes, const char *row_utc,
+                             uint64_t row_duration, uint8_t *proven)
 {
     char path[VDOG_SD_PATH_MAX + 1u];
     vdog_sd_stat_t st;
@@ -1205,7 +1258,8 @@ static int cat_clip_complete(const vdog_catalog_t *cat, const char *clip_id,
         return VDOG_OK; /* the frozen window is the FIRST bound [H2]        */
     }
     rc = cat_manifest_stream_ok(cat, path, clip_id, order, frame_count,
-                                total_bytes, &ok, &payload, &index);
+                                total_bytes, row_utc, row_duration, &ok,
+                                &payload, &index);
     if (rc != VDOG_OK || ok == 0u) {
         return rc;
     }
@@ -1315,59 +1369,190 @@ static int order_scan_cb(void *arg, const char *line, size_t len,
  * chunk window at a time, and at most VDOG_CATALOG_ACTIVE_SCAN_MAX
  * directories are probed. */
 
-/* The writer's active.json carries capture_order exactly once, after this
- * needle (act_emit_active is its only writer). The needle has no proper
- * prefix that is also its suffix, so the one-pass matcher below cannot
- * miss an occurrence. */
+/* [R2-4] The writer's active.json is a BOUNDED canonical record, and only a
+ record that is structurally WHOLE and ABOUT ITS OWN DIRECTORY may move the
+ reservation cursor. The shape is act_emit_active's (vdog_segment.c):
+ {"v":1,…,"clip_id":"<41>","capture_order":N,…}\n — so the walk demands the
+ opening brace, this directory's own clip_id, the capture_order needle,
+ canonical digits followed by a REAL JSON delimiter, and a complete tail
+ ('}' as the last byte, LF optional). A file truncated at EOF — the exact
+ crash shape — claims NOTHING instead of handing out half a number, and a
+ record planted in another clip's directory claims nothing either.       */
+#define CAT_ACTIVE_CLIP_NEEDLE ",\"clip_id\":\""
 #define CAT_ACTIVE_NEEDLE ",\"capture_order\":"
+#define CAT_ACTIVE_MAX 4096u /* far past any canonical active.json          */
+
+/* Walks FORWARD to the first complete occurrence of `needle` (no proper
+ * prefix of either needle is also its suffix, so this one-pass matcher
+ * cannot miss an occurrence) and stops just past it. */
+static int cs_seek_needle(cat_stream_t *st, const char *needle, uint8_t *hit)
+{
+    size_t k = 0u;
+    uint8_t c;
+    uint8_t ok;
+    int rc;
+
+    *hit = 0u;
+    for (;;) {
+        rc = cs_get(st, &c, &ok);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (ok == 0u) {
+            return VDOG_OK; /* EOF: the needle never completed               */
+        }
+        if (st->total > CAT_ACTIVE_MAX) {
+            return VDOG_OK; /* beyond any canonical record: stop reading     */
+        }
+        if (c == (uint8_t)needle[k]) {
+            ++k;
+            if (needle[k] == '\0') {
+                *hit = 1u;
+                return VDOG_OK;
+            }
+            continue;
+        }
+        k = (c == (uint8_t)needle[0]) ? 1u : 0u;
+    }
+}
 
 static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
                             uint64_t *out, uint8_t *found)
 {
     char path[VDOG_SD_PATH_MAX + 1u];
     cat_stream_t st;
-    uint8_t exists, ok, c;
-    uint64_t v = 0ull;
-    unsigned digits = 0u;
-    size_t k = 0u;
+    uint8_t exists;
+    uint8_t ok;
+    uint8_t c;
+    uint8_t hit;
+    uint8_t last;
+    uint8_t prev;
+    uint64_t v;
+    unsigned digits;
+    size_t i;
     int rc;
 
     *found = 0u;
     if (cat_clip_child_path(cat, dir_name, VDOG_CATALOG_ACTIVE_NAME, path,
                             sizeof(path)) != 0) {
-        return VDOG_OK; /* not representable => it claims nothing           */
+        return VDOG_OK; /* not representable => it claims nothing            */
     }
     rc = cs_open(&st, cat->sd, path, &exists);
     if (rc != VDOG_OK || exists == 0u) {
         return rc;
     }
-    for (;;) {
+#define ACTIVE_REFUSE()                                                     \
+    do {                                                                    \
+        (void)cs_close(&st);                                                \
+        return VDOG_OK; /* structurally not a claim: nothing moves          */\
+    } while (0)
+
+    /* 1) a JSON object opens the record.                                     */
+    rc = cs_get(&st, &c, &ok);
+    if (rc != VDOG_OK) {
+        (void)cs_close(&st);
+        return rc;
+    }
+    if (ok == 0u || c != (uint8_t)'{') {
+        ACTIVE_REFUSE();
+    }
+    /* 2) IDENTITY: "clip_id":"<this directory>" — a record copied from
+     * another clip (or forged) can never speak for this one [R2-4].        */
+    rc = cs_seek_needle(&st, CAT_ACTIVE_CLIP_NEEDLE, &hit);
+    if (rc != VDOG_OK) {
+        (void)cs_close(&st);
+        return rc;
+    }
+    if (hit == 0u) {
+        ACTIVE_REFUSE();
+    }
+    for (i = 0u; i < VDOG_SEG_ID_CHARS; ++i) {
+        rc = cs_get(&st, &c, &ok);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st);
+            return rc;
+        }
+        if (ok == 0u || c != (uint8_t)dir_name[i]) {
+            ACTIVE_REFUSE();
+        }
+    }
+    rc = cs_get(&st, &c, &ok);
+    if (rc != VDOG_OK) {
+        (void)cs_close(&st);
+        return rc;
+    }
+    if (ok == 0u || c != (uint8_t)'"' || dir_name[VDOG_SEG_ID_CHARS] != '\0') {
+        ACTIVE_REFUSE();
+    }
+    /* 3) the order claim itself.                                             */
+    rc = cs_seek_needle(&st, CAT_ACTIVE_NEEDLE, &hit);
+    if (rc != VDOG_OK) {
+        (void)cs_close(&st);
+        return rc;
+    }
+    if (hit == 0u) {
+        ACTIVE_REFUSE();
+    }
+    /* canonical decimal "0" | [1-9][0-9]*, then a REAL delimiter — EOF after
+     * the digits is a torn record and claims nothing [R2-4].               */
+    v = 0ull;
+    digits = 0u;
+    rc = cs_get(&st, &c, &ok);
+    if (rc != VDOG_OK) {
+        (void)cs_close(&st);
+        return rc;
+    }
+    if (ok == 0u) {
+        ACTIVE_REFUSE();
+    }
+    if (c == (uint8_t)'0') {
+        digits = 1u; /* "0" alone is the whole number                        */
         rc = cs_get(&st, &c, &ok);
         if (rc != VDOG_OK) {
             (void)cs_close(&st);
             return rc;
         }
         if (ok == 0u) {
-            break; /* the needle never appeared: no claim                   */
+            ACTIVE_REFUSE();
         }
-        if (st.total > 4096u) {
-            (void)cs_close(&st);
-            return VDOG_OK; /* far past any canonical active.json           */
-        }
-        if (c == (uint8_t)CAT_ACTIVE_NEEDLE[k]) {
-            ++k;
-            if (CAT_ACTIVE_NEEDLE[k] == '\0') {
+    } else {
+        for (;;) {
+            if (c < (uint8_t)'0' || c > (uint8_t)'9') {
                 break;
             }
-            continue;
+            if (v > (CAT_UINT53 / 10ull)) {
+                v = CAT_UINT53 + 1ull; /* nonsense: refuse the claim         */
+                break;
+            }
+            v = v * 10ull + (uint64_t)(c - (uint8_t)'0');
+            if (v > CAT_UINT53) {
+                v = CAT_UINT53 + 1ull;
+                break;
+            }
+            digits++;
+            rc = cs_get(&st, &c, &ok);
+            if (rc != VDOG_OK) {
+                (void)cs_close(&st);
+                return rc;
+            }
+            if (ok == 0u) {
+                ACTIVE_REFUSE(); /* digits ran into EOF: torn record         */
+            }
         }
-        k = (c == (uint8_t)CAT_ACTIVE_NEEDLE[0]) ? 1u : 0u;
     }
-    if (CAT_ACTIVE_NEEDLE[k] != '\0') { /* EOF before the needle completed   */
-        (void)cs_close(&st);
-        return VDOG_OK;
+    if (digits == 0u || v > CAT_UINT53) {
+        ACTIVE_REFUSE();
     }
-    /* Canonical decimal only; anything else claims nothing (fail-closed).  */
+    if (c != (uint8_t)',' && c != (uint8_t)'}') {
+        ACTIVE_REFUSE(); /* not a JSON delimiter after the number            */
+    }
+    /* 4) the record must be COMPLETE: its last byte is '}' (LF optional).
+     * The delimiter the number check just consumed IS part of the record, so
+     * it seeds the tail: `...77}` with nothing after it is a complete object,
+     * not a torn one (the writer's own spelling has more fields behind the
+     * number, but a shorter canonical spelling must not lose its claim).    */
+    last = c;
+    prev = 0u;
     for (;;) {
         rc = cs_get(&st, &c, &ok);
         if (rc != VDOG_OK) {
@@ -1377,29 +1562,20 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
         if (ok == 0u) {
             break;
         }
-        if (c < (uint8_t)'0' || c > (uint8_t)'9') {
-            break;
+        prev = last;
+        last = c;
+        if (st.total > CAT_ACTIVE_MAX) {
+            ACTIVE_REFUSE();
         }
-        if (digits == 0u && c == (uint8_t)'0') {
-            digits = 1u; /* "0" alone is the whole number                    */
-            break;
-        }
-        if (v > (CAT_UINT53 / 10ull)) {
-            v = CAT_UINT53 + 1ull; /* nonsense: refuse the claim            */
-            break;
-        }
-        v = v * 10ull + (uint64_t)(c - (uint8_t)'0');
-        if (v > CAT_UINT53) {
-            v = CAT_UINT53 + 1ull;
-            break;
-        }
-        digits++;
     }
+    if (!(last == (uint8_t)'}' ||
+          (last == (uint8_t)'\n' && prev == (uint8_t)'}'))) {
+        ACTIVE_REFUSE();
+    }
+#undef ACTIVE_REFUSE
     (void)cs_close(&st);
-    if (digits != 0u && v <= CAT_UINT53) {
-        *out = v;
-        *found = 1u;
-    }
+    *out = v;
+    *found = 1u;
     return VDOG_OK;
 }
 
@@ -1409,22 +1585,25 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
     vdog_sd_dir_t d;
     vdog_sd_dirent_t e;
     uint8_t found;
-    uint32_t probed = 0u;
+    uint32_t examined = 0u; /* [R2-3] EVERY entry, not only the useful ones  */
+    uint8_t exhausted;
     int rc;
+    int crc;
 
     if (cat_join(cat, VDOG_CATALOG_CLIPS_DIR, dir, sizeof(dir)) != 0) {
-        return VDOG_OK; /* no derivable clips tree: nothing to consult      */
+        return VDOG_OK; /* no derivable clips tree: nothing to consult       */
     }
     rc = vdog_sd_dir_open(cat->sd, dir, &d);
     if (rc == VDOG_ERR_SD_NOT_FOUND) {
-        return VDOG_OK; /* no clips tree yet (a blank card)                 */
+        return VDOG_OK; /* no clips tree yet (a blank card)                  */
     }
     if (rc == VDOG_ERR_SD_NO_ENTRY) {
-        return VDOG_OK; /* a driver without enumeration cannot be asked     */
+        return VDOG_OK; /* a driver without enumeration cannot be asked      */
     }
     if (rc != VDOG_OK) {
-        return rc; /* fail CLOSED: an unknown card is not a zero claim      */
+        return rc; /* fail CLOSED: an unknown card is not a zero claim       */
     }
+    exhausted = 0u;
     for (;;) {
         uint64_t order = 0ull;
         uint8_t hit = 0u;
@@ -1435,13 +1614,19 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
             return rc;
         }
         if (found == 0u) {
+            break; /* TRUE EOF: everything the tree holds has been weighed   */
+        }
+        /* [R2-3] The budget is about WORK on a hostile card, so it counts
+         * every entry the driver hands us — regular files, overlong names,
+         * everything. Stopping early used to leave the scan PARTIAL while
+         * cat_seed still committed next_order, so a higher order sitting
+         * behind the cut could be reissued.                                 */
+        if (++examined > VDOG_CATALOG_ACTIVE_SCAN_MAX) {
+            exhausted = 1u;
             break;
         }
         if (e.is_dir == 0u) {
             continue;
-        }
-        if (++probed > VDOG_CATALOG_ACTIVE_SCAN_MAX) {
-            break; /* bounded work on a pathological card                   */
         }
         rc = cat_active_order(cat, e.name, &order, &hit);
         if (rc != VDOG_OK) {
@@ -1454,7 +1639,15 @@ static int cat_seed_active(vdog_catalog_t *cat, uint64_t *max, uint8_t *have)
             cat->metrics.active_seed_claims++;
         }
     }
-    return vdog_sd_dir_close(cat->sd, &d);
+    crc = vdog_sd_dir_close(cat->sd, &d);
+    if (exhausted != 0u) {
+        /* [R2-3] FAIL CLOSED: a scan that never reached EOF proves nothing,
+         * so seeding reports rather than committing a cursor that could
+         * reissue an order still live under the unexamined tail.           */
+        cat->metrics.active_scan_incomplete++;
+        return VDOG_ERR_CAT_SCAN_INCOMPLETE;
+    }
+    return crc;
 }
 
 static int cat_seed(vdog_catalog_t *cat)
@@ -1680,7 +1873,16 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
             cat->metrics.journal_append_fails++;
             return rc;
         }
-        if (got == 1u && last != (uint8_t)'\n') {
+        /* [R2-5] A probe that reads NOTHING from a file vdog_sd_size just
+         * called nonempty is INCONCLUSIVE, not "the tail is clean": the
+         * journal is left exactly as it is and the reservation fails, so a
+         * torn tail can never be classified away by a zero-length read.   */
+        if (got != 1u) {
+            (void)vdog_sd_close(cat->sd, &h);
+            cat->metrics.journal_append_fails++;
+            return VDOG_ERR_DRIVER;
+        }
+        if (last != (uint8_t)'\n') {
             uint64_t cut = 0ull;
 
             rc = cat_last_nl_boundary(cat, &h, pre, &cut);
@@ -1722,11 +1924,15 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
         cat->metrics.journal_append_fails++;
         /* [R1-2] The rollback's own verdict is checked, fail-closed: an
          * unverified rollback reports rather than pretending the journal is
-         * back at its pre-append size.                                     */
-        if (trc != VDOG_OK) {
+         * back at its pre-append size.
+         * [R2-5] But the PRIMARY verdict wins when teardown can only answer
+         * HANDLE: a fatal SD fault has already invalidated the handle, so
+         * the rollback's symptom must never masquerade as the cause and
+         * bury the fatal error the caller has to act on.                   */
+        if (trc != VDOG_OK && trc != VDOG_ERR_SD_HANDLE) {
             return trc;
         }
-        if (crc2 != VDOG_OK) {
+        if (crc2 != VDOG_OK && crc2 != VDOG_ERR_SD_HANDLE) {
             return crc2;
         }
         return rc;
@@ -1866,7 +2072,7 @@ static int page_cb(void *arg, const char *line, size_t len, uint8_t trusted,
      * both media files at the manifest's declared sizes. A size probe
      * alone is NOT proof — a same-length garbage manifest never appears. */
     rc = cat_clip_complete(s->cat, e.clip_id, order, e.frame_count, e.bytes,
-                           &proven);
+                           e.start_utc, e.duration_us, &proven);
     if (rc != VDOG_OK) {
         return rc;
     }

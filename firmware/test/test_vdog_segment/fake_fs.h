@@ -125,6 +125,11 @@ extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
  * OFF by default: the table-full DENIED face stays intact for every
  * existing case. */
 extern int FFS_reclaim_enabled;
+/* [1.6 R2-3] >0: the next N dir_read calls hand out a SYNTHETIC regular-file
+ * entry ("zz-pad") before the enumeration admits EOF — the hostile card with
+ * far more entries than the node table can hold (the catalog's seed budget is
+ * about work done, so files count too). Cleared by ffs_reset(). */
+extern unsigned FFS_dir_extra;
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);
