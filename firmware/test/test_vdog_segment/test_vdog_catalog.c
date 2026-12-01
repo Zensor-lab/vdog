@@ -2198,6 +2198,64 @@ void test_sd_dir_scan_total_latches_the_handle(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(seg_sd(), &d));
 }
 
+/* ---- [R5-1] the bound is checked before EVERY driver call, not entry --- */
+
+/* [R5-1] If the entry that takes a handle to VDOG_SD_DIR_SCAN_TOTAL is one
+ * the core FILTERS away, the same public call must fail with VDOG_ERR_DRIVER
+ * on the spot - not touch the driver an extra time inside the loop, and
+ * above all not answer EOF from an enumeration it never completed.        */
+void test_sd_dir_scan_bound_stops_midcall(void)
+{
+    vdog_catalog_t cat;
+    vdog_sd_dir_t d;
+    vdog_sd_dirent_t e;
+    uint8_t found;
+    unsigned delivered = 0u;
+    unsigned calls0;
+    unsigned calls1;
+    unsigned i;
+    int rc;
+
+    pub_up_root(&cat);
+    /* 8,191 visible entries, then FILTERED ones: entry 8,192 is consumed
+     * by the loop and refused - and the loop must not call the driver
+     * again to find that out.                                              */
+    FFS_dir_extra = SD_DIR_SCAN_TOTAL_PIN - 1u;
+    FFS_dir_tail_bad = 3u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(), "/vdog/v1/clips", &d));
+    calls0 = ffs_call_count(FFS_OP_DIR_READ);
+    for (;;) {
+        found = 99u;
+        rc = vdog_sd_dir_read(seg_sd(), &d, &e, &found);
+        if (rc != VDOG_OK) {
+            break;
+        }
+        if (found == 0u) {
+            TEST_FAIL_MESSAGE("a spent handle may not answer EOF midcall");
+        }
+        ++delivered;
+        TEST_ASSERT_TRUE(delivered < SD_DIR_SCAN_TOTAL_PIN);
+    }
+    calls1 = ffs_call_count(FFS_OP_DIR_READ);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER, rc);
+    TEST_ASSERT_EQUAL_UINT8(0u, found); /* the failed call delivered nothing */
+    /* 8,191 deliveries + the ONE call that consumed the filtered 8,192nd
+     * entry and then stopped: exactly the bound in driver touches, ever.   */
+    TEST_ASSERT_EQUAL_UINT(SD_DIR_SCAN_TOTAL_PIN - 1u, delivered);
+    TEST_ASSERT_EQUAL_UINT(SD_DIR_SCAN_TOTAL_PIN, calls1 - calls0);
+
+    /* retries after the midcall stop: the same verdict, ZERO driver calls */
+    for (i = 0u; i < 5u; ++i) {
+        found = 99u;
+        rc = vdog_sd_dir_read(seg_sd(), &d, &e, &found);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_DRIVER, rc);
+    }
+    TEST_ASSERT_EQUAL_UINT(calls1, ffs_call_count(FFS_OP_DIR_READ));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(seg_sd(), &d));
+    FFS_dir_tail_bad = 0u;
+}
+
 /* ---- [R4-4] an escaped top-level key is not a member ------------------- */
 
 /* [R4-4] Media v1 keys are plain ASCII identifiers, so an ESCAPED top-level
@@ -2289,19 +2347,21 @@ void test_cat_seed_active_rejects_escaped_keys(void)
  * inside a chunk — which is only true if the validator carries its state
  * (bytes owed, next-byte bounds) across cj_get, not per chunk. A string
  * whose bytes are not strict RFC 3629 is not a record the writer wrote.  */
-/* Build the ONE shape these cases need: a perfect record whose claim (77)
- * the catalog would adopt, except for the raw BYTES sitting inside the
- * skipped "note" string — pad 'p' bytes before them so a sequence can be
- * placed to straddle a 512-byte chunk boundary exactly.                   */
+/* Build the ONE shape these cases need: a perfect record whose claim
+ * (`claim`) the catalog would adopt, except for the raw BYTES sitting inside
+ * the skipped "note" string — pad 'p' bytes before them so a sequence can
+ * be placed to straddle a 512-byte chunk boundary exactly.  [R5-3] EVERY
+ * case names its own claim: acceptance and refusal must land on DIFFERENT
+ * next-orders, so no assertion can pass on the journal's back alone.     */
 static uint32_t act_note(char *out, const vdog_segment_final_t *f,
-                         const uint8_t *note, uint32_t nlen, uint32_t pad)
+                         const uint8_t *note, uint32_t nlen, uint32_t pad,
+                         uint64_t claim)
 {
+    static const char HEAD[] = "{\"v\":1,\"note\":\"";
+    const uint32_t hl = (uint32_t)(sizeof(HEAD) - 1u); /* pinned by the test  */
     char tailbuf[256];
     size_t L;
     int tl;
-
-    static const char HEAD[] = "{\"v\":1,\"note\":\"";
-    const uint32_t hl = (uint32_t)(sizeof(HEAD) - 1u); /* pinned by the test  */
 
     L = 0u;
     memcpy(out + L, HEAD, hl);
@@ -2312,8 +2372,9 @@ static uint32_t act_note(char *out, const vdog_segment_final_t *f,
     L += nlen;
     tl = sprintf(tailbuf,
                  "\",\"device_id\":\"%s\",\"boot_id\":\"%s\",\"clip_id\":\"%s\","
-                 "\"capture_order\":77}\n",
-                 f->device_id, f->boot_id, f->clip_id);
+                 "\"capture_order\":%llu}\n",
+                 f->device_id, f->boot_id, f->clip_id,
+                 (unsigned long long)claim);
     TEST_ASSERT_TRUE(tl > 0 && (size_t)tl < sizeof(tailbuf));
     memcpy(out + L, tailbuf, (size_t)tl);
     L += (size_t)tl;
@@ -2330,22 +2391,28 @@ void test_cat_seed_active_validates_utf8_strings(void)
     uint32_t pad;
     uint64_t order;
     unsigned k;
-    /* every face lands INSIDE the "note" string of an otherwise perfect
-     * record whose claim (77) the catalog would otherwise adopt           */
+    /* every raw face lands INSIDE the "note" string of an otherwise
+     * perfect record; the claim 77 is strictly above the untouched
+     * journal (5), so each refusal (next 6..14) is the parser's doing    */
     static const uint8_t faces[][6] = {
         {0xFFu, 0u, 0u, 0u, 0u, 0u},                                /* 0xFF  */
         {0x80u, 0u, 0u, 0u, 0u, 0u},                          /* lone 0x80  */
         {0xC0u, 0x80u, 0u, 0u, 0u, 0u},                    /* overlong C0  */
         {0xE0u, 0x80u, 0x80u, 0u, 0u, 0u},          /* overlong E0 80 ..  */
-        {0xEDu, 0xA0u, 0x80u, 0u, 0u, 0u},   /* UTF-16 surrogate U+D800  */
+        {0xEDu, 0xA0u, 0x80u, 0u, 0u, 0u},   /* UTF-16 surrogate ED A0.. */
         {0xE2u, 0x82u, 0u, 0u, 0u, 0u},     /* truncated by the quote     */
         {0xF5u, 0x80u, 0x80u, 0x80u, 0u, 0u},   /* lead past U+10FFFF     */
         {0xF4u, 0x90u, 0x80u, 0x80u, 0u, 0u},   /* F4 90.. past U+10FFFF  */
-        {'\\', 'u', 'D', '8', '0', '0'}     /* lone-surrogate \uD800      */
+        {'\\', 'u', 'D', '8', '0', '0'}     /* lone high \uD800           */
     };
     static const uint8_t flen[] = {1u, 1u, 2u, 3u, 3u, 2u, 4u, 4u, 6u};
     static const uint8_t cafe[] = {0x63u, 0x61u, 0x66u, 0xC3u, 0xA9u};
     static const uint8_t emo[] = {0xF0u, 0x9Fu, 0x98u, 0x80u};
+    /* [R5-2] the escape-side surrogate faces (ASCII bytes in the file)   */
+    static const char lone_lo[] = "\\uDC00";             /* lone low       */
+    static const char reversed[] = "\\uDC00\\uD800";     /* low before high*/
+    static const char trunc[] = "\\uD83D\\uDE0";         /* cut second esc.*/
+    static const char pair[] = "\\uD83D\\uDE00";         /* U+1F600        */
 
     pub_up_root(&cat);
     pub_final_simple(&f, 5u, 5u, 5ull);
@@ -2361,38 +2428,74 @@ void test_cat_seed_active_validates_utf8_strings(void)
                               vdog_catalog_reserve_order(&cat, &order));    \
         TEST_ASSERT_EQUAL_UINT64((expected_next), order);                   \
     } while (0)
+#define PUT(note, nlen, padn, claim)                                        \
+    do {                                                                    \
+        L = act_note(line, &f, (const uint8_t *)(note), (uint32_t)(nlen),   \
+                     (padn), (claim));                                      \
+        TEST_ASSERT_EQUAL_INT(0,                                            \
+                              pub_write_file(path, (const uint8_t *)line,   \
+                                             L));                           \
+    } while (0)
 
-    /* (0..8) each invalid face claims nothing: the journal cursor keeps
+    /* (0..8) each raw/escape face claims nothing: the journal cursor keeps
      * walking 6, 7, 8 ... — so a refusal really means the 77 died.         */
     for (k = 0u; k < sizeof(flen) / sizeof(flen[0]); ++k) {
-        L = act_note(line, &f, faces[k], flen[k], 0u);
-        TEST_ASSERT_EQUAL_INT(0,
-                              pub_write_file(path, (const uint8_t *)line, L));
+        PUT(faces[k], flen[k], 0u, 77ull);
         RESEED_U8(6ull + k);
     }
 
     /* CONTROL 1 — valid multi-byte UTF-8 (é) inside one chunk: adopted.    */
-    L = act_note(line, &f, cafe, (uint32_t)sizeof(cafe), 0u);
-    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line, L));
+    PUT(cafe, sizeof(cafe), 0u, 77ull);
     RESEED_U8(78ull); /* max(journal 14, active 77) + 1                       */
 
-    /* CONTROL 2 — a 4-byte sequence STRADDLING a 512-byte chunk boundary:
-     * pad so the lead byte is the LAST byte of its chunk, which is exactly
-     * the shape a per-chunk validator would misjudge and a streaming one
-     * must accept.                                                         */
+    /* [R5-2] SURROGATE-ESCAPE FACES. Each claims 90 — strictly above the
+     * journal (78/79/80) — so ACCEPTANCE would hand out 91 and only the
+     * parser's refusal produces the asserted next-order.                    */
+    PUT(lone_lo, sizeof(lone_lo) - 1u, 0u, 90ull);
+    RESEED_U8(79ull); /* lone low \uDC00: no partner to complete it           */
+    PUT(reversed, sizeof(reversed) - 1u, 0u, 90ull);
+    RESEED_U8(80ull); /* \uDC00\uD800: a low may not lead the pair             */
+    PUT(trunc, sizeof(trunc) - 1u, 0u, 90ull);
+    RESEED_U8(81ull); /* \uD83D\uDE0: the second escape is one digit short     */
+
+    /* CONTROL 2 — a raw 4-byte sequence STRADDLING a 512-byte chunk
+     * boundary (lead pinned to the LAST byte of its chunk): adopted, and
+     * the claim 90 lifts next to 91, which no refusal could produce.       */
     pad = (uint32_t)(VDOG_CATALOG_CHUNK - (15u % VDOG_CATALOG_CHUNK) - 1u) %
           VDOG_CATALOG_CHUNK;
     TEST_ASSERT_EQUAL_UINT((15u + pad) % VDOG_CATALOG_CHUNK,
                            VDOG_CATALOG_CHUNK - 1u); /* lead straddles        */
-    L = act_note(line, &f, emo, (uint32_t)sizeof(emo), pad);
-    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line, L));
-    RESEED_U8(79ull); /* journal now claims 78, active still 77 -> 79         */
+    PUT(emo, sizeof(emo), pad, 90ull);
+    RESEED_U8(91ull);
 
-    /* CONTROL 3 — and the SAME straddle bytes refused when the trailer is
-     * broken mid-sequence at that very boundary (lead + 1 of 3 owed): the
-     * straddling state machine is what refuses it, not luck.               */
-    L = act_note(line, &f, emo, 2u, pad);
-    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line, L));
-    RESEED_U8(80ull); /* the quote cuts the straddling sequence short         */
+    /* CONTROL 3 — an ORDERED pair \uD83D\uDE00 (U+1F600) whose 12 ASCII
+     * bytes STRADDLE the boundary INSIDE the first escape: the look-ahead
+     * for the partner escape crosses the chunk seam, and the claim 110 is
+     * adopted: next 111, which refusal (92) could never produce.           */
+    pad = (uint32_t)(VDOG_CATALOG_CHUNK - (15u % VDOG_CATALOG_CHUNK) - 5u) %
+          VDOG_CATALOG_CHUNK;
+    TEST_ASSERT_EQUAL_UINT((15u + pad) % VDOG_CATALOG_CHUNK,
+                           VDOG_CATALOG_CHUNK - 5u); /* seam splits the pair  */
+    TEST_ASSERT_TRUE(((15u + pad) % VDOG_CATALOG_CHUNK) + 12u >
+                     VDOG_CATALOG_CHUNK);
+    PUT(pair, sizeof(pair) - 1u, pad, 110ull);
+    RESEED_U8(111ull);
+
+    /* CONTROL 4 — the raw straddle BROKEN mid-sequence at that very
+     * boundary (lead + 1 of 3 owed at the quote): refused, and next only
+     * creeps 111 -> 112; acceptance of the claim 130 would have jumped
+     * to 131.                                                              */
+    pad = (uint32_t)(VDOG_CATALOG_CHUNK - (15u % VDOG_CATALOG_CHUNK) - 1u) %
+          VDOG_CATALOG_CHUNK;
+    PUT(emo, 2u, pad, 130ull);
+    RESEED_U8(112ull);
+
+    /* CONTROL 5 — the PAIR broken inside the partner escape, with the
+     * truncation point itself past the chunk seam (the look-ahead reads
+     * across the boundary and finds no hex digit): refused; acceptance
+     * of the claim 150 would have jumped to 151, next only creeps to 113.  */
+    PUT(trunc, sizeof(trunc) - 1u, pad, 150ull);
+    RESEED_U8(113ull);
+#undef PUT
 #undef RESEED_U8
 }

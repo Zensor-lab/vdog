@@ -1626,9 +1626,56 @@ static int cj_string(cj_t *p, char *out, size_t cap, size_t *n, uint8_t *esc,
                                       ? (unsigned)(c - (uint8_t)'0')
                                       : (unsigned)((c & 0x0fu) + 9u));
             }
-            if (cp >= 0xd800u && cp <= 0xdfffu) {
-                *bad = 1u; /* [R4-5] UTF-16 surrogates are not UTF-8, paired
-                            * or lone, and the writer never emits an escape   */
+            if (cp >= (unsigned)0xd800u && cp <= (unsigned)0xdbffu) {
+                /* [R5-2] RFC 8259 s7: a high surrogate escapes only as an
+                 * ORDERED PAIR - an immediately following \u whose four
+                 * hex digits decode a low surrogate, together naming ONE
+                 * character above U+FFFF. A high with no partner (EOF, a
+                 * quote, a plain char, a lone low, even a second high) is
+                 * not a pair and the writer never emits it. The look-ahead
+                 * rides cj_get, so it survives a 512-byte chunk boundary
+                 * exactly like the bytes it spans.                          */
+                unsigned low = 0u;
+
+                rc = cj_get(p, &c, &ok);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+                if (ok == 0u || c != (uint8_t)'\\') {
+                    *bad = 1u; /* lone high surrogate                          */
+                    return VDOG_OK;
+                }
+                rc = cj_get(p, &c, &ok);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+                if (ok == 0u || c != (uint8_t)'u') {
+                    *bad = 1u; /* \|u after a high: not the partner escape    */
+                    return VDOG_OK;
+                }
+                for (k = 0u; k < 4u; ++k) {
+                    rc = cj_get(p, &c, &ok);
+                    if (rc != VDOG_OK) {
+                        return rc;
+                    }
+                    if (ok == 0u || cj_is_hex(c) == 0) {
+                        *bad = 1u; /* \uD83D\uDE0: truncated second escape    */
+                        return VDOG_OK;
+                    }
+                    low = (low << 4) | ((c <= (uint8_t)'9')
+                                            ? (unsigned)(c - (uint8_t)'0')
+                                            : (unsigned)((c & 0x0fu) + 9u));
+                }
+                if (low < (unsigned)0xdc00u || low > (unsigned)0xdfffu) {
+                    *bad = 1u; /* reversed, or a second high: not a pair      */
+                    return VDOG_OK;
+                }
+                /* D800..DBFF paired with DC00..DFFF decodes to U+10000..
+                 * U+10FFFF by construction: never past the ceiling, never a
+                 * surrogate code point.                                     */
+            } else if (cp >= (unsigned)0xdc00u && cp <= (unsigned)0xdfffu) {
+                *bad = 1u; /* [R5-2] a lone LOW surrogate has no partner to
+                            * complete it: UTF-16 debris, not UTF-8           */
                 return VDOG_OK;
             }
         } else if (c == (uint8_t)'"' || c == (uint8_t)'\\' ||

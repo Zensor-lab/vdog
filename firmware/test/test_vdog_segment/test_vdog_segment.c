@@ -563,6 +563,7 @@ void test_cat_seed_raw_entry_budget_fails_closed(void);
 void test_cat_seed_active_stops_at_the_writers_ceiling(void);
 void test_cat_seed_charges_the_filtered_suffix_before_eof(void);
 void test_sd_dir_scan_total_latches_the_handle(void);
+void test_sd_dir_scan_bound_stops_midcall(void);
 void test_cat_seed_active_rejects_escaped_keys(void);
 void test_cat_seed_active_validates_utf8_strings(void);
 void test_cat_page_ties_manifest_to_journal_row(void);
@@ -725,6 +726,7 @@ void test_catalog_cpp_smoke(void);
     X(test_cat_seed_active_stops_at_the_writers_ceiling)                      \
     X(test_cat_seed_charges_the_filtered_suffix_before_eof)                   \
     X(test_sd_dir_scan_total_latches_the_handle)                              \
+    X(test_sd_dir_scan_bound_stops_midcall)                                   \
     X(test_cat_seed_active_rejects_escaped_keys)                              \
     X(test_cat_seed_active_validates_utf8_strings)                            \
     X(test_cat_page_ties_manifest_to_journal_row)                             \
