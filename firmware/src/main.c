@@ -32,6 +32,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_select.h" /* usb_serial_jtag_get_read_bytes_available */
 #include "driver/usb_serial_jtag_vfs.h"
 
 #include "vdog_console_rx.h"
@@ -309,14 +310,14 @@ static size_t vdog_console_sink_chunk(size_t max_bytes)
  * (vdog_console_rx_yield_after) — consecutive short batches, each below the
  * cap, can never keep the loop fed without a blocked read, and a continuous
  * input stream can never defer the Idle tasks or the Task WDT. While
- * DISCONNECTED nothing is ever parsed or replayed: the stale sink spends
- * its exact budget (armed only on the connected->disconnected edge) in
- * bounded chunks with a tick yield per chunk, a short read proves the ring
- * empty and closes the budget on the spot, and only a closed budget
- * permits the idle poll. Across reconnect an unspent budget is finished
- * before any parse — total discarded can never exceed
- * VDOG_CONSOLE_FLUSH_CAP, and fresh LIVE bytes are never sunk. Never
- * returns. */
+ * DISCONNECTED nothing is ever parsed or replayed: the stale sink budget
+ * mirrors the driver's sampled queued-byte count on every observation and
+ * is spent in bounded chunks with a tick yield per chunk; a short read
+ * proves the ring empty and closes the budget on the spot, and only a
+ * closed budget permits the idle poll. Across reconnect the unspent
+ * (exact) budget is finished before any parse — total discarded can never
+ * exceed VDOG_CONSOLE_FLUSH_CAP, and fresh LIVE bytes are never sunk.
+ * Never returns. */
 static void vdog_console_service_loop(bool attached_at_boot)
 {
     const bool rx_ok = vdog_console_rx_start();
@@ -329,28 +330,33 @@ static void vdog_console_service_loop(bool attached_at_boot)
         const bool connected = usb_serial_jtag_is_connected();
         if (connected && !was_connected) {
             /* Attach edge: reset the delimiter session and replay once for
-             * the newly attached host. It does NOT arm the sink budget —
-             * arming belongs to the connected->disconnected edge only, so
-             * an attach after the ring was proven empty while disconnected
-             * preserves every fresh Enter byte (round 6 P2). */
+             * the newly attached host. It does NOT touch the sink budget —
+             * the budget carried over from the last disconnected sample is
+             * the EXACT remaining stale count, and a budget of 0 (ring
+             * proven empty) preserves every fresh Enter byte (round 6 P2,
+             * round 7 exactness). */
             vdog_console_rx_session_reset(&rx);
             vdog_boot_report_print();
-        } else if (!connected && was_connected) {
-            /* The only arming edge: give the stale sink its exact budget. */
-            vdog_console_rx_on_disconnect(&rx);
         }
         was_connected = connected;
 
         if (vdog_console_rx_step(connected) == VDOG_CONSOLE_STEP_DISCARD) {
-            /* Disconnected: spend the budget in bounded chunks if any
-             * remains. A read that returns fewer bytes than requested (0
-             * included) proves the ring empty and closes the budget on the
-             * spot, so we can never run past the old backlog; a full chunk
-             * yields one tick and continues immediately (re-sampling the
-             * connection) instead of sleeping — a reconnect during a 500 ms
-             * sleep must not hand the remainder to the parser. The idle
-             * poll is taken only with the budget closed (ring proven
-             * empty). */
+            /* Disconnected: mirror the driver's own queued-byte count into
+             * the sink budget on EVERY observation (round 7: never a fixed
+             * 256 — the budget equals the stale bytes really in the ring,
+             * so a fresh Enter the new host queues behind the stale tail
+             * can never be sunk). A read that returns fewer bytes than
+             * requested (0 included) proves the ring empty and closes the
+             * budget on the spot; a full chunk yields one tick and
+             * continues immediately (re-sampling the connection) instead
+             * of sleeping — a reconnect during a 500 ms sleep must not
+             * hand the remainder to the parser. The idle poll is taken
+             * only with the budget closed (ring proven empty). Never call
+             * the driver unless rx_ok. */
+            if (rx_ok) {
+                vdog_console_rx_on_disconnect(
+                    &rx, usb_serial_jtag_get_read_bytes_available());
+            }
             if (vdog_console_rx_flush_pending(&rx)) {
                 const size_t to_read = vdog_console_rx_flush_request(&rx);
                 const size_t got = rx_ok ? vdog_console_sink_chunk(to_read)

@@ -287,14 +287,14 @@ static size_t sink_chunk(fake_ring_t *ring, size_t max_bytes)
 }
 
 static void disc_iter(fake_ring_t *ring, vdog_console_rx_t *st,
-                      loop_stats_t *stats, bool edge_disconnect)
+                      loop_stats_t *stats)
 {
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_CONSOLE_STEP_DISCARD,
                                   (int)vdog_console_rx_step(false),
                                   "step says DISCARD when disconnected");
-    if (edge_disconnect) {
-        vdog_console_rx_on_disconnect(st); /* the ONLY arming edge */
-    }
+    /* Round 7: EVERY disconnected observation samples the driver's exact
+     * queued-byte count; the fake ring's unread bytes are that truth. */
+    vdog_console_rx_on_disconnect(st, ring->len - ring->pos);
     if (vdog_console_rx_flush_pending(st)) {
         const size_t to_read = vdog_console_rx_flush_request(st);
         const size_t got = sink_chunk(ring, to_read);
@@ -363,10 +363,10 @@ static void conn_iter(fake_ring_t *ring, vdog_console_rx_t *st, loop_stats_t *st
 void test_stale_cr_queued_at_disconnect_new_session_lf_fires(void)
 {
     /* Reviewer scenario on ONE persistent ring: 32 ordinary bytes + a CR
-     * queued -> disconnect edge arms the budget -> one poll discards 32
-     * (budget 224) -> reconnect between discard batches -> attach replay
-     * once, leftover CR sink-flushed before any parse (zero extra replay,
-     * pending_cr clean) -> a later independent LF still fires cleanly. */
+     * queued -> one disconnected poll SAMPLES avail=33, discards 32
+     * (budget exactly 1) -> reconnect between discard batches -> attach
+     * replay once, leftover CR sink-flushed before any parse (zero extra
+     * replay, pending_cr clean) -> a later independent LF still fires. */
     static uint8_t buf[34];
     size_t i;
     for (i = 0u; i < 32u; ++i) {
@@ -378,7 +378,7 @@ void test_stale_cr_queued_at_disconnect_new_session_lf_fires(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true); /* edge arms; 32-byte chunk */
+    disc_iter(&ring, &rx, &stats); /* edge arms; 32-byte chunk */
     TEST_ASSERT_EQUAL_UINT(32u, (unsigned)stats.discarded);
     TEST_ASSERT_EQUAL_UINT(1u, stats.yields);     /* tick, keep discarding */
     TEST_ASSERT_EQUAL_UINT(0u, stats.idle_polls); /* NOT the 500 ms sleep */
@@ -407,7 +407,7 @@ void test_reconnect_split_crlf_still_one_replay(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true); /* got 1 < 32: ring empty, closed */
+    disc_iter(&ring, &rx, &stats); /* got 1 < 32: ring empty, closed */
     TEST_ASSERT_EQUAL_UINT(1u, (unsigned)stats.discarded);
     TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx));
     attach_edge(&ring, &rx, &stats);
@@ -439,9 +439,9 @@ void test_stale_discard_bounded_parser_free_yielding(void)
     memset(&stats, 0, sizeof(stats));
 
     while (ring.pos < ring.len) {
-        disc_iter(&ring, &rx, &stats, ring.pos == 0u);
+        disc_iter(&ring, &rx, &stats);
     }
-    disc_iter(&ring, &rx, &stats, false); /* zero-byte read closes budget */
+    disc_iter(&ring, &rx, &stats); /* sample 0: budget stays closed */
     TEST_ASSERT_EQUAL_UINT(100u, (unsigned)stats.discarded);
     TEST_ASSERT_EQUAL_UINT(4u, stats.yields);    /* one tick per chunk */
     TEST_ASSERT_EQUAL_UINT(1u, stats.idle_polls);/* only after empty proof */
@@ -473,7 +473,7 @@ void test_flush_ceiling_terminates_streaming_flush(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true); /* 32 discarded, budget 224 */
+    disc_iter(&ring, &rx, &stats); /* 32 discarded, budget 224 */
     attach_edge(&ring, &rx, &stats);
     conn_iter(&ring, &rx, &stats, NULL, 0u); /* flush to 0, then parse */
 
@@ -495,7 +495,7 @@ void test_zero_byte_discard_iteration_takes_idle_poll(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true);
+    disc_iter(&ring, &rx, &stats);
     TEST_ASSERT_EQUAL_UINT(0u, (unsigned)stats.discarded);
     TEST_ASSERT_EQUAL_UINT(0u, stats.yields);
     TEST_ASSERT_EQUAL_UINT(1u, stats.idle_polls);
@@ -516,7 +516,7 @@ void test_proven_empty_attach_preserves_fresh_lf(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true); /* empty ring: budget closed */
+    disc_iter(&ring, &rx, &stats); /* empty ring: budget closed */
     TEST_ASSERT_EQUAL_UINT(1u, stats.idle_polls);
     TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx));
 
@@ -537,7 +537,7 @@ void test_proven_empty_attach_preserves_fresh_crlf(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true);
+    disc_iter(&ring, &rx, &stats);
     type_bytes(&ring, "\r\n");
     attach_edge(&ring, &rx, &stats);
     conn_iter(&ring, &rx, &stats, NULL, 0u);
@@ -549,11 +549,12 @@ void test_proven_empty_attach_preserves_fresh_crlf(void)
 
 void test_fresh_input_during_outstanding_flush_not_discarded(void)
 {
-    /* Round 6 P2: 32 ordinary bytes + stale CR queued. Disconnect poll
-     * drains 32 (budget 224). Reconnect: the flush chunk requests 32 but
-     * reads only the 1 stale CR — got < to_read PROVES the ring empty, so
-     * the budget closes on the spot. The Enter the host sends during the
-     * chunk's tick yield is therefore live input, not sunk: it replays. */
+    /* Round 6 P2 + round 7 exactness: 32 ordinary bytes + stale CR
+     * queued. One disconnected poll SAMPLES avail=33 and drains 32
+     * (budget exactly 1). Reconnect: the flush chunk requests
+     * min(32, 1) = exactly 1 byte — the stale CR — and the budget closes
+     * to 0. The Enter the host sends during the chunk's tick yield is
+     * therefore live input, not sunk: it replays. */
     static uint8_t buf[64];
     size_t i;
     for (i = 0u; i < 32u; ++i) {
@@ -564,13 +565,13 @@ void test_fresh_input_during_outstanding_flush_not_discarded(void)
     loop_stats_t stats;
     memset(&stats, 0, sizeof(stats));
 
-    disc_iter(&ring, &rx, &stats, true); /* 32 discarded, budget 224 */
+    disc_iter(&ring, &rx, &stats); /* sample 33: 32 discarded, budget 1 */
     TEST_ASSERT_TRUE(vdog_console_rx_flush_pending(&rx));
     attach_edge(&ring, &rx, &stats);
     conn_iter(&ring, &rx, &stats, (const uint8_t *)"\n", 1u); /* arrives mid-yield */
 
     TEST_ASSERT_EQUAL_UINT(1u, (unsigned)stats.flushed); /* ONLY the stale CR */
-    TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx)); /* closed on short read */
+    TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx)); /* closed exactly */
     TEST_ASSERT_EQUAL_UINT(1u, stats.replays); /* fresh Enter survived the yield */
     TEST_ASSERT_FALSE(rx.pending_cr);
 }
@@ -598,6 +599,106 @@ void test_partial_chunk_capped_by_remaining_budget(void)
     TEST_ASSERT_EQUAL_UINT(1u, stats.flush_chunks);
     TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx));
     TEST_ASSERT_EQUAL_UINT(1u, stats.replays); /* live CRLF parsed */
+    TEST_ASSERT_FALSE(rx.pending_cr);
+}
+
+/* ---- round 7: budget sampled from the driver's queued-byte count -------
+ * usb_serial_jtag_get_read_bytes_available() is the driver's own view of
+ * the RX ring (vRingbufferGetInfo), so the disconnected loop arms the
+ * EXACT stale count instead of a fixed 256. A fresh Enter queued behind
+ * the stale tail before the first short read can therefore never be sunk:
+ * the connected flush requests min(32, remaining-stale) only. */
+void test_reviewer_stale_tail_fresh_lf_flushes_exactly_one(void)
+{
+    /* EXACT round 7 reviewer repro: 32 ordinary bytes + 1 stale CR ->
+     * one disconnected poll samples avail=33, discards 32 (budget
+     * exactly 1) -> reconnect + fresh LF queued BEHIND the CR (arrives
+     * during the attach replay, before the first connected poll) -> the
+     * connected flush requests min(32,1) = exactly 1 byte, sinks only the
+     * stale CR, closes the budget, and PARSE consumes the fresh LF. */
+    static uint8_t buf[64];
+    size_t i;
+    for (i = 0u; i < 32u; ++i) {
+        buf[i] = 'o';
+    }
+    buf[32] = '\r';
+    fake_ring_t ring = {buf, 33u, 64u, 0u};
+    loop_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    disc_iter(&ring, &rx, &stats);
+    TEST_ASSERT_EQUAL_UINT(32u, (unsigned)stats.discarded);
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)rx.stale_budget); /* exact tail */
+
+    attach_edge(&ring, &rx, &stats);
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)rx.stale_budget); /* untouched */
+    type_bytes(&ring, "\n"); /* fresh Enter behind the stale CR */
+    conn_iter(&ring, &rx, &stats, NULL, 0u);
+
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)stats.flushed); /* ONLY the CR */
+    TEST_ASSERT_EQUAL_UINT(1u, stats.flush_chunks);      /* one byte read */
+    TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx));
+    TEST_ASSERT_EQUAL_UINT(1u, stats.attach_replays);
+    TEST_ASSERT_EQUAL_UINT(1u, stats.replays); /* fresh LF survived */
+    TEST_ASSERT_FALSE(rx.pending_cr);
+}
+
+void test_reviewer_stale_tail_fresh_crlf_flushes_exactly_one(void)
+{
+    /* Same as the LF variant with a fresh CRLF typed behind the stale CR:
+     * flush sinks exactly 1 byte, PARSE collapses the fresh CRLF to one
+     * replay with clean pending_cr. */
+    static uint8_t buf[64];
+    size_t i;
+    for (i = 0u; i < 32u; ++i) {
+        buf[i] = 'o';
+    }
+    buf[32] = '\r';
+    fake_ring_t ring = {buf, 33u, 64u, 0u};
+    loop_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    disc_iter(&ring, &rx, &stats);
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)rx.stale_budget);
+    attach_edge(&ring, &rx, &stats);
+    type_bytes(&ring, "\r\n");
+    conn_iter(&ring, &rx, &stats, NULL, 0u);
+
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)stats.flushed);
+    TEST_ASSERT_EQUAL_UINT(1u, stats.flush_chunks);
+    TEST_ASSERT_EQUAL_UINT(1u, stats.replays); /* fresh CRLF collapses to 1 */
+    TEST_ASSERT_FALSE(rx.pending_cr);
+}
+
+void test_full_ring_256_stale_leaves_fresh_lf_intact(void)
+{
+    /* Full 256-byte stale ring + fresh LF behind it: one disconnected
+     * poll samples avail=256, discards 32 (budget 224); reconnect appends
+     * the Enter BEHIND the remaining 224 stale bytes; the flush sinks
+     * EXACTLY those 224 in 7 x 32 chunks (tick yield each) and leaves
+     * the fresh LF untouched for PARSE. */
+    static uint8_t ring_buf[288];
+    size_t i;
+    for (i = 0u; i < 256u; ++i) {
+        ring_buf[i] = (i == 255u) ? '\r' : 'o';
+    }
+    fake_ring_t ring = {ring_buf, 256u, sizeof(ring_buf), 0u};
+    loop_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    disc_iter(&ring, &rx, &stats);
+    TEST_ASSERT_EQUAL_UINT(32u, (unsigned)stats.discarded);
+    TEST_ASSERT_EQUAL_UINT(224u, (unsigned)rx.stale_budget);
+
+    attach_edge(&ring, &rx, &stats);
+    type_bytes(&ring, "\n");
+    conn_iter(&ring, &rx, &stats, NULL, 0u);
+
+    TEST_ASSERT_EQUAL_UINT(224u, (unsigned)stats.flushed); /* exact 7 x 32 */
+    TEST_ASSERT_EQUAL_UINT(7u, stats.flush_chunks);
+    TEST_ASSERT_EQUAL_UINT(256u, (unsigned)(stats.discarded + stats.flushed));
+    TEST_ASSERT_FALSE(vdog_console_rx_flush_pending(&rx));
+    TEST_ASSERT_EQUAL_UINT(1u, stats.replays); /* fresh LF parsed, not sunk */
     TEST_ASSERT_FALSE(rx.pending_cr);
 }
 
@@ -629,7 +730,10 @@ void test_partial_chunk_capped_by_remaining_budget(void)
     RUN_TEST(test_proven_empty_attach_preserves_fresh_lf);                     \
     RUN_TEST(test_proven_empty_attach_preserves_fresh_crlf);                   \
     RUN_TEST(test_fresh_input_during_outstanding_flush_not_discarded);         \
-    RUN_TEST(test_partial_chunk_capped_by_remaining_budget);
+    RUN_TEST(test_partial_chunk_capped_by_remaining_budget);                  \
+    RUN_TEST(test_reviewer_stale_tail_fresh_lf_flushes_exactly_one);          \
+    RUN_TEST(test_reviewer_stale_tail_fresh_crlf_flushes_exactly_one);        \
+    RUN_TEST(test_full_ring_256_stale_leaves_fresh_lf_intact);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract: this runner exists so the embedded
