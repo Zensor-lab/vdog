@@ -31,10 +31,13 @@ extern "C" int vdog_salvage_cpp_smoke(void)
     if (std::strcmp(VDOG_SALVAGE_DIR_REL, "recovery") != 0) {
         return 1;
     }
-    if (std::strcmp(VDOG_SALVAGE_UNRECOVERABLE, "unrecoverable.bin") != 0) {
+    /* [R1-2] the plan-ratified Q1/Q2 layout: ONE directory rename into
+     * <root>quarantine/<clip_id>/ behind a <root>tombstones/ intent
+     * record. A rename of either tree is a contract break.               */
+    if (std::strcmp(VDOG_SALVAGE_QUAR_REL, "quarantine") != 0) {
         return 2;
     }
-    if (std::strcmp(VDOG_SALVAGE_TOMBSTONE, "unrecoverable") != 0) {
+    if (std::strcmp(VDOG_SALVAGE_TOMB_REL, "tombstones") != 0) {
         return 3;
     }
     if (std::strcmp(VDOG_SALVAGE_REPORT_NAME, "report.json") != 0 ||

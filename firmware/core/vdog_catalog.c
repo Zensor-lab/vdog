@@ -563,6 +563,7 @@ static int cat_parse(const char *line, size_t len, uint8_t *is_reserve,
                                            rl) == 0 &&
             w.s[w.p + rl] == '"') {
             reason = CAT_CLOSE_REASONS[k];
+            (void)memcpy(entry->close_reason, reason, rl + 1u);
             w.p += rl + 1u;
             break;
         }
@@ -577,6 +578,7 @@ static int cat_parse(const char *line, size_t len, uint8_t *is_reserve,
         if (w.p + 9u <= w.n && memcmp(w.s + w.p, "recovery\"", 9u) == 0) {
             w.p += 9u;
             entry->recovered = 1u;
+            (void)memcpy(entry->close_reason, "recovery", 9u);
             cw_eat(&w, ",\"recovered\":true");
         } else {
             return -1; /* the recovery pair is all-or-nothing [B1-4]        */
@@ -1314,7 +1316,7 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         facts->width = w_px;
         facts->height = h_px;
         facts->nominal_fps = fps;
-        facts->jpeg_quality = (uint32_t)quality;
+        facts->jpeg_quality = quality;
         (void)memcpy(facts->payload_sha256, p_sha,
                      sizeof(facts->payload_sha256));
         (void)memcpy(facts->index_sha256, i_sha, sizeof(facts->index_sha256));
@@ -2911,11 +2913,54 @@ int vdog_catalog_build_clip_line(const vdog_segment_final_t *f,
                               0u, total_bytes);
 }
 
+/* [S1.7 R1-10] The RECOVERED dedupe is NOT the live one. Absorbing on
+ * clip_id alone let a stale row (say a "recovered":false line an earlier
+ * boot wrote for the same id) satisfy the dedupe, so salvage discharged
+ * active.json and the clip vanished from /clips: the page matcher refuses a
+ * row whose projection disagrees with the manifest it proves, and the only
+ * evidence that the clip was ever published was gone. A recovered line is
+ * therefore absorbed ONLY when the committed row states exactly the same
+ * projection; anything else is a conflict the caller must reconcile from
+ * ground truth, never quietly paper over.                                  */
+typedef struct {
+    vdog_catalog_entry_t want;
+    uint64_t order;
+    uint8_t found;
+    uint8_t conflict;
+} cat_dup_rec_t;
+
+static int dup_rec_cb(void *arg, const char *line, size_t len, uint8_t trusted,
+                      uint8_t *stop)
+{
+    cat_dup_rec_t *s = (cat_dup_rec_t *)arg;
+    vdog_catalog_entry_t e;
+    uint8_t is_reserve;
+    uint64_t order;
+
+    if (trusted == 0u ||
+        cat_parse(line, len, &is_reserve, &order, &e) != 0 ||
+        is_reserve != 0u || strcmp(e.clip_id, s->want.clip_id) != 0) {
+        return VDOG_OK;
+    }
+    if (order == s->order &&
+        e.frame_count == s->want.frame_count && e.bytes == s->want.bytes &&
+        e.duration_us == s->want.duration_us &&
+        e.recovered == s->want.recovered &&
+        strcmp(e.close_reason, s->want.close_reason) == 0 &&
+        strcmp(e.start_utc, s->want.start_utc) == 0) {
+        s->found = 1u;
+    } else {
+        s->conflict = 1u; /* same id, different projection: NOT absorbable   */
+    }
+    *stop = 1u;
+    return VDOG_OK;
+}
+
 int vdog_catalog_append_recovered(vdog_sd_t *sd, vdog_catalog_t *cat,
                                   const vdog_segment_final_t *final,
                                   uint64_t total_bytes)
 {
-    cat_dup_scan_t dup;
+    cat_dup_rec_t dup;
     uint64_t sum;
     char line[VDOG_CATALOG_LINE_MAX + 1u];
     int rc;
@@ -2940,10 +2985,23 @@ int vdog_catalog_append_recovered(vdog_sd_t *sd, vdog_catalog_t *cat,
         return VDOG_ERR_CAT_LINE_TOO_LONG;
     }
     memset(&dup, 0, sizeof(dup));
-    dup.want = final->clip_id;
-    rc = cat_scan(cat, dup_scan_cb, &dup);
+    (void)memcpy(dup.want.clip_id, final->clip_id, sizeof(dup.want.clip_id));
+    dup.order = final->capture_order;
+    dup.want.frame_count = (uint64_t)final->frame_count;
+    dup.want.bytes = total_bytes;
+    dup.want.duration_us = final->duration_us;
+    dup.want.recovered = 1u;
+    (void)memcpy(dup.want.close_reason, "recovery", 9u);
+    if (final->clock.has_utc != 0u) {
+        (void)memcpy(dup.want.start_utc, final->clock.start_utc,
+                     sizeof(dup.want.start_utc));
+    }
+    rc = cat_scan(cat, dup_rec_cb, &dup);
     if (rc != VDOG_OK) {
         return rc;
+    }
+    if (dup.conflict != 0u) {
+        return VDOG_ERR_INVALID_ARG; /* reconcile from ground truth first     */
     }
     if (dup.found != 0u) {
         cat->metrics.republishes++;
@@ -3457,7 +3515,11 @@ int vdog_catalog_validate_active_file(vdog_sd_t *sd,
                 } else if (k == 2) {
                     out->nominal_fps = (uint16_t)v;
                 } else {
-                    out->jpeg_quality = (uint32_t)v;
+                    /* [S1.7 R1-11] NO narrowing cast: the frozen schema
+                     * admits the whole UINT53 range here, and a silently
+                     * truncated quality would let the recovered manifest
+                     * state bytes its active record never claimed.         */
+                    out->jpeg_quality = v;
                 }
                 seen_p |= (uint8_t)(1u << k);
                 AV_STEP(av_first(&a, &c, &ok1));
@@ -3664,4 +3726,67 @@ int vdog_catalog_clip_known(vdog_catalog_t *cat, const char *clip_id,
     }
     *found = (dup.found != 0u) ? 1u : 0u;
     return VDOG_OK;
+}
+
+/* [S1.7 R1-4][R1-10][R1-12] The ONE canonical line reader for every
+ * catalog-root line file, parsed by the SAME cat_parse the live journal uses
+ * (one parser per grammar [H2-1]) so salvage never re-implements the journal
+ * grammar and never needs one scan per clip. */
+int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                            const char *path, vdog_catalog_line_fn cb,
+                            void *arg)
+{
+    char line[VDOG_CATALOG_LINE_MAX + 1u];
+    cat_stream_t st;
+    uint8_t exists, found, torn, over, stop;
+    int rc;
+    int crc;
+
+    if (sd == NULL || cat == NULL || cat->sd != sd || path == NULL ||
+        cb == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = cs_open(&st, sd, path, &exists);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (exists == 0u) {
+        return VDOG_OK; /* an absent archive is a clean answer: zero lines    */
+    }
+    stop = 0u;
+    for (;;) {
+        vdog_catalog_entry_t e;
+        uint8_t is_reserve = 0u;
+        uint64_t order = 0ull;
+        uint8_t trusted = 0u;
+
+        rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
+                           &over);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st); /* the READ failure is the primary error     */
+            return rc;
+        }
+        if (found == 0u) {
+            break;
+        }
+        if (torn == 0u && over == 0u &&
+            cat_parse(line, strlen(line), &is_reserve, &order, &e) == 0) {
+            trusted = 1u;
+        } else {
+            /* not one of ours: it carries NO claim of any kind */
+            is_reserve = 0u;
+            order = 0ull;
+            memset(&e, 0, sizeof(e));
+        }
+        rc = cb(arg, trusted, is_reserve, order, &e, &stop);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st); /* the callback's verdict is primary         */
+            return rc;
+        }
+        if (stop != 0u) {
+            break;
+        }
+    }
+    crc = cs_close(&st); /* [R1-10] a failing close is never swallowed        */
+    return crc;
 }

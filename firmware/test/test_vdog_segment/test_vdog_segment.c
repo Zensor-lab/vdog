@@ -651,6 +651,23 @@ void test_sal_active_validator_spans_and_refusals(void);
 void test_sal_probe_and_known(void);
 void test_sal_live_writer_refusals_are_kept(void);
 void test_sal_label_readmission_refuses_mutation(void);
+void test_sal_marker_chain_publishes_verified_prefix(void);
+void test_sal_jpeg_garbage_after_eoi_quarantined(void);
+void test_sal_sof_dims_disagree_quarantined(void);
+void test_sal_junk_index_tail_is_not_a_tear(void);
+void test_sal_torn_tail_publishes_verified_prefix(void);
+void test_sal_quarantine_tree_sidecar_and_tombstone_retired(void);
+void test_sal_quarantine_cap_refused_when_full(void);
+void test_sal_tombstone_replay_prunes_and_never_resurrects(void);
+void test_sal_rebuild_keeps_watermark_reserve(void);
+void test_sal_rebuild_skips_manifest_without_finals(void);
+void test_sal_rebuild_orders_by_capture_order_not_dir_order(void);
+void test_sal_recovered_row_projection_repair(void);
+void test_sal_recovered_manifest_keeps_quality(void);
+void test_sal_wide_quality_claim_is_archived(void);
+void test_sal_manifest_wide_quality_is_archived(void);
+void test_sal_publish_keeps_wide_quality(void);
+void test_sal_journal_census_is_not_per_clip(void);
 void test_sal_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -839,6 +856,23 @@ void test_sal_cpp_smoke(void);
     X(test_sal_probe_and_known)                                                                 \
     X(test_sal_live_writer_refusals_are_kept)                                                   \
     X(test_sal_label_readmission_refuses_mutation)                                              \
+    X(test_sal_marker_chain_publishes_verified_prefix)                                                         \
+    X(test_sal_jpeg_garbage_after_eoi_quarantined)                                                         \
+    X(test_sal_sof_dims_disagree_quarantined)                                                         \
+    X(test_sal_junk_index_tail_is_not_a_tear)                                                         \
+    X(test_sal_torn_tail_publishes_verified_prefix)                                                         \
+    X(test_sal_quarantine_tree_sidecar_and_tombstone_retired)                                                         \
+    X(test_sal_quarantine_cap_refused_when_full)                                                         \
+    X(test_sal_tombstone_replay_prunes_and_never_resurrects)                                                         \
+    X(test_sal_rebuild_keeps_watermark_reserve)                                                         \
+    X(test_sal_rebuild_skips_manifest_without_finals)                                                         \
+    X(test_sal_rebuild_orders_by_capture_order_not_dir_order)                                                         \
+    X(test_sal_recovered_row_projection_repair)                                                         \
+    X(test_sal_recovered_manifest_keeps_quality)                                                         \
+    X(test_sal_wide_quality_claim_is_archived)                                                           \
+    X(test_sal_manifest_wide_quality_is_archived)                                                           \
+    X(test_sal_publish_keeps_wide_quality)                                                           \
+    X(test_sal_journal_census_is_not_per_clip)                                                         \
     X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke)

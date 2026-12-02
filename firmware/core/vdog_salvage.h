@@ -1,10 +1,12 @@
 /*
  * vdog portable core — Stage 1.7 boot salvage (docs/plans/1.7-assignment.md
- * v2 §4-§6). ONE bounded pass at boot, before the card is mounted for
- * business: classify every clip directory, VERIFY (not trust) any partial
- * writer output against the media grammar, publish proven prefixes through
- * the SHARED finalizer pipeline, quarantine the unprovable, rebuild a
- * damaged catalog from ground truth, and only then decide the mount.
+ * v2 §3-§6). ONE bounded, resumable pass at boot, before the card is mounted
+ * for business: replay the tombstones, classify every clip directory,
+ * VERIFY (not trust) any partial writer output against the media grammar,
+ * publish proven prefixes through the SHARED finalizer pipeline, quarantine
+ * the unprovable behind a CRC tombstone + ONE atomic directory rename,
+ * rebuild a damaged catalog from ground truth, and only then decide the
+ * mount.
  *
  * The live-writer contract is untouched: nothing here ever opens a writer,
  * and vdog_publish_clip / vdog_catalog_append still refuse recovered
@@ -12,15 +14,26 @@
  * the ONLY producers of "recovered":true records, and this module is the
  * ONLY caller of both.
  *
- * HARD RULES (plan Q5, non-negotiable):
+ * HARD RULES (plan Q5 + the Round-2 findings, non-negotiable):
  *  - every recovered clip pays a FULL verification: streaming SHA-256 of
  *    both files, every index line's CRC32 over its declared payload slice,
- *    the index chain (seq/offset/size/t_us), and the MJPEG frame grammar
- *    (SOI ... SOF ... SOS ... EOI, entropy data FF00-stuffed);
+ *    the index chain (seq/offset/size/t_us), and the MJPEG marker chain
+ *    (SOI ... SOF ... SOS ... EOI exactly at the slice end, FF00-stuffed
+ *    scan data, legal RST0..RST7) with the SOF dimensions bound to the
+ *    record's own profile [R1-6];
+ *  - a damaged TAIL cuts the prefix at the last fully verified frame — the
+ *    frames already proven are kept, truncated into existence and published
+ *    [R1-1]. Truncation is issued on *.part paths ONLY, never on a final;
  *  - a HEALTHY boot performs ZERO media-file reads: media bytes are opened
- *    only for a directory that still carries active.json or a .part file;
- *  - quarantine is tombstone-first: the marker is fsynced before any byte
- *    moves, so a crash mid-move can never resurrect unproven bytes.
+ *    only for a directory that still carries active.json or a .part file,
+ *    and the journal is censused in ONE pass, never once per clip [R1-12];
+ *  - quarantine is tombstone-first at <root>tombstones/<clip_id>.json, then
+ *    ONE directory rename into <root>quarantine/<clip_id>/, then the CRC
+ *    sidecar, then the tombstone [R1-2] — a crash at any of those boundaries
+ *    converges on the next boot's replay;
+ *  - an incomplete scan NEVER replaces the catalog and NEVER allows the
+ *    mount: the pass answers VDOG_ERR_SALVAGE_BUDGET with resumed=1 and
+ *    advances on the next call [R1-5].
  */
 #ifndef VDOG_SALVAGE_H_
 #define VDOG_SALVAGE_H_
@@ -50,18 +63,38 @@ extern "C" {
 #define VDOG_ERR_SALVAGE_JOURNAL         (-128) /* rebuild could not complete */
 #define VDOG_ERR_SALVAGE_NOT_READY       (-129) /* sd state refuses salvage   */
 
-/* Unprovable clips are archived under <root>recovery/quarantine/<clip_id>/;
- * the bound keeps one boot's mutations bounded (extra dirs stay untouched
- * for the next boot — never a silent give-up).                              */
+/* Every unprovable clip is archived under <root>quarantine/<clip_id>/ and
+ * every destructive intent is recorded at <root>tombstones/<clip_id>.json
+ * (plan §3 Q1/Q2 RATIFIED, verbatim). The bound keeps one boot's mutations
+ * bounded: it is counted against the entries ALREADY ON THE CARD, so the cap
+ * holds across boots, not merely within one pass [R1-2].                   */
 #define VDOG_SALVAGE_QUARANTINE_MAX 32u
 #define VDOG_SALVAGE_CANDIDATE_MAX  64u
 
-/* Every recovery-tree name lives under <catalog-root>recovery/. */
-#define VDOG_SALVAGE_DIR_REL        "recovery"
-#define VDOG_SALVAGE_UNRECOVERABLE  "unrecoverable.bin"
-#define VDOG_SALVAGE_TOMBSTONE      "unrecoverable"
-#define VDOG_SALVAGE_REPORT_NAME    "report.json"
-#define VDOG_SALVAGE_REPORT_TMP     "report.json.tmp"
+/* The report artifact stays in the recovery tree; the quarantine and the
+ * tombstone tree are the plan-ratified siblings (plan §3). */
+#define VDOG_SALVAGE_DIR_REL          "recovery"
+#define VDOG_SALVAGE_QUAR_REL         "quarantine"
+#define VDOG_SALVAGE_TOMB_REL         "tombstones"
+#define VDOG_SALVAGE_SIDECAR_SUFFIX   ".json"
+#define VDOG_SALVAGE_TOMB_SUFFIX      ".json"
+#define VDOG_SALVAGE_TOMB_TMP_SUFFIX  ".json.tmp"
+#define VDOG_SALVAGE_REPORT_NAME      "report.json"
+#define VDOG_SALVAGE_REPORT_TMP       "report.json.tmp"
+
+/* The frozen quarantine reason vocabulary (plan §3 sidecar grammar). */
+#define VDOG_SALVAGE_R_AMBIGUOUS      "ambiguous-names"
+#define VDOG_SALVAGE_R_NO_INFO        "no-manifest-no-active"
+#define VDOG_SALVAGE_R_FINAL_BAD      "final-inconsistent"
+#define VDOG_SALVAGE_R_PROFILE        "profile-disagree"
+#define VDOG_SALVAGE_R_DIMENSIONS     "dimensions-disagree"
+#define VDOG_SALVAGE_R_ZERO_FRAME     "zero-frame-final"
+#define VDOG_SALVAGE_R_MANIFEST_FOREIGN "manifest-foreign"
+/* The two tombstone intents: "pruned" is Stage 1.8's and MUST be replayed
+ * here; "quarantined" is this stage's and carries the reason in "detail".  */
+#define VDOG_SALVAGE_R_PRUNED         "pruned"
+#define VDOG_SALVAGE_R_QUARANTINED    "quarantined"
+#define VDOG_SALVAGE_REASON_CHARS     24u
 
 typedef enum {
     VDOG_SALVAGE_VERDICT_CLEAN = 0,        /* nothing to do / nothing found  */
@@ -92,13 +125,21 @@ typedef struct {
     uint8_t  has_parts;      /* video.mjpg.part / frames.jsonl.part          */
     uint8_t  has_finals;     /* video.mjpg AND frames.jsonl present          */
     uint8_t  media_ok;       /* full scan-CRC-SHA-grammar verification passed*/
+    /* [R1-9] the declared finals are actually ON the card as files at the
+     * manifest's exact sizes (0 = not proven, 1 = proven, 2 = proven absent/
+     * short: an unprovable clip that must never be journalled).            */
+    uint8_t  media_proof;
     uint64_t capture_order;  /* from the trusted source actually checked     */
     uint64_t scanned_bytes;  /* media bytes read by verification (0 = none)  */
     uint64_t payload_bytes;  /* proven values (valid when media_ok)          */
     uint64_t index_bytes;
     uint64_t frame_count;
     uint8_t  published;      /* recovered publication completed              */
-    uint8_t  quarantined;    /* archived under recovery/quarantine/          */
+    uint8_t  preserved;      /* a complete clip kept verbatim (row ensured)  */
+    uint8_t  quarantined;    /* archived under <root>quarantine/             */
+    uint8_t  truncated;      /* [R1-1] .part file(s) cut to the kept prefix  */
+    uint8_t  disposed;       /* writer residue removed (no clip published)   */
+    char     reason[VDOG_SALVAGE_REASON_CHARS]; /* disposition/quarantine     */
     int      first_error;    /* first non-OK rc touching THIS candidate      */
 } vdog_salvage_candidate_t;
 
@@ -111,12 +152,19 @@ typedef struct {
     uint8_t  journal_exists;
     uint8_t  journal_damaged;    /* damaged lines existed (archived)         */
     uint8_t  torn_tail_healed;   /* a no-LF tail will self-heal on append    */
+    uint8_t  resumed;            /* [R1-5] a bounded call stopped early      */
     uint32_t dirs_scanned;       /* dirs under clips/ (id-shape or not)      */
+    uint32_t dirs_seen;          /* entries the clips/ pass actually saw     */
     uint32_t junk_dirs;          /* names outside the clip-id grammar        */
     uint32_t clips_published;    /* already-complete clip dirs seen          */
     uint32_t candidates_total;   /* dirs with partial writer output          */
     uint32_t clips_recovered;    /* recovered + published this pass          */
     uint32_t clips_quarantined;  /* archived this pass                       */
+    uint32_t tombstones_replayed;/* tombstones converged (either intent)     */
+    uint32_t tombstones_bad;     /* malformed tombstones deleted + counted   */
+    uint32_t quarantine_full;    /* [R1-2] cap refusals against on-card dirs */
+    uint32_t media_truncations;  /* [R1-1] .part truncations issued          */
+    uint32_t journal_archived;   /* damaged journals rotated to .damaged-N   */
     uint64_t bytes_scanned;      /* media bytes read (ALWAYS 0 when CLEAN)   */
     uint64_t budget_bytes;       /* the effective budget                     */
     uint8_t  budget_hit;         /* the pass stopped on budget (retry later) */
@@ -125,21 +173,63 @@ typedef struct {
         candidate[VDOG_SALVAGE_CANDIDATE_MAX];
 } vdog_salvage_report_t;
 
-/* THE boot entry (plan §5.5). sd must be READY (first mount) or QUALIFIED
- * (re-scan after an unmount). Phases: journal health -> prefix scan ->
- * verify -> rebuild (if damaged) -> quarantine -> publish -> report ->
- * mount decision. NEVER formats, NEVER touches a directory it has not
- * validated the name of, and a HEALTHY pass reads ZERO media bytes.
- * Returns VDOG_OK when the pass completed (see report->verdict) or the
- * primary card/argument error. */
+/* ---------------------------------------------------------------------- */
+/* [R1-5] Caller-owned resumable session. A boot pass is bounded by
+ * cfg->budget_bytes PER CALL: when it runs out the pass is NOT abandoned —
+ * the session keeps its phase and cursor, the caller re-invokes
+ * vdog_salvage_boot() with the same session and report until it returns
+ * VDOG_OK. Until then report->resumed == 1, report->budget_hit == 1 and
+ * report->mount_allowed == 0: an incomplete scan NEVER replaces the catalog
+ * and NEVER lets the card be mounted for business.                        */
+typedef struct {
+    vdog_sd_t *sd;                   /* the card this session owns           */
+    vdog_catalog_t *cat;             /* the catalog it reconciles            */
+    const vdog_salvage_report_t *rep;/* the report it fills (identity gate)  */
+    const char *prefix;              /* cfg->storage_prefix at start         */
+    uint32_t phase;                  /* SAL_PH_* (private numbering)         */
+    uint32_t cursor;                 /* next clips/ entry to classify        */
+    uint32_t enum_n;                 /* entries remembered from the listing  */
+    uint32_t enum_total;             /* entries the listing actually saw     */
+    uint32_t tomb_rounds;            /* bounded replay rounds this session   */
+    uint32_t reconcile_left;         /* rebuild attempts still allowed       */
+    uint64_t watermark;              /* max capture_order harvested so far   */
+    uint64_t budget_left;            /* bytes left in THIS call              */
+    uint8_t  started;                /* phase 0 has run (report is live)     */
+    uint8_t  have_listing;           /* the clips/ listing is cached         */
+    uint8_t  enumerated;             /* the clips/ pass saw EVERY entry      */
+    uint8_t  have_order;             /* the watermark has a real claim       */
+    uint8_t  need_reconcile;         /* a rebuild is required before mount   */
+    uint8_t  busy;                   /* one pass at a time (re-entrance)     */
+    uint8_t  dry_run;                /* the cfg->dry_run this session runs   */
+} vdog_salvage_t;
+
+/* Zeroes the session; call before the first vdog_salvage_boot(). */
+void vdog_salvage_init(vdog_salvage_t *sal);
+
+/* THE boot entry (plan §5). sd must be READY (first mount) or QUALIFIED
+ * (a resumed call after an earlier phase). Phases: tombstone replay ->
+ * enumerate+classify -> reconcile (if required) -> quarantine/publish ->
+ * report -> mount decision. NEVER formats, NEVER touches a directory whose
+ * name it has not validated, and a HEALTHY pass reads ZERO media bytes.
+ * Returns VDOG_OK when the pass COMPLETED (see report->verdict),
+ * VDOG_ERR_SALVAGE_BUDGET when the caller must call again with the SAME
+ * session and report, or the primary card/argument error.                */
+int vdog_salvage_boot(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
+                      const vdog_salvage_cfg_t *cfg,
+                      vdog_salvage_report_t *report);
+
+/* One-shot convenience over a fresh session: the whole pass in one call.
+ * It returns VDOG_ERR_SALVAGE_BUDGET (mount_allowed == 0, journal untouched)
+ * when the card needed more budget than cfg->budget_bytes allows — the
+ * caller then drives the resumable loop with its own session.             */
 int vdog_salvage_mount(vdog_sd_t *sd, vdog_catalog_t *cat,
                        const vdog_salvage_cfg_t *cfg,
                        vdog_salvage_report_t *report);
 
 /* Classification only: identical scan and verification, ZERO mutations
- * (no rebuild, no quarantine, no publish, no report file, no mount).
- * Verification still runs (dry runs prove what a real pass WOULD do), so
- * report->bytes_scanned is honest. */
+ * (no replay, no rebuild, no quarantine, no publish, no report file, no
+ * mount). Verification still runs (dry runs prove what a real pass WOULD
+ * do), so report->bytes_scanned is honest.                                */
 int vdog_salvage_dry_run(vdog_sd_t *sd, vdog_catalog_t *cat,
                          const vdog_salvage_cfg_t *cfg,
                          vdog_salvage_report_t *report);

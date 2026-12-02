@@ -148,6 +148,11 @@ typedef struct {
     uint64_t bytes;            /* payload + index (this plan §4.3 [B4])    */
     uint8_t  protected_;       /* constant 0 until Stage 1.8               */
     uint8_t  recovered;        /* always 0 from Stage 1.6 publishes        */
+    /* [S1.7 R1-10] the committed close_reason spelling ("recovery" for a
+     * recovered row). A recovered clip is absorbable ONLY when the row's
+     * WHOLE projection — reason included — agrees with the manifest that
+     * proves it, so the reason has to travel with the projection.         */
+    char     close_reason[16];
 } vdog_catalog_entry_t;
 
 typedef struct {
@@ -209,7 +214,12 @@ typedef struct {
     uint64_t capture_order;
     uint64_t start_boot_us;
     uint16_t width, height, nominal_fps;
-    uint32_t jpeg_quality;
+    /* [S1.7 R1-11] active-record.schema.json admits jpeg_quality over the
+     * whole UINT53 range ("no numeric range" in the frozen schema), so the
+     * accepted value is carried in full: a 32-bit field would silently
+     * narrow a legal record and let a manifest state different bytes than
+     * the active record it copies.                                          */
+    uint64_t jpeg_quality;
     char     clock_source[8];            /* unknown|phone|sntp             */
     char     start_utc[VDOG_SEG_CLOCK_UTC_CHARS + 1u]; /* "" => null        */
     uint8_t  has_utc, has_uncertainty;
@@ -252,6 +262,27 @@ int vdog_catalog_journal_health(vdog_catalog_t *cat,
 int vdog_catalog_clip_known(vdog_catalog_t *cat, const char *clip_id,
                             uint8_t *found);
 
+/* Stage 1.7 [R1-4][R1-10][R1-12]: ONE bounded O(1)-RAM streaming pass over
+ * ANY catalog-root line FILE — catalog.jsonl, a catalog.damaged-N.jsonl
+ * archive, the leftover catalog.jsonl.old, or the rebuild tmp. `path` is the
+ * absolute path the caller derived with vdog_catalog_rel_path; the ONE
+ * canonical journal parser decides every line, so no second grammar exists.
+ *
+ * trusted==1 hands back the parsed record (reserve lines carry their order,
+ * clip lines their projection); trusted==0 is a line that is NOT one of ours
+ * (torn, over-long, bad CRC or unparseable) and carries NO claim. An absent
+ * file is a clean answer with zero callbacks. `*stop` ends the pass early.
+ * A card READ failure propagates as the return value; the callback's own
+ * non-OK rc is primary. Salvage runs its whole journal census in ONE pass
+ * with this — never one scan per clip [R1-12].                            */
+typedef int (*vdog_catalog_line_fn)(void *arg, uint8_t trusted,
+                                    uint8_t is_reserve, uint64_t order,
+                                    const vdog_catalog_entry_t *entry,
+                                    uint8_t *stop);
+int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                            const char *path, vdog_catalog_line_fn cb,
+                            void *arg);
+
 /* The manifest facts a proven clip declares (plan §4.1 deep verification
  * input; the SAME canonical matcher the pages use — one parser per
  * grammar). ok==0 + rc==VDOG_OK == "not a canonical manifest" (a miss is
@@ -271,7 +302,10 @@ typedef struct {
     uint8_t  has_utc, has_uncertainty;
     uint64_t uncertainty_ms;
     uint16_t width, height, nominal_fps;
-    uint32_t jpeg_quality;
+    /* [S1.7 R1-11] carried in full: manifest.schema.json admits jpeg_quality
+     * across the whole UINT53 range, so a proven manifest's claim must never
+     * be narrowed on its way to a comparison or a re-emitted row.          */
+    uint64_t jpeg_quality;
     uint8_t  recovered;      /* 1 ONLY for close_reason=="recovery" [B1-4] */
     uint8_t  close_recovery;
     char     close_reason[24]; /* the matched spelling (rebuild re-emits it) */
