@@ -677,6 +677,11 @@ void test_sal_recovered_manifest_keeps_quality(void);
 void test_sal_wide_quality_claim_is_archived(void);
 void test_sal_manifest_wide_quality_is_archived(void);
 void test_sal_publish_keeps_wide_quality(void);
+void test_sal_stale_active_yields_to_verified_manifest(void);
+void test_sal_same_length_media_corruption_keeps_active(void);
+void test_sal_lone_final_file_without_records_is_archived(void);
+void test_sal_foreign_child_in_active_clip_is_archived(void);
+void test_sal_zero_frame_final_is_archived_not_journalled(void);
 void test_sal_journal_census_is_not_per_clip(void);
 void test_sal_cpp_smoke(void);
 
@@ -882,6 +887,11 @@ void test_sal_cpp_smoke(void);
     X(test_sal_wide_quality_claim_is_archived)                                                           \
     X(test_sal_manifest_wide_quality_is_archived)                                                           \
     X(test_sal_publish_keeps_wide_quality)                                                           \
+    X(test_sal_stale_active_yields_to_verified_manifest)                                                           \
+    X(test_sal_same_length_media_corruption_keeps_active)                                                           \
+    X(test_sal_lone_final_file_without_records_is_archived)                                                           \
+    X(test_sal_foreign_child_in_active_clip_is_archived)                                                           \
+    X(test_sal_zero_frame_final_is_archived_not_journalled)                                                           \
     X(test_sal_journal_census_is_not_per_clip)                                                         \
     X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \

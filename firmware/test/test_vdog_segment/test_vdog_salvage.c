@@ -2578,6 +2578,237 @@ void test_sal_manifest_wide_quality_is_archived(void)
                                     " ground-truth rebuild [R1-2]");
 }
 
+/* ---------------------------------------------------------------------- */
+/* R2b — the §4.1 dispositions and the active-plus-manifest contract the
+ * first battery left unnamed: the three frozen `active…manifest` shapes
+ * [R1-7] and the quarantine reasons R1-8 names. Everything is composed on
+ * the card from the same fixtures the frozen corpus pins.                */
+
+/* One clip, published by the REAL writer, with its id handed back.       */
+static void sal_publish_one(vdog_catalog_t *cat, char *cid, size_t cap)
+{
+    unsigned i;
+    char *found = NULL;
+
+    pub_up_card(cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(cat));
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            found = FFS_nodes[i].path;
+        }
+    }
+    TEST_ASSERT_NOT_NULL(found);
+    TEST_ASSERT_TRUE(strlen(found) > strlen(PUB_CLIPS_PREFIX));
+    (void)strncpy(cid, found + strlen(PUB_CLIPS_PREFIX), cap - 1u);
+    cid[cap - 1u] = '\0';
+}
+
+/* [R1-7] the frozen `active-with-manifest` shape: active.json AND
+ * manifest.json coexist. The manifest is deep-verified against the media
+ * (hashes, index chain, SOF), kept VERBATIM, its row guaranteed, and only
+ * then does the writer's leftover retire.                                 */
+void test_sal_stale_active_yields_to_verified_manifest(void)
+{
+    static uint8_t after[2048];
+    static uint8_t before[2048];
+    char act[1024];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    int bn;
+    int n;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* the writer died AFTER publishing: active.json is still on the card   */
+    sal_active_json(act, sizeof(act), cid, 0ull, 64u, 64u, 40ull);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    bn = ffs_read_back(path, before, sizeof(before));
+    TEST_ASSERT_TRUE(bn > 0);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "a deep-verified manifest is preserved");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].media_ok);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_quarantined);
+    /* the leftover retired…                                                */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "stale active.json retired");
+    /* …and the manifest moved by NOT ONE BYTE [plan §4.4 precedence]       */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, after, sizeof(after));
+    TEST_ASSERT_EQUAL_INT(bn, n);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   (unsigned)(memcmp(after, before,
+                                                     (size_t)n) == 0 ? 0 : 1),
+                                   "the manifest is kept verbatim");
+    /* the row is guaranteed and no final was ever truncated                */
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has(cid));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_final_truncate_violations,
+                                   "final-named files are never truncated");
+}
+
+/* [R1-7] the same shape with the final media corrupted by SAME-LENGTH
+ * bytes: stat cannot see it, only the hash can. The manifest is NOT
+ * trusted, the clip is archived with its evidence, and active.json is
+ * never deleted — deleting it would strand the clip invisible on /clips.  */
+void test_sal_same_length_media_corruption_keeps_active(void)
+{
+    char act[1024];
+    char cid[64];
+    char q[VDOG_SD_PATH_MAX + 96u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    sal_active_json(act, sizeof(act), cid, 0ull, 64u, 64u, 40ull);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    /* one byte flipped deep in the payload: the size and the names all lie */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_tamper(path, 300u);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_published);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "an unprovable manifest is archived");
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_FINAL_BAD, R.candidate[0].reason);
+    /* active.json was never DELETED: it travelled to the archive WITH the
+     * clip, where the operator can still read it [R1-7]                    */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NULL(ffs_find(path)); /* out of clips/ …                    */
+    (void)snprintf(q, sizeof(q), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(q),
+                                 "…and it is still on the card, archived");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_final_truncate_violations,
+                                   "the corrupt finals are never truncated");
+}
+
+/* [R1-8] only a truly EMPTY directory is disposal residue. A directory
+ * holding a lone final file — no active.json, no manifest — is evidence,
+ * not residue: it is archived under the frozen reason, never removed.    */
+void test_sal_lone_final_file_without_records_is_archived(void)
+{
+    static uint8_t pay[256];
+    char cid[64];
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 31u);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir)); /* the dir EXISTS          */
+    sal_frame_make(pay, 220u, 2u, 64u, 64u, 0u);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, 220u));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_NO_INFO, R.candidate[0].reason);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    /* the bytes SURVIVE the pass, in the archive, with a sidecar           */
+    (void)snprintf(dir, sizeof(dir), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(dir), "the lone final is archived");
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "with its CRC sidecar");
+    TEST_ASSERT_EQUAL_INT(0, sal_journal_has(cid)); /* and never journalled */
+}
+
+/* [R1-8] an active-clip directory with a FOREIGN child cannot be disposed:
+ * removal is reserved for the writer's own residue, so the whole directory
+ * is archived (rmdir over foreign children is a refusal, not a wipe).    */
+void test_sal_foreign_child_in_active_clip_is_archived(void)
+{
+    static const uint8_t NOTE[] = "not the writer's file";
+    static uint8_t pay[256];
+    char act[1024];
+    char cid[64];
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 32u);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_frame_make(pay, 220u, 2u, 64u, 64u, 0u);
+    sal_active_json(act, sizeof(act), cid, 30ull, 64u, 64u, 40ull);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    sal_clip_file(path, sizeof(path), cid, "notes.txt");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, NOTE,
+                                            (uint32_t)sizeof(NOTE) - 1u));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "foreign children are archived, not"
+                                    " wiped to make an rmdir succeed");
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    (void)snprintf(dir, sizeof(dir), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NOT_NULL(ffs_find(dir));
+    (void)snprintf(path, sizeof(path), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, "notes.txt");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the foreign child survives");
+    (void)snprintf(path, sizeof(path), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "and so does active.json");
+}
+
+/* [R1-8] a manifest that declares ZERO frames is never treated as an inert
+ * published clip: it is archived as zero-frame-final and earns no row.   */
+void test_sal_zero_frame_final_is_archived_not_journalled(void)
+{
+    static uint8_t src[2048];
+    char dst[2048];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    int n;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* the manifest now claims the clip has no frames at all                */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, src, sizeof(src) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    src[n] = '\0';
+    TEST_ASSERT_EQUAL_INT(0, sal_mutate(dst, sizeof(dst), (const char *)src,
+                                        "\"frame_count\":2",
+                                        "\"frame_count\":0"));
+    TEST_ASSERT_NOT_NULL(strstr(dst, "\"frame_count\":0"));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)dst,
+                                            (uint32_t)strlen(dst)));
+    /* and the journal is gone: the pass must judge from the card's words   */
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    ffs_find(path)->exists = 0u;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "a zero-frame final is evidence, not an"
+                                    " inert published clip");
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_ZERO_FRAME, R.candidate[0].reason);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_published);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, sal_journal_has(cid),
+                                  "a zero-frame clip never gets a row");
+}
+
 /* [R1-12] the journal census is ONE scan per WINDOW, never one per clip,
  * and every journal scan is charged to the budget: a card with ten clips
  * and a fat journal is read a fixed handful of times. A per-clip rescan

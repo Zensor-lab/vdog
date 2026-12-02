@@ -120,6 +120,10 @@ static int sal_stat(vdog_sd_t *sd, const char *path, uint8_t *exists,
 
     memset(&st, 0, sizeof(st));
     rc = vdog_sd_stat(sd, path, &st);
+    if (rc == VDOG_ERR_INVALID_ARG) {
+        printf("DBGSTAT rc=%d path=[%s]\n", rc, path ? path : "(null)");
+        fflush(stdout);
+    }
     if (rc == VDOG_ERR_SD_NOT_FOUND) {
         st.exists = 0u;
         st.is_dir = 0u;
@@ -588,7 +592,7 @@ static int sal_read_json(sal_t *S, const char *path, char *text,
         }
         if (n + 1u >= cap) {
             sal_rd_close(&r);
-            return VDOG_ERR_BUFFER_TOO_SMALL; /* a record this big is not ours      */
+            return VDOG_ERR_BUFFER_TOO_SMALL; /* not ours */
         }
         text[n++] = (char)c;
         if (digest != NULL) {
@@ -2672,10 +2676,12 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
             return sal_dispose_residue(S, clip_id, dir, 0u, c,
                                        VDOG_SALVAGE_R_NO_INFO);
         }
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_NO_INFO, NULL, c, VDOG_OK);
+        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_NO_INFO,
+                                  NULL, c, VDOG_OK);
     }
     if (total > n || foreign != 0u || hostile != 0u) {
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_AMBIGUOUS, NULL, c, VDOG_OK);
+        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_AMBIGUOUS,
+                                  NULL, c, VDOG_OK);
     }
     if (act.present != 0u) {
         rc = sal_read_active(S, clip_id, &g_active, &a_ok);
@@ -2698,11 +2704,18 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
             c->capture_order = g_active.capture_order;
         }
     }
-    if (pay.present != 0u && pay_p.present != 0u) {
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_AMBIGUOUS, (act.present != 0u) ? &g_active.capture_order : (const uint64_t *)0, c, VDOG_OK);
-    }
-    if (idx.present != 0u && idx_p.present != 0u) {
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_AMBIGUOUS, (act.present != 0u) ? &g_active.capture_order : (const uint64_t *)0, c, VDOG_OK);
+    {
+        const uint64_t *ord = (act.present != 0u) ? &g_active.capture_order
+                                                  : (const uint64_t *)0;
+
+        if (pay.present != 0u && pay_p.present != 0u) {
+            return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_AMBIGUOUS,
+                                      ord, c, VDOG_OK);
+        }
+        if (idx.present != 0u && idx_p.present != 0u) {
+            return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_AMBIGUOUS,
+                                      ord, c, VDOG_OK);
+        }
     }
     /* ---- the manifest branch ------------------------------------------ */
     if (man.present != 0u) {
@@ -2770,6 +2783,16 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                  * finals are on the card AT THE DECLARED SIZES [R1-9];
                  * anything else violates the manifest ⇒ quarantine, with NO
                  * mutation of the finals.                                   */
+                if (g_facts.frame_count == 0ull) {
+                    /* [R1-8] a final whose OWN manifest claims zero frames
+                     * was never a clip: it is evidence under the frozen
+                     * zero-frame-final reason, never an inert published
+                     * directory the pass walks past.                        */
+                    return sal_act_quarantine(S, clip_id,
+                                              VDOG_SALVAGE_R_ZERO_FRAME,
+                                              &g_facts.capture_order, c,
+                                              VDOG_OK);
+                }
                 if (!pay.present || !idx.present ||
                     pay.size != g_facts.payload_bytes ||
                     idx.size != g_facts.index_bytes) {
@@ -2821,7 +2844,8 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                 g_facts.nominal_fps != g_active.nominal_fps ||
                 g_facts.jpeg_quality != g_active.jpeg_quality ||
                 g_facts.start_boot_us != g_active.start_boot_us) {
-                return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_PROFILE, &g_facts.capture_order, c, VDOG_OK);
+                return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_PROFILE,
+                                          &g_facts.capture_order, c, VDOG_OK);
             }
             if (c->media_proof == 1u) {
                 char fp[VDOG_SD_PATH_MAX];
@@ -2914,7 +2938,8 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
             /* no active, and the manifest is not a canonical record of this
              * clip either: nothing here proves a clip ⇒ archive, never
              * guess (plan §4.1).                                            */
-            return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_NO_INFO, NULL, c, VDOG_OK);
+            return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_NO_INFO,
+                                      NULL, c, VDOG_OK);
         }
         /* active + invalid manifest ⇒ torn-manifest ⇒ treat as no-manifest
          * and prefix-repair (fixture active-torn-manifest-recovers).       */
@@ -2943,7 +2968,8 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                                                             : (const char *)0);
     if (pay_name == NULL || idx_name == NULL) {
         if (pay.present != 0u || idx.present != 0u) {
-            return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_ZERO_FRAME, &g_active.capture_order, c, VDOG_OK);
+            return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_ZERO_FRAME,
+                                      &g_active.capture_order, c, VDOG_OK);
         }
         return sal_dispose_residue(S, clip_id, dir, 1u, c,
                                    VDOG_SALVAGE_R_ZERO_FRAME);
@@ -2976,7 +3002,8 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
     if (p.dims_ok == 0u) {
         /* A CRC-valid frame whose SOF disagrees with the record's own
          * profile: the record is lying, so the clip is archived [B3-2].    */
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_DIMENSIONS, &g_active.capture_order, c, VDOG_OK);
+        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_DIMENSIONS,
+                                  &g_active.capture_order, c, VDOG_OK);
     }
     /* [R1-1] Only a cut the power loss can honestly explain — the file
      * simply ENDS short of what the index declares — may be published from
@@ -3022,10 +3049,12 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
     /* [Q9a] a final-named file whose size is not the proven prefix sum is
      * an inconsistency, NEVER something salvage truncates.                  */
     if (pay.present != 0u && pay.size != p.payload_bytes) {
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_FINAL_BAD, &g_active.capture_order, c, VDOG_OK);
+        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_FINAL_BAD,
+                                  &g_active.capture_order, c, VDOG_OK);
     }
     if (idx.present != 0u && idx.size != p.index_bytes) {
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_FINAL_BAD, &g_active.capture_order, c, VDOG_OK);
+        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_FINAL_BAD,
+                                  &g_active.capture_order, c, VDOG_OK);
     }
     if (pay_p.present != 0u && pay_p.size > p.payload_bytes) {
         uint8_t did = 0u;
@@ -3050,7 +3079,8 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
     if (g_active.jpeg_quality > (uint64_t)UINT32_MAX) {
         /* The frozen 1.5 handoff record cannot carry that claim, and a
          * narrowed one would be a lie: archive rather than publish [R1-11]. */
-        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_PROFILE, &g_active.capture_order, c, VDOG_OK);
+        return sal_act_quarantine(S, clip_id, VDOG_SALVAGE_R_PROFILE,
+                                  &g_active.capture_order, c, VDOG_OK);
     }
     rc = sal_publish_prefix(S, clip_id, &g_active, &p, pay_name, idx_name, c);
     if (rc != VDOG_OK) {
