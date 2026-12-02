@@ -623,6 +623,36 @@ void test_fin_interleaved_drain_bounds_the_queue(void);
 void test_finalizer_cpp_smoke(void);
 void test_catalog_cpp_smoke(void);
 
+/* [S1.7] boot-salvage battery cases (test_vdog_salvage.c) */
+void test_sal_clean_boot_zero_media_opens(void);
+void test_sal_recovers_partial_prefix(void);
+void test_sal_golden_recovered_manifest_bytes(void);
+void test_sal_quarantines_bad_crc(void);
+void test_sal_quarantines_broken_index_chain(void);
+void test_sal_quarantines_broken_grammar(void);
+void test_sal_quarantines_untrusted_active(void);
+void test_sal_quarantine_is_tombstone_first_and_idempotent(void);
+void test_sal_rebuild_damaged_journal(void);
+void test_sal_rebuild_absent_journal_zero_media(void);
+void test_sal_torn_tail_is_self_heal_not_damage(void);
+void test_sal_rebuild_fail_closed_on_write_fault(void);
+void test_sal_dry_run_zero_mutations(void);
+void test_sal_budget_stops_the_pass(void);
+void test_sal_refuses_verify_hash_off_and_bad_cfg(void);
+void test_sal_not_ready_states(void);
+void test_sal_mixed_spellings_quarantined(void);
+void test_sal_stale_active_cleaned_on_published_clip(void);
+void test_sal_watermark_never_reissues_quarantined_orders(void);
+void test_sal_report_artifact_written(void);
+void test_sal_id_and_rel_paths(void);
+void test_sal_line_builders_pairing(void);
+void test_sal_journal_health_census(void);
+void test_sal_active_validator_spans_and_refusals(void);
+void test_sal_probe_and_known(void);
+void test_sal_live_writer_refusals_are_kept(void);
+void test_sal_label_readmission_refuses_mutation(void);
+void test_sal_cpp_smoke(void);
+
 /* ---- runner ---------------------------------------------------------------- */
 
 
@@ -782,6 +812,34 @@ void test_catalog_cpp_smoke(void);
     X(test_fin_soak_steady_state_1000)                                                          \
     X(test_fin_starvation_evicts_oldest_and_keeps_it_recoverable)                                                          \
     X(test_fin_interleaved_drain_bounds_the_queue)                                                          \
+    X(test_sal_clean_boot_zero_media_opens)                                                     \
+    X(test_sal_recovers_partial_prefix)                                                         \
+    X(test_sal_golden_recovered_manifest_bytes)                                                 \
+    X(test_sal_quarantines_bad_crc)                                                             \
+    X(test_sal_quarantines_broken_index_chain)                                                  \
+    X(test_sal_quarantines_broken_grammar)                                                      \
+    X(test_sal_quarantines_untrusted_active)                                                    \
+    X(test_sal_quarantine_is_tombstone_first_and_idempotent)                                    \
+    X(test_sal_rebuild_damaged_journal)                                                         \
+    X(test_sal_rebuild_absent_journal_zero_media)                                               \
+    X(test_sal_torn_tail_is_self_heal_not_damage)                                               \
+    X(test_sal_rebuild_fail_closed_on_write_fault)                                              \
+    X(test_sal_dry_run_zero_mutations)                                                          \
+    X(test_sal_budget_stops_the_pass)                                                           \
+    X(test_sal_refuses_verify_hash_off_and_bad_cfg)                                             \
+    X(test_sal_not_ready_states)                                                                \
+    X(test_sal_mixed_spellings_quarantined)                                                     \
+    X(test_sal_stale_active_cleaned_on_published_clip)                                          \
+    X(test_sal_watermark_never_reissues_quarantined_orders)                                     \
+    X(test_sal_report_artifact_written)                                                         \
+    X(test_sal_id_and_rel_paths)                                                                \
+    X(test_sal_line_builders_pairing)                                                           \
+    X(test_sal_journal_health_census)                                                           \
+    X(test_sal_active_validator_spans_and_refusals)                                             \
+    X(test_sal_probe_and_known)                                                                 \
+    X(test_sal_live_writer_refusals_are_kept)                                                   \
+    X(test_sal_label_readmission_refuses_mutation)                                              \
+    X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3

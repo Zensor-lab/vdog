@@ -166,6 +166,121 @@ typedef struct {
 int vdog_catalog_init(vdog_catalog_t *cat, vdog_sd_t *sd,
                       const char *storage_root_prefix);
 
+/* ---------------------------------------------------------------------- */
+/* Stage 1.7 surface (plan §4.5) — RECOVERY-side helpers. The Stage 1.6
+ * entry points above keep their exact behavior: the live writer can
+ * still NEVER journal a recovered clip.                                     */
+
+/* The frozen clip-id shape <32hex>-<8hex> (same gate the seed, pages and
+ * append apply; exported so salvage validates scanned names before ever
+ * pathing them). Returns 1 for a legal id, 0 otherwise. */
+int vdog_catalog_id_ok(const char *clip_id);
+
+/* <root><rel> — the ONE way a catalog-root-relative artifact path is
+ * derived (recovery tree files, damaged archives, rebuild tmps). rel is
+ * used verbatim (never a scanned name the caller has not validated with
+ * vdog_catalog_id_ok). 0 on success, -1 if the derivation would not fit
+ * the frozen path budget. */
+int vdog_catalog_rel_path(const vdog_catalog_t *cat, const char *rel,
+                          char *out, size_t cap);
+
+/* Canonical journal lines (the SAME builders the live append uses,
+ * exported for the rebuild stream): 0 on success (line sealed with its
+ * CRC + one '\n'), -1 if the line would exceed VDOG_CATALOG_LINE_MAX. */
+int vdog_catalog_build_reserve_line(uint64_t order, char *out, size_t cap);
+int vdog_catalog_build_clip_line(const vdog_segment_final_t *f,
+                                 uint8_t recovered, uint64_t total_bytes,
+                                 char *out, size_t cap);
+
+/* The shared full active-record.schema.json validator [H2-1] — the ONE
+ * canonical active.json parser, used by the catalog seed AND salvage.
+ * Streams the file in the 512 B window and checks: exactly the ten
+ * required members, each once, in any order, no unknown members,
+ * canonical compact integer notation, id shapes, capture_order <=
+ * UINT53, label-charset strings with their byte spans recorded (never
+ * buffered beyond the window), profile bounds, clock nullity pairing,
+ * total <= VDOG_SEG_ACTIVE_MAX, then one optional '\n' and EOF.
+ * ok==0 with rc==VDOG_OK means "structurally not a valid active record"
+ * (refuse, never mutate). A card READ failure propagates as rc.        */
+typedef struct {
+    char     device_id[VDOG_SEG_ID_HEX_CHARS + 1u];
+    char     boot_id[VDOG_SEG_ID_HEX_CHARS + 1u];
+    char     clip_id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t capture_order;
+    uint64_t start_boot_us;
+    uint16_t width, height, nominal_fps;
+    uint32_t jpeg_quality;
+    char     clock_source[8];            /* unknown|phone|sntp             */
+    char     start_utc[VDOG_SEG_CLOCK_UTC_CHARS + 1u]; /* "" => null        */
+    uint8_t  has_utc, has_uncertainty;
+    uint64_t uncertainty_ms;             /* valid when has_uncertainty      */
+    /* Validated label spans INSIDE the file (stream-copy sources [H2-2]):
+     * byte offset of the first character after the opening quote + the
+     * exact character count (1..the record ceiling).                       */
+    uint64_t fw_off, fw_len;
+    uint64_t hw_off, hw_len;
+} vdog_active_info_t;
+int vdog_catalog_validate_active_file(vdog_sd_t *sd,
+                                      const vdog_catalog_t *cat,
+                                      const char *clip_dir_name,
+                                      const char *file_name,
+                                      vdog_active_info_t *out,
+                                      uint8_t *ok);
+
+/* The lightweight committed-catalog health verdict for boot (plan §5.5):
+ * one O(1)-RAM streaming pass over catalog.jsonl. NEVER mutates.
+ * exists==0 => no journal at all (a rebuild trigger when clips exist).
+ * damaged_lines counts trusted-but-unparseable / bad-CRC lines;
+ * torn_tail flags a no-LF tail (SELF-HEALED by append — NOT damage [Q6]).
+ * The order fields seed the reservation watermark even when damaged.    */
+typedef struct {
+    uint8_t  exists;
+    uint8_t  torn_tail;
+    uint64_t damaged_lines;
+    uint64_t clip_lines;
+    uint64_t reserve_lines;
+    uint64_t max_order;
+    uint8_t  have_order;
+    uint8_t  scan_incomplete; /* budget/IO stopped the pass: fail CLOSED    */
+} vdog_catalog_health_t;
+int vdog_catalog_journal_health(vdog_catalog_t *cat,
+                                vdog_catalog_health_t *out);
+
+/* Is a clip line already committed for this exact clip_id? One bounded
+ * streaming scan; used by the rebuild to skip proven rows. Returns
+ * VDOG_OK with *found 0/1, or the card READ error. */
+int vdog_catalog_clip_known(vdog_catalog_t *cat, const char *clip_id,
+                            uint8_t *found);
+
+/* The manifest facts a proven clip declares (plan §4.1 deep verification
+ * input; the SAME canonical matcher the pages use — one parser per
+ * grammar). ok==0 + rc==VDOG_OK == "not a canonical manifest" (a miss is
+ * a successful probe). When ok==1 every facts member is validated
+ * against the frozen bounds; clip_id/expected_order (if !NULL) bind the
+ * record to the caller's claim exactly like the page matcher.            */
+typedef struct {
+    uint64_t capture_order;
+    uint64_t start_boot_us;
+    uint64_t duration_us;
+    uint64_t frame_count;
+    uint64_t payload_bytes, index_bytes, total_bytes;
+    char     payload_sha256[VDOG_SHA256_HEX_CHARS + 1u];
+    char     index_sha256[VDOG_SHA256_HEX_CHARS + 1u];
+    char     start_utc[VDOG_SEG_CLOCK_UTC_CHARS + 1u]; /* "" => null        */
+    char     clock_source[8];
+    uint8_t  has_utc, has_uncertainty;
+    uint64_t uncertainty_ms;
+    uint16_t width, height, nominal_fps;
+    uint32_t jpeg_quality;
+    uint8_t  recovered;      /* 1 ONLY for close_reason=="recovery" [B1-4] */
+    uint8_t  close_recovery;
+    char     close_reason[24]; /* the matched spelling (rebuild re-emits it) */
+} vdog_manifest_facts_t;
+int vdog_catalog_manifest_probe(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                const char *clip_id,
+                                vdog_manifest_facts_t *out, uint8_t *ok);
+
+
 /* The frozen close_reason spelling shared with the finalizer (NULL for a
  * reason outside the published enum, "recovery" included). */
 const char *vdog_catalog_close_reason_name(vdog_seg_close_reason_t r);
@@ -190,6 +305,16 @@ int vdog_catalog_reserve_order(void *ctx, uint64_t *out_order);
 int vdog_catalog_append(vdog_sd_t *sd, vdog_catalog_t *cat,
                         const vdog_segment_final_t *final,
                         uint64_t total_bytes);
+
+/* Stage 1.7 [B1-3]: the recovered counterpart of vdog_catalog_append —
+ * the ONLY way a "recovered":true / "close_reason":"recovery" clip line
+ * reaches the journal. Requires final->recovered == 1 AND
+ * final->close_reason == VDOG_SEG_CLOSE_RECOVERY (anything else refuses
+ * VDOG_ERR_INVALID_ARG with zero I/O); same dedupe/truncate-back/
+ * torn-line semantics as the live append. */
+int vdog_catalog_append_recovered(vdog_sd_t *sd, vdog_catalog_t *cat,
+                                  const vdog_segment_final_t *final,
+                                  uint64_t total_bytes);
 
 /* One bounded, COMPLETENESS-proven page [H2][H3][Q2a][R1-3]: every row
  * requires the canonical manifest (identity-matched to the journal line)

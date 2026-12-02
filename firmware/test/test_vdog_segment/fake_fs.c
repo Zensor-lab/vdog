@@ -31,6 +31,11 @@ int FFS_clock_bump_at_sync;   /* [R4-F4] "clock advances during flush" */
 uint64_t FFS_clock_bump_us;
 uint64_t FFS_clock_bump_every_us; /* [R5-4] us added on EVERY sync commit */
 unsigned FFS_open_file_violations;
+/* [S1.7] salvage contract latches */
+unsigned FFS_media_opens;      /* opens of video.mjpg or frames.jsonl        */
+unsigned FFS_media_reads;      /* driver reads of those paths               */
+unsigned FFS_dir_mutate_violations; /* rename/remove under an open dir      */
+unsigned FFS_final_truncate_violations; /* truncate of a final media name   */
 uint32_t FFS_max_write_len;
 int FFS_reclaim_enabled;
 /* [1.6 R2-3] See f_dir_read: the number of EXTRA (synthetic, regular-file)
@@ -330,6 +335,91 @@ static int f_card_deinit(void *ctx)
     return VDOG_SD_DRV_OK;
 }
 
+/* [S1.7] Substring containment, case-insensitive (FAT volumes are). */
+static int sub_ieq(const char *hay, const char *needle)
+{
+    size_t nl = strlen(needle);
+    size_t i;
+
+    for (i = 0u; hay[i] != '\0'; ++i) {
+        size_t k;
+        int hit = 1;
+
+        for (k = 0u; k < nl; ++k) {
+            char a = hay[i + k];
+            char b = needle[k];
+
+            if (a >= 'A' && a <= 'Z') {
+                a = (char)(a - 'A' + 'a');
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = (char)(b - 'A' + 'a');
+            }
+            if (a == '\0' || a != b) {
+                hit = 0;
+                break;
+            }
+        }
+        if (hit != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A media artifact path: video.mjpg* or frames.jsonl* (the salvage
+ * zero-media-read contract is measured on these opens/reads only). */
+static int is_media_path(const char *p)
+{
+    return (sub_ieq(p, "mjpg") || sub_ieq(p, "frames.jsonl")) ? 1 : 0;
+}
+
+/* The FINAL (immutable once published) media-tree names — truncating one
+ * of these is a structural violation the core must never perform. */
+static int is_final_name(const char *p)
+{
+    return (sub_ieq(p, "video.mjpg") || sub_ieq(p, "frames.jsonl") ||
+            sub_ieq(p, "manifest.json") || sub_ieq(p, "active.json")) &&
+           !sub_ieq(p, ".part")
+               ? 1
+               : 0;
+}
+
+/* [S1.7] Open-dir ledger mirror: is p == d or strictly UNDER d
+ * (case-insensitive, element boundary required)? */
+static int under_dir(const char *p, const char *d)
+{
+    size_t dl = strlen(d);
+
+    if (path_ieq(p, d)) {
+        return 1;
+    }
+    if (strlen(p) > dl && path_ieq_n(p, d, dl) && p[dl] == '/') {
+        return 1;
+    }
+    return 0;
+}
+
+struct ffs_dir_slot {
+    int used;
+    uint32_t gen;
+    char path[FFS_PATH_MAX];
+    unsigned idx;
+};
+static struct ffs_dir_slot s_ffs_dirs[4];
+
+static int open_dir_hit(const char *p)
+{
+    unsigned di;
+
+    for (di = 0u; di < 4u; ++di) {
+        if (s_ffs_dirs[di].used != 0 && under_dir(p, s_ffs_dirs[di].path)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int f_file_open(void *ctx, const char *path, uint32_t opts,
                        vdog_sd_file_id_t *out)
 {
@@ -344,6 +434,9 @@ static int f_file_open(void *ctx, const char *path, uint32_t opts,
     }
     if (path == NULL || out == NULL) {
         return VDOG_SD_DRV_STATE;
+    }
+    if (is_media_path(path) != 0) {
+        FFS_media_opens++; /* [S1.7] the zero-media-read healthy-boot gate   */
     }
     n = node_at(path);
     if ((opts & VDOG_SD_OF_CREATE) != 0u) {
@@ -386,6 +479,9 @@ static int f_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     n = live_node(id);
     if (n == NULL || dst == NULL) {
         return VDOG_SD_DRV_STATE;
+    }
+    if (is_media_path(n->path) != 0) {
+        FFS_media_reads++; /* [S1.7] zero-media-read healthy-boot gate       */
     }
     if (offset >= n->size) {
         if (got != NULL) {
@@ -537,6 +633,10 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
     if (n == NULL) {
         return VDOG_SD_DRV_STATE;
     }
+    if (is_final_name(n->path) != 0) {
+        FFS_final_truncate_violations++; /* [S1.7] immutable-name truncate   */
+        return VDOG_SD_DRV_DENIED;
+    }
     if (size > node_cap(n)) {
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
@@ -586,6 +686,10 @@ static int f_file_remove(void *ctx, const char *path)
     n = node_at(path);
     if (n == NULL) {
         return VDOG_SD_DRV_NOT_FOUND;
+    }
+    if (open_dir_hit(path) != 0) {
+        FFS_dir_mutate_violations++; /* [S1.7] mutate under an open dir      */
+        return VDOG_SD_DRV_DENIED;
     }
     if (is_open(n)) {
         FFS_open_file_violations++; /* structural B2 catch (never reached) */
@@ -644,6 +748,8 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     ffs_node_t *o;
     ffs_node_t *nn;
     int rc;
+    unsigned i;
+    size_t ol;
 
     (void)ctx;
     rc = scripted(FFS_OP_RENAME);
@@ -655,6 +761,10 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     if (o == NULL) {
         return VDOG_SD_DRV_NOT_FOUND;
     }
+    if (open_dir_hit(path_old) != 0 || open_dir_hit(path_new) != 0) {
+        FFS_dir_mutate_violations++; /* [S1.7] mutate under an open dir      */
+        return VDOG_SD_DRV_DENIED;
+    }
     nn = node_at(path_new);
     if (nn != NULL) {
         return VDOG_SD_DRV_EXISTS; /* refuse an existing destination      */
@@ -665,6 +775,52 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     }
     if (!parent_ok(path_new)) {
         return VDOG_SD_DRV_NOT_FOUND;
+    }
+    ol = strlen(path_old);
+    if (o->is_dir) {
+        /* [S1.7] DIRECTORY rename: the whole subtree moves, exactly like a
+         * FAT same-parent rename. EVERY precondition is checked BEFORE any
+         * path is rewritten — a partial relocation would orphan a clip.    */
+        if (open_dir_hit(path_old) == 0) { /* (already refused above)        */
+            for (i = 0u; i < FFS_MAX_NODES; ++i) {
+                ffs_node_t *d = &FFS_nodes[i];
+
+                if (!d->exists || d == o || strlen(d->path) <= ol ||
+                    !path_ieq_n(d->path, path_old, ol) ||
+                    d->path[ol] != '/') {
+                    continue;
+                }
+                if (d->open_count != 0u) {
+                    FFS_open_file_violations++;
+                    return VDOG_SD_DRV_DENIED;
+                }
+                if (strlen(d->path) - ol + strlen(path_new) >=
+                    (size_t)FFS_PATH_MAX) {
+                    return VDOG_SD_DRV_DENIED; /* would not fit: all-or-none */
+                }
+            }
+        }
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            ffs_node_t *d = &FFS_nodes[i];
+            char tmp[FFS_PATH_MAX];
+            size_t nl = strlen(path_new);
+
+            if (!d->exists) {
+                continue;
+            }
+            if (d == o) {
+                memcpy(d->path, path_new, nl + 1u);
+                continue;
+            }
+            if (strlen(d->path) <= ol || !path_ieq_n(d->path, path_old, ol) ||
+                d->path[ol] != '/') {
+                continue;
+            }
+            memcpy(tmp, path_new, nl);
+            memcpy(tmp + nl, d->path + ol, strlen(d->path) - ol + 1u);
+            memcpy(d->path, tmp, nl + (strlen(d->path) - ol) + 1u);
+        }
+        return VDOG_SD_DRV_OK;
     }
     memcpy(o->path, path_new, strlen(path_new) + 1u);
     return VDOG_SD_DRV_OK;
@@ -680,12 +836,7 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
 #define FFS_DIR_ID_SLOT(id) ((int)((((uint32_t)(id)) & 0xFFu) - 1u))
 #define FFS_DIR_ID_GEN(id) ((uint32_t)(((uint32_t)(id)) >> 8))
 
-static struct {
-    int used;
-    uint32_t gen;
-    char path[FFS_PATH_MAX];
-    unsigned idx;
-} s_ffs_dirs[4];
+/* s_ffs_dirs moved up with the [S1.7] open-dir latches (single home). */
 
 static int f_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out_id)
 {
@@ -1019,6 +1170,10 @@ void ffs_reset(void)
     FFS_clock_bump_us = 0ull;
     FFS_clock_bump_every_us = 0ull;
     FFS_open_file_violations = 0u;
+    FFS_media_opens = 0u;
+    FFS_media_reads = 0u;
+    FFS_dir_mutate_violations = 0u;
+    FFS_final_truncate_violations = 0u;
     FFS_max_write_len = 0u;
     FFS_reclaim_enabled = 0;
     FFS_dir_extra = 0u;

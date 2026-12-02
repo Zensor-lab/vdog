@@ -90,7 +90,8 @@ static int fin_id_matches_dir(const vdog_segment_final_t *f)
 }
 
 static int fin_validate(const vdog_publish_job_t *job,
-                        const vdog_catalog_t *cat, uint64_t *total_out)
+                        const vdog_catalog_t *cat, uint64_t *total_out,
+                        const vdog_recovered_publish_job_t *rj)
 {
     const vdog_segment_final_t *f;
     uint64_t sum;
@@ -100,11 +101,23 @@ static int fin_validate(const vdog_publish_job_t *job,
         return VDOG_ERR_INVALID_ARG;
     }
     f = job->final;
-    /* Caller strings [H5]: the ONLY facts not carried by the record.      */
-    if (job->firmware_version == NULL || job->hardware_revision == NULL ||
-        vdog_segment_valid_label(job->firmware_version) != 1 ||
-        vdog_segment_valid_label(job->hardware_revision) != 1) {
-        return VDOG_ERR_INVALID_ARG;
+    /* Caller strings [H5]: the ONLY facts not carried by the record. The
+     * RECOVERED variant [H2-2] carries NO label strings at all — they
+     * stream verbatim from the validated active.json spans.               */
+    if (rj == NULL) {
+        if (job->firmware_version == NULL ||
+            job->hardware_revision == NULL ||
+            vdog_segment_valid_label(job->firmware_version) != 1 ||
+            vdog_segment_valid_label(job->hardware_revision) != 1) {
+            return VDOG_ERR_INVALID_ARG;
+        }
+    } else {
+        if (job->firmware_version != NULL || job->hardware_revision != NULL ||
+            rj->label_sd == NULL || rj->label_path == NULL ||
+            rj->fw_len == 0ull || rj->fw_len > (uint64_t)VDOG_SEG_ACTIVE_MAX ||
+            rj->hw_len == 0ull || rj->hw_len > (uint64_t)VDOG_SEG_ACTIVE_MAX) {
+            return VDOG_ERR_INVALID_ARG;
+        }
     }
     /* Identity: <32hex>-<8hex>, and the 8-hex suffix is the sequence the
      * writer allocated under THIS boot_id — never re-derived here.        */
@@ -170,11 +183,22 @@ static int fin_validate(const vdog_publish_job_t *job,
         f->duration_us <= f->last_t_us) {
         return VDOG_ERR_INVALID_ARG; /* exclusive media end [v2 Q4/M3]      */
     }
-    if (f->recovered != 0u) {
-        return VDOG_ERR_INVALID_ARG; /* reconstruction is Stage 1.7 [B2]    */
-    }
-    if (vdog_catalog_close_reason_name(f->close_reason) == (const char *)0) {
-        return VDOG_ERR_INVALID_ARG; /* includes "recovery"                 */
+    if (rj == NULL) {
+        if (f->recovered != 0u) {
+            return VDOG_ERR_INVALID_ARG; /* reconstruction is Stage 1.7 [B2] */
+        }
+        if (vdog_catalog_close_reason_name(f->close_reason) ==
+            (const char *)0) {
+            return VDOG_ERR_INVALID_ARG; /* includes "recovery"              */
+        }
+    } else {
+        /* [B1-2/B1-3] the recovered entry point is the ONLY producer of
+         * recovered manifests and it requires the full recovery pair —
+         * partial claims refuse with zero I/O.                             */
+        if (f->recovered != 1u ||
+            f->close_reason != VDOG_SEG_CLOSE_RECOVERY) {
+            return VDOG_ERR_INVALID_ARG;
+        }
     }
     if (f->capture_order > FIN_UINT53 || f->start_boot_us > FIN_UINT53) {
         return VDOG_ERR_INVALID_ARG;
@@ -363,17 +387,90 @@ static void mo_quoted(fin_out_t *o, const char *s)
     mo_putc(o, (uint8_t)'"');
 }
 
+/* [H2-2] Stream a validated active.json label span VERBATIM into the
+ * manifest — never buffered beyond one chunk window, and every byte is
+ * re-admitted against the label charset on its way through, so a card
+ * that mutates the file between validation and publication cannot get a
+ * quote, a backslash or any other non-label byte into the immutable
+ * completion record. */
+static void mo_quoted_file(fin_out_t *o, const vdog_recovered_publish_job_t *rj,
+                           uint64_t off, uint64_t len)
+{
+    uint8_t win[FIN_CHUNK];
+    vdog_sd_handle_t h;
+    uint64_t left = len;
+    uint8_t quoted = 0u;
+    int rc;
+
+    if (o->err != 0) {
+        return;
+    }
+    mo_putc(o, (uint8_t)'"');
+    quoted = 1u;
+    rc = vdog_sd_open_recording(rj->label_sd, rj->label_path, 0u, 0u, &h);
+    if (rc != VDOG_OK) {
+        o->err = rc;
+    }
+    if (o->err == VDOG_OK) {
+        o->err = vdog_sd_seek(rj->label_sd, &h, off);
+    }
+    while (o->err == VDOG_OK && left != 0ull) {
+        uint32_t want = (left < (uint64_t)FIN_CHUNK) ? (uint32_t)left
+                                                     : FIN_CHUNK;
+        uint32_t got = 0u;
+        uint32_t k;
+
+        o->err = vdog_sd_read(rj->label_sd, &h, win, want, &got);
+        if (o->err != VDOG_OK) {
+            break;
+        }
+        if (got != want) {
+            o->err = VDOG_ERR_FIN_STATE; /* the span outlived the file      */
+            break;
+        }
+        for (k = 0u; k < got; ++k) {
+            uint8_t c = win[k];
+
+            if (!((c >= (uint8_t)'0' && c <= (uint8_t)'9') ||
+                  (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ||
+                  (c >= (uint8_t)'a' && c <= (uint8_t)'z') ||
+                  c == (uint8_t)'.' || c == (uint8_t)'_' ||
+                  c == (uint8_t)'+' || c == (uint8_t)'-')) {
+                o->err = VDOG_ERR_FIN_STATE; /* mutated under us: refuse    */
+                break;
+            }
+            mo_putc(o, c);
+        }
+        left -= (uint64_t)got;
+    }
+    if (quoted != 0u) {
+        mo_putc(o, (uint8_t)'"');
+    }
+    if (rc == VDOG_OK) {
+        const int rc2 = vdog_sd_close(rj->label_sd, &h);
+
+        if (o->err == VDOG_OK) {
+            o->err = rc2;
+        }
+    }
+}
+
 /* The canonical 16-key manifest (contracts/media-v1/manifest.schema.json):
  * compact separators, frozen key order, exactly one trailing newline —
  * byte-identical to the pinned fixtures. No string in it needs escaping:
  * every one is hex, a fixed-shape timestamp, an enum name, or a validated
- * [0-9A-Za-z._+-] label.                                                   */
+ * [0-9A-Za-z._+-] label. rj == NULL is the Stage 1.6 live path (byte-for-
+ * byte unchanged); rj != NULL is the Stage 1.7 recovered path (shared
+ * emitter [B1-3], streamed labels [H2-2], "recovery"/true pair [B1-4]).  */
 static void fin_compose(fin_out_t *o, const vdog_publish_job_t *job,
-                        uint64_t total_bytes)
+                        uint64_t total_bytes,
+                        const vdog_recovered_publish_job_t *rj)
 {
     const vdog_segment_final_t *f = job->final;
     const char *src = fin_clock_source_name(f->clock.source);
-    const char *reason = vdog_catalog_close_reason_name(f->close_reason);
+    const char *reason = (rj != NULL)
+                             ? "recovery"
+                             : vdog_catalog_close_reason_name(f->close_reason);
 
     (void)total_bytes; /* the manifest carries per-file sizes; the TOTAL is
                         * the catalog/ClipSummary projection [B4]           */
@@ -386,9 +483,17 @@ static void fin_compose(fin_out_t *o, const vdog_publish_job_t *job,
     mo_lit(o, ",\"capture_order\":");
     mo_u64(o, f->capture_order);
     mo_lit(o, ",\"firmware_version\":");
-    mo_quoted(o, job->firmware_version);
+    if (rj != NULL) {
+        mo_quoted_file(o, rj, rj->fw_off, rj->fw_len);
+    } else {
+        mo_quoted(o, job->firmware_version);
+    }
     mo_lit(o, ",\"hardware_revision\":");
-    mo_quoted(o, job->hardware_revision);
+    if (rj != NULL) {
+        mo_quoted_file(o, rj, rj->hw_off, rj->hw_len);
+    } else {
+        mo_quoted(o, job->hardware_revision);
+    }
     mo_lit(o, ",\"profile\":{\"width\":");
     mo_u64(o, (uint64_t)f->width);
     mo_lit(o, ",\"height\":");
@@ -437,7 +542,9 @@ static void fin_compose(fin_out_t *o, const vdog_publish_job_t *job,
     (void)mo_flush(o);
 }
 
-int vdog_manifest_measure(const vdog_publish_job_t *job, uint32_t *out_len)
+static int fin_measure_with(const vdog_publish_job_t *job,
+                            const vdog_recovered_publish_job_t *rj,
+                            uint32_t *out_len)
 {
     fin_out_t out;
     uint64_t total = 0ull;
@@ -446,17 +553,37 @@ int vdog_manifest_measure(const vdog_publish_job_t *job, uint32_t *out_len)
     if (job == NULL || out_len == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = fin_validate(job, NULL, &total); /* composition-only: no catalog   */
+    rc = fin_validate(job, NULL, &total, rj); /* composition-only: no catalog */
     if (rc != VDOG_OK) {
         return rc;
     }
     mo_init(&out, FIN_SINK_MEASURE, NULL, NULL);
-    fin_compose(&out, job, total);
+    fin_compose(&out, job, total, rj);
     if (out.err != 0) {
         return out.err;
     }
     *out_len = out.total;
     return VDOG_OK;
+}
+
+int vdog_manifest_measure(const vdog_publish_job_t *job, uint32_t *out_len)
+{
+    return fin_measure_with(job, (const vdog_recovered_publish_job_t *)0,
+                            out_len);
+}
+
+int vdog_manifest_measure_recovered(const vdog_recovered_publish_job_t *rj,
+                                    uint32_t *out_len)
+{
+    vdog_publish_job_t job;
+
+    if (rj == NULL || rj->final == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(&job, 0, sizeof(job));
+    job.final = rj->final;
+    job.dropped_frames_total = rj->dropped_frames_total;
+    return fin_measure_with(&job, rj, out_len);
 }
 /* ---------------------------------------------------------------------- */
 /* On-disk probes (a MISS is a successful probe, never an error)           */
@@ -556,7 +683,8 @@ static int fin_publish_part(vdog_sd_t *sd, const vdog_segment_final_t *f,
 
 static int fin_verify_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
                                uint64_t total, const char *path,
-                               uint64_t on_disk)
+                               uint64_t on_disk,
+                               const vdog_recovered_publish_job_t *rj)
 {
     fin_out_t out;
     vdog_sd_handle_t h;
@@ -567,7 +695,7 @@ static int fin_verify_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
         return rc;
     }
     mo_init(&out, FIN_SINK_VERIFY, sd, &h);
-    fin_compose(&out, job, total);
+    fin_compose(&out, job, total, rj);
     if (out.err == VDOG_OK) {
         uint8_t c;
 
@@ -595,7 +723,8 @@ static int fin_verify_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
 static int fin_publish_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
                                 uint64_t total, uint32_t measured,
                                 const char *tmp_path, const char *man_path,
-                                uint8_t *freshly)
+                                uint8_t *freshly,
+                                const vdog_recovered_publish_job_t *rj)
 {
     uint8_t me = 0u, md = 0u, te = 0u, td = 0u;
     uint64_t msz = 0ull, tsz = 0ull;
@@ -616,7 +745,7 @@ static int fin_publish_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
             return VDOG_ERR_FIN_REPUBLISH_MISMATCH; /* wrong length: the
                                                      * bytes cannot match     */
         }
-        rc = fin_verify_manifest(sd, job, total, man_path, msz);
+        rc = fin_verify_manifest(sd, job, total, man_path, msz, rj);
         if (rc != VDOG_OK) {
             return rc; /* fail CLOSED: a published manifest is NEVER
                         * rewritten, whatever the caller believes [B6]       */
@@ -661,7 +790,7 @@ static int fin_publish_manifest(vdog_sd_t *sd, const vdog_publish_job_t *job,
     }
     {
         mo_init(&out, FIN_SINK_WRITE, sd, &h);
-        fin_compose(&out, job, total);
+        fin_compose(&out, job, total, rj);
         if (out.err == VDOG_OK) {
             out.err = mo_flush(&out);
         }
@@ -707,9 +836,18 @@ static void fin_fail(vdog_publish_result_t *res, vdog_publish_result_t *out,
     *out = *res;
 }
 
-int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
-                      const vdog_publish_job_t *job,
-                      vdog_publish_result_t *out)
+/* The shared pipeline. rj == NULL is the Stage 1.6 live job; rj != NULL
+ * is the Stage 1.7 RECOVERED job: the same seven steps, the SAME code,
+ * with only three inputs different — validation mode, the manifest's
+ * label source (streamed [H2-2]) and reason pair [B1-4], and the
+ * recovered journal append. remove_active==0 defers step 7 to the
+ * caller: salvage re-verifies the whole published clip on its own clock
+ * and removes active.json as its LAST act (the recovered clip is not
+ "discharged" until that re-read passes).                                   */
+static int fin_publish(vdog_sd_t *sd, vdog_catalog_t *cat,
+                       const vdog_publish_job_t *job,
+                       const vdog_recovered_publish_job_t *rj,
+                       uint8_t remove_active, vdog_publish_result_t *out)
 {
     vdog_publish_result_t res;
     const vdog_segment_final_t *f;
@@ -730,7 +868,7 @@ int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
     if (sd == NULL || cat == NULL || cat->sd != sd) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = fin_validate(job, cat, &total);
+    rc = fin_validate(job, cat, &total, rj);
     if (rc != VDOG_OK) {
         fin_fail(&res, out, VDOG_PUB_AT_VALIDATE, rc);
         return rc;
@@ -754,7 +892,7 @@ int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
         fin_fail(&res, out, VDOG_PUB_AT_VALIDATE, VDOG_ERR_FIN_NO_DIR);
         return VDOG_ERR_FIN_NO_DIR;
     }
-    rc = vdog_manifest_measure(job, &measured);
+    rc = fin_measure_with(job, rj, &measured);
     if (rc != VDOG_OK) {
         fin_fail(&res, out, VDOG_PUB_AT_VALIDATE, rc);
         return rc;
@@ -789,7 +927,8 @@ int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
         fin_fail(&res, out, VDOG_PUB_AT_TMP, VDOG_ERR_INVALID_ARG);
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = fin_publish_manifest(sd, job, total, measured, tmp, man, &freshly);
+    rc = fin_publish_manifest(sd, job, total, measured, tmp, man, &freshly,
+                              rj);
     if (rc != VDOG_OK) {
         fin_fail(&res, out, VDOG_PUB_AT_TMP, rc);
         return rc;
@@ -799,18 +938,29 @@ int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
         cat->metrics.publishes++;
     }
     /* A re-publication is counted ONCE, where it is actually absorbed:
-     * the journal's clip-line dedupe (vdog_catalog_append) — never twice
+     * the journal's clip-line dedupe — never twice
      * for the same whole-job retry.                                        */
     /* Step 6: journal the clip AFTER publication, BEFORE the active.json
      * removal — one repair axis per crash (§5.3). A failure here is
      * retry-safe: the append dedupes and pending counts the gap.           */
-    rc = vdog_catalog_append(sd, cat, f, total);
+    if (rj != NULL) {
+        rc = vdog_catalog_append_recovered(sd, cat, f, total);
+    } else {
+        rc = vdog_catalog_append(sd, cat, f, total);
+    }
     if (rc != VDOG_OK) {
         cat->metrics.journal_pending++;
         fin_fail(&res, out, VDOG_PUB_AT_CATALOG, rc);
         return rc;
     }
     res.steps |= VDOG_PUB_STEP_CATALOG_APPENDED;
+    if (remove_active == 0u) {
+        /* [S1.7] recovered job: step 7 belongs to salvage (re-verify
+         * FIRST, then remove). The clip is published + journaled.          */
+        res.completed = 1u;
+        *out = res;
+        return VDOG_OK;
+    }
     /* Step 7: remove active.json — the LAST on-disk act.                    */
     rc = vdog_sd_remove(sd, act);
     if (rc == VDOG_ERR_SD_NOT_FOUND) {
@@ -835,6 +985,35 @@ int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
     res.completed = 1u;
     *out = res;
     return VDOG_OK;
+}
+
+int vdog_publish_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
+                      const vdog_publish_job_t *job,
+                      vdog_publish_result_t *out)
+{
+    /* [B1-2] the LIVE entry: rj NULL — fin_validate keeps refusing any
+     * recovered / RECOVERY record, so this path's behavior is
+     * byte-identical to Stage 1.6.                                          */
+    return fin_publish(sd, cat, job, (const vdog_recovered_publish_job_t *)0,
+                       1u, out);
+}
+
+int vdog_publish_recovered_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
+                                const vdog_recovered_publish_job_t *job,
+                                vdog_publish_result_t *out)
+{
+    vdog_publish_job_t job_live;
+
+    /* [B1-3] the ONLY producer of "recovered":true manifests: the SAME
+     * fin_publish, validation + reason pair + streamed labels switched by
+     * rj; step 7 (active.json removal) deferred to salvage.                */
+    if (job == NULL || job->final == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(&job_live, 0, sizeof(job_live));
+    job_live.final = job->final;
+    job_live.dropped_frames_total = job->dropped_frames_total;
+    return fin_publish(sd, cat, &job_live, job, 0u, out);
 }
 
 /* ---------------------------------------------------------------------- */
