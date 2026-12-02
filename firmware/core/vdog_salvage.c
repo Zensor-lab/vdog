@@ -1153,22 +1153,42 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
 /* Path building goes through the catalog's ONE root derivation: no salvage
  * path is ever hand-assembled from the prefix, and no directory path ever
  * carries a trailing slash (the sd core refuses an empty final element). */
+/* Both builders below are called with out == dir / out == a (the caller
+ * extends its OWN path in place), and C99 7.19.6.1 makes snprintf with
+ * overlapping input and output UNDEFINED — glibc is free to hand back a
+ * mangled name, which is exactly what a path builder may never do. Bytes
+ * are therefore moved by memmove, which is defined for overlap.           */
 static int sal_join(char *out, size_t n, const char *dir, const char *name)
 {
     const size_t dl = strlen(dir);
-    const int k = (dl != 0u && dir[dl - 1u] == '/')
-        ? snprintf(out, n, "%s%s", dir, name)
-        : snprintf(out, n, "%s/%s", dir, name);
+    const size_t nl = strlen(name);
+    const size_t sep = (dl != 0u && dir[dl - 1u] == '/') ? 0u : 1u;
 
-    return (k < 0 || (size_t)k >= n) ? VDOG_ERR_BUFFER_TOO_SMALL : VDOG_OK;
+    if (dl + sep + nl >= n) {
+        return VDOG_ERR_BUFFER_TOO_SMALL;
+    }
+    (void)memmove(out, dir, dl);
+    if (sep != 0u) {
+        out[dl] = '/';
+    }
+    (void)memmove(out + dl + sep, name, nl + 1u); /* the NUL rides along    */
+    return VDOG_OK;
 }
 
 /* Suffix appending (.json / .tmp on a name, never a path element). */
 static int sal_concat(char *out, size_t n, const char *a, const char *b)
 {
-    const int k = snprintf(out, n, "%s%s", a, b);
+    const size_t al = strlen(a);
+    const size_t bl = strlen(b);
 
-    return (k < 0 || (size_t)k >= n) ? VDOG_ERR_BUFFER_TOO_SMALL : VDOG_OK;
+    if (al + bl >= n) {
+        return VDOG_ERR_BUFFER_TOO_SMALL;
+    }
+    if (out != a) {
+        (void)memmove(out, a, al);
+    }
+    (void)memmove(out + al, b, bl + 1u); /* the NUL rides along            */
+    return VDOG_OK;
 }
 
 static int sal_clip_dir(sal_t *S, const char *clip_id, char *out, size_t n)
@@ -2525,6 +2545,13 @@ static int sal_act_quarantine(sal_t *S, const char *clip_id, const char *why,
     if (rc == VDOG_OK) {
         c->quarantined = 1u;
         sal_set_reason(c, why);
+        /* [R1-2] A journal row that names an archived clip is a lie the
+         * catalog must not keep: only the ground-truth rebuild retires it,
+         * so an archive DEMANDS one. Without this the clip would still be
+         * enumerable on /clips while its bytes sit under quarantine/.      */
+        if (S->sal != NULL) {
+            S->sal->need_reconcile = 1u;
+        }
         if (err != VDOG_OK && c->first_error == VDOG_OK) {
             c->first_error = err; /* the card-level cause stays visible     */
         }

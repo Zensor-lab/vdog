@@ -103,7 +103,14 @@ static vdog_sd_config_t CFG;
 static vdog_segment_t W;
 static vdog_segment_config_t SCFG;
 
-static uint8_t FRAME[1024];
+/* The suite composes every frame in this ONE shared buffer, and the widest
+ * case is the 2000-byte chunking probe (test_p_chunking_bounded_window) that
+ * proves the writer never hands the driver a window over 512 B. The buffer
+ * must therefore cover the WIDEST frame, not the modal one: an ASAN run of
+ * this suite showed a 2000-byte frame writing 976 bytes past the old 1 KB
+ * FRAME, trampling whatever global sat next to it.                         */
+#define SEG_FRAME_MAX 2048u
+static uint8_t FRAME[SEG_FRAME_MAX];
 
 void setUp(void)
 {
@@ -215,7 +222,10 @@ static void seg_ready(void)
 void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed)
 {
     uint32_t i;
+
     TEST_ASSERT_TRUE(len >= 4u);
+    TEST_ASSERT_TRUE_MESSAGE(len <= SEG_FRAME_MAX,
+                             "a composed frame fits the shared buffer");
     b[0] = 0xFFu;
     b[1] = 0xD8u;
     for (i = 2u; i + 2u < len; ++i) {

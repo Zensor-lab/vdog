@@ -89,6 +89,11 @@ static void sal_mkframe(uint8_t *b, uint32_t len, uint32_t seed)
 /* Run the REAL writer n times WITHOUT draining: every clip stays as
  * video.mjpg.part + frames.jsonl.part + active.json — the post-crash
  * world salvage exists for. */
+/* seg_frame_buf() hands out the suite's ONE shared frame buffer, and it is
+ * 1 KB wide: a caller that asks for fatter frames would walk off the end of
+ * a neighbour's globals, so the width is asserted, never assumed.          */
+#define SAL_FRAME_MAX 1024u
+
 static void sal_capture_partial(uint32_t n, uint32_t frames, uint32_t base)
 {
     vdog_segment_t *w = seg_writer();
@@ -100,6 +105,8 @@ static void sal_capture_partial(uint32_t n, uint32_t frames, uint32_t base)
         for (i = 0u; i < frames; ++i) {
             uint8_t cut = 9u;
 
+            TEST_ASSERT_TRUE_MESSAGE(base + i * 11u <= SAL_FRAME_MAX,
+                                     "a frame fits the shared frame buffer");
             sal_mkframe(seg_frame_buf(), base + i * 11u, i + s);
             TEST_ASSERT_EQUAL_INT(
                 VDOG_OK, vdog_segment_append(w, seg_frame_buf(),
@@ -2549,10 +2556,11 @@ void test_sal_manifest_wide_quality_is_archived(void)
     TEST_ASSERT_NOT_NULL(strstr(dst, "\"jpeg_quality\":4294967296"));
     TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)dst,
                                             (uint32_t)strlen(dst)));
-    /* and the journal is gone: the pass must rebuild from the card's words  */
+    /* the publish DID journal it: the pass must take that row back         */
     pub_journal(path, sizeof(path));
     TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the journal exists first");
-    ffs_find(path)->exists = 0u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has(cid),
+                                  "the clip is journalled before the pass");
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
@@ -2561,8 +2569,13 @@ void test_sal_manifest_wide_quality_is_archived(void)
     TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_PROFILE, R.candidate[0].reason);
     TEST_ASSERT_EQUAL_UINT32(0u, R.clips_published);
     TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
-    /* no clip row for it: a narrowed row would be a lie the journal keeps   */
+    /* no row survives for it — and the OLD journal had to be REBUILT to
+     * take it back: a narrowed row would be a lie the card keeps telling.  */
     TEST_ASSERT_EQUAL_INT(0, sal_journal_has("\"op\":\"clip\""));
+    TEST_ASSERT_EQUAL_INT(0, sal_journal_has(cid));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "archiving a journalled clip forces the"
+                                    " ground-truth rebuild [R1-2]");
 }
 
 /* [R1-12] the journal census is ONE scan per WINDOW, never one per clip,
@@ -2585,7 +2598,7 @@ void test_sal_journal_census_is_not_per_clip(void)
     /* ten clips, each published in its own drain: the journal starts out
      * holding exactly the ten rows the pass will look up                    */
     for (s = 0u; s < 10u; ++s) {
-        sal_capture_partial(1u, 2u, 400u + s * 100u);
+        sal_capture_partial(1u, 2u, 400u + s * 30u);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
     }
     /* fatten the journal with 600 legal reservations (the host-only arena)  */
