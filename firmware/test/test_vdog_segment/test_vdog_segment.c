@@ -140,7 +140,7 @@ void seg_default_cfg(vdog_segment_config_t *c)
     c->now_ctx = NULL;
 }
 
-void seg_up_card_mode(const char *record_prefix)
+void seg_up_card_mode_mount(const char *record_prefix, uint8_t do_mount)
 {
     ffs_scenario_fat32(4u * 1024u * 1024u);
     (void)vdog_sd_shutdown(&SD); /* idempotent from every state           */
@@ -159,11 +159,22 @@ void seg_up_card_mode(const char *record_prefix)
     CFG.now_ctx = NULL;
     CFG.drv = fake_fs_driver();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
-    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&SD));
+    if (do_mount != 0u) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&SD));
+    } else {
+        /* [R2-11] the power-died-before-any-mount shape: the driver is
+         * configured, the pin gate passed, NOTHING is mounted.            */
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_READY, vdog_sd_state(&SD));
+    }
 
     seg_default_cfg(&SCFG);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+}
+
+void seg_up_card_mode(const char *record_prefix)
+{
+    seg_up_card_mode_mount(record_prefix, 1u);
 }
 
 void seg_up_card(void)
@@ -662,7 +673,33 @@ void test_sal_probe_and_known(void);
 void test_sal_live_writer_refusals_are_kept(void);
 void test_sal_label_readmission_refuses_mutation(void);
 void test_sal_marker_chain_publishes_verified_prefix(void);
-void test_sal_jpeg_garbage_after_eoi_quarantined(void);
+void test_sal_jpeg_garbage_after_eoi_cuts_prefix(void);
+void test_sal_quarantine_forces_journal_rebuild(void);
+void test_sal_r2_manifest_precedence_divergent_publishes(void);
+void test_sal_r2_old_survives_until_rebuild_commit(void);
+void test_sal_r2_reserve_claim_is_a_real_line(void);
+void test_sal_r2_sweep_scales_under_budget(void);
+void test_sal_r2_quarantine_collision_denied(void);
+void test_sal_r2_quarantine_resume_is_cap_neutral(void);
+void test_sal_r2_tomb_replay_ignores_junk(void);
+void test_sal_r2_oversized_tombstone_deleted(void);
+void test_sal_r2_t_us_hard_max_cuts_prefix(void);
+void test_sal_r2_ff_fill_tail_not_restored(void);
+void test_sal_r2_row_conflict_holds_publish(void);
+void test_sal_r2_close_failure_refuses_rebuild(void);
+void test_sal_r2_clean_boot_writes_no_report(void);
+void test_sal_r2_archive_only_card_rebuilds_reserve(void);
+void test_sal_r2_failed_rebuild_never_mounts(void);
+void test_sal_r2_fixture_active_with_manifest(void);
+void test_sal_r2_fixture_torn_manifest_recovers(void);
+void test_sal_r2_sof_eoi_without_sos_rejected(void);
+void test_sal_r2_ff_fill_marker_accepted(void);
+void test_sal_r2_close_failure_sidecar_refuses(void);
+void test_sal_r2_close_failure_truncate_refuses(void);
+void test_sal_r2_long_label_manifest_recovers(void);
+void test_sal_r2_row_conflict_manifest_path_keeps_active(void);
+void test_sal_r2_active_removal_failure_keeps_record(void);
+void test_sal_r2_boot_from_ready_mounts_card(void);
 void test_sal_sof_dims_disagree_quarantined(void);
 void test_sal_junk_index_tail_is_not_a_tear(void);
 void test_sal_torn_tail_publishes_verified_prefix(void);
@@ -872,7 +909,33 @@ void test_sal_cpp_smoke(void);
     X(test_sal_live_writer_refusals_are_kept)                                                   \
     X(test_sal_label_readmission_refuses_mutation)                                              \
     X(test_sal_marker_chain_publishes_verified_prefix)                                                         \
-    X(test_sal_jpeg_garbage_after_eoi_quarantined)                                                         \
+    X(test_sal_jpeg_garbage_after_eoi_cuts_prefix)                                                         \
+    X(test_sal_quarantine_forces_journal_rebuild)                                                         \
+    X(test_sal_r2_manifest_precedence_divergent_publishes)                                                \
+    X(test_sal_r2_old_survives_until_rebuild_commit)                                                      \
+    X(test_sal_r2_reserve_claim_is_a_real_line)                                                           \
+    X(test_sal_r2_sweep_scales_under_budget)                                                              \
+    X(test_sal_r2_quarantine_collision_denied)                                                            \
+    X(test_sal_r2_quarantine_resume_is_cap_neutral)                                                       \
+    X(test_sal_r2_tomb_replay_ignores_junk)                                                               \
+    X(test_sal_r2_oversized_tombstone_deleted)                                                            \
+    X(test_sal_r2_t_us_hard_max_cuts_prefix)                                                              \
+    X(test_sal_r2_ff_fill_tail_not_restored)                                                              \
+    X(test_sal_r2_row_conflict_holds_publish)                                                             \
+    X(test_sal_r2_close_failure_refuses_rebuild)                                                          \
+    X(test_sal_r2_clean_boot_writes_no_report)                                                            \
+    X(test_sal_r2_archive_only_card_rebuilds_reserve)                                                     \
+    X(test_sal_r2_failed_rebuild_never_mounts)                                                            \
+    X(test_sal_r2_fixture_active_with_manifest)                                                           \
+    X(test_sal_r2_fixture_torn_manifest_recovers)                                                         \
+    X(test_sal_r2_sof_eoi_without_sos_rejected)                                                           \
+    X(test_sal_r2_ff_fill_marker_accepted)                                                                \
+    X(test_sal_r2_close_failure_sidecar_refuses)                                                          \
+    X(test_sal_r2_close_failure_truncate_refuses)                                                         \
+    X(test_sal_r2_long_label_manifest_recovers)                                                           \
+    X(test_sal_r2_row_conflict_manifest_path_keeps_active)                                     \
+    X(test_sal_r2_active_removal_failure_keeps_record)                                                       \
+    X(test_sal_r2_boot_from_ready_mounts_card)                                                               \
     X(test_sal_sof_dims_disagree_quarantined)                                                         \
     X(test_sal_junk_index_tail_is_not_a_tear)                                                         \
     X(test_sal_torn_tail_publishes_verified_prefix)                                                         \

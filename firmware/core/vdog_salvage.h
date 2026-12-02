@@ -188,6 +188,10 @@ typedef struct {
     const char *prefix;              /* cfg->storage_prefix at start         */
     uint32_t phase;                  /* SAL_PH_* (private numbering)         */
     uint32_t cursor;                 /* next clips/ entry to classify        */
+    char cursor_key[VDOG_SD_NAME_MAX]; /* [R2-4] last clips/ entry COMPLETED */
+    uint8_t have_key;                /* cursor_key names a real entry        */
+    char tomb_key[VDOG_SD_NAME_MAX]; /* [R2-6] last tombstones/ entry seen   */
+    uint8_t tomb_have;               /* tomb_key names a real entry          */
     uint32_t enum_n;                 /* entries remembered from the listing  */
     uint32_t enum_total;             /* entries the listing actually saw     */
     uint32_t tomb_rounds;            /* bounded replay rounds this session   */

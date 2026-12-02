@@ -350,6 +350,15 @@ int vdog_catalog_append_recovered(vdog_sd_t *sd, vdog_catalog_t *cat,
                                   const vdog_segment_final_t *final,
                                   uint64_t total_bytes);
 
+/* [R2-3] The raw-line counterpart of the two appends above, for a line the
+ * caller already built and SEALED (canonical text ending in '\n', no NUL
+ * inside, size within the line ceiling): the SAME checked torn-tail +
+ * write + truncate-back semantics, never a bare seek-to-EOF that could
+ * glue a record under a previous crash's unterminated fragment. Refuses
+ * VDOG_ERR_INVALID_ARG with zero I/O on an unsealed or overlong line.   */
+int vdog_catalog_append_line(vdog_sd_t *sd, vdog_catalog_t *cat,
+                             const char *line, size_t len);
+
 /* One bounded, COMPLETENESS-proven page [H2][H3][Q2a][R1-3]: every row
  * requires the canonical manifest (identity-matched to the journal line)
  * AND both media files at the declared sizes. limit 0 or >

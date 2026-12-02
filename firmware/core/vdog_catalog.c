@@ -2668,6 +2668,19 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
     }
     return VDOG_OK;
 }
+int vdog_catalog_append_line(vdog_sd_t *sd, vdog_catalog_t *cat,
+                             const char *line, size_t len)
+{
+    if (sd == NULL || cat == NULL || cat->sd != sd || line == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (len == 0u || len > (size_t)(VDOG_CATALOG_LINE_MAX + 1u) ||
+        line[len - 1u] != '\n' || memchr(line, '\0', len) != NULL) {
+        return VDOG_ERR_INVALID_ARG; /* a sealed canonical line ONLY         */
+    }
+    return cat_append_line(cat, line, len);
+}
+
 /* ---- clip journaling (finalizer step 6) -------------------------------- */
 
 typedef struct {
