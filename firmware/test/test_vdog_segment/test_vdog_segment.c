@@ -697,6 +697,21 @@ void test_sal_r2_ff_fill_marker_accepted(void);
 void test_sal_r2_close_failure_sidecar_refuses(void);
 void test_sal_r2_close_failure_truncate_refuses(void);
 void test_sal_r2_long_label_manifest_recovers(void);
+void test_sal_r3_tomb_multipage_replays_last(void);
+void test_sal_r3_tomb_retry_after_refused_move(void);
+void test_sal_r3_slot9_survives_interrupted_rotation(void);
+void test_sal_r3_dry_run_zero_mutations_all_shapes(void);
+void test_sal_r3_dry_run_ready_never_mounts(void);
+void test_sal_r3_orphan_tombstone_retires_at_cap(void);
+void test_sal_r3_empty_active_claim_survives(void);
+void test_sal_r3_replayed_order_not_reissued(void);
+void test_sal_r3_ready_zeroed_catalog_boots(void);
+void test_sal_r3_cap_one_still_completes(void);
+void test_sal_r3_equal_grants_finish(void);
+void test_sal_r3_unproven_manifest_cannot_veto(void);
+void test_sal_r3_malformed_tail_keeps_prefix(void);
+void test_sal_r3_sweep_reads_each_entry_once(void);
+void test_sal_r3_census_beyond_table_stays_healthy(void);
 void test_sal_r2_row_conflict_manifest_path_keeps_active(void);
 void test_sal_r2_active_removal_failure_keeps_record(void);
 void test_sal_r2_boot_from_ready_mounts_card(void);
@@ -934,6 +949,21 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r2_close_failure_truncate_refuses)                                                         \
     X(test_sal_r2_long_label_manifest_recovers)                                                           \
     X(test_sal_r2_row_conflict_manifest_path_keeps_active)                                     \
+    X(test_sal_r3_cap_one_still_completes)                                                                \
+    X(test_sal_r3_equal_grants_finish)                                                                \
+    X(test_sal_r3_unproven_manifest_cannot_veto)                                                                \
+    X(test_sal_r3_malformed_tail_keeps_prefix)                                                                \
+    X(test_sal_r3_sweep_reads_each_entry_once)                                                                \
+    X(test_sal_r3_census_beyond_table_stays_healthy)                                                                \
+    X(test_sal_r3_tomb_multipage_replays_last)                                        \
+    X(test_sal_r3_tomb_retry_after_refused_move)                                      \
+    X(test_sal_r3_slot9_survives_interrupted_rotation)                                \
+    X(test_sal_r3_dry_run_zero_mutations_all_shapes)                                  \
+    X(test_sal_r3_dry_run_ready_never_mounts)                                         \
+    X(test_sal_r3_orphan_tombstone_retires_at_cap)                                    \
+    X(test_sal_r3_empty_active_claim_survives)                                        \
+    X(test_sal_r3_replayed_order_not_reissued)                                        \
+    X(test_sal_r3_ready_zeroed_catalog_boots)                                         \
     X(test_sal_r2_active_removal_failure_keeps_record)                                                       \
     X(test_sal_r2_boot_from_ready_mounts_card)                                                               \
     X(test_sal_sof_dims_disagree_quarantined)                                                         \

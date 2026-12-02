@@ -42,6 +42,7 @@
 #include <stdint.h>
 
 #include "vdog_catalog.h"
+#include "vdog_hash.h"
 #include "vdog_sd.h"
 
 #ifdef __cplusplus
@@ -192,6 +193,21 @@ typedef struct {
     uint8_t have_key;                /* cursor_key names a real entry        */
     char tomb_key[VDOG_SD_NAME_MAX]; /* [R2-6] last tombstones/ entry seen   */
     uint8_t tomb_have;               /* tomb_key names a real entry          */
+    /* [R3-5] fixations DEFERRED by a stale-row conflict: revisited after
+     * the ground-truth rebuild commits, so recovery completes within the
+     * SAME boot. defer_row names the report row already filled in.         */
+#define SAL_DEFER_MAX 4u
+    char defer_id[SAL_DEFER_MAX][VDOG_SD_NAME_MAX];
+    uint8_t defer_row[SAL_DEFER_MAX];  /* index into report->candidate[]     */
+    uint8_t n_defer;
+    /* [R3-2] verifier checkpoint of the candidate that last met the byte
+     * budget: the last VERIFIED frame boundary, so repeated equal grants
+     * advance instead of restarting the same reads from byte 0. Keyed by
+     * the payload path; the skip-to-boundary re-read is free of charge.    */
+    char     vf_key[VDOG_SD_PATH_MAX];
+    uint8_t  vf_active;
+    uint64_t vf_frames, vf_payload, vf_index, vf_last_t;
+    vdog_sha256_t vf_psha, vf_xsha;
     uint32_t enum_n;                 /* entries remembered from the listing  */
     uint32_t enum_total;             /* entries the listing actually saw     */
     uint32_t tomb_rounds;            /* bounded replay rounds this session   */
