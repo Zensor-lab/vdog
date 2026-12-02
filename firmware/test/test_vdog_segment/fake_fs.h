@@ -36,9 +36,9 @@
                             * link fits 320 KB internal DRAM [nodes carry
                             * a FFS_FILE_CAP data[] each]               */
 #else
-#define FFS_MAX_NODES 64u /* the host build has no DRAM budget, and the
-                           * §6.2 soak + the catalog batteries need real
-                           * headroom to exercise eviction/aging         */
+#define FFS_MAX_NODES 4300u /* the host build has no DRAM budget; the
+                           * soak, the catalog batteries AND the [R4-2]
+                           * 1025-clip rebuild need real headroom      */
 #endif
 #ifdef ESP_PLATFORM
 #define FFS_FILE_CAP  4096u /* the xtensa test-app is BUILD-only [M6] (the
@@ -76,6 +76,7 @@ typedef enum {
 
 typedef struct {
     char path[FFS_PATH_MAX];
+    uint16_t plen; /* [perf] strlen(path): node_at prefilter  */
     uint8_t data[FFS_FILE_CAP];
     uint8_t *ext;      /* the host-only big-file arena (NULL = data[])     */
     uint32_t ext_cap;  /* bytes behind ext (0 when ext == NULL)             */

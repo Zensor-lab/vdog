@@ -200,6 +200,8 @@ typedef struct {
     char defer_id[SAL_DEFER_MAX][VDOG_SD_NAME_MAX];
     uint8_t defer_row[SAL_DEFER_MAX];  /* index into report->candidate[]     */
     uint8_t n_defer;
+    uint8_t defer_failed; /* [R4-4] a fixation could not be queued:    *
+                           * the mount stays refused until it can.     */
     /* [R3-2] verifier checkpoint of the candidate that last met the byte
      * budget: the last VERIFIED frame boundary, so repeated equal grants
      * advance instead of restarting the same reads from byte 0. Keyed by

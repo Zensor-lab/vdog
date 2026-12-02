@@ -48,7 +48,8 @@ static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
  * of the embedded test-app entirely: that build is a link qualification and
  * must stay inside the ESP32-S3 320 KB DRAM budget [M6]. */
-static uint8_t s_big_arena[FFS_BIG_CAP];
+static uint8_t s_big_arena[2][FFS_BIG_CAP]; /* [R4-2]: a ground-truth
+ * rebuild needs the live ledger AND its .tmp big at once           */
 #endif
 
 /* One node's bytes: the host-only big-file arena when promoted, the inline
@@ -57,6 +58,48 @@ static uint8_t *node_buf(const ffs_node_t *n)
 {
     return (n->ext != NULL) ? n->ext : (uint8_t *)n->data;
 }
+
+#ifndef ESP_PLATFORM
+/* [R4-2] a real card grows a file as far as the volume allows. The host
+ * fake parks big files in a host-only arena; hand a node a FREE arena the
+ * first time a write or truncate outgrows its inline data, exactly as
+ * ffs_promote_big does for the pub helpers. The embedded test-app keeps
+ * the frozen inline caps and fails closed [M6].                            */
+static uint8_t try_grow(ffs_node_t *n, uint64_t need)
+{
+    unsigned a;
+    unsigned i;
+
+    if (n->ext != NULL || need > FFS_BIG_CAP) {
+        return 0u; /* already big (and still too small) or past the arena    */
+    }
+    for (a = 0u; a < 2u; ++a) {
+        uint8_t used = 0u;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists &&
+                FFS_nodes[i].ext == s_big_arena[a]) {
+                used = 1u;
+                break;
+            }
+        }
+        if (used == 0u) {
+            memcpy(s_big_arena[a], node_buf(n), n->size);
+            n->ext = s_big_arena[a];
+            n->ext_cap = FFS_BIG_CAP;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+#else
+static uint8_t try_grow(ffs_node_t *n, uint64_t need)
+{
+    (void)n;
+    (void)need;
+    return 0u;
+}
+#endif
 
 static uint32_t node_cap(const ffs_node_t *n)
 {
@@ -153,11 +196,15 @@ static int scripted(ffs_op_t op)
 static ffs_node_t *node_at(const char *path)
 {
     unsigned i;
+
     if (path == NULL) {
         return NULL;
     }
+    size_t tlen = strlen(path);
+
     for (i = 0u; i < FFS_MAX_NODES; ++i) {
-        if (FFS_nodes[i].exists && path_ieq(FFS_nodes[i].path, path)) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].plen == (uint16_t)tlen &&
+            path_ieq(FFS_nodes[i].path, path)) {
             return &FFS_nodes[i];
         }
     }
@@ -454,6 +501,7 @@ static int f_file_open(void *ctx, const char *path, uint32_t opts,
         n->exists = 1u;
         n->born = ++s_born; /* [M6] age stamp for the recycler */
         memcpy(n->path, path, strlen(path) + 1u);
+        n->plen = (uint16_t)strlen(path);
     } else {
         if (n == NULL || n->is_dir) {
             return VDOG_SD_DRV_NOT_FOUND;
@@ -541,7 +589,8 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         commit = (want < len) ? want : len;
         FFS_write_short_at = 0; /* one-shot face                           */
     }
-    if (offset + commit > node_cap(n)) {
+    if (offset + commit > node_cap(n) &&
+        try_grow(n, offset + commit) == 0u) {
         return VDOG_SD_DRV_OUT_OF_SPACE; /* medium bound, silent face     */
     }
     if (offset > n->size) {
@@ -637,7 +686,7 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         FFS_final_truncate_violations++; /* [S1.7] immutable-name truncate   */
         return VDOG_SD_DRV_DENIED;
     }
-    if (size > node_cap(n)) {
+    if (size > node_cap(n) && try_grow(n, size) == 0u) {
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (size > n->size) {
@@ -740,6 +789,7 @@ static int f_dir_make(void *ctx, const char *path)
     n->born = ++s_born; /* [M6] age stamp for the recycler */
     n->is_dir = 1u;
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     return VDOG_SD_DRV_OK;
 }
 
@@ -810,19 +860,24 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
             }
             if (d == o) {
                 memcpy(d->path, path_new, nl + 1u);
+                d->plen = (uint16_t)nl;
                 continue;
             }
-            if (strlen(d->path) <= ol || !path_ieq_n(d->path, path_old, ol) ||
-                d->path[ol] != '/') {
+            /* [perf] cheapest test FIRST: one byte at the boundary kills
+             * every unrelated path before the prefix compare.               */
+            if (d->plen <= ol || d->path[ol] != '/' ||
+                !path_ieq_n(d->path, path_old, ol)) {
                 continue;
             }
             memcpy(tmp, path_new, nl);
             memcpy(tmp + nl, d->path + ol, strlen(d->path) - ol + 1u);
             memcpy(d->path, tmp, nl + (strlen(d->path) - ol) + 1u);
+            d->plen = (uint16_t)strlen(d->path); /* [perf] keep it in sync   */
         }
         return VDOG_SD_DRV_OK;
     }
     memcpy(o->path, path_new, strlen(path_new) + 1u);
+    o->plen = (uint16_t)strlen(path_new);
     return VDOG_SD_DRV_OK;
 }
 
@@ -940,8 +995,12 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
                 continue;
             }
         } else {
-            if (!path_ieq_n(nm, dir, dl) || nm[dl] != '/' ||
-                nm[dl + 1u] == '\0') {
+            /* [perf] one byte at the boundary, then the prefix compare.     */
+            if (FFS_nodes[i].plen <= dl + 1u) {
+                continue;
+            }
+            if (nm[dl] != '/' || nm[dl + 1u] == '\0' ||
+                !path_ieq_n(nm, dir, dl)) {
                 continue;
             }
         }
@@ -1217,6 +1276,7 @@ int ffs_seed_dir(const char *path)
     n->born = ++s_born; /* [M6] age stamp for the recycler */
     n->is_dir = 1u;
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     return 0;
 }
 
@@ -1239,16 +1299,32 @@ int ffs_promote_big(const char *path)
     if (n->ext != NULL) {
         return 0; /* already promoted                                        */
     }
-    for (i = 0u; i < FFS_MAX_NODES; ++i) {
-        if (FFS_nodes[i].exists && FFS_nodes[i].ext != NULL) {
-            return -2; /* the ONE arena is taken                            */
+    {
+        uint8_t *free_arena = NULL;
+        unsigned a;
+
+        for (a = 0u; a < 2u && free_arena == NULL; ++a) {
+            uint8_t used = 0u;
+
+            for (i = 0u; i < FFS_MAX_NODES; ++i) {
+                if (FFS_nodes[i].exists && FFS_nodes[i].ext == s_big_arena[a]) {
+                    used = 1u;
+                    break;
+                }
+            }
+            if (used == 0u) {
+                free_arena = s_big_arena[a];
+            }
         }
+        if (free_arena == NULL) {
+            return -2; /* both arenas are taken                             */
+        }
+        if (n->size > FFS_BIG_CAP) {
+            return -1;
+        }
+        memcpy(free_arena, node_buf(n), n->size);
+        n->ext = free_arena;
     }
-    if (n->size > FFS_BIG_CAP) {
-        return -1;
-    }
-    memcpy(s_big_arena, node_buf(n), n->size);
-    n->ext = s_big_arena;
     n->ext_cap = FFS_BIG_CAP;
     return 0;
 #endif
@@ -1279,6 +1355,7 @@ int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
     n->exists = 1u;
     n->born = ++s_born;
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     if (len > FFS_FILE_CAP && ffs_promote_big(path) != 0) {
         memset(n, 0, sizeof(*n));
         return -1; /* embedded target: no arena, fail CLOSED [M6]           */
@@ -1315,6 +1392,7 @@ int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len)
     n->exists = 1u;
     n->born = ++s_born; /* [M6] age stamp for the recycler */
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     if (len > FFS_FILE_CAP) {
         /* A test needs a file bigger than the inline data[] (the [H2]
          * manifest-size ceiling, the §6.2 soak journal): take the ONE

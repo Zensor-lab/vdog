@@ -700,6 +700,17 @@ void test_sal_r2_long_label_manifest_recovers(void);
 void test_sal_r3_tomb_multipage_replays_last(void);
 void test_sal_r3_tomb_retry_after_refused_move(void);
 void test_sal_r3_slot9_survives_interrupted_rotation(void);
+void test_sal_r4_two_interrupted_rotations_keep_the_high_reservation(void);
+void test_sal_r4_resumed_hop_reads_nothing(void);
+void test_sal_r4_quarantine_holds_the_sole_reservation(void);
+void test_sal_r4_stale_geometry_manifest_cannot_veto(void);
+void test_sal_r4_malformed_tombstone_remove_failure_fails_closed(void);
+void test_sal_r4_listing_and_stat_are_charged(void);
+void test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor(void);
+void test_sal_r4_rejected_init_is_the_pass_error(void);
+void test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume(void);
+void test_sal_r4_defer_overflow_refuses_mount_then_converges(void);
+void test_sal_r4_rebuild_sweeps_past_the_old_batch_cap(void);
 void test_sal_r3_dry_run_zero_mutations_all_shapes(void);
 void test_sal_r3_dry_run_ready_never_mounts(void);
 void test_sal_r3_orphan_tombstone_retires_at_cap(void);
@@ -958,6 +969,17 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r3_tomb_multipage_replays_last)                                        \
     X(test_sal_r3_tomb_retry_after_refused_move)                                      \
     X(test_sal_r3_slot9_survives_interrupted_rotation)                                \
+    X(test_sal_r4_two_interrupted_rotations_keep_the_high_reservation)                                                                          \
+    X(test_sal_r4_resumed_hop_reads_nothing)                                                                          \
+    X(test_sal_r4_quarantine_holds_the_sole_reservation)                                                                          \
+    X(test_sal_r4_stale_geometry_manifest_cannot_veto)                                                                          \
+    X(test_sal_r4_malformed_tombstone_remove_failure_fails_closed)                                                                          \
+    X(test_sal_r4_listing_and_stat_are_charged)                                                                          \
+    X(test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor)                                                                          \
+    X(test_sal_r4_rejected_init_is_the_pass_error)                                                                          \
+    X(test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume)                                                                          \
+    X(test_sal_r4_defer_overflow_refuses_mount_then_converges)                                                                          \
+    X(test_sal_r4_rebuild_sweeps_past_the_old_batch_cap)                                                                          \
     X(test_sal_r3_dry_run_zero_mutations_all_shapes)                                  \
     X(test_sal_r3_dry_run_ready_never_mounts)                                         \
     X(test_sal_r3_orphan_tombstone_retires_at_cap)                                    \
