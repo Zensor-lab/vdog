@@ -207,6 +207,21 @@ typedef struct {
     uint8_t rebuilt_ever; /* [R5-2] a truthful journal committed AT SOME
                            * POINT of this pass: the FINISH report of a
                            * later resumed call must still say so.        */
+    uint8_t rb_active;    /* [R6-2] a rebuild .tmp is IN FLIGHT: a byte-
+                           * budget stop keeps it (with the cursor below)
+                           * instead of discarding progress; a FRESH boot
+                           * always discards the orphan.                   */
+    uint64_t rb_order;    /* [R6-2] last row emitted into .tmp            */
+    char     rb_id[VDOG_SD_NAME_MAX];
+    uint8_t  rb_haveman;  /* [R6-2] manifest watermark state of .tmp      */
+    uint64_t rb_maxman;
+    uint8_t  pg_open;     /* [R6-7] open dir cursor for sweep paging      */
+    vdog_sd_dir_t pg_d;
+    char     pg_dir[VDOG_SD_PATH_MAX];
+    char     pg_key[VDOG_SD_NAME_MAX];
+    uint32_t pg_total;    /* [R6-7] entries counted from the head         */
+    uint32_t pg_after;    /* [R6-7] entries past the cursor key           */
+    uint8_t  jprobe_left; /* [R6-7] targeted census probes left this pass */
     uint8_t journal_state; /* [R5-2] 0 unknown, 1 exists, 2 absent: the
                             * journal-exists FACT must survive a phase
                             * resume (the probe lives in an earlier phase

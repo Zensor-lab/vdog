@@ -713,6 +713,17 @@ void test_sal_r5_frame_larger_than_grant_advances(void);
 void test_sal_r5_hop_budget_stop_is_not_a_short_file(void);
 void test_sal_r5_ambiguous_dir_claim_read_error_holds_the_directory(void);
 void test_sal_r5_healthy_census_scales_linearly(void);
+void test_sal_r6_order0_reservation_survives_rotation(void);
+void test_sal_r6_slot9_winner_vacates_slot9_for_the_shift(void);
+void test_sal_r6_rebuild_grant_parks_the_tmp(void);
+void test_sal_r6_frame0_and_second_clip_digests_true(void);
+void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
+void test_sal_r6_intraframe_hop_fault_fails_closed(void);
+void test_sal_r6_duplicate_spelling_forces_deep_proof(void);
+void test_sal_r6_unreadable_claim_disagreement_is_ambiguous(void);
+void test_sal_r6_healthy_census_beyond_table_converges_billed(void);
+void test_sal_r6_ready_boot_first_reserve_immediate(void);
+void test_sal_r6_deferred_seed_first_reserve_lands(void);
 void test_sal_r5_scan_incomplete_seed_still_recovers(void);
 void test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume(void);
 void test_sal_r4_defer_overflow_refuses_mount_then_converges(void);
@@ -991,6 +1002,17 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r5_hop_budget_stop_is_not_a_short_file)\
     X(test_sal_r5_ambiguous_dir_claim_read_error_holds_the_directory)\
     X(test_sal_r5_healthy_census_scales_linearly)                                                            \
+    X(test_sal_r6_order0_reservation_survives_rotation)                                          \
+    X(test_sal_r6_slot9_winner_vacates_slot9_for_the_shift)                                      \
+    X(test_sal_r6_rebuild_grant_parks_the_tmp)                                                   \
+    X(test_sal_r6_frame0_and_second_clip_digests_true)                                           \
+    X(test_sal_r6_deferred_row_reevaluated_not_stale_ok)                                         \
+    X(test_sal_r6_intraframe_hop_fault_fails_closed)                                             \
+    X(test_sal_r6_duplicate_spelling_forces_deep_proof)                                          \
+    X(test_sal_r6_unreadable_claim_disagreement_is_ambiguous)                                    \
+    X(test_sal_r6_healthy_census_beyond_table_converges_billed)                                  \
+    X(test_sal_r6_ready_boot_first_reserve_immediate)                                            \
+    X(test_sal_r6_deferred_seed_first_reserve_lands)\
     X(test_sal_r5_scan_incomplete_seed_still_recovers)                                                            \
     X(test_sal_r3_dry_run_zero_mutations_all_shapes)                                  \
     X(test_sal_r3_dry_run_ready_never_mounts)                                         \
