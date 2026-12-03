@@ -131,6 +131,14 @@ extern uint64_t FFS_clock_bump_every_us;
 extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
 /* [S1.7] Stage 1.7 salvage contract latches (all reset by FFS_reset). */
 extern unsigned FFS_media_opens; /* opens of video.mjpg or frames.jsonl     */
+/* [R5-6/R5-7] path-scoped fail + census hooks (host test face). */
+extern const char *FFS_fail_path;
+extern int FFS_fail_at_path[FFS_OP_COUNT];
+extern const char *FFS_count_path;
+extern unsigned FFS_count_hits[FFS_OP_COUNT];
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub);
+
 extern unsigned FFS_media_reads; /* driver reads of those paths             */
 extern unsigned FFS_dir_mutate_violations; /* rename/remove under open dir  */
 extern unsigned FFS_final_truncate_violations; /* truncate of final names   */

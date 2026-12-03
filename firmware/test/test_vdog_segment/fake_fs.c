@@ -48,8 +48,69 @@ static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
  * of the embedded test-app entirely: that build is a link qualification and
  * must stay inside the ESP32-S3 320 KB DRAM budget [M6]. */
+const char *FFS_fail_path; /* [R5-6] when set, FFS_fail_at_path[op] fails
+                            * ONLY the Nth call whose path holds this sub   */
+int FFS_fail_at_path[FFS_OP_COUNT];
+static int FFS_path_seen[FFS_OP_COUNT];
+const char *FFS_count_path; /* [R5-7] when set, FFS_count_hits[op] counts
+                             * calls whose path holds this substring       */
+unsigned FFS_count_hits[FFS_OP_COUNT];
+
+static int ffs_path_gate(int op, const char *path)
+{
+    if (path == NULL) {
+        return 0;
+    }
+    if (FFS_count_path != NULL && strstr(path, FFS_count_path) != NULL) {
+        FFS_count_hits[op]++;
+    }
+    if (FFS_fail_path != NULL && strstr(path, FFS_fail_path) != NULL) {
+        FFS_path_seen[op]++;
+        if (FFS_fail_at_path[op] >= 0 &&
+            FFS_path_seen[op] == FFS_fail_at_path[op]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub)
+{
+    unsigned i;
+    for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+        FFS_path_seen[i] = 0;
+        FFS_count_hits[i] = 0u;
+        FFS_fail_at_path[i] = -1;
+    }
+    FFS_fail_path = fail_sub;
+    FFS_count_path = count_sub;
+    if (fail_sub != NULL && fail_at_open > 0) {
+        FFS_fail_at_path[FFS_OP_OPEN] = fail_at_open;
+    }
+}
+
 static uint8_t s_big_arena[2][FFS_BIG_CAP]; /* [R4-2]: a ground-truth
  * rebuild needs the live ledger AND its .tmp big at once           */
+#else /* ESP_PLATFORM: the path-injection ruler is host-only; the
+       * compile/link test-app keeps the hooks present and inert.        */
+const char *FFS_count_path;
+unsigned FFS_count_hits[FFS_OP_COUNT];
+
+static int ffs_path_gate(int op, const char *path)
+{
+    (void)op;
+    (void)path;
+    return 0;
+}
+
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub)
+{
+    (void)fail_sub;
+    (void)fail_at_open;
+    (void)count_sub;
+}
 #endif
 
 /* One node's bytes: the host-only big-file arena when promoted, the inline
@@ -470,6 +531,9 @@ static int open_dir_hit(const char *p)
 static int f_file_open(void *ctx, const char *path, uint32_t opts,
                        vdog_sd_file_id_t *out)
 {
+    if (ffs_path_gate(FFS_OP_OPEN, path)) {
+        return FFS_fail_rc[FFS_OP_OPEN];
+    }
     ffs_node_t *n;
     int rc;
 
@@ -527,6 +591,9 @@ static int f_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     n = live_node(id);
     if (n == NULL || dst == NULL) {
         return VDOG_SD_DRV_STATE;
+    }
+    if (ffs_path_gate(FFS_OP_READ, n->path)) {
+        return FFS_fail_rc[FFS_OP_READ];
     }
     if (is_media_path(n->path) != 0) {
         FFS_media_reads++; /* [S1.7] zero-media-read healthy-boot gate       */

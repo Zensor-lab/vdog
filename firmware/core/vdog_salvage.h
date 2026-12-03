@@ -63,6 +63,8 @@ extern "C" {
 #define VDOG_ERR_SALVAGE_PUBLISH         (-127) /* publish step failed        */
 #define VDOG_ERR_SALVAGE_JOURNAL         (-128) /* rebuild could not complete */
 #define VDOG_ERR_SALVAGE_NOT_READY       (-129) /* sd state refuses salvage   */
+#define VDOG_ERR_SALVAGE_DEFER_FULL      (-130) /* [R5-4] owed fixation,    */
+                                       /* queue full: NOT quarantine */
 
 /* Every unprovable clip is archived under <root>quarantine/<clip_id>/ and
  * every destructive intent is recorded at <root>tombstones/<clip_id>.json
@@ -202,6 +204,17 @@ typedef struct {
     uint8_t n_defer;
     uint8_t defer_failed; /* [R4-4] a fixation could not be queued:    *
                            * the mount stays refused until it can.     */
+    uint8_t rebuilt_ever; /* [R5-2] a truthful journal committed AT SOME
+                           * POINT of this pass: the FINISH report of a
+                           * later resumed call must still say so.        */
+    uint8_t journal_state; /* [R5-2] 0 unknown, 1 exists, 2 absent: the
+                            * journal-exists FACT must survive a phase
+                            * resume (the probe lives in an earlier phase
+                            * than the rows scan that consumes it).        */
+    uint8_t swap_done;    /* [R5-2] the replacement journal COMMITTED: *
+                           * the owed fixations drain without ever     *
+                           * re-spending a rebuild attempt.            */
+    uint8_t defer_cursor; /* [R5-2] next queued fixation to attempt    */
     /* [R3-2] verifier checkpoint of the candidate that last met the byte
      * budget: the last VERIFIED frame boundary, so repeated equal grants
      * advance instead of restarting the same reads from byte 0. Keyed by
@@ -210,6 +223,16 @@ typedef struct {
     uint8_t  vf_active;
     uint64_t vf_frames, vf_payload, vf_index, vf_last_t;
     vdog_sha256_t vf_psha, vf_xsha;
+    /* [R5-3] MID-FRAME checkpoint: a legal frame LARGER than one grant
+     * advances strictly across equal-grant calls instead of restarting
+     * the same frame from byte 0 forever. Valid only while vf_inframe;
+     * the blob holds an opaque sal_jpg_t (size pinned by the core).   */
+    uint8_t  vf_inframe;
+    uint32_t vf_off;        /* payload bytes of the open frame proven   */
+    vdog_crc32_t vf_crc;    /* running frame CRC at vf_off              */
+    vdog_sha256_t vf_pmid;  /* payload digest after vf_off bytes        */
+    vdog_sha256_t vf_pstart;/* payload digest at the frame's first byte */
+    uint64_t vf_jpg_state[4];
     uint32_t enum_n;                 /* entries remembered from the listing  */
     uint32_t enum_total;             /* entries the listing actually saw     */
     uint32_t tomb_rounds;            /* bounded replay rounds this session   */

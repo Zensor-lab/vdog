@@ -98,6 +98,7 @@ typedef struct {
     uint8_t have_durable;   /* durable_order has been read from the journal  */
     uint8_t have_durable_value; /* [R2-3] durable_order is a REAL claim     */
     uint8_t rows_valid;     /* [R2-14] journal census cached this sweep      */
+    uint32_t rebuilt_rows;  /* [R5-2] rows the rebuild wrote THIS call   */
     uint8_t jrow_overflow;  /* [R2-14] journal outgrew the census table      */
     uint32_t jrow_n;        /* [R2-14] rows held in the census cache         */
     uint8_t dry_run;
@@ -176,12 +177,15 @@ static int sal_remove_ok(vdog_sd_t *sd, const char *path)
  * caller compares against cap to know the answer was complete. A driver
  * that cannot answer truthfully (VDOG_ERR_DRIVER: the sd core's own
  * VDOG_SD_DIR_SCAN_TOTAL cap) propagates — the pass fails CLOSED [Q8].    */
-static int sal_list(vdog_sd_t *sd, const char *path, sal_ent_t *ents,
+static int sal_list(sal_t *S, const char *path, sal_ent_t *ents,
                     uint32_t cap, uint32_t *n_out, uint32_t *total_out)
 {
+    vdog_sd_t *sd = S->sd;
     vdog_sd_dir_t d;
+    vdog_sd_stats_t st0, st1;
     uint32_t n = 0u;
     uint32_t total = 0u;
+    uint64_t extra;
     int rc;
 
     *n_out = 0u;
@@ -198,8 +202,26 @@ static int sal_list(vdog_sd_t *sd, const char *path, sal_ent_t *ents,
         vdog_sd_dirent_t de;
         uint8_t found = 0u;
 
+        /* [R5-7] enumerating the card IS media work: EVERY public dir_read
+         * pays, and so does every EXTRA raw entry the sd core burns
+         * filtering names inside one public call (vdog_sd.c:2577).       */
+        if (S->budget_left == 0ull) {
+            (void)vdog_sd_dir_close(sd, &d);
+            return VDOG_ERR_SALVAGE_BUDGET;
+        }
+        S->budget_left -= 1ull;
         memset(&de, 0, sizeof(de));
+        (void)vdog_sd_stats(sd, &st0);
         rc = vdog_sd_dir_read(sd, &d, &de, &found);
+        (void)vdog_sd_stats(sd, &st1);
+        extra = st1.dir_entries - st0.dir_entries;
+        if (extra > 1ull) {
+            if (S->budget_left < extra - 1ull) {
+                (void)vdog_sd_dir_close(sd, &d);
+                return VDOG_ERR_SALVAGE_BUDGET;
+            }
+            S->budget_left -= extra - 1ull;
+        }
         if (rc != VDOG_OK) {
             (void)vdog_sd_dir_close(sd, &d);
             return rc;
@@ -362,6 +384,10 @@ typedef struct {
     uint16_t h;          /* the SOF's own dimensions                        */
     uint16_t w;
 } sal_jpg_t;
+
+/* [R5-3] the checkpoint's opaque blob must really hold a jpg parser.     */
+typedef char sal_jpg_fits[(sizeof(sal_jpg_t) <=
+                          4u * sizeof(uint64_t)) ? 1 : -1];
 
 static void sal_jpg_init(sal_jpg_t *j)
 {
@@ -713,7 +739,7 @@ static int sal_remove_tree(sal_t *S, const char *path, uint32_t depth)
     if (depth > 4u) {
         return SAL_ERR_STATE;
     }
-    rc = sal_list(S->sd, path, ents, SAL_LIST_MAX, &n, &total);
+    rc = sal_list(S, path, ents, SAL_LIST_MAX, &n, &total);
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -998,7 +1024,12 @@ static int sal_rd_skip(sal_rd_t *r, uint64_t n)
 {
     int rc;
 
-    if (r->S->budget_left == 0ull) {
+    const uint64_t need = (n > 0ull) ? 4ull : 1ull;
+
+    /* [R5-3] bill EXACTLY the units this hop spends BEFORE spending any:
+     * one seek alone, or seek + shrink probe + re-seek. No branch can
+     * underflow the meter any more.                                        */
+    if (r->S->budget_left < need) {
         return VDOG_ERR_SALVAGE_BUDGET;
     }
     r->S->budget_left -= 1ull;
@@ -1013,9 +1044,6 @@ static int sal_rd_skip(sal_rd_t *r, uint64_t n)
         uint8_t probe = 0u;
         uint32_t got = 0u;
 
-        if (r->S->budget_left < 2ull) {
-            return VDOG_ERR_SALVAGE_BUDGET;
-        }
         r->S->budget_left -= 1ull;
         rc = vdog_sd_seek(r->S->sd, &r->h, n - 1ull); /* byte n-1 must be  */
         if (rc != VDOG_OK) {
@@ -1048,6 +1076,7 @@ static int sal_rd_skip(sal_rd_t *r, uint64_t n)
         if (S->sal != NULL &&                             \
             (rcx) != VDOG_ERR_SALVAGE_BUDGET) {           \
             S->sal->vf_active = 0u;                       \
+            S->sal->vf_inframe = 0u;                      \
         }                                                 \
     } while (0)
 
@@ -1063,6 +1092,7 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
     const uint8_t nl = (uint8_t)'\n';
     uint64_t dims_w = 0ull, dims_h = 0ull;
     uint8_t prefix_only = 0u; /* [R4-5] the checkpoint hop could not hop    */
+    uint8_t inframe_go = 0u;  /* [R5-3] resume INSIDE the checkpointed frame */
     const uint64_t b0 = S->budget_left; /* [R4-5] zero-progress detector     */
     int rc;
 
@@ -1099,23 +1129,29 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
         }
         if (rc != VDOG_OK) {
             if (rc == VDOG_ERR_SALVAGE_BUDGET) {
-                /* [R4-5] the hop re-reads the WHOLE proven prefix with
-                 * real, charged SD reads: a grant too small to reach the
-                 * boundary can never advance this clip, so fail CLOSED as
-                 * the truncated prefix the checkpoint proves instead of
-                 * livelocking the pass on it forever.                       */
-                S->sal->vf_active = 0u;
-                cut = SAL_CUT_SHORT;
-                prefix_only = 1u;
-            } else {
-                S->sal->vf_active = 0u;
+                /* [R5-3] the hop could not be paid for THIS call: the
+                 * checkpoint STANDS and the next (even EQUAL) grant
+                 * continues — a budget stop at the checkpoint hop is a
+                 * BUDGET answer, NEVER a truncation of a valid tail. The
+                 * hop costs a small constant, so any grant above it hops:
+                 * no grant that can pay ANY op livelocks.                   */
                 sal_rd_close(&P);
                 sal_rd_close(&X);
-                return rc;
+                return VDOG_ERR_SALVAGE_BUDGET;
             }
+            S->sal->vf_active = 0u;
+            S->sal->vf_inframe = 0u;
+            sal_rd_close(&P);
+            sal_rd_close(&X);
+            return rc;
+        }
+        if (prefix_only == 0u && S->sal->vf_inframe != 0u &&
+            S->sal->vf_off > 0u) {
+            inframe_go = 1u; /* [R5-3] continue INSIDE the open frame      */
         }
     } else if (S->sal != NULL) {
-        S->sal->vf_active = 0u; /* a different candidate: fresh walk        */
+        S->sal->vf_active = 0u;  /* a different candidate: fresh walk       */
+        S->sal->vf_inframe = 0u;
     }
     while (prefix_only == 0u) {
         sal_frec_t fr;
@@ -1195,8 +1231,38 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
             cut = SAL_CUT_CHAIN;
             break;
         }
-        vdog_crc32_init(&crc);
-        sal_jpg_init(&jpg);
+        if (inframe_go != 0u) {
+            /* [R5-3] MID-FRAME resume: the tiny index line was re-read and
+             * re-checked above; the payload HOPS to the proven intra-frame
+             * offset with CRC, JPEG marker state and the running payload
+             * digest carried from the checkpoint. Equal grants advance.     */
+            off = S->sal->vf_off;
+            crc.state = S->sal->vf_crc.state;
+            (void)memcpy(&jpg, S->sal->vf_jpg_state, sizeof(jpg));
+            psha = S->sal->vf_pmid;
+            /* [R5-3] vf_off counts WITHIN the open frame: the seek target
+             * is the frame's absolute start (payload so far) PLUS off.   */
+            rc = sal_rd_skip(&P, payload + (uint64_t)off);
+            if (rc != VDOG_OK) {
+                if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+                    /* [R5-3] checkpoint STANDS: the resume retries the hop
+                     * with the next grant — never a truncation.             */
+                    sal_rd_close(&P);
+                    sal_rd_close(&X);
+                    return rc;
+                }
+                S->sal->vf_active = 0u;
+                S->sal->vf_inframe = 0u;
+                psha = p_snap;
+                xsha = x_snap;
+                cut = SAL_CUT_SHORT;
+                break;
+            }
+            inframe_go = 0u;
+        } else {
+            vdog_crc32_init(&crc);
+            sal_jpg_init(&jpg);
+        }
         for (;;) {
             uint32_t got = 0u, want;
 
@@ -1215,7 +1281,25 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
                     /* [R4-5] zero progress from a fresh call: off < fr.size
                      * below rolls the digests back and cuts SHORT.          */
                     S->sal->vf_active = 0u;
+                    S->sal->vf_inframe = 0u;
                     break;
+                }
+                if (S->sal != NULL && off > 0u) {
+                    /* [R5-3] the frame is HALF proven: checkpoint the
+                     * running CRC, the JPEG marker state and the payload
+                     * digest AT vf_off so equal grants advance WITHIN the
+                     * frame — a legal frame larger than one grant finishes. */
+                    (void)strncpy(S->sal->vf_key, pay_path,
+                                  sizeof(S->sal->vf_key) - 1u);
+                    S->sal->vf_key[sizeof(S->sal->vf_key) - 1u] = '\0';
+                    S->sal->vf_off = off;
+                    S->sal->vf_crc = crc;
+                    (void)memcpy(S->sal->vf_jpg_state, &jpg,
+                                 sizeof(jpg));
+                    S->sal->vf_pmid = psha;
+                    S->sal->vf_pstart = p_snap;
+                    S->sal->vf_inframe = 1u;
+                    S->sal->vf_active = 1u;
                 }
                 /* the macro KEEPS the checkpoint on a byte-budget stop */
                 SAL_VF_LEAVE(VDOG_ERR_SALVAGE_BUDGET);
@@ -1301,6 +1385,7 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
             S->sal->vf_last_t = last_t;
             S->sal->vf_psha = psha;
             S->sal->vf_xsha = xsha;
+            S->sal->vf_inframe = 0u; /* [R5-3] the frame closed cleanly    */
             S->sal->vf_active = 1u;
         }
     }
@@ -1935,7 +2020,9 @@ typedef struct {
  * the pass itself makes to the journal (append, reservation, rebuild)
  * invalidates the cache; a pathological journal beyond the table forces
  * honest re-scans (never stale answers).                                   */
-#define SAL_JROW_MAX 96u
+#define SAL_JROW_MAX 96u /* the embedded DRAM budget for the census
+ * table: the SAME number the device runs, so the healthy-card test
+ * exercises the SAME cache regime (R5-7).                            */
 
 typedef struct {
     char name[VDOG_SD_NAME_MAX];
@@ -2005,7 +2092,11 @@ static int sal_rows_scan(sal_t *S, const sal_ent_t *ents, uint32_t k,
     for (i = 0u; i < k; ++i) {
         memset(&rows[i], 0, sizeof(rows[i]));
     }
-    if (S->rep->journal_exists == 0u) {
+    if (S->rep->journal_exists == 0u &&
+        (S->sal == NULL || S->sal->journal_state != 1u)) {
+        /* [R5-2] the fact lives on the INSTANCE across a phase resume:
+         * the probe ran in an EARLIER phase and the per-call report was
+         * re-zeroed — an unknown journal must never answer "absent".     */
         return VDOG_OK; /* nothing journalled: every window row is absent   */
     }
     if (S->rows_valid != 0u && S->jrow_overflow == 0u) {
@@ -2066,9 +2157,11 @@ typedef struct {
 static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
                        uint32_t cap, const char *key, uint8_t have,
                        uint32_t *n_out, uint32_t *total_out, uint8_t *missed,
-                       uint8_t *ended)
+                       uint8_t *ended, uint8_t stop_early)
 {
     vdog_sd_dir_t d;
+    vdog_sd_stats_t st0, st1;
+    uint64_t extra;
     uint32_t kept = 0u, total = 0u, after = 0u;
     uint8_t past = (have == 0u) ? 1u : 0u;
     int rc;
@@ -2101,7 +2194,19 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         }
         S->budget_left -= 1ull;
         memset(&de, 0, sizeof(de));
+        (void)vdog_sd_stats(S->sd, &st0);
         rc = vdog_sd_dir_read(S->sd, &d, &de, &found);
+        (void)vdog_sd_stats(S->sd, &st1);
+        /* [R5-7] bill EVERY raw driver entry the core filtered inside
+         * this one public call, not merely the public call itself.        */
+        extra = st1.dir_entries - st0.dir_entries;
+        if (extra > 1ull) {
+            if (S->budget_left < extra - 1ull) {
+                (void)vdog_sd_dir_close(S->sd, &d);
+                return VDOG_ERR_SALVAGE_BUDGET;
+            }
+            S->budget_left -= extra - 1ull;
+        }
         if (rc != VDOG_OK) {
             (void)vdog_sd_dir_close(S->sd, &d); /* closed before ANY action */
             return rc;
@@ -2127,6 +2232,13 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         }
         ++total;
         ++after; /* [R3-1] a past-key entry, kept OR dropped                 */
+        if (stop_early != 0u && past != 0u && kept == cap) {
+            /* [R5-7] continuation page whose window is FULL and whose key
+             * was seen: the EOF tail answers nothing this caller asks
+             * (n/missed only) — stop. Healthy sweeps then cost ONE dir
+             * read per entry, linear, never a per-page read-to-EOF.       */
+            break;
+        }
     }
     rc = vdog_sd_dir_close(S->sd, &d);
     if (rc != VDOG_OK) {
@@ -2203,6 +2315,9 @@ static int sal_journal_append(sal_t *S, const char *line)
     if (rc == VDOG_OK) {
         S->journal_bytes += (uint64_t)len;
         S->rep->journal_exists = 1u;
+        if (S->sal != NULL) {
+            S->sal->journal_state = 1u; /* [R5-2] survives the resume     */
+        }
         S->rows_valid = 0u; /* the row census went stale [R2-14]             */
     }
     return rc;
@@ -2434,14 +2549,14 @@ int sal_replay_tombstones(sal_t *S, sal_wm_t *wm, uint8_t *done)
      * parked entry that a previous round retired sends the scan back to
      * the top — consumed tombstones are gone, so it converges.            */
     rc = sal_page_at(S, dir, ents, SAL_LIST_MAX, S->sal->tomb_key,
-                     S->sal->tomb_have, &n, &total, &missed, &ended);
+                     S->sal->tomb_have, &n, &total, &missed, &ended, 0u);
     if (rc != VDOG_OK) {
         return rc;
     }
     if (missed != 0u) {
         S->sal->tomb_have = 0u;
         rc = sal_page_at(S, dir, ents, SAL_LIST_MAX, S->sal->tomb_key,
-                         0u, &n, &total, &missed, &ended);
+                         0u, &n, &total, &missed, &ended, 0u);
         if (rc != VDOG_OK) {
             return rc;
         }
@@ -2685,19 +2800,20 @@ static uint8_t sal_row_conflicts(const sal_row_t *row,
  * the RECONCILE phase can complete it the SAME boot the replacement journal
  * commits. defer_row names the candidate row already filled in (255 = a
  * scratch row from a full report).                                          */
-static int sal_defer(sal_t *S, const char *clip_id,
-                     const vdog_salvage_candidate_t *c)
+static int sal_defer(sal_t *S, const char *clip_id, int rep_idx)
 {
     uint32_t i;
-    uint8_t idx = 255u;
+    uint8_t idx;
 
     if (S->sal == NULL) {
         return VDOG_OK;
     }
-    if (c >= S->rep->candidate &&
-        c < S->rep->candidate + VDOG_SALVAGE_CANDIDATE_MAX) {
-        idx = (uint8_t)(size_t)(c - S->rep->candidate);
-    }
+    /* [R5-4] the row's identity is a PLAIN INDEX carried by the caller:
+     * ordering a scratch candidate against the report array compared
+     * pointers to UNRELATED objects — undefined. No longer.              */
+    idx = (rep_idx >= 0 && rep_idx < (int)VDOG_SALVAGE_CANDIDATE_MAX)
+              ? (uint8_t)rep_idx
+              : 255u;
     for (i = 0u; i < S->sal->n_defer; ++i) {
         if (strcmp(S->sal->defer_id[i], clip_id) == 0) {
             S->sal->defer_row[i] = idx;
@@ -2720,7 +2836,9 @@ static int sal_defer(sal_t *S, const char *clip_id,
      * the fixation from the truth. The pass itself continues - the debt
      * is visible, never silent.                                            */
     S->sal->defer_failed = 1u;
-    return VDOG_OK;
+    /* [R5-4] an owed fixation the queue cannot carry is NOT completion:
+     * the caller sees a distinct error — never the archive cap's code.  */
+    return VDOG_ERR_SALVAGE_DEFER_FULL;
 }
 
 static int sal_publish_prefix(sal_t *S, const char *clip_id,
@@ -2728,7 +2846,8 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
                               const sal_pair_t *p, const char *pay_name,
                               const char *idx_name,
                               const sal_row_t *row,
-                              vdog_salvage_candidate_t *c)
+                              vdog_salvage_candidate_t *c,
+                              int rep_idx)
 {
     vdog_segment_final_t final;
     vdog_recovered_publish_job_t job;
@@ -2756,8 +2875,8 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
     if (row != NULL && row->found != 0u && sal_row_conflicts(row, &final)) {
         if (S->sal != NULL) {
             S->sal->need_reconcile = 1u;
-            rc = sal_defer(S, clip_id, c); /* [R3-5] finish THIS boot       */
-            if (rc != VDOG_OK) {
+            rc = sal_defer(S, clip_id, rep_idx); /* [R3-5] THIS boot       */
+            if (rc != VDOG_OK && rc != VDOG_ERR_SALVAGE_DEFER_FULL) {
                 c->first_error = rc; /* [R4-4] lost debt = lost mount       */
                 return rc;
             }
@@ -3148,7 +3267,7 @@ static int sal_act_quarantine(sal_t *S, const char *clip_id, const char *why,
  * carries no size) plus ONE listing for the foreign/empty questions.      */
 static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                        const sal_row_t *row, vdog_salvage_candidate_t *c,
-                       sal_wm_t *wm)
+                       int rep_idx, sal_wm_t *wm)
 {
     char dir[VDOG_SD_PATH_MAX];
     sal_file_t act, man, man_tmp, pay, pay_p, idx, idx_p;
@@ -3169,7 +3288,7 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
         c->first_error = rc;
         return rc;
     }
-    rc = sal_list(S->sd, dir, ents, SAL_LIST_MAX, &n, &total);
+    rc = sal_list(S, dir, ents, SAL_LIST_MAX, &n, &total);
     if (rc != VDOG_OK) {
         c->first_error = rc;
         return rc;
@@ -3261,8 +3380,15 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
             uint8_t ok = 0u;
 
             rc = sal_read_active(S, clip_id, &g_active, &ok);
-            if (rc == VDOG_OK && ok != 0u &&
-                strcmp(g_active.clip_id, clip_id) == 0) {
+            if (rc != VDOG_OK) {
+                /* [R5-6] an unreadable SOLE active claim must not be
+                 * dropped on the floor: the directory may not MOVE until
+                 * its order is provably held. Fail closed BEFORE any
+                 * mutation — the pass retries with a fresh grant.        */
+                c->first_error = rc;
+                return rc;
+            }
+            if (ok != 0u && strcmp(g_active.clip_id, clip_id) == 0) {
                 claim = &g_active.capture_order;
             }
         }
@@ -3435,11 +3561,14 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                             return rc;
                         }
                     } else if (conflict != 0u) {
-                        rc = sal_defer(S, clip_id, c); /* [R3-5] discharge
-                                                        * once the rebuild
-                                                        * commits             */
-                        if (rc != VDOG_OK) {
-                            /* [R4-4] an unqueueable debt fails closed.    */
+                        rc = sal_defer(S, clip_id, rep_idx); /* [R3-5]     *
+                                                        * discharge once the *
+                                                        * rebuild commits    */
+                        if (rc != VDOG_OK &&
+                            rc != VDOG_ERR_SALVAGE_DEFER_FULL) {
+                            /* [R5-4] only a genuine fault fails closed; an
+                             * overflowed queue keeps the pass running with
+                             * defer_failed gating the mount.               */
                             c->first_error = rc;
                             return rc;
                         }
@@ -3615,11 +3744,14 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                             return rc;
                         }
                     } else if (conflict != 0u) {
-                        rc = sal_defer(S, clip_id, c); /* [R3-5] discharge
-                                                        * once the rebuild
-                                                        * commits             */
-                        if (rc != VDOG_OK) {
-                            /* [R4-4] an unqueueable debt fails closed.    */
+                        rc = sal_defer(S, clip_id, rep_idx); /* [R3-5]     *
+                                                        * discharge once the *
+                                                        * rebuild commits    */
+                        if (rc != VDOG_OK &&
+                            rc != VDOG_ERR_SALVAGE_DEFER_FULL) {
+                            /* [R5-4] only a genuine fault fails closed; an
+                             * overflowed queue keeps the pass running with
+                             * defer_failed gating the mount.               */
                             c->first_error = rc;
                             return rc;
                         }
@@ -3628,7 +3760,23 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                     return VDOG_OK;
                 }
             }
-manifest_unproven:
+ manifest_unproven:
+            /* [R5-5] Frozen Media v1 §6: when BOTH spellings of a media
+             * file sit on the card and the manifest could NOT be deep-
+             * proven, precedence is UNPROVEN and the ambiguity is not
+             * salvage's to resolve: archive the clip and delete NEITHER
+             * spelling. The single-spelling fallback below stays exactly
+             * as frozen: an unproven manifest carries no verdict, and
+             * active.json, the writer's own word, carries the recovery.  */
+            if ((pay.present != 0u && pay_p.present != 0u) ||
+                (idx.present != 0u && idx_p.present != 0u)) {
+                return sal_act_quarantine(S, clip_id,
+                                          VDOG_SALVAGE_R_AMBIGUOUS,
+                                          (act.present != 0u && a_ok != 0u)
+                                              ? &g_active.capture_order
+                                              : &g_facts.capture_order,
+                                          c, VDOG_OK, wm);
+            }
             /* FAIL: the manifest is unverifiable. Removing it is permitted
              * ONLY because active.json is present to carry the clip [H1-2],
              * and it also clears the collision the later rename would hit. */
@@ -3815,7 +3963,7 @@ manifest_unproven:
                                   &g_active.capture_order, c, VDOG_OK, wm);
     }
     rc = sal_publish_prefix(S, clip_id, &g_active, &p, pay_name, idx_name,
-                            row, c);
+                            row, c, rep_idx);
     if (rc != VDOG_OK) {
         c->first_error = rc;
         return rc;
@@ -3971,6 +4119,8 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
                     uint32_t cap, uint32_t *n_out, uint32_t *total_out)
 {
     vdog_sd_dir_t d;
+    vdog_sd_stats_t st0, st1;
+    uint64_t extra;
     uint32_t seen = 0u, kept = 0u, total = 0u;
     int rc;
 
@@ -3995,7 +4145,19 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
         }
         S->budget_left -= 1ull;
         memset(&de, 0, sizeof(de));
+        (void)vdog_sd_stats(S->sd, &st0);
         rc = vdog_sd_dir_read(S->sd, &d, &de, &found);
+        (void)vdog_sd_stats(S->sd, &st1);
+        /* [R5-7] bill EVERY raw driver entry the core filtered inside
+         * this one public call, not merely the public call itself.        */
+        extra = st1.dir_entries - st0.dir_entries;
+        if (extra > 1ull) {
+            if (S->budget_left < extra - 1ull) {
+                (void)vdog_sd_dir_close(S->sd, &d);
+                return VDOG_ERR_SALVAGE_BUDGET;
+            }
+            S->budget_left -= extra - 1ull;
+        }
         if (rc != VDOG_OK) {
             (void)vdog_sd_dir_close(S->sd, &d); /* closed before ANY action */
             return rc;
@@ -4047,6 +4209,12 @@ static int sal_manifest_survives(sal_t *S, const char *clip_id,
     if (rc != VDOG_OK) {
         return rc;
     }
+    /* [R5-7] these are MEDIA stats and the catalog's manifest probe is
+     * real card work: every one of them pays like any other op.           */
+    if (S->budget_left < 3ull) {
+        return VDOG_ERR_SALVAGE_BUDGET; /* two stats + the manifest probe   */
+    }
+    S->budget_left -= 3ull;
     /* [R1-9] both finals must be FILES at the declared sizes BEFORE a row
      * is journalled or the watermark advances: a manifest whose media is
      * gone is not a surviving clip, it is an inconsistency.                */
@@ -4309,15 +4477,61 @@ static int sal_rotate(sal_t *S)
             return rc;
         }
         if (pe != 0u) {
-            (void)sal_remove_ok(S->sd, bak); /* retired copies die at commit */
-            rc = vdog_sd_rename(S->sd, park, bak);
+            /* [R5-1] INDUCTION-SAFE parks. The max durable reservation on
+             * disk may NEVER decrease before the replacement journal
+             * commits, for ANY number of consecutive interruptions: an
+             * existing park is unlinked ONLY when its max order is
+             * dominated by a copy that survives this rotation, and slot 9
+             * is never deleted, only parked ([R3-3] holds at any N).     */
+            uint8_t be = 0u;
+            sal_wm_t w9, wo, wb;
+
+            rc = sal_stat(S->sd, bak, &be, NULL, NULL);
             if (rc != VDOG_OK) {
                 return rc;
             }
-        }
-        rc = vdog_sd_rename(S->sd, from, park);
-        if (rc != VDOG_OK) {
-            return rc;
+            memset(&w9, 0, sizeof(w9));
+            rc = sal_fold_order(S, from, &w9);
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            memset(&wo, 0, sizeof(wo));
+            rc = sal_fold_order(S, park, &wo);
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            memset(&wb, 0, sizeof(wb));
+            if (be != 0u) {
+                rc = sal_fold_order(S, bak, &wb);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+            }
+            if (w9.max_order >= wo.max_order &&
+                w9.max_order >= wb.max_order) {
+                (void)sal_remove_ok(S->sd, bak); /* dominated by slot 9  */
+                rc = vdog_sd_rename(S->sd, park, bak);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+            } else if (wo.max_order >= wb.max_order) {
+                (void)sal_remove_ok(S->sd, bak); /* dominated by the park */
+                rc = vdog_sd_rename(S->sd, from, bak);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+            } else {
+                (void)sal_remove_ok(S->sd, park); /* dominated by .bak    */
+                rc = vdog_sd_rename(S->sd, from, park);
+                if (rc != VDOG_OK) {
+                    return rc;
+                }
+            }
+        } else {
+            rc = vdog_sd_rename(S->sd, from, park);
+            if (rc != VDOG_OK) {
+                return rc;
+            }
         }
         ++S->rep->journal_archived; /* beyond ten the oldest is dropped      */
     }
@@ -4431,6 +4645,7 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
                 (void)sal_remove_ok(S->sd, tmp);
                 return rc;
             }
+            ++S->rebuilt_rows; /* [R5-2] REAL progress this call           */
             (void)memcpy(prev_id, g_sel[i].name, sizeof(prev_id));
             prev_order = g_sel[i].order;
             if (have_manifest == 0u || g_sel[i].order > max_manifest) {
@@ -4502,7 +4717,12 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
     S->rows_valid = 0u;
     S->cat->next_order = (wm->have != 0u) ? wm->max_order + 1ull : 0ull;
     S->cat->have_order = (wm->have != 0u) ? 1u : 0u;
+    S->sal->swap_done = 1u; /* [R5-2] the swap COMMITTED: retries drain    *
+                             * fixations only, never re-spend an attempt.  */
     S->rep->catalog_rebuilt = 1u;
+    if (S->sal != NULL) {
+        S->sal->rebuilt_ever = 1u; /* [R5-2] survives a resumed FINISH    */
+    }
     *rebuilt = 1u;
     return VDOG_OK;
 }
@@ -4563,7 +4783,7 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
         rc = sal_page_at(S, clips, g_ents,
                          (uint32_t)(sizeof(g_ents) / sizeof(g_ents[0])),
                          S->sal->cursor_key, S->sal->have_key, &n, &total,
-                         &missed, NULL);
+                         &missed, NULL, (S->sal->have_key != 0u) ? 1u : 0u);
         if (rc != VDOG_OK) {
             return rc;
         }
@@ -4650,7 +4870,8 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
                 }
                 if (survives != 0u) {
                     sal_fold_claim(wm, order);
-                    if (S->rep->journal_exists == 0u) {
+                    if (S->rep->journal_exists == 0u &&
+                        S->sal->journal_state != 1u) {
                         S->sal->need_reconcile = 1u; /* (b) absent journal   */
                     }
                 }
@@ -4664,9 +4885,11 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
             }
             {
                 vdog_salvage_candidate_t *cc;
+                int rep_idx;
 
                 if (S->rep->n_candidates < cap_lim) {
                     cc = &S->rep->candidate[S->rep->n_candidates];
+                    rep_idx = (int)S->rep->n_candidates;
                 } else {
                     /* [R3-2] a FULL REPORT is not a full card: max_candidates
                      * bounds the SUMMARY ARRAY only. The sweep keeps acting
@@ -4674,9 +4897,10 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
                      * stalls on the same clip forever.                     */
                     memset(&g_scand, 0, sizeof(g_scand));
                     cc = &g_scand;
+                    rep_idx = -1; /* [R5-4] no report row, no pointer test */
                 }
                 rc = sal_act_dir(S, g_ents[i].name, tomb, &g_rows[i], cc,
-                                 wm);
+                                 rep_idx, wm);
                 if (cc->quarantined != 0u) {
                     ++S->rep->clips_quarantined;
                 } else if (cc->preserved != 0u) {
@@ -4729,6 +4953,7 @@ static int sal_journal_probe(sal_t *S, sal_wm_t *wm, uint8_t *need)
         S->journal_bytes = 0ull;
     }
     S->rep->journal_exists = (exists != 0u) ? 1u : 0u;
+    S->sal->journal_state = (exists != 0u) ? 1u : 2u; /* [R5-2]           */
     if (exists != 0u) {
         rc = sal_fold_order(S, path, wm);
         if (rc != VDOG_OK) {
@@ -4878,19 +5103,34 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
             S->sal->have_key = 0u;
             break;
         case SAL_PH_RECONCILE:
-            if (S->sal->need_reconcile != 0u && S->sal->reconcile_left > 0u) {
-                uint8_t rebuilt = 0u;
+            if (S->sal->need_reconcile != 0u) {
+                if (S->sal->swap_done == 0u) {
+                    uint8_t rebuilt = 0u;
 
-                --S->sal->reconcile_left;
-                rc = sal_rebuild(S, wm, &rebuilt);
-                if (rc != VDOG_OK) {
-                    /* [B2-3] the tmp is discarded and the OLD journal stays
-                     * authoritative: the pass reports the journal failure,
-                     * with the card's own answer kept as first_error.      */
-                    if (S->rep->first_error == VDOG_OK) {
-                        S->rep->first_error = rc;
+                    if (S->sal->reconcile_left == 0u) {
+                        if (S->rep->first_error == VDOG_OK) {
+                            S->rep->first_error = VDOG_ERR_SALVAGE_JOURNAL;
+                        }
+                        return VDOG_ERR_SALVAGE_JOURNAL;
                     }
-                    return VDOG_ERR_SALVAGE_JOURNAL;
+                    rc = sal_rebuild(S, wm, &rebuilt);
+                    if (rc == VDOG_ERR_SALVAGE_BUDGET &&
+                        S->rebuilt_rows != 0u) {
+                        /* [R5-2] the swap made REAL progress: a byte-budget
+                         * stop is RESUMABLE on the same instance — never a
+                         * journal fault, never a burned rebuild attempt.   */
+                        return VDOG_ERR_SALVAGE_BUDGET;
+                    }
+                    --S->sal->reconcile_left; /* a REAL attempt was spent   */
+                    if (rc != VDOG_OK) {
+                        /* [B2-3] the tmp is discarded and the OLD journal
+                         * stays authoritative: the pass reports the journal
+                         * failure, card's own answer kept as first_error.  */
+                        if (S->rep->first_error == VDOG_OK) {
+                            S->rep->first_error = rc;
+                        }
+                        return VDOG_ERR_SALVAGE_JOURNAL;
+                    }
                 }
                 /* [R3-5][R4-3] the truthful ledger committed: complete
                  * every deferred fixation NOW — publish, journal row and
@@ -4903,11 +5143,13 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                 if (S->sal->n_defer != 0u) {
                     uint8_t d;
 
-                    for (d = 0u; d < S->sal->n_defer; ++d) {
+                    for (d = S->sal->defer_cursor;
+                         d < S->sal->n_defer; ++d) {
                         sal_ent_t one;
                         sal_row_t drow;
                         vdog_salvage_candidate_t scratch;
                         vdog_salvage_candidate_t *cc;
+                        int rep_idx;
 
                         (void)strncpy(one.name, S->sal->defer_id[d],
                                       sizeof(one.name) - 1u);
@@ -4923,12 +5165,14 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                         if (S->sal->defer_row[d] <
                             (uint8_t)S->rep->n_candidates) {
                             cc = &S->rep->candidate[S->sal->defer_row[d]];
+                            rep_idx = (int)S->sal->defer_row[d];
                         } else {
                             memset(&scratch, 0, sizeof(scratch));
                             cc = &scratch;
+                            rep_idx = -1; /* [R5-4] plain index, no games  */
                         }
                         rc = sal_act_dir(S, S->sal->defer_id[d], 0u, &drow,
-                                         cc, wm);
+                                         cc, rep_idx, wm);
                         if (rc != VDOG_OK) {
                             /* [R4-3] any fault — budget, IO, archive full —
                              * keeps the queue queued: the pass fails and
@@ -4955,8 +5199,12 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                         } else if (cc->published != 0u) {
                             ++S->rep->clips_recovered;
                         }
+                        /* [R5-2] this fixation is DISCHARGED: a resumed
+                         * drain continues PAST it, never from the head.   */
+                        S->sal->defer_cursor = (uint8_t)(d + 1u);
                     }
                     S->sal->n_defer = 0u;
+                    S->sal->defer_cursor = 0u;
                 }
                 S->sal->need_reconcile = 0u; /* [R4-3] owed-until-drained    */
             }
@@ -4970,6 +5218,20 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                 }
                 return VDOG_ERR_SALVAGE_JOURNAL;
             }
+            if (S->sal->defer_failed != 0u) {
+                /* [R5-2][R5-4] the debt queue OVERFLOWED earlier in this
+                 * same pass: the truthful rebuild retired the lying rows,
+                 * yet the clips the queue dropped still owe fixation —
+                 * they were never even queued. Re-sweep ACT: fixed dirs
+                 * answer from the candidate table (no re-action, no
+                 * re-charge), the missed ones queue and drain now. The
+                 * ledger resets so a SECOND overflow still fails closed.  */
+                S->sal->defer_failed = 0u;
+                S->sal->phase = SAL_PH_ACT;
+                S->sal->cursor = 0u;
+                S->sal->have_key = 0u;
+                break;
+            }
             S->sal->phase = SAL_PH_FINISH;
             break;
         default:
@@ -4980,12 +5242,36 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
 
 static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
 {
+    if (S->sal != NULL && S->sal->rebuilt_ever != 0u) {
+        rep->catalog_rebuilt = 1u; /* [R5-2] committed EARLIER in the pass */
+    }
     if (rc == VDOG_ERR_SALVAGE_BUDGET) {
         rep->resumed = 1u;   /* [R1-5] incomplete: the mount stays refused  */
         rep->budget_hit = 1u;
         rep->mount_allowed = 0u;
         if (rep->first_error == VDOG_OK) {
             rep->first_error = rc;
+        }
+        return;
+    }
+    if (rc == VDOG_ERR_SALVAGE_DEFER_FULL) {
+        /* [R5-4] owed fixation, never silent: the mount stays refused and
+         * the debt code is distinct from BOTH completion and the full
+         * archive's VDOG_ERR_SALVAGE_QUARANTINE_FULL.                     */
+        rep->mount_allowed = 0u;
+        rep->resumed = 0u;
+        rep->budget_hit = 0u;
+        if (rep->first_error == VDOG_OK) {
+            rep->first_error = rc;
+        }
+        if (rep->clips_recovered != 0u || rep->clips_quarantined != 0u ||
+            rep->catalog_rebuilt != 0u || rep->tombstones_replayed != 0u ||
+            rep->media_truncations != 0u) {
+            rep->verdict = VDOG_SALVAGE_VERDICT_RECOVERED;
+        } else if (rep->candidates_total != 0u) {
+            rep->verdict = VDOG_SALVAGE_VERDICT_UNRECOVERABLE;
+        } else {
+            rep->verdict = VDOG_SALVAGE_VERDICT_CLEAN;
         }
         return;
     }
@@ -5022,7 +5308,7 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
         rep->mount_allowed = 0u;
         if (rep->first_error == VDOG_OK) {
             rep->first_error = (S->sal->defer_failed != 0u)
-                ? VDOG_ERR_SALVAGE_QUARANTINE_FULL
+                ? VDOG_ERR_SALVAGE_DEFER_FULL /* [R5-4] NOT the archive cap */
                 : VDOG_ERR_SALVAGE_JOURNAL;
         }
     }
@@ -5086,12 +5372,22 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
              * USABLE, which the catalog itself signals with VDOG_OK.     */
             const int irc = vdog_catalog_init(cat, sd,
                                               cfg->storage_prefix);
-            if (irc != VDOG_OK) {
+            if (irc != VDOG_OK &&
+                !(irc == VDOG_ERR_CAT_SCAN_INCOMPLETE &&
+                  cat->sd == sd && cat->prefix[0] != '\0' &&
+                  cat->have_order == 0u)) {
                 report->verdict = VDOG_SALVAGE_VERDICT_STORAGE_FAULT;
                 report->mount_allowed = 0u;
                 report->first_error = irc;
                 return irc;
             }
+            /* [R5-8] VDOG_ERR_CAT_SCAN_INCOMPLETE with a BOUND catalog and
+             * no reservation claim is the seed's own DEFERRAL (lazy
+             * re-seed above the scan limit, vdog_catalog.c: the binding
+             * stands and have_order==0): salvage's broader scan owns the
+             * reseed from here. Rejected roots, invalid arguments and
+             * genuine I/O faults still fail fast above with the primary
+             * error preserved [R4-11].                                     */
         }
         if (rc != VDOG_OK) {
             report->verdict = VDOG_SALVAGE_VERDICT_STORAGE_FAULT;
@@ -5121,6 +5417,10 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->tomb_have = 0u; /* [R2-6]                                       */
         sal->n_defer = 0u;   /* [R3-5] no fixations owed yet                */
         sal->defer_failed = 0u; /* [R4-4] fresh queue, fresh ledger     */
+        sal->swap_done = 0u;    /* [R5-2] no committed swap yet            */
+        sal->journal_state = 0u; /* [R5-2] unknown until THIS pass probes   */
+        sal->rebuilt_ever = 0u;  /* [R5-2] fresh pass, fresh ledger         */
+        sal->defer_cursor = 0u; /* [R5-2] the drain starts at the head     */
         sal->vf_active = 0u; /* [R3-2] no verifier progress to resume        */
         sal->reconcile_left = SAL_RECONCILE_MAX;
         sal->started = 1u;
@@ -5155,6 +5455,12 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
     sal->busy = 0u;
     sal->watermark = wm.max_order;
     sal->have_order = wm.have;
+    if (rc == VDOG_OK && sal->defer_failed != 0u) {
+        /* [R5-4] a pass that OWES a fixation it could not queue has NOT
+         * completed: the caller sees the distinct debt code with the
+         * mount refused — never VDOG_OK, never the quarantine cap.        */
+        rc = VDOG_ERR_SALVAGE_DEFER_FULL;
+    }
     sal_finish_report(&S, report, rc);
     if (rc == VDOG_OK && sal->dry_run == 0u &&
         report->verdict != VDOG_SALVAGE_VERDICT_CLEAN) {
