@@ -229,6 +229,39 @@ typedef struct {
     uint32_t sel_skip;    /* [R7-2] page offset when the scan paused       */
     uint32_t sel_k;       /* [R7-2] batch entries held in g_sel            */
     uint32_t sel_i;       /* [R7-2] entry index inside the paused page     */
+    /* [R8-3] the rebuild SELECTION listing parks across budget stops:
+     * the open handle AND the exact enumeration position survive, so
+     * equal grants advance strictly forward instead of restarting the
+     * same directory listing at entry zero.                              */
+    uint8_t  rp_open;     /* a selection listing is PAUSED below          */
+    vdog_sd_dir_t rp_d;
+    char     rp_dir[VDOG_SD_PATH_MAX];
+    uint32_t rp_skip;     /* the listing's skip window when it paused      */
+    uint32_t rp_seen;     /* raw entries already consumed in this window   */
+    uint32_t rp_kept;     /* ents[] slots already filled                    */
+    uint32_t rp_total;    /* running total for the caller                   */
+    /* [R8-1] the journal probe is RESUMABLE: each paid phase records its
+     * completion; until probe_done stands, every resume re-enters the
+     * probe so a first-call BUDGET stop can never skip the archive scan,
+     * the residue check or the rebuild obligation they discovered.       */
+    uint8_t  probe_done;
+    uint8_t  jp_fold;     /* live-journal watermark fold paid              */
+    uint8_t  jp_suspect;  /* [R8-1] that fold saw a claim-less line        */
+    uint8_t  jp_health;   /* journal health scan paid                      */
+    uint8_t  jp_damaged;  /* [R8-1] health facts persist for replay        */
+    uint8_t  jp_torn;     /*     onto every resumed call's fresh report    */
+    uint8_t  jp_res_i;    /* next residue slot (0..4)                      */
+    uint8_t  jp_arch_i;   /* next archive slot (0..10)                     */
+    uint64_t journal_bytes_saved; /* [R8-7] the size persists: a RESUMED
+                                   * pass still charges real journal bytes */
+    uint8_t  rb_rotated;  /* [R8-8] this swap already paid sal_rotate(): a
+                           * failed final rename retries the rename ONLY   */
+
+    uint8_t  rb_chain_i;  /* [R8-8] sal_rotate shift-loop resume: the slot
+                           * whose rename last failed (8..0), 255 = the
+                           * chain completed and only the idempotent
+                           * journal move stands                          */    uint8_t  pg_past;     /* [R8-3] key already passed at the park point   */
+    uint8_t  pg_mode;     /* [R8-3] which sweep owns the park (token)      */
     uint32_t sweep_ei;    /* [R7-5] entry index inside the paused sweep    */
     char     sweep_rk[VDOG_SD_NAME_MAX]; /* the page key sweep_ei belongs to */
     uint8_t  sweep_rk_valid;             /* the pair above is a REAL pause  */

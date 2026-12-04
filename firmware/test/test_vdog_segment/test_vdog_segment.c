@@ -716,6 +716,14 @@ void test_sal_r5_healthy_census_scales_linearly(void);
 void test_sal_r6_order0_reservation_survives_rotation(void);
 void test_sal_r6_slot9_winner_vacates_slot9_for_the_shift(void);
 void test_sal_r6_rebuild_grant_parks_the_tmp(void);
+void test_sal_r8_probe_resumes_after_budget(void);
+void test_sal_r8_reopen_failure_restarts_selection(void);
+void test_sal_r8_starved_listing_advances_forward(void);
+void test_sal_r8_foreign_session_invalidates_caches(void);
+void test_sal_r8_torn_part_repair_with_parked_root(void);
+void test_sal_r8_filtered_entries_billed(void);
+void test_sal_r8_resumed_journal_charge_is_honest(void);
+void test_sal_r8_rebuild_rotates_once(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
 void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
 void test_sal_r6_intraframe_hop_fault_fails_closed(void);
@@ -1012,6 +1020,14 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r6_order0_reservation_survives_rotation)                                          \
     X(test_sal_r6_slot9_winner_vacates_slot9_for_the_shift)                                      \
     X(test_sal_r6_rebuild_grant_parks_the_tmp)                                                   \
+    X(test_sal_r8_probe_resumes_after_budget)                                                    \
+    X(test_sal_r8_reopen_failure_restarts_selection)                                             \
+    X(test_sal_r8_starved_listing_advances_forward)                                              \
+    X(test_sal_r8_foreign_session_invalidates_caches)                                            \
+    X(test_sal_r8_torn_part_repair_with_parked_root)                                             \
+    X(test_sal_r8_filtered_entries_billed)                                                       \
+    X(test_sal_r8_resumed_journal_charge_is_honest)                                              \
+    X(test_sal_r8_rebuild_rotates_once)                                                          \
     X(test_sal_r6_frame0_and_second_clip_digests_true)                                           \
     X(test_sal_r6_deferred_row_reevaluated_not_stale_ok)                                         \
     X(test_sal_r6_intraframe_hop_fault_fails_closed)                                             \

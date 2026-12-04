@@ -753,6 +753,12 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         FFS_final_truncate_violations++; /* [S1.7] immutable-name truncate   */
         return VDOG_SD_DRV_DENIED;
     }
+    if (open_dir_hit(n->path) != 0) { /* [S1.7 R8-5] mutation under a live
+                                       * dir handle: the driver's ancestor
+                                       * rule refuses it                    */
+        FFS_dir_mutate_violations++;
+        return VDOG_SD_DRV_DENIED;
+    }
     if (size > node_cap(n) && try_grow(n, size) == 0u) {
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
