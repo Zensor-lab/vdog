@@ -724,6 +724,13 @@ void test_sal_r6_unreadable_claim_disagreement_is_ambiguous(void);
 void test_sal_r6_healthy_census_beyond_table_converges_billed(void);
 void test_sal_r6_ready_boot_first_reserve_immediate(void);
 void test_sal_r6_deferred_seed_first_reserve_lands(void);
+void test_sal_r7_failed_swap_retry_emits_each_clip_once(void);
+void test_sal_r7_selection_pause_advances_and_tmp_is_durable(void);
+void test_sal_r7_five_conflicts_all_discharged_before_ready(void);
+void test_sal_r7_repair_in_later_window_completes(void);
+void test_sal_r7_dir_billing_edge_and_filtered_progress(void);
+void test_sal_r7_orphan_tmp_mandates_rebuild(void);
+void test_sal_r7_claim_free_ready_first_reserve_zero(void);
 void test_sal_r5_scan_incomplete_seed_still_recovers(void);
 void test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume(void);
 void test_sal_r4_defer_overflow_refuses_mount_then_converges(void);
@@ -1013,6 +1020,13 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r6_healthy_census_beyond_table_converges_billed)                                  \
     X(test_sal_r6_ready_boot_first_reserve_immediate)                                            \
     X(test_sal_r6_deferred_seed_first_reserve_lands)\
+    X(test_sal_r7_failed_swap_retry_emits_each_clip_once)\
+    X(test_sal_r7_selection_pause_advances_and_tmp_is_durable)\
+    X(test_sal_r7_five_conflicts_all_discharged_before_ready)\
+    X(test_sal_r7_repair_in_later_window_completes)\
+    X(test_sal_r7_dir_billing_edge_and_filtered_progress)\
+    X(test_sal_r7_orphan_tmp_mandates_rebuild)\
+    X(test_sal_r7_claim_free_ready_first_reserve_zero)\
     X(test_sal_r5_scan_incomplete_seed_still_recovers)                                                            \
     X(test_sal_r3_dry_run_zero_mutations_all_shapes)                                  \
     X(test_sal_r3_dry_run_ready_never_mounts)                                         \

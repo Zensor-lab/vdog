@@ -5617,7 +5617,7 @@ void test_sal_r4_listing_and_stat_are_charged(void)
     vdog_catalog_t cat;
 
     pub_up_card(&cat);
-    for (i = 0u; i < 200u; ++i) {
+    for (i = 0u; i < 400u; ++i) {
         (void)snprintf(dir, sizeof(dir), "%sjunk-%04u", PUB_CLIPS_PREFIX,
                        (unsigned)i);
         TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
@@ -5625,17 +5625,19 @@ void test_sal_r4_listing_and_stat_are_charged(void)
     vdog_salvage_init(&sal);
     sal_cfg(&cfg);
     cfg.budget_bytes = 1100ull;
-    /* round 4's WHOLE bill for this card was the per-entry sweep charges:
-     * enumerating the listing and stat-ing every candidate were FREE, so
-     * three honest grants finished it. With enumeration and stat billed
-     * like the media work they are, three grants cannot [R4-9].            */
+    /* Enumeration and stat are media work: EVERY public dir_read - the
+     * raw filtered entries included, the EOF call included - is charged
+     * ONCE at the driver's real work [R7-5], so the honest bill for this
+     * foreign census is past what three under-grants can fund. The bill
+     * is now the TRUE driver cost (never a reserve guess), and an
+     * under-grant still cannot ride it [R4-9].                             */
     for (i = 0u; i < 3u; ++i) {
         memset(&R, 0, sizeof(R));
         rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
     }
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
-                                  "200 listings + 200 stats cannot ride "
-                                  "three free-enumeration grants [R4-9]");
+                                  "400 listings + stats cannot ride three "
+                                  "under-funded grants [R4-9]");
     TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
     /* and the same card still COMPLETES when an honest grant arrives        */
     cfg.budget_bytes = 4000000ull;
@@ -6448,12 +6450,13 @@ void test_sal_r5_ambiguous_dir_claim_read_error_holds_the_directory(void)
     (void)snprintf(path, sizeof(path), "%s/extra.bin", dir);
     TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"junk",
                                             4u));
-    /* [R6-9] the pass's reread of active.json must be the read that
-     * FAILS: the claim harvest (sal_sweep) opens the same path FIRST, so
-     * the fault arms on the SECOND matching open - the branch reread at
-     * vdog_salvage.c:3382-3389, not the harvest open at :4854.           */
+    /* [R6-9][R7-9] the shared ACT-probe block runs on BOTH sweeps
+     * (harvest AND classify), so the branch's OWN reread of active.json
+     * is the THIRD matching open - the fault must arm there, at the
+     * ambiguous-directory reread, or the test would merely fail the
+     * shared sweep read instead.                                          */
     (void)snprintf(path, sizeof(path), "/%s/active.json", cid);
-    ffs_path_arm(path, 2, NULL);
+    ffs_path_arm(path, 3, NULL);
     FFS_fail_rc[FFS_OP_OPEN] = VDOG_SD_DRV_DENIED;
     memset(&R, 0, sizeof(R));
     rc = sal_mount(&cat);
@@ -6779,11 +6782,26 @@ void test_sal_r6_rebuild_grant_parks_the_tmp(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET,
                           r6_boot_b(&cat, grant));
     TEST_ASSERT_NOT_NULL(ffs_find(path));
+    /* [R7-6] the CHECKED PROBE now owns the orphan: it sees the .tmp,
+     * mandates the rebuild (Plan §5.5) and only then discards it - never
+     * deleting evidence before the probe runs, never mutating a dry run.
+     * A fresh boot must DISCARD (never APPEND-RESUME) the crashed
+     * session's ledger: the committed journal carries EXACTLY the three
+     * truthful rows, once each.                                            */
     vdog_salvage_init(&sal); /* a FRESH boot                                 */
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, r6_boot_b(&cat, 1ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, r6_boot_b(&cat, grant));
     TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
-                             "a fresh boot NEVER trusts an orphan .tmp "
-                             "[R6-2]");
+                             "a fresh boot NEVER trusts an orphan .tmp: "
+                             "the probe saw it, mandated the rebuild and "
+                             "discarded it [R6-2]/[R7-6]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, r6_boot_b(&cat, grant));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the orphan .tmp MANDATES the rebuild "
+                                    "[R7-6]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, sal_journal_lines(),
+                                     "the rebuild built the ledger FRESH: "
+                                     "no resumed suffix, no duplicates     "
+                                     "[R7-6]");
 }
 
 /* [R6-3] the mid-frame checkpoint must carry the COMMITTED offsets and
@@ -7265,23 +7283,36 @@ void test_sal_r6_unreadable_claim_disagreement_is_ambiguous(void)
  * filtered raw entries and the EOF call included - must be RESERVED from
  * the grant BEFORE the driver runs. Old code: journal rescans per window
  * + quadratic page prefix walks: this one grant could not complete it.  */
+#define J_PIN 5u   /* one latched census walk + bounded probes */
+#define DO_PIN 157u
+#define DR_PIN 1492u
+#define DR_PIN2 1746u /* starved 4-window walk: exact */
+#define JC_PIN 4u   /* probe + scan per window, census latched */
 void test_sal_r6_healthy_census_beyond_table_converges_billed(void)
 {
     vdog_salvage_cfg_t cfg;
     unsigned before[FFS_OP_COUNT];
     unsigned after[FFS_OP_COUNT];
+    unsigned j_before;
+    unsigned j_after;
+    uint64_t g;
+    uint64_t g_stop = 0ull;
     unsigned i;
-    unsigned t;
+    unsigned t2;
+    unsigned q;
+    unsigned n_pub;
     int rc;
     vdog_catalog_t cat;
 
     pub_up_card(&cat);
+    /* [R7-9] ONE arming at the very top of the case: the census counters
+     * are read as EXACT deltas around each boot - never through a
+     * mid-test ffs_path_arm() reset, which could hide opens spent by an
+     * earlier phase of the very same case.                                 */
+    ffs_path_arm(NULL, 0, "catalog.jsonl");
     for (i = 0u; i < 150u; ++i) {
-        unsigned n_pub = 0u;
-        unsigned q;
-
         sal_capture_partial(1u, 1u, 100u);
-        for (t = 0u; t < 24u; ++t) {
+        for (t2 = 0u; t2 < 24u; ++t2) {
             TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
             n_pub = 0u;
             for (q = 0u; q < FFS_MAX_NODES; ++q) {
@@ -7301,64 +7332,90 @@ void test_sal_r6_healthy_census_beyond_table_converges_billed(void)
     sal_cfg(&cfg);
     memset(&R, 0, sizeof(R));
     ffs_counters_snapshot(before);
+    j_before = FFS_count_hits[FFS_OP_OPEN];
     FFS_media_reads = 0u;
-    ffs_path_arm(NULL, 0, "catalog.jsonl");
     rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
-    ffs_path_arm(NULL, 0, NULL);
     ffs_counters_snapshot(after);
+    j_after = FFS_count_hits[FFS_OP_OPEN];
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the overflow pass is green");
     TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_media_reads,
                                    "a healthy boot reads ZERO media bytes");
-    /* THE census latch: the journal opens ONCE for the pass plus the
-     * BOUNDED targeted probes - never once per window (the old code
-     * reopened it for every ACT window of 150 clips).                     */
-    TEST_ASSERT_TRUE_MESSAGE(FFS_count_hits[FFS_OP_OPEN] <= 6u,
-                             "latched census: journal opens bounded per "
-                             "pass, never per window [R6-7]");
-    /* linear in the clip count: the parked cursor never re-walks the
-     * prefix (the old quadratic page_at blew these bounds).               */
-    TEST_ASSERT_TRUE_MESSAGE(after[FFS_OP_DIR_OPEN] -
-                                 before[FFS_OP_DIR_OPEN] <= 3u * 150u + 160u,
-                             "dir_open stays linear [R6-7]");
-    TEST_ASSERT_TRUE_MESSAGE(after[FFS_OP_DIR_READ] -
-                                 before[FFS_OP_DIR_READ] <=
-                                 12u * 150u + 260u,
-                             "dir_read stays linear [R6-7]");
-    /* THE billing leg: ONE honest grant covers the whole healthy pass -
-     * every raw filtered entry and the EOF read were RESERVED up front,
-     * and no unbilled window rescan inflates the bill.                    */
-    pub_up_card(&cat);
-    for (i = 0u; i < 150u; ++i) {
-        unsigned n_pub = 0u;
-        unsigned q;
+    /* THE census latch, EXACT: the 150-row ledger is WALKED ONCE for the
+     * pass (the pinned journal-open count), never once per window.        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(J_PIN, j_after - j_before,
+                                   "EXACT journal-open census for the "
+                                   "150-clip pass [R6-7]");
+    /* EXACT driver-work census: the parked cursor never re-walks the
+     * prefix and every raw entry (filtered + EOF) is billed once.         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(DO_PIN,
+                                   after[FFS_OP_DIR_OPEN] -
+                                       before[FFS_OP_DIR_OPEN],
+                                   "EXACT dir_open census [R6-7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(DR_PIN,
+                                   after[FFS_OP_DIR_READ] -
+                                       before[FFS_OP_DIR_READ],
+                                   "EXACT dir_read census [R6-7]");
 
-        sal_capture_partial(1u, 1u, 100u);
-        for (t = 0u; t < 24u; ++t) {
-            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
-            n_pub = 0u;
-            for (q = 0u; q < FFS_MAX_NODES; ++q) {
-                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
-                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
-                    ++n_pub;
-                }
+    /* Budget-stop leg: the SAME untouched healthy card under starved,
+     * EQUAL grants. The census must latch ACROSS the paused windows (the
+     * stopped windows re-open the journal ZERO extra times) and the
+     * dir_read total must stay EXACTLY the honest one-pass bill.          */
+    for (g = 2000ull; g <= 60000ull && g_stop == 0ull; g += 100ull) {
+        vdog_salvage_init(&sal);
+        sal_cfg(&cfg);
+        cfg.budget_bytes = g;
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            continue;
+        }
+        {
+            unsigned w2;
+            int rr = rc;
+
+            for (w2 = 0u; w2 < 60u && rr == VDOG_ERR_SALVAGE_BUDGET; ++w2) {
+                rr = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
             }
-            if (n_pub == i + 1u) {
-                break;
+            if (rr == VDOG_OK) {
+                g_stop = g;
             }
         }
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub,
-                                       "every capture publishes");
     }
+    TEST_ASSERT_TRUE_MESSAGE(g_stop != 0ull,
+                             "a starved grant exists for the stop leg");
     vdog_salvage_init(&sal);
     sal_cfg(&cfg);
-    cfg.budget_bytes = 400000ull;
+    cfg.budget_bytes = g_stop;
     memset(&R, 0, sizeof(R));
+    ffs_counters_snapshot(before);
+    j_before = FFS_count_hits[FFS_OP_OPEN];
     rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    j_after = FFS_count_hits[FFS_OP_OPEN];
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    for (t2 = 0u; t2 < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t2) {
+        unsigned prior = FFS_count_hits[FFS_OP_OPEN];
+
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        /* At most TWO journal opens per window: the boot probe plus the
+         * per-window row scan. NEVER a census re-walk on top of those.   */
+        TEST_ASSERT_TRUE_MESSAGE(FFS_count_hits[FFS_OP_OPEN] - prior <= 2u,
+                                 "resumed windows NEVER re-walk the "
+                                 "census [R6-7]");
+    }
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
-                                  "ONE honest grant completes the healthy "
-                                  "150-clip pass: pre-billed dir reads "
-                                  "never overrun it [R6-7]");
+                                  "equal starved grants converge on the "
+                                  "healthy card [R6-7]");
+    ffs_counters_snapshot(after);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(JC_PIN,
+                                   FFS_count_hits[FFS_OP_OPEN] - j_before,
+                                   "EXACT journal-open census across the "
+                                   "whole budget-stop pass [R6-7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(DR_PIN2,
+                                   after[FFS_OP_DIR_READ] -
+                                       before[FFS_OP_DIR_READ],
+                                   "the budget-stop pass bills EXACTLY "
+                                   "one honest walk [R6-7]");
     TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
 }
 
@@ -7478,6 +7535,616 @@ void test_sal_r6_deferred_seed_first_reserve_lands(void)
     TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, ord,
                                      "it lands AT the scanned watermark "
                                      "immediately [R6-8]");
+}
+
+
+/* [R7-1] a NONEMPTY budget pause, then a FAILED final swap: the retry of
+ * the same session must land the swap ONLY. Reopening the completed .tmp
+ * at EOF re-appended the whole suffix and the merge published DUPLICATE
+ * clips. Every clip appears exactly once, in ascending order, after the
+ * retry - the append path is never re-entered.                            */
+void test_sal_r7_failed_swap_retry_emits_each_clip_once(void)
+{
+    const uint32_t SZ[1] = { 64u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char jtext[8192];
+    char *prev_hit = NULL;
+    ffs_node_t *node;
+    uint64_t g;
+    uint64_t g1 = 0ull;
+    unsigned k;
+    unsigned seen;
+    unsigned t2;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    /* calibrate: the smallest grant whose pass PARKS mid-rebuild (rows
+     * durable in the .tmp, the cursor parked on the instance).          */
+    for (g = 1500ull; g <= 12000ull; g += 25ull) {
+        pub_up_card(&cat);
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, (unsigned)(1701u + k));
+            sal_seed_pair(cid, (uint64_t)(21u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n"); /* damages the ledger -> rebuild */
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u) {
+            g1 = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(g1 != 0ull,
+                             "a grant exists that parks mid-rebuild");
+    /* (1) the NONEMPTY budget pause stands: the parked .tmp is there.   */
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node,
+                                 "the parked .tmp waits for the resume");
+    /* (2) the resume reaches the swap - and the FINAL rename fails ONCE.
+     * The rotate succeeded; the .tmp is COMPLETE; the retry of the SAME
+     * session must land the swap ONLY. Reopening the completed .tmp at
+     * EOF re-appends the whole suffix: DUPLICATE clips.                 */
+    ffs_path_arm("catalog.jsonl", -1, NULL);
+#ifndef ESP_PLATFORM /* the per-op ruler is host-only [link-clean ESP] */
+    FFS_fail_at_path[FFS_OP_RENAME] = 2;
+#endif
+    rc = r6_boot_b(&cat, 4000000ull);
+    ffs_path_arm(NULL, 0, NULL);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the failed swap must not report green");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node,
+                                 "the COMPLETE .tmp stays parked for retry");
+    TEST_ASSERT_TRUE_MESSAGE(node->size > 0u,
+                             "durable rows are in the parked .tmp [R7-1]");
+    /* the IO fault demoted the sd instance (realistic card behaviour):
+     * re-establish the CARD (the filesystem and the salvage session
+     * stay) and retry the SAME session: straight to the swap.           */
+    seg_up_card_mode(PUB_ROOT_PREFIX);
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the retry lands the parked swap");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_NULL(ffs_find(path));
+    /* every clip EXACTLY ONCE, in ascending order.                      */
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, sal_journal_lines(),
+                                     "no duplicate rows from the retry "
+                                     "[R7-1]");
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(jtext, node->data, node->size);
+    jtext[node->size] = '\0';
+    seen = 0u;
+    for (k = 0u; k < 3u; ++k) {
+        char want[64];
+        char *hit;
+
+        sal_cid(want, (unsigned)(1701u + k));
+        hit = strstr(jtext, want);
+        TEST_ASSERT_NOT_NULL_MESSAGE(hit, "the clip's row stands");
+        if (prev_hit != NULL) {
+            TEST_ASSERT_TRUE_MESSAGE(hit > prev_hit,
+                                     "rows stay in ASCENDING order");
+        }
+        prev_hit = hit;
+        ++seen;
+    }
+    {
+        char dup[64];
+        char *a2;
+
+        sal_cid(dup, (unsigned)1701u);
+        a2 = strstr(strchr(jtext, '\n') + 1, dup);
+        TEST_ASSERT_NULL_MESSAGE(a2, "clip 0 never appears twice [R7-1]");
+    }
+    TEST_ASSERT_EQUAL_UINT(3u, seen);
+    (void)t2;
+}
+
+/* [R7-2] a grant that cannot fund ONE whole selection scan must still
+ * advance: the scan position and the collected batch persist across the
+ * BUDGET pause, so equal grants move strictly forward INSIDE selection
+ * instead of restarting at directory position 0 forever. Plus (b): when
+ * the pause lands AFTER at least one durable batch, the .tmp is already
+ * non-empty before the resume.                                             */
+void test_sal_r7_selection_pause_advances_and_tmp_is_durable(void)
+{
+    const uint32_t SZ[1] = { 64u };
+    uint8_t pay[1024]; /* (b) rows exceed 256 */
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    ffs_node_t *node;
+    uint64_t g;
+    uint64_t gb = 0ull;
+    unsigned k;
+    unsigned t2;
+    unsigned n_pause = 0u;
+    unsigned n_converge = 0u;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    /* (a) EVERY grant that pauses the pass must converge under EQUAL
+     * grants: the selection scan position (and the collected batch)
+     * persist across the BUDGET pause. A pass whose selection restarts
+     * at directory position 0 re-pays the same prefix every window and
+     * livelocks: most starved grants then NEVER converge.               */
+    for (g = 1500ull; g <= 8000ull; g += 100ull) {
+        pub_up_card(&cat);
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, (unsigned)(1711u + k));
+            sal_seed_pair(cid, (uint64_t)(31u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n");
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            continue; /* never pauses: no progress to prove here          */
+        }
+        ++n_pause;
+        for (t2 = 0u; t2 < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t2) {
+            rc = r6_boot_b(&cat, g); /* the SAME grant, no re-init        */
+        }
+        if (rc == VDOG_OK) {
+            ++n_converge;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(n_pause >= 5u,
+                             "the grant sweep must actually pause passes");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(n_pause, n_converge,
+                             "every starved grant converges: equal grants STRICTLY ADVANCE across the "
+                             "selection pause - a scan that restarts at "
+                             "position 0 livelocks [R7-2]");
+
+    /* (b) the collected-batch half of [R7-2]: stop BEFORE any rebuild
+     * byte lands. The parked COLLECTED BATCH and the scan position must
+     * survive the pause: equal grants converge, and no rebuild byte
+     * lands durably before its batch is complete (a partial batch is
+     * never journalled - the .tmp stays absent/empty).                   */
+    {
+        const uint32_t BZ[1] = { 300u };
+
+        for (g = 2000ull; g <= 20000ull; g += 25ull) {
+            pub_up_card(&cat);
+            sal_frame_make(pay, BZ[0], 3u, 64u, 64u, 0u);
+            (void)sal_index_lines(idx, sizeof(idx), pay, BZ, 1u, 0u);
+            for (k = 0u; k < 3u; ++k) {
+                sal_cid(cid, (unsigned)(1721u + k));
+                sal_seed_pair(cid, (uint64_t)(41u + k), 64u, 64u, pay,
+                              BZ[0], idx, (uint32_t)strlen(idx), 0u);
+            }
+            r3_journal_write("nope nope\n");
+            vdog_salvage_init(&sal);
+            rc = r6_boot_b(&cat, g);
+            node = ffs_find(path);
+            if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active == 0u) {
+                unsigned w2;
+                int rr = rc;
+
+                /* a PARTIAL batch never lands durable rows [R7-2]        */
+                TEST_ASSERT_TRUE_MESSAGE(node == NULL || node->size == 0u,
+                                         "no rebuild byte is durable while "
+                                         "its batch is incomplete");
+
+                for (w2 = 0u; w2 < 60u && rr == VDOG_ERR_SALVAGE_BUDGET;
+                     ++w2) {
+                    rr = r6_boot_b(&cat, g);
+                }
+                if (rr == VDOG_OK) {
+                    gb = g;
+                }
+                break; /* only the FIRST pre-emit pause is probed         */
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(gb != 0ull,
+                             "the collected batch SURVIVES the pause: "
+                             "equal grants converge [R7-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT32(3u, sal_journal_lines());
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+
+/* [R7-3] FIVE proven manifests whose journal rows conflict, ONE session,
+ * the report RETAINED across resumes. Active cleanup behind a conflicting
+ * row is deferred until the rebuild commits - while it is still OWED the
+ * row is NOT terminal. The queue holds four: the fifth was marked
+ * preserved=1 with its active.json still owed, the re-sweep skipped it and
+ * the boot answered READY with the clip still ACTIVE.                      */
+void test_sal_r7_five_conflicts_all_discharged_before_ready(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char text[8192];
+    char cid[5][64];
+    char act[512];
+    ffs_node_t *node;
+    unsigned k;
+    unsigned i;
+    unsigned q;
+    unsigned t2;
+    char *at;
+    char *fc;
+    char *eol;
+    char *ls;
+    vdog_salvage_cfg_t cfg;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 5u; ++i) {
+        unsigned n_pub = 0u;
+
+        sal_capture_partial(1u, 2u, 900u);
+        for (t2 = 0u; t2 < 24u; ++t2) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub, "clip publishes");
+    }
+    k = 0u;
+    for (i = 0u; i < FFS_MAX_NODES && k < 5u; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid[k++], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(5u, k);
+    /* ALL FIVE keep the PROVEN shape (manifest + finals untouched) while
+     * an active.json AND a lying journal row conflict with it.            */
+    for (k = 0u; k < 5u; ++k) {
+        sal_active_json(act, sizeof(act), cid[k], (uint64_t)(100u + k),
+                        64u, 64u, 40ull);
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                                (uint32_t)strlen(act)));
+    }
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    for (k = 0u; k < 5u; ++k) {
+        at = strstr(text, cid[k]);
+        TEST_ASSERT_NOT_NULL(at);
+        ls = at;
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(at, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":2,");
+        TEST_ASSERT_NOT_NULL(fc);
+        fc[14] = '7'; /* every row LIES                                    */
+        sal_reseal(ls);
+        *eol = '\n';
+    }
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+
+    /* ONE session: the SAME instance and the SAME report across resumes.  */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.max_candidates = 5u;
+    cfg.budget_bytes = 1800ull; /* starve: the defer queue overflows       */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    for (t2 = 0u; t2 < 10u && rc != VDOG_OK; ++t2) {
+        sal_cfg(&cfg);
+        cfg.max_candidates = 5u;
+        cfg.budget_bytes = 4000000ull; /* honest grants from here          */
+        /* [R7-3] the report is RETAINED: no memset(&R), no re-init.       */
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "all five owed cleanups discharge before "
+                                  "readiness [R7-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "NEVER ready while an active.json is "
+                                    "owed [R7-3]");
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                                 "every conflicting active.json discharged "
+                                 "before readiness [R7-3]");
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        TEST_ASSERT_NOT_NULL(ffs_find(path));
+    }
+    /* the retained report grew NO duplicate rows across the resumes.      */
+    for (k = 0u; k < R.n_candidates; ++k) {
+        for (i = 0u; i < k; ++i) {
+            TEST_ASSERT_TRUE(strcmp(R.candidate[k].clip_id,
+                                    R.candidate[i].clip_id) != 0);
+        }
+    }
+}
+
+/* [R7-4] a repair DEEP in the continuation windows: the parked clips/
+ * handle must be retired before the FIRST mutation (manifest.json.tmp
+ * removal + active.json removal both mutate under the root). vdog_sd's
+ * ancestor guard refuses mutations under a directory the client holds
+ * open - the parked handle used to survive into the acting sweep.         */
+void test_sal_r7_repair_in_later_window_completes(void)
+{
+    char path[FFS_PATH_MAX + 96u];
+    char dir[FFS_PATH_MAX + 32u];
+    char act[512];
+    char last_cmp[VDOG_SD_NAME_MAX];
+    unsigned i;
+    unsigned q;
+    unsigned t2;
+    unsigned n_pub = 0u;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    last_cmp[0] = '\0';
+    for (i = 0u; i < 120u; ++i) { /* far beyond the 50-entry window        */
+        sal_capture_partial(1u, 1u, 100u);
+        for (t2 = 0u; t2 < 24u; ++t2) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub, "clip publishes");
+    }
+    /* the LAST (highest-sorting) clip gets writer residue the acting
+     * sweep must remove - deep in the continuation windows.               */
+    for (q = 0u; q < FFS_MAX_NODES; ++q) {
+        if (FFS_nodes[q].exists && FFS_nodes[q].is_dir &&
+            strncmp(FFS_nodes[q].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[q].path) > strlen(PUB_CLIPS_PREFIX) &&
+            strcmp(FFS_nodes[q].path + strlen(PUB_CLIPS_PREFIX),
+                   last_cmp) > 0) {
+            strcpy(last_cmp, FFS_nodes[q].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(last_cmp[0] != '\0', "a target clip exists");
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX, last_cmp);
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "manifest.json.tmp");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"{", 1u));
+    sal_active_json(act, sizeof(act), last_cmp, 9999ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    /* 120 entries fill the 50-entry windows: at every window boundary
+     * the clips/ scan handle STAYS PARKED (pg_open), and the acting
+     * mutations of the LATER windows run while it is still open on the
+     * instance. The pass must retire the parked handle before the FIRST
+     * mutation under the root.                                           */
+    vdog_salvage_init(&sal);
+    FFS_dir_mutate_violations = 0u;
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the deep-window repair completes - the "
+                                  "parked root closes before every "
+                                  "mutation [R7-4]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, FFS_dir_mutate_violations,
+        "ZERO mutations attempted under a live ancestor [R7-4]");
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "manifest.json.tmp");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "residue removed [R7-4]");
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "active residue removed [R7-4]");
+}
+
+/* [R7-5] (a) the unsigned charge must NEVER wrap: the old double
+ * subtraction (17 prepaid, filtered entries charged AGAIN) rewrote the
+ * budget to UINT64_MAX at the edge - the pass then ran FAR past its
+ * grant; (b) an 18+ filtered run makes strict forward progress across
+ * equal grants instead of livelocking on BUDGET forever.                   */
+void test_sal_r7_dir_billing_edge_and_filtered_progress(void)
+{
+    const uint32_t SZ[1] = { 64u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char name[VDOG_SD_NAME_MAX];
+    char path[FFS_PATH_MAX + 80u];
+    unsigned i;
+    unsigned t2;
+    uint64_t g;
+    int rc;
+    vdog_catalog_t cat;
+
+    /* (a) no sub-threshold grant can fund the pass; a WRAPPED budget
+     * would sail past it and report CLEAN + mounted.                      */
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 1731u);
+    sal_seed_pair(cid, 51u, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    sal_cid(cid, 1732u);
+    sal_seed_pair(cid, 52u, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* The old double charge wrapped budget_left to UINT64_MAX when a
+     * dir_read call ended with EXACTLY a sliver left: the pass then ran
+     * FAR past its grant and GREEN-LIT a pass no such grant can fund.
+     * No sub-threshold grant may EVER complete the pass.                */
+    {
+        uint8_t wrapped = 0u;
+
+        for (i = 0u; i < 45u; ++i) { /* long FILTERED run: the double
+                                      * charge at 4385-4389 (prepaid 17
+                                      * plus extra-1 raw entries) lands
+                                      * inside [17, 44) on some grant.    */
+            (void)snprintf(name, sizeof(name), "junk%04u", i);
+            (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX,
+                           name);
+            TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+        }
+        for (g = 100ull; g <= 1300ull; ++g) {
+            vdog_salvage_init(&sal);
+            rc = r6_boot_b(&cat, g);
+            if (rc == VDOG_OK || R.mount_allowed != 0u) {
+                wrapped = 1u;
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, wrapped,
+                                        "a sub-threshold grant completed "
+                                        "the pass - budget_left WRAPPED "
+                                        "to UINT64_MAX [R7-5]");
+    }
+    vdog_salvage_init(&sal); /* the SAME card completes on an honest grant */
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+
+    /* (b) 30 filtered names ahead of the real candidate: calibrate to
+     * the SMALLEST grant that stops short of it, then prove that EQUAL
+     * grants advance strictly forward to the candidate.                 */
+    {
+        uint64_t g;
+        uint64_t g5 = 0ull;
+
+        for (g = 100ull; g <= 30000ull && g5 == 0ull; g += 50ull) {
+            pub_up_card(&cat);
+            for (i = 0u; i < 30u; ++i) {
+                (void)snprintf(name, sizeof(name), "junk%04u", i);
+                (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX,
+                               name);
+                TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+            }
+            sal_cid(cid, 1733u);
+            sal_seed_pair(cid, 53u, 64u, 64u, pay, SZ[0], idx,
+                          (uint32_t)strlen(idx), 0u);
+            vdog_salvage_init(&sal);
+            rc = r6_boot_b(&cat, g);
+            if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+                continue; /* this grant never pauses: no progress to prove */
+            }
+            /* the SAME grant, the SAME session: does it advance?          */
+            for (t2 = 0u; t2 < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t2) {
+                rc = r6_boot_b(&cat, g);
+            }
+            if (rc == VDOG_OK) {
+                g5 = g;
+            }
+        }
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                      "a 30-deep filtered run ADVANCES to "
+                                      "the candidate across equal grants "
+                                      "[R7-5]");
+    }
+}
+
+/* [R7-6] a healthy, PARSEABLE live journal plus an orphan
+ * catalog.jsonl.tmp - NO other rebuild trigger. Plan §5.5 mandates the
+ * rebuild for that shape: the checked probe must SEE the orphan (never
+ * delete it before the probe ran), set the obligation, then discard it.
+ * Round 7's fresh-boot pre-delete let this exact card pass WITHOUT the
+ * mandated rebuild.                                                        */
+void test_sal_r7_orphan_tmp_mandates_rebuild(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char cid[64];
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r6_publish_one(&cat, cid); /* healthy journal with truthful rows       */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"orphan",
+                                            6u));
+    vdog_salvage_init(&sal);
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "parseable journal + orphan .tmp alone "
+                                    "MANDATE the rebuild [R7-6]");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the probe discarded the orphan AFTER seeing "
+                             "it [R7-6]");
+}
+
+/* [R7-8] a claim-free READY card whose clips tree PAST the seed's capped
+ * scan (no reservations at all, catalog fully zeroed - never manually
+ * un-cursed): the completed claim-free scan must still seed next_order =
+ * 0 so the FIRST vdog_catalog_reserve_order() lands at once with order 0
+ * - never the capped seed refusing SCAN_INCOMPLETE again.                  */
+void test_sal_r7_claim_free_ready_first_reserve_zero(void)
+{
+    vdog_salvage_cfg_t cfg;
+    char junk[VDOG_SD_NAME_MAX];
+    char path[FFS_PATH_MAX + 80u];
+    uint64_t ord = 999ull;
+    unsigned i;
+    vdog_catalog_t cat;
+
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u); /* READY: NEVER mounted  */
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    for (i = 0u; i < 4097u; ++i) { /* past the 4096 seed cap               */
+        (void)snprintf(junk, sizeof(junk), "junk%04u", i);
+        (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX, junk);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(path),
+                                      "the tree must exceed the seed cap");
+    }
+    memset(&cat, 0, sizeof(cat)); /* FULLY zeroed: never claimed, NEVER
+                                   * manually un-set on a claimed card     */
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat,
+                                                     &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.have_order,
+                                    "the COMPLETED claim-free scan claimed "
+                                    "the catalog [R7-8]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, cat.next_order,
+                                     "a claim-free scan seeds order ZERO   "
+                                     "[R7-8]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_catalog_reserve_order(&cat, &ord),
+                                  "the FIRST reserve lands at once - the "
+                                  "capped seed is never re-run [R7-8]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, ord,
+                                     "it lands AT order 0 [R7-8]");
 }
 
 /* [R5-7] a HEALTHY card at the census regime the device really runs:

@@ -874,6 +874,10 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     if (rc != VDOG_SD_DRV_OK) {
         return rc;
     }
+    if (ffs_path_gate(FFS_OP_RENAME, path_old)) { /* [R7-1] path-scoped    */
+        return FFS_fail_rc[FFS_OP_RENAME] != 0 ? FFS_fail_rc[FFS_OP_RENAME]
+                                               : VDOG_SD_DRV_IO;
+    }
     o = node_at(path_old);
     if (o == NULL) {
         return VDOG_SD_DRV_NOT_FOUND;

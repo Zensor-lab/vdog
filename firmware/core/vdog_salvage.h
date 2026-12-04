@@ -222,6 +222,22 @@ typedef struct {
     uint32_t pg_total;    /* [R6-7] entries counted from the head         */
     uint32_t pg_after;    /* [R6-7] entries past the cursor key           */
     uint8_t  jprobe_left; /* [R6-7] targeted census probes left this pass */
+    uint8_t  rb_ready;    /* [R7-1] .tmp COMPLETE+synced: only the swap
+                           * remains; a retry skips ALL append work        */
+    uint8_t  sel_have;    /* [R7-2] the selection scan PAUSED mid-tree:
+                           * position and batch below are live             */
+    uint32_t sel_skip;    /* [R7-2] page offset when the scan paused       */
+    uint32_t sel_k;       /* [R7-2] batch entries held in g_sel            */
+    uint32_t sel_i;       /* [R7-2] entry index inside the paused page     */
+    uint32_t sweep_ei;    /* [R7-5] entry index inside the paused sweep    */
+    char     sweep_rk[VDOG_SD_NAME_MAX]; /* the page key sweep_ei belongs to */
+    uint8_t  sweep_rk_valid;             /* the pair above is a REAL pause  */
+    uint8_t  sweep_rk_act;               /* the acting mode of that pause   */
+    uint32_t census_n;    /* [R7-7] census rows: PERSIST across resumed
+                           * calls; zeroed at init and by every journal
+                           * mutation, so it can never answer stale        */
+    uint8_t  census_valid;    /* [R7-7] the persisted census is a real scan */
+    uint8_t  census_overflow; /* [R7-7] table-overflow latch, persisted too */
     uint8_t journal_state; /* [R5-2] 0 unknown, 1 exists, 2 absent: the
                             * journal-exists FACT must survive a phase
                             * resume (the probe lives in an earlier phase
