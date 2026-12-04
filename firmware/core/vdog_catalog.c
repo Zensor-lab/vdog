@@ -8,7 +8,13 @@
 
 #include "vdog_hash.h"
 
+
 #define CAT_UINT53 VDOG_SEG_UINT53_MAX
+/* [S1.7] The manifest PROBE binds nothing: UINT64_MAX is no legal order,
+ * frame count, duration or total (all <= UINT53), and the sentinel UTC
+ * pointer is no string — a real row can never look like the wildcard. */
+#define CAT_BIND_WILD UINT64_C(18446744073709551615)
+#define CAT_UTC_WILD  ((const char *)-1)
 
 /* ---- canonical close_reason names (the manifest enum, frozen) ----------
  * Shared with the finalizer so the journal and the manifest can never
@@ -308,11 +314,15 @@ static int cat_build_reserve(char *out, size_t cap, uint64_t order)
     return cat_seal(out, cap, n);
 }
 
-/* The clip line's field ORDER is frozen (header contract). */
-static int cat_build_clip(char *out, size_t cap,
-                          const vdog_segment_final_t *f, uint64_t total_bytes)
+/* The clip line's field ORDER is frozen (header contract). The live 1.6
+ * append pins reason-by-enum + recovered=false; the Stage 1.7 recovered
+ * append shares this ONE builder, parameterized [B1] — both spellings
+ * still flow through identical put/seal code. */
+static int cat_build_clip_rec(char *out, size_t cap,
+                              const vdog_segment_final_t *f,
+                              const char *reason, uint8_t recovered,
+                              uint64_t total_bytes)
 {
-    const char *reason = vdog_catalog_close_reason_name(f->close_reason);
     size_t n = 0u;
 
     if (reason == (const char *)0) {
@@ -340,11 +350,20 @@ static int cat_build_clip(char *out, size_t cap,
     cat_put_u64(out, cap, &n, total_bytes);
     cat_put_str(out, cap, &n, ",\"close_reason\":\"");
     cat_put_str(out, cap, &n, reason);
-    cat_put_str(out, cap, &n, "\",\"recovered\":false");
+    cat_put_str(out, cap, &n, "\",\"recovered\":");
+    cat_put_str(out, cap, &n, (recovered != 0u) ? "true" : "false");
     if (n == cap) {
         return -1;
     }
     return cat_seal(out, cap, n);
+}
+
+static int cat_build_clip(char *out, size_t cap,
+                          const vdog_segment_final_t *f, uint64_t total_bytes)
+{
+    return cat_build_clip_rec(out, cap, f,
+                              vdog_catalog_close_reason_name(f->close_reason),
+                              0u, total_bytes);
 }
 
 /* ---- strict walk over the canonical grammar ---------------------------- */
@@ -544,14 +563,29 @@ static int cat_parse(const char *line, size_t len, uint8_t *is_reserve,
                                            rl) == 0 &&
             w.s[w.p + rl] == '"') {
             reason = CAT_CLOSE_REASONS[k];
+            (void)memcpy(entry->close_reason, reason, rl + 1u);
             w.p += rl + 1u;
             break;
         }
     }
+    entry->recovered = 0u;
     if (reason == (const char *)0) {
-        return -1;
+        /* [B1-4] the ONLY other legal spelling is the recovery pair: a
+         * "recovery" close_reason MUST be followed by "recovered":true
+         * and vice versa — enforced HERE, at the grammar level, so no
+         * page, seed or dedupe can ever see a mismatched row.            */
+        /* strlen("recovery\"") is NINE bytes: r-e-c-o-v-e-r-y-quote. */
+        if (w.p + 9u <= w.n && memcmp(w.s + w.p, "recovery\"", 9u) == 0) {
+            w.p += 9u;
+            entry->recovered = 1u;
+            (void)memcpy(entry->close_reason, "recovery", 9u);
+            cw_eat(&w, ",\"recovered\":true");
+        } else {
+            return -1; /* the recovery pair is all-or-nothing [B1-4]        */
+        }
+    } else if (entry->recovered == 0u) {
+        cw_eat(&w, ",\"recovered\":false");
     }
-    cw_eat(&w, ",\"recovered\":false");
     if (w.bad != 0 || w.p != w.n) {
         return -1; /* trailing junk inside the crc body is a bad line       */
     }
@@ -863,6 +897,10 @@ static int cs_quoted_one_of(cat_stream_t *st, const char *const *names,
             i--;
         }
     }
+    /* Nothing matched: the opening quote this probe consumed goes back too,
+     * so an alternative spelling ("recovery" beside the reason table) can
+     * still be read from the very same offset. */
+    cs_back(st);
     return VDOG_OK;
 }
 
@@ -958,12 +996,18 @@ static int cs_null_or_u64(cat_stream_t *st, uint64_t max, uint64_t *out,
 
 /* Streams one clip's manifest.json and proves it is THIS clip's canonical
  * completion record. The two declared media sizes come back for the size
- * proof that follows; *proven == 0 is a MISS, never an error. */
+ * proof that follows; *proven == 0 is a MISS, never an error.
+ * [B1-4] row_recovered carries the journal row's recovered flag: the
+ * manifest must carry the SAME flag AND the pairing
+ * recovered == (close_reason == "recovery") or the row is unproven.
+ * facts (optional, Stage 1.7 probe) receives every validated member. */
 static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
                                   const char *man_path, const char *clip_id,
                                   uint64_t order, uint64_t frame_count,
                                   uint64_t total_bytes,
                                   const char *row_utc, uint64_t row_duration,
+                                  uint8_t row_recovered,
+                                  vdog_manifest_facts_t *facts,
                                   uint8_t *proven,
                                   uint64_t *payload_out,
                                   uint64_t *index_out)
@@ -975,12 +1019,24 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     uint64_t v = 0ull;
     uint64_t payload = 0ull;
     uint64_t index = 0ull;
+    uint64_t boot_us = 0ull;
+    uint64_t duration = 0ull;
+    uint64_t frames = 0ull;
+    uint64_t uncertainty = 0ull;
+    uint64_t quality = 0ull;
+    uint16_t w_px = 0u, h_px = 0u, fps = 0u;
+    uint8_t unc_null = 0u;
     char utc[VDOG_SEG_CLOCK_UTC_CHARS + 1u];
+    char p_sha[VDOG_SHA256_HEX_CHARS + 1u];
+    char i_sha[VDOG_SHA256_HEX_CHARS + 1u];
     int rc;
 
     *proven = 0u;
     *payload_out = 0ull;
     *index_out = 0ull;
+    if (facts != NULL) {
+        memset(facts, 0, sizeof(*facts));
+    }
     rc = cs_open(&st, cat->sd, man_path, &exists);
     if (rc != VDOG_OK || exists == 0u) {
         return rc;
@@ -1007,8 +1063,11 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
                              &shape));
     CAT_STEP(cs_lit_s(&st, ",\"capture_order\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, CAT_UINT53, &v, &is_null, &shape));
-    if (is_null != 0u || v != order) {
+    if (is_null != 0u || (order != CAT_BIND_WILD && v != order)) {
         goto done;
+    }
+    if (facts != NULL) {
+        facts->capture_order = v;
     }
     CAT_STEP(cs_lit_s(&st, ",\"firmware_version\":", &shape));
     CAT_STEP(cs_quoted_label(&st, &shape));
@@ -1020,18 +1079,21 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     if (is_null != 0u || v == 0ull) {
         goto done;
     }
+    w_px = (uint16_t)v;
     CAT_STEP(cs_lit_s(&st, ",\"height\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, (uint64_t)VDOG_SEG_DIM_MAX, &v, &is_null,
                             &shape));
     if (is_null != 0u || v == 0ull) {
         goto done;
     }
+    h_px = (uint16_t)v;
     CAT_STEP(cs_lit_s(&st, ",\"nominal_fps\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, (uint64_t)VDOG_SEG_FPS_MAX, &v, &is_null,
                             &shape));
     if (is_null != 0u || v == 0ull) {
         goto done;
     }
+    fps = (uint16_t)v;
     CAT_STEP(cs_lit_s(&st, ",\"jpeg_quality\":", &shape));
     /* [R2-2][R2-1] media-v1 manifest.schema.json:178 assigns jpeg_quality NO
      * range but nonnegativity (it is the esp32-camera driver parameter, not
@@ -1041,6 +1103,7 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     if (is_null != 0u) {
         goto done;
     }
+    quality = v;
     CAT_STEP(cs_lit_s(&st, "},\"clock\":{\"source\":", &shape));
     CAT_STEP(cs_quoted_one_of(&st, SRC, 3u, &shape, &src));
     CAT_STEP(cs_lit_s(&st, ",\"start_utc\":", &shape));
@@ -1085,17 +1148,31 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         /* [R2-2] the manifest must tell the SAME story as the journal row it
          * is proving: a stamp that differs (or a null where the row has a
          * string) means this file is not THIS clip's manifest.             */
-        if (row_utc == NULL) {
-            goto done;
+        if (row_utc != CAT_UTC_WILD) {
+            if (row_utc == NULL) {
+                goto done;
+            }
+            if (utc_null != 0u) {
+                if (row_utc[0] != '\0') {
+                    goto done;
+                }
+            } else {
+                if (row_utc[0] == '\0' || strcmp(utc, row_utc) != 0) {
+                    goto done;
+                }
+            }
         }
-        if (utc_null != 0u) {
-            if (row_utc[0] != '\0') {
-                goto done;
+        unc_null = is_null;
+        uncertainty = (is_null != 0u) ? 0ull : v;
+        if (facts != NULL) {
+            (void)memcpy(facts->clock_source, SRC[src - 1u],
+                         strlen(SRC[src - 1u]) + 1u);
+            if (utc_null == 0u) {
+                (void)memcpy(facts->start_utc, utc, sizeof(facts->start_utc));
+                facts->has_utc = 1u;
             }
-        } else {
-            if (row_utc[0] == '\0' || strcmp(utc, row_utc) != 0) {
-                goto done;
-            }
+            facts->has_uncertainty = (unc_null == 0u) ? 1u : 0u;
+            facts->uncertainty_ms = uncertainty;
         }
     }
     CAT_STEP(cs_lit_s(&st, "},\"start_boot_us\":", &shape));
@@ -1103,6 +1180,7 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     if (is_null != 0u) {
         goto done;
     }
+    boot_us = v;
     CAT_STEP(cs_lit_s(&st, ",\"duration_us\":", &shape));
     /* [R2-2] media-format.md:108 / the frozen schema: duration_us is the
      * exclusive media end, at least 1 and AT MOST 120 s — and it must equal
@@ -1112,24 +1190,69 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     CAT_STEP(cs_null_or_u64(&st, VDOG_SEG_DURATION_HARD_MAX, &v, &is_null,
                             &shape));
     if (is_null != 0u || v == 0ull || v > VDOG_SEG_DURATION_HARD_MAX ||
-        v != row_duration) {
+        (row_duration != CAT_BIND_WILD && v != row_duration)) {
         goto done;
     }
+    duration = v;
     CAT_STEP(cs_lit_s(&st, ",\"frame_count\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, (uint64_t)VDOG_SEG_FRAMES_MAX, &v, &is_null,
                             &shape));
-    if (is_null != 0u || v != frame_count) {
+    if (is_null != 0u ||
+        (frame_count != CAT_BIND_WILD && v != frame_count)) {
         goto done;
     }
+    frames = v; /* the PARSED word: a probe binds with a wildcard [S1.7] */
     CAT_STEP(cs_lit_s(&st, ",\"dropped_frames\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, CAT_UINT53, &v, &is_null, &shape));
     if (is_null != 0u) {
         goto done;
     }
-    CAT_STEP(cs_lit_s(&st, ",\"close_reason\":", &shape));
-    CAT_STEP(cs_quoted_one_of(&st, CAT_CLOSE_REASONS, CAT_REASON_N, &shape,
-                             NULL));
-    CAT_STEP(cs_lit_s(&st, ",\"recovered\":false", &shape));
+    {
+        uint8_t rec;
+
+        CAT_STEP(cs_lit_s(&st, ",\"close_reason\":", &shape));
+        {
+            uint8_t which = 0u;
+
+            rc = cs_quoted_one_of(&st, CAT_CLOSE_REASONS, CAT_REASON_N,
+                                  &shape, &which);
+            if (rc != VDOG_OK) {
+                goto done;
+            }
+            if (which == 0u) {
+                /* [B1-4] the ONLY other legal spelling is the recovery pair;
+                 * the probe above rolled back, so the quote is still ahead.  */
+                CAT_STEP(cs_lit_s(&st, "\"recovery\"", &shape));
+                rec = 1u;
+                if (facts != NULL) {
+                    (void)memcpy(facts->close_reason, "recovery", 9u);
+                }
+            } else {
+                const char *nm = CAT_CLOSE_REASONS[(size_t)which - 1u];
+
+                rec = 0u;
+                if (facts != NULL) {
+                    (void)memcpy(facts->close_reason, nm, strlen(nm) + 1u);
+                }
+            }
+        }
+        CAT_STEP(cs_lit_s(&st,
+                          (rec != 0u) ? ",\"recovered\":true"
+                                      : ",\"recovered\":false",
+                          &shape));
+        /* [B1-4] BOTH directions: pairing inside the record (the literals
+         * above ARE the pairing) AND journal row <-> manifest equality —
+         * a row claiming recovery for a plainly-closed manifest (or vice
+         * versa) is UNPROVEN, never served. (0xFF = probe: report, do not
+         * bind — the row was never in question for a bare probe.)          */
+        if (row_recovered != 0xFFu && rec != row_recovered) {
+            goto done;
+        }
+        if (facts != NULL) {
+            facts->recovered = rec;
+            facts->close_recovery = rec;
+        }
+    }
     CAT_STEP(cs_lit_s(&st, ",\"files\":{\"video.mjpg\":{\"bytes\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, VDOG_SEG_PAYLOAD_MAX, &payload, &is_null,
                             &shape));
@@ -1137,7 +1260,7 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, ",\"sha256\":", &shape));
-    CAT_STEP(cs_quoted_fixed(&st, NULL, VDOG_SHA256_HEX_CHARS, 1, NULL,
+    CAT_STEP(cs_quoted_fixed(&st, NULL, VDOG_SHA256_HEX_CHARS, 1, p_sha,
                              &shape));
     CAT_STEP(cs_lit_s(&st, "},\"frames.jsonl\":{\"bytes\":", &shape));
     CAT_STEP(cs_null_or_u64(&st, VDOG_SEG_INDEX_MAX, &index, &is_null,
@@ -1147,11 +1270,12 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     }
     /* [B4] the journal's "bytes" IS payload + index - the two files the
      * manifest declares must add up to exactly what the row claims.        */
-    if (payload + index < payload || payload + index != total_bytes) {
+    if (payload + index < payload ||
+        (total_bytes != CAT_BIND_WILD && payload + index != total_bytes)) {
         goto done;
     }
     CAT_STEP(cs_lit_s(&st, ",\"sha256\":", &shape));
-    CAT_STEP(cs_quoted_fixed(&st, NULL, VDOG_SHA256_HEX_CHARS, 1, NULL,
+    CAT_STEP(cs_quoted_fixed(&st, NULL, VDOG_SHA256_HEX_CHARS, 1, i_sha,
                              &shape));
     CAT_STEP(cs_lit_s(&st, "}}}", &shape));
     /* exactly ONE trailing newline, then EOF: a padded or truncated file
@@ -1182,6 +1306,21 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     *proven = 1u;
     *payload_out = payload;
     *index_out = index;
+    if (facts != NULL) {
+        facts->start_boot_us = boot_us;
+        facts->duration_us = duration;
+        facts->frame_count = frames;
+        facts->payload_bytes = payload;
+        facts->index_bytes = index;
+        facts->total_bytes = payload + index;
+        facts->width = w_px;
+        facts->height = h_px;
+        facts->nominal_fps = fps;
+        facts->jpeg_quality = quality;
+        (void)memcpy(facts->payload_sha256, p_sha,
+                     sizeof(facts->payload_sha256));
+        (void)memcpy(facts->index_sha256, i_sha, sizeof(facts->index_sha256));
+    }
 #undef CAT_STEP
 done:
     {
@@ -1228,7 +1367,8 @@ static int cat_media_proven(const vdog_catalog_t *cat, const char *clip_id,
 static int cat_clip_complete(const vdog_catalog_t *cat, const char *clip_id,
                              uint64_t order, uint64_t frame_count,
                              uint64_t total_bytes, const char *row_utc,
-                             uint64_t row_duration, uint8_t *proven)
+                             uint64_t row_duration, uint8_t row_recovered,
+                             vdog_manifest_facts_t *facts, uint8_t *proven)
 {
     char path[VDOG_SD_PATH_MAX + 1u];
     vdog_sd_stat_t st;
@@ -1258,8 +1398,8 @@ static int cat_clip_complete(const vdog_catalog_t *cat, const char *clip_id,
         return VDOG_OK; /* the frozen window is the FIRST bound [H2]        */
     }
     rc = cat_manifest_stream_ok(cat, path, clip_id, order, frame_count,
-                                total_bytes, row_utc, row_duration, &ok,
-                                &payload, &index);
+                                total_bytes, row_utc, row_duration,
+                                row_recovered, facts, &ok, &payload, &index);
     if (rc != VDOG_OK || ok == 0u) {
         return rc;
     }
@@ -2528,6 +2668,19 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
     }
     return VDOG_OK;
 }
+int vdog_catalog_append_line(vdog_sd_t *sd, vdog_catalog_t *cat,
+                             const char *line, size_t len)
+{
+    if (sd == NULL || cat == NULL || cat->sd != sd || line == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (len == 0u || len > (size_t)(VDOG_CATALOG_LINE_MAX + 1u) ||
+        line[len - 1u] != '\n' || memchr(line, '\0', len) != NULL) {
+        return VDOG_ERR_INVALID_ARG; /* a sealed canonical line ONLY         */
+    }
+    return cat_append_line(cat, line, len);
+}
+
 /* ---- clip journaling (finalizer step 6) -------------------------------- */
 
 typedef struct {
@@ -2567,8 +2720,11 @@ int vdog_catalog_append(vdog_sd_t *sd, vdog_catalog_t *cat,
     if (sd == NULL || cat == NULL || final == NULL || cat->sd != sd) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (final->recovered != 0u) {
-        return VDOG_ERR_INVALID_ARG; /* reconstruction is Stage 1.7 [B2]     */
+    if (final->recovered != 0u ||
+        final->close_reason == VDOG_SEG_CLOSE_RECOVERY) {
+        return VDOG_ERR_INVALID_ARG; /* the recovery PAIR is 1.7's alone [B1-2];
+                                      * a lone "recovery" reason is a half a
+                                      * claim and never reaches the journal   */
     }
     if (!cat_clip_id_ok(final->clip_id)) {
         return VDOG_ERR_INVALID_ARG;
@@ -2656,7 +2812,8 @@ static int page_cb(void *arg, const char *line, size_t len, uint8_t trusted,
      * both media files at the manifest's declared sizes. A size probe
      * alone is NOT proof — a same-length garbage manifest never appears. */
     rc = cat_clip_complete(s->cat, e.clip_id, order, e.frame_count, e.bytes,
-                           e.start_utc, e.duration_us, &proven);
+                           e.start_utc, e.duration_us, e.recovered,
+                           (vdog_manifest_facts_t *)0, &proven);
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -2723,4 +2880,926 @@ int vdog_catalog_page(vdog_sd_t *sd, vdog_catalog_t *cat,
         memcpy(out->next_cursor.clip_id, s.last_id, VDOG_SEG_ID_CHARS + 1u);
     } /* else the cursor stays ZEROED — never a stale token [H3]            */
     return VDOG_OK;
+}
+
+/* ====================================================================== */
+/* Stage 1.7 recovery surface (plan §4.5). Everything above stays the
+ * Stage 1.6 contract, byte-for-byte; these entry points are additive.     */
+
+int vdog_catalog_id_ok(const char *clip_id)
+{
+    return (clip_id != NULL && cat_clip_id_ok(clip_id) != 0) ? 1 : 0;
+}
+
+int vdog_catalog_rel_path(const vdog_catalog_t *cat, const char *rel,
+                          char *out, size_t cap)
+{
+    return cat_join(cat, rel, out, cap);
+}
+
+int vdog_catalog_build_reserve_line(uint64_t order, char *out, size_t cap)
+{
+    if (out == NULL || order > CAT_UINT53) {
+        return -1;
+    }
+    return cat_build_reserve(out, cap, order);
+}
+
+int vdog_catalog_build_clip_line(const vdog_segment_final_t *f,
+                                 uint8_t recovered, uint64_t total_bytes,
+                                 char *out, size_t cap)
+{
+    if (f == NULL || out == NULL || !cat_clip_id_ok(f->clip_id)) {
+        return -1;
+    }
+    if (recovered != 0u) {
+        if (f->close_reason != VDOG_SEG_CLOSE_RECOVERY) {
+            return -1; /* [B1-4] the pair is all-or-nothing                 */
+        }
+        return cat_build_clip_rec(out, cap, f, "recovery", 1u, total_bytes);
+    }
+    if (f->close_reason == VDOG_SEG_CLOSE_RECOVERY) {
+        return -1;
+    }
+    return cat_build_clip_rec(out, cap, f,
+                              vdog_catalog_close_reason_name(f->close_reason),
+                              0u, total_bytes);
+}
+
+/* [S1.7 R1-10] The RECOVERED dedupe is NOT the live one. Absorbing on
+ * clip_id alone let a stale row (say a "recovered":false line an earlier
+ * boot wrote for the same id) satisfy the dedupe, so salvage discharged
+ * active.json and the clip vanished from /clips: the page matcher refuses a
+ * row whose projection disagrees with the manifest it proves, and the only
+ * evidence that the clip was ever published was gone. A recovered line is
+ * therefore absorbed ONLY when the committed row states exactly the same
+ * projection; anything else is a conflict the caller must reconcile from
+ * ground truth, never quietly paper over.                                  */
+typedef struct {
+    vdog_catalog_entry_t want;
+    uint64_t order;
+    uint8_t found;
+    uint8_t conflict;
+} cat_dup_rec_t;
+
+static int dup_rec_cb(void *arg, const char *line, size_t len, uint8_t trusted,
+                      uint8_t *stop)
+{
+    cat_dup_rec_t *s = (cat_dup_rec_t *)arg;
+    vdog_catalog_entry_t e;
+    uint8_t is_reserve;
+    uint64_t order;
+
+    if (trusted == 0u ||
+        cat_parse(line, len, &is_reserve, &order, &e) != 0 ||
+        is_reserve != 0u || strcmp(e.clip_id, s->want.clip_id) != 0) {
+        return VDOG_OK;
+    }
+    if (order == s->order &&
+        e.frame_count == s->want.frame_count && e.bytes == s->want.bytes &&
+        e.duration_us == s->want.duration_us &&
+        e.recovered == s->want.recovered &&
+        strcmp(e.close_reason, s->want.close_reason) == 0 &&
+        strcmp(e.start_utc, s->want.start_utc) == 0) {
+        s->found = 1u;
+    } else {
+        s->conflict = 1u; /* same id, different projection: NOT absorbable   */
+    }
+    *stop = 1u;
+    return VDOG_OK;
+}
+
+int vdog_catalog_append_recovered(vdog_sd_t *sd, vdog_catalog_t *cat,
+                                  const vdog_segment_final_t *final,
+                                  uint64_t total_bytes)
+{
+    cat_dup_rec_t dup;
+    uint64_t sum;
+    char line[VDOG_CATALOG_LINE_MAX + 1u];
+    int rc;
+
+    if (sd == NULL || cat == NULL || final == NULL || cat->sd != sd) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (final->recovered != 1u ||
+        final->close_reason != VDOG_SEG_CLOSE_RECOVERY) {
+        return VDOG_ERR_INVALID_ARG; /* the ONLY way a recovery line lands   */
+    }
+    if (!cat_clip_id_ok(final->clip_id)) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    sum = final->payload_bytes + final->index_bytes;
+    if (sum < final->payload_bytes || sum != total_bytes ||
+        total_bytes > CAT_UINT53) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (cat_build_clip_rec(line, sizeof(line), final, "recovery", 1u,
+                           total_bytes) != 0) {
+        return VDOG_ERR_CAT_LINE_TOO_LONG;
+    }
+    memset(&dup, 0, sizeof(dup));
+    (void)memcpy(dup.want.clip_id, final->clip_id, sizeof(dup.want.clip_id));
+    dup.order = final->capture_order;
+    dup.want.frame_count = (uint64_t)final->frame_count;
+    dup.want.bytes = total_bytes;
+    dup.want.duration_us = final->duration_us;
+    dup.want.recovered = 1u;
+    (void)memcpy(dup.want.close_reason, "recovery", 9u);
+    if (final->clock.has_utc != 0u) {
+        (void)memcpy(dup.want.start_utc, final->clock.start_utc,
+                     sizeof(dup.want.start_utc));
+    }
+    rc = cat_scan(cat, dup_rec_cb, &dup);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (dup.conflict != 0u) {
+        return VDOG_ERR_INVALID_ARG; /* reconcile from ground truth first     */
+    }
+    if (dup.found != 0u) {
+        cat->metrics.republishes++;
+        if (cat->metrics.journal_pending > 0ull) {
+            cat->metrics.journal_pending--;
+        }
+        return VDOG_OK; /* [B6] idempotent re-journal, never a duplicate     */
+    }
+    rc = cat_append_line(cat, line, strlen(line));
+    if (rc == VDOG_OK && cat->metrics.journal_pending > 0ull) {
+        cat->metrics.journal_pending--;
+    }
+    return rc;
+}
+
+int vdog_catalog_journal_health(vdog_catalog_t *cat,
+                                vdog_catalog_health_t *out)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    char line[VDOG_CATALOG_LINE_MAX + 1u];
+    cat_stream_t st;
+    vdog_catalog_entry_t e;
+    uint8_t exists, found, torn, over, last_was_lf;
+    int rc;
+    int crc;
+
+    if (cat == NULL || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (vdog_catalog_journal_path(cat, path, sizeof(path)) != 0) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = cs_open(&st, cat->sd, path, &exists);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (exists == 0u) {
+        return VDOG_OK; /* absent: the caller decides if that is damage      */
+    }
+    out->exists = 1u;
+    last_was_lf = 1u;
+    for (;;) {
+        uint8_t is_reserve;
+        uint64_t order;
+
+        rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
+                           &over);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st);
+            out->scan_incomplete = 1u;
+            return rc;
+        }
+        if (found == 0u) {
+            break;
+        }
+        last_was_lf = (torn == 0u) ? 1u : 0u;
+        if (torn != 0u) {
+            continue; /* a torn tail is counted separately, not "damaged"    */
+        }
+        if (over != 0u || cat_parse(line, strlen(line), &is_reserve, &order,
+                                    &e) != 0) {
+            out->damaged_lines++; /* trusted-but-unparseable: DAMAGE [Q6]    */
+            continue;
+        }
+        if (is_reserve != 0u) {
+            out->reserve_lines++;
+        } else {
+            out->clip_lines++;
+        }
+        if (out->have_order == 0u || order > out->max_order) {
+            out->max_order = order;
+            out->have_order = 1u;
+        }
+    }
+    out->torn_tail = (last_was_lf == 0u) ? 1u : 0u;
+    crc = cs_close(&st);
+    return crc;
+}
+
+int vdog_catalog_manifest_probe(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                const char *clip_id,
+                                vdog_manifest_facts_t *out, uint8_t *ok)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    vdog_sd_stat_t st;
+    uint64_t payload = 0ull;
+    uint64_t index = 0ull;
+    int rc;
+
+    if (sd == NULL || cat == NULL || cat->sd != sd || out == NULL ||
+        ok == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    *ok = 0u;
+    memset(out, 0, sizeof(*out));
+    if (clip_id == NULL || !cat_clip_id_ok(clip_id)) {
+        return VDOG_ERR_INVALID_ARG; /* NEVER path an unvalidated name        */
+    }
+    if (cat_clip_child_path(cat, clip_id, VDOG_CATALOG_MANIFEST_NAME, path,
+                            sizeof(path)) != 0) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(&st, 0, sizeof(st));
+    rc = vdog_sd_stat(cat->sd, path, &st);
+    if (rc == VDOG_ERR_SD_NOT_FOUND) {
+        return VDOG_OK; /* absent: a MISS, never an error                    */
+    }
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (st.exists == 0u || st.is_dir != 0u) {
+        return VDOG_OK;
+    }
+    if (st.size < VDOG_CATALOG_MANIFEST_MIN ||
+        st.size > VDOG_CATALOG_MANIFEST_MAX) {
+        return VDOG_OK;
+    }
+    return cat_manifest_stream_ok(cat, path, clip_id, CAT_BIND_WILD,
+                                  CAT_BIND_WILD, CAT_BIND_WILD,
+                                  CAT_UTC_WILD, CAT_BIND_WILD, 0xFFu, out,
+                                  ok, &payload, &index);
+}
+
+/* ---- the shared full active-record.schema.json validator [H2-1] --------
+ * ONE canonical active.json parser used by BOTH the catalog seed and
+ * Stage 1.7 salvage. Streams through the same 512 B window as every other
+ * catalog read (the cj_* ceiling latch kills oversized documents); never
+ * buffers a label (records its (offset,len) span instead [H2-2]); refuses
+ * unknown members, duplicates, escaped keys/strings, non-canonical
+ * numbers and any trailing junk. ok==0 + VDOG_OK == "not a valid active
+ * record" (a verdict, not an error); a card READ failure propagates as rc. */
+
+typedef struct {
+    cj_t *p;
+    cat_stream_t *st;
+} av_t;
+
+/* cj_ws ALREADY hands back the first non-whitespace byte (it consumed it),
+ * so av_first is the skip itself: asking for one more byte would shift the
+ * whole parse by one and refuse every legal record. */
+static int av_first(av_t *a, uint8_t *c, uint8_t *ok)
+{
+    return cj_ws(a->p, c, ok);
+}
+
+static int av_number(av_t *a, uint64_t max, uint64_t *val, uint8_t *ok)
+{
+    uint8_t plain;
+    uint8_t bad;
+    uint8_t first;
+    int rc = av_first(a, &first, ok);
+
+    *val = 0ull;
+    if (rc != VDOG_OK || *ok == 0u) {
+        return rc;
+    }
+    if (cj_is_digit(first) == 0) {
+        *ok = 0u; /* schema minimum 0: '-', '"', '{', letters are all wrong */
+        return VDOG_OK;
+    }
+    rc = cj_number(a->p, first, val, &plain, &bad);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (bad != 0u || plain == 0u || *val > max) {
+        *ok = 0u;
+    }
+    return VDOG_OK;
+}
+
+static int av_number_or_null(av_t *a, uint64_t max, uint64_t *val,
+                             uint8_t *is_null, uint8_t *ok)
+{
+    uint8_t c;
+    uint8_t bad;
+    int rc = av_first(a, &c, ok);
+
+    *is_null = 0u;
+    *val = 0ull;
+    if (rc != VDOG_OK || *ok == 0u) {
+        return rc;
+    }
+    if (c == (uint8_t)'n') {
+        rc = cj_lit(a->p, "ull", &bad);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (bad != 0u) {
+            *ok = 0u;
+        } else {
+            *is_null = 1u;
+        }
+        return VDOG_OK;
+    }
+    if (cj_is_digit(c) == 0) {
+        *ok = 0u;
+        return VDOG_OK;
+    }
+    {
+        uint8_t plain;
+
+        rc = cj_number(a->p, c, val, &plain, &bad);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (bad != 0u || plain == 0u || *val > max) {
+            *ok = 0u;
+        }
+    }
+    return VDOG_OK;
+}
+
+/* A plain (unescaped) quoted string into buf; too-long or escaped is a
+ * structural refusal, never a truncation. */
+static int av_string(av_t *a, char *buf, size_t cap, uint8_t *ok)
+{
+    uint8_t esc;
+    uint8_t bad;
+    size_t n;
+    uint8_t c;
+    int rc = av_first(a, &c, ok);
+
+    if (rc != VDOG_OK || *ok == 0u) {
+        return rc;
+    }
+    if (c != (uint8_t)'"') {
+        *ok = 0u;
+        return VDOG_OK;
+    }
+    rc = cj_string(a->p, buf, cap, &n, &esc, &bad);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (bad != 0u || esc != 0u || n == 0u || n >= cap) {
+        *ok = 0u;
+    }
+    return VDOG_OK;
+}
+
+/* A validated label SPAN (never buffered): the charset is exactly what
+ * vdog_segment_valid_label admits, so the emitter can stream-copy these
+ * bytes verbatim and re-admit them independently [H2-2]. */
+static int av_label(av_t *a, uint64_t *off, uint64_t *len, uint8_t *ok)
+{
+    uint8_t c;
+    uint64_t n = 0ull;
+    int rc = av_first(a, &c, ok);
+
+    *off = 0ull;
+    *len = 0ull;
+    if (rc != VDOG_OK || *ok == 0u) {
+        return rc;
+    }
+    if (c != (uint8_t)'"') {
+        *ok = 0u;
+        return VDOG_OK;
+    }
+    *off = a->st->total; /* next byte taken is the first label character    */
+    for (;;) {
+        rc = cj_get(a->p, &c, ok);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (*ok == 0u) {
+            *ok = 0u; /* unterminated: torn                                */
+            return VDOG_OK;
+        }
+        if (c == (uint8_t)'"') {
+            break;
+        }
+        if (!((c >= (uint8_t)'0' && c <= (uint8_t)'9') ||
+              (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ||
+              (c >= (uint8_t)'a' && c <= (uint8_t)'z') ||
+              c == (uint8_t)'.' || c == (uint8_t)'_' || c == (uint8_t)'+' ||
+              c == (uint8_t)'-') ||
+            ++n > (uint64_t)VDOG_SEG_VERSION_STR_MAX) {
+            *ok = 0u; /* backslash (escapes), any other byte, or oversize    */
+            return VDOG_OK;
+        }
+    }
+    if (n == 0ull) {
+        *ok = 0u; /* an empty label is never what the writer emitted         */
+        return VDOG_OK;
+    }
+    *len = n;
+    return VDOG_OK;
+}
+
+/* "}"-terminated exact-key object walkers are inlined at the two call
+ * sites (profile / clock) — each demands a different member set, so no
+ * shared closer is warranted. */
+
+#define AV_KEY_MAX 20u
+
+int vdog_catalog_validate_active_file(vdog_sd_t *sd,
+                                      const vdog_catalog_t *cat,
+                                      const char *clip_dir_name,
+                                      const char *file_name,
+                                      vdog_active_info_t *out,
+                                      uint8_t *ok)
+{
+    static const char *const KEYS[10] = {
+        "v", "device_id", "boot_id", "clip_id", "capture_order",
+        "firmware_version", "hardware_revision", "profile", "clock",
+        "start_boot_us"
+    };
+    static const char *const PKEYS[4] = {
+        "width", "height", "nominal_fps", "jpeg_quality"
+    };
+    static const char *const CKEYS[3] = {
+        "source", "start_utc", "uncertainty_ms"
+    };
+    static const char *const SRC[3] = { "unknown", "phone", "sntp" };
+    char path[VDOG_SD_PATH_MAX + 1u];
+    char key[AV_KEY_MAX];
+    /* the widest string member is a 41-char clip_id; the 32-hex ids, the
+     * clock UTC (24) and the source words fit inside the same scratch */
+    char buf[VDOG_SEG_ID_CHARS + 1u];
+    cat_stream_t st;
+    cj_t p;
+    av_t a;
+    uint8_t exists, c, ok1, seen_p, seen_c;
+    uint16_t seen_top;
+    uint8_t src_idx = 0xFFu, unc_null = 0u;
+    uint64_t v;
+    uint8_t bad;
+    int rc;
+    int i;
+
+    if (sd == NULL || cat == NULL || cat->sd != sd || out == NULL ||
+        ok == NULL || file_name == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    *ok = 0u;
+    memset(out, 0, sizeof(*out));
+    if (!cat_clip_id_ok(clip_dir_name)) {
+        return VDOG_ERR_INVALID_ARG; /* NEVER path an unvalidated name        */
+    }
+    if (cat_clip_child_path(cat, clip_dir_name, file_name, path,
+                            sizeof(path)) != 0) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = cs_open(&st, cat->sd, path, &exists);
+    if (rc != VDOG_OK || exists == 0u) {
+        return rc; /* absent: ok==0 verdict (a miss is never an error)        */
+    }
+    p.st = &st;
+    p.have = 0u;
+    p.over = 0u;
+    a.p = &p;
+    a.st = &st;
+#define AV_REFUSE()                                                         \
+    do {                                                                    \
+        (void)cs_close(&st);                                                \
+        *ok = 0u;                                                           \
+        return VDOG_OK;                                                     \
+    } while (0)
+#define AV_STEP(call)                                                       \
+    do {                                                                    \
+        rc = (call);                                                        \
+        if (rc != VDOG_OK) {                                                \
+            (void)cs_close(&st);                                            \
+            return rc;                                                      \
+        }                                                                   \
+        if (p.over != 0u) {                                                 \
+            AV_REFUSE(); /* past the writer's ceiling: claims nothing       */\
+        }                                                                   \
+        if (ok1 == 0u) {                                                    \
+            AV_REFUSE();                                                    \
+        }                                                                   \
+    } while (0)
+
+    /* exactly one object, and nothing but that object */
+    AV_STEP(av_first(&a, &c, &ok1));
+    if (c != (uint8_t)'{') {
+        AV_REFUSE();
+    }
+    seen_top = 0u;
+    for (;;) {
+        int idx = -1;
+
+        AV_STEP(av_first(&a, &c, &ok1));
+        if (c != (uint8_t)'"') {
+            AV_REFUSE(); /* '}' here = empty or trailing comma; both refuse  */
+        }
+        {
+            uint8_t esc;
+            size_t n;
+
+            rc = cj_string(a.p, key, sizeof(key), &n, &esc, &bad);
+            if (rc != VDOG_OK) {
+                (void)cs_close(&st);
+                return rc;
+            }
+            if (bad != 0u || esc != 0u || n == 0u || n >= sizeof(key)) {
+                AV_REFUSE(); /* escaped/oversized/empty keys are not writer    */
+                             /* members                                         */
+            }
+        }
+        for (i = 0; i < 10; ++i) {
+            if (strcmp(key, KEYS[i]) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            AV_REFUSE(); /* additionalProperties:false                      */
+        }
+        if ((seen_top & (uint16_t)(1u << i)) != 0u) {
+            AV_REFUSE(); /* every member exactly once                        */
+        }
+        AV_STEP(av_first(&a, &c, &ok1));
+        if (c != (uint8_t)':') {
+            AV_REFUSE();
+        }
+        switch (idx) {
+        case 0: /* v */
+            AV_STEP(av_number(&a, CAT_UINT53, &v, &ok1));
+            if (v != 1ull) {
+                AV_REFUSE();
+            }
+            break;
+        case 1: /* device_id */
+            AV_STEP(av_string(&a, buf, sizeof(buf), &ok1));
+            if (vdog_segment_valid_hex_id(buf, VDOG_SEG_ID_HEX_CHARS) != 1) {
+                AV_REFUSE();
+            }
+            (void)memcpy(out->device_id, buf, sizeof(out->device_id));
+            break;
+        case 2: /* boot_id */
+            AV_STEP(av_string(&a, buf, sizeof(buf), &ok1));
+            if (vdog_segment_valid_hex_id(buf, VDOG_SEG_ID_HEX_CHARS) != 1) {
+                AV_REFUSE();
+            }
+            (void)memcpy(out->boot_id, buf, sizeof(out->boot_id));
+            break;
+        case 3: /* clip_id */
+            AV_STEP(av_string(&a, buf, sizeof(buf), &ok1));
+            if (!cat_clip_id_ok(buf)) {
+                AV_REFUSE();
+            }
+            (void)memcpy(out->clip_id, buf, sizeof(out->clip_id));
+            break;
+        case 4: /* capture_order */
+            AV_STEP(av_number(&a, CAT_UINT53, &out->capture_order, &ok1));
+            break;
+        case 5: /* firmware_version (span, never buffered [H2-2]) */
+            AV_STEP(av_label(&a, &out->fw_off, &out->fw_len, &ok1));
+            break;
+        case 6: /* hardware_revision */
+            AV_STEP(av_label(&a, &out->hw_off, &out->hw_len, &ok1));
+            break;
+        case 7: { /* profile */
+            AV_STEP(av_first(&a, &c, &ok1));
+            if (c != (uint8_t)'{') {
+                AV_REFUSE();
+            }
+            seen_p = 0u;
+            for (;;) {
+                int k;
+
+                AV_STEP(av_first(&a, &c, &ok1));
+                if (c == (uint8_t)'}') {
+                    if (seen_p != 0xFu) {
+                        AV_REFUSE(); /* all four, always                     */
+                    }
+                    break;
+                }
+                if (c != (uint8_t)'"') {
+                    AV_REFUSE();
+                }
+                {
+                    uint8_t esc;
+                    size_t n;
+
+                    rc = cj_string(a.p, key, sizeof(key), &n, &esc, &bad);
+                    if (rc != VDOG_OK) {
+                        (void)cs_close(&st);
+                        return rc;
+                    }
+                    if (bad != 0u || esc != 0u || n >= sizeof(key)) {
+                        AV_REFUSE();
+                    }
+                }
+                k = -1;
+                for (i = 0; i < 4; ++i) {
+                    if (strcmp(key, PKEYS[i]) == 0) {
+                        k = i;
+                        break;
+                    }
+                }
+                if (k < 0 || (seen_p & (uint8_t)(1u << k)) != 0u) {
+                    AV_REFUSE(); /* unknown or duplicate profile member      */
+                }
+                AV_STEP(av_first(&a, &c, &ok1));
+                if (c != (uint8_t)':') {
+                    AV_REFUSE();
+                }
+                AV_STEP(av_number(&a, (k <= 1) ? (uint64_t)VDOG_SEG_DIM_MAX
+                                    : ((k == 2) ? (uint64_t)VDOG_SEG_FPS_MAX
+                                                 : CAT_UINT53),
+                                  &v, &ok1));
+                if (k <= 2 && v == 0ull) {
+                    AV_REFUSE(); /* width/height/fps are >= 1                */
+                }
+                if (k == 0) {
+                    out->width = (uint16_t)v;
+                } else if (k == 1) {
+                    out->height = (uint16_t)v;
+                } else if (k == 2) {
+                    out->nominal_fps = (uint16_t)v;
+                } else {
+                    /* [S1.7 R1-11] NO narrowing cast: the frozen schema
+                     * admits the whole UINT53 range here, and a silently
+                     * truncated quality would let the recovered manifest
+                     * state bytes its active record never claimed.         */
+                    out->jpeg_quality = v;
+                }
+                seen_p |= (uint8_t)(1u << k);
+                AV_STEP(av_first(&a, &c, &ok1));
+                if (c == (uint8_t)',') {
+                    continue;
+                }
+                if (c != (uint8_t)'}' || seen_p != 0xFu) {
+                    AV_REFUSE(); /* junk after a value, or an early close    */
+                }
+                break;
+            }
+            break;
+        }
+        case 8: { /* clock */
+            AV_STEP(av_first(&a, &c, &ok1));
+            if (c != (uint8_t)'{') {
+                AV_REFUSE();
+            }
+            seen_c = 0u;
+            for (;;) {
+                int k;
+
+                AV_STEP(av_first(&a, &c, &ok1));
+                if (c == (uint8_t)'}') {
+                    if (seen_c != 0x7u) {
+                        AV_REFUSE(); /* all three, always                    */
+                    }
+                    break;
+                }
+                if (c != (uint8_t)'"') {
+                    AV_REFUSE();
+                }
+                {
+                    uint8_t esc;
+                    size_t n;
+
+                    rc = cj_string(a.p, key, sizeof(key), &n, &esc, &bad);
+                    if (rc != VDOG_OK) {
+                        (void)cs_close(&st);
+                        return rc;
+                    }
+                    if (bad != 0u || esc != 0u || n >= sizeof(key)) {
+                        AV_REFUSE();
+                    }
+                }
+                k = -1;
+                for (i = 0; i < 3; ++i) {
+                    if (strcmp(key, CKEYS[i]) == 0) {
+                        k = i;
+                        break;
+                    }
+                }
+                if (k < 0 || (seen_c & (uint8_t)(1u << k)) != 0u) {
+                    AV_REFUSE();
+                }
+                AV_STEP(av_first(&a, &c, &ok1));
+                if (c != (uint8_t)':') {
+                    AV_REFUSE();
+                }
+                if (k == 0) { /* source */
+                    AV_STEP(av_string(&a, buf, sizeof(buf), &ok1));
+                    src_idx = 0xFFu;
+                    for (i = 0; i < 3; ++i) {
+                        if (strcmp(buf, SRC[i]) == 0) {
+                            src_idx = (uint8_t)i;
+                            break;
+                        }
+                    }
+                    if (src_idx == 0xFFu) {
+                        AV_REFUSE();
+                    }
+                    (void)memcpy(out->clock_source, SRC[src_idx],
+                                 strlen(SRC[src_idx]) + 1u);
+                } else if (k == 1) { /* start_utc */
+                    uint8_t cc;
+
+                    AV_STEP(av_first(&a, &cc, &ok1));
+                    if (cc == (uint8_t)'n') {
+                        rc = cj_lit(a.p, "ull", &bad);
+                        if (rc != VDOG_OK) {
+                            (void)cs_close(&st);
+                            return rc;
+                        }
+                        if (bad != 0u) {
+                            AV_REFUSE();
+                        }
+                        /* null start_utc: has_utc stays 0 (the pairing gate
+                         * below is the judge)                                */
+                    } else if (cc == (uint8_t)'"') {
+                        uint8_t esc;
+                        size_t n;
+
+                        rc = cj_string(a.p, out->start_utc,
+                                       sizeof(out->start_utc), &n, &esc,
+                                       &bad);
+                        if (rc != VDOG_OK) {
+                            (void)cs_close(&st);
+                            return rc;
+                        }
+                        if (bad != 0u || esc != 0u || n >= sizeof(out->start_utc) ||
+                            vdog_segment_valid_clock_utc(out->start_utc) != 1) {
+                            AV_REFUSE();
+                        }
+                        out->has_utc = 1u;
+                    } else {
+                        AV_REFUSE();
+                    }
+                } else { /* uncertainty_ms */
+                    AV_STEP(av_number_or_null(&a, CAT_UINT53,
+                                              &out->uncertainty_ms,
+                                              &unc_null, &ok1));
+                    out->has_uncertainty = (unc_null == 0u) ? 1u : 0u;
+                }
+                seen_c |= (uint8_t)(1u << k);
+                AV_STEP(av_first(&a, &c, &ok1));
+                if (c == (uint8_t)',') {
+                    continue;
+                }
+                if (c != (uint8_t)'}' || seen_c != 0x7u) {
+                    AV_REFUSE();
+                }
+                break;
+            }
+            /* the writer's own nullity pairing (vdog_segment_validate_clock) */
+            if (src_idx == 0u) {
+                if (out->has_utc != 0u || out->has_uncertainty != 0u) {
+                    AV_REFUSE();
+                }
+            } else if (out->has_utc == 0u || out->has_uncertainty == 0u) {
+                AV_REFUSE();
+            }
+            break;
+        }
+        default: /* 9: start_boot_us */
+            AV_STEP(av_number(&a, CAT_UINT53, &out->start_boot_us, &ok1));
+            break;
+        }
+        seen_top |= (uint16_t)(1u << idx);
+        AV_STEP(av_first(&a, &c, &ok1));
+        if (c == (uint8_t)',') {
+            continue;
+        }
+        if (c != (uint8_t)'}' || seen_top != 0x3FFu) {
+            AV_REFUSE(); /* junk after a value, or a member set that is not
+                          * exactly the schema's ten                          */
+        }
+        break;
+    }
+    /* then at most ONE '\n' and EOF — a CLEAN EOF here is the GOOD answer,
+     * so these reads go through cj_get directly: AV_STEP's blanket "ok==0
+     * means a torn document" rule would refuse every complete record.      */
+    rc = cj_get(a.p, &c, &ok1);
+    if (rc != VDOG_OK) {
+        (void)cs_close(&st);
+        return rc;
+    }
+    if (p.over != 0u) {
+        AV_REFUSE();
+    }
+    if (ok1 != 0u) {
+        if (c != (uint8_t)'\n') {
+            AV_REFUSE();
+        }
+        rc = cj_get(a.p, &c, &ok1);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st);
+            return rc;
+        }
+        if (p.over != 0u) {
+            AV_REFUSE();
+        }
+        if (ok1 != 0u) {
+            AV_REFUSE(); /* trailing junk: not the writer's record            */
+        }
+    }
+    if (strcmp(out->clip_id, clip_dir_name) != 0) {
+        AV_REFUSE(); /* IDENTITY: the record speaks for THIS directory        */
+    }
+    {
+        const int crc = cs_close(&st);
+
+        *ok = 1u;
+        return crc; /* [R1-10] a failing close is never swallowed             */
+    }
+#undef AV_STEP
+#undef AV_REFUSE
+}
+
+int vdog_catalog_clip_known(vdog_catalog_t *cat, const char *clip_id,
+                            uint8_t *found)
+{
+    cat_dup_scan_t dup;
+    int rc;
+
+    if (cat == NULL || clip_id == NULL || found == NULL ||
+        !cat_clip_id_ok(clip_id)) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(&dup, 0, sizeof(dup));
+    dup.want = clip_id;
+    rc = cat_scan(cat, dup_scan_cb, &dup);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    *found = (dup.found != 0u) ? 1u : 0u;
+    return VDOG_OK;
+}
+
+/* [S1.7 R1-4][R1-10][R1-12] The ONE canonical line reader for every
+ * catalog-root line file, parsed by the SAME cat_parse the live journal uses
+ * (one parser per grammar [H2-1]) so salvage never re-implements the journal
+ * grammar and never needs one scan per clip. */
+int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                            const char *path, vdog_catalog_line_fn cb,
+                            void *arg)
+{
+    char line[VDOG_CATALOG_LINE_MAX + 1u];
+    cat_stream_t st;
+    uint8_t exists, found, torn, over, stop;
+    int rc;
+    int crc;
+
+    if (sd == NULL || cat == NULL || cat->sd != sd || path == NULL ||
+        cb == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = cs_open(&st, sd, path, &exists);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (exists == 0u) {
+        return VDOG_OK; /* an absent archive is a clean answer: zero lines    */
+    }
+    stop = 0u;
+    for (;;) {
+        vdog_catalog_entry_t e;
+        uint8_t is_reserve = 0u;
+        uint64_t order = 0ull;
+        uint8_t trusted = 0u;
+
+        rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
+                           &over);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st); /* the READ failure is the primary error     */
+            return rc;
+        }
+        if (found == 0u) {
+            break;
+        }
+        if (torn == 0u && over == 0u &&
+            cat_parse(line, strlen(line), &is_reserve, &order, &e) == 0) {
+            trusted = 1u;
+        } else {
+            /* not one of ours: it carries NO claim of any kind */
+            is_reserve = 0u;
+            order = 0ull;
+            memset(&e, 0, sizeof(e));
+        }
+        rc = cb(arg, trusted, is_reserve, order, &e, &stop);
+        if (rc != VDOG_OK) {
+            (void)cs_close(&st); /* the callback's verdict is primary         */
+            return rc;
+        }
+        if (stop != 0u) {
+            break;
+        }
+    }
+    crc = cs_close(&st); /* [R1-10] a failing close is never swallowed        */
+    return crc;
 }

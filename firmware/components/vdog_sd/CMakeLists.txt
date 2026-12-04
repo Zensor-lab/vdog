@@ -43,12 +43,17 @@
 # two reasons the 1.5 writer does — main.c references neither, so the
 # release image extracts none of these members, and a NEW component would
 # perturb IDF's link order away from the byte-identical baseline gate.
+# Package 1.7: the boot salvage (core/vdog_salvage.c) registers HERE for
+# exactly the same reasons — no boot hook references it yet (integration
+# is a later stage), so the release image extracts zero of its bytes, and
+# a NEW component would perturb the baseline link order.
 idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd_led.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_segment.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_hash.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_finalizer.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_catalog.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_salvage.c"
                             "vdog_sd_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
                        REQUIRES vdog_core vdog_board fatfs sdmmc

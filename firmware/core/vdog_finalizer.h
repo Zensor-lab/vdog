@@ -137,6 +137,35 @@ int vdog_catalog_drain(vdog_segment_t *w, vdog_sd_t *sd,
  * pre-flight; identical bytes vdog_publish_clip writes. */
 int vdog_manifest_measure(const vdog_publish_job_t *job, uint32_t *out_len);
 
+/* ---------------------------------------------------------------------- */
+/* Stage 1.7 RECOVERED publication (plan §4.4) — the SHARED canonical
+ * emitter, recovery entry points. The live-writer paths above KEEP their
+ * refusals (recovered!=0 or close_reason==RECOVERY never pass
+ * vdog_publish_clip); this is the ONLY route to a "recovered":true /
+ * "close_reason":"recovery" manifest.                                       */
+
+typedef struct {
+    const vdog_segment_final_t *final; /* MUST carry recovered==1 AND
+                                          close_reason==VDOG_SEG_CLOSE_
+                                          RECOVERY (else INVALID_ARG)      */
+    uint64_t dropped_frames_total;     /* >= final->dropped_frames          */
+    /* The two <=4 KiB labels are NEVER buffered [H2-2]: they stream
+     * VERBATIM from the already-validated active.json at these byte
+     * spans (offset of the first character after the opening quote +
+     * exact length), each byte re-admitted against the label charset on
+     * its way through the window.                                           */
+    const char *label_path;            /* e.g. <clipdir>/active.json        */
+    vdog_sd_t *label_sd;               /* the card the spans live on        */
+    uint64_t fw_off, fw_len;
+    uint64_t hw_off, hw_len;
+} vdog_recovered_publish_job_t;
+
+int vdog_publish_recovered_clip(vdog_sd_t *sd, vdog_catalog_t *cat,
+                                const vdog_recovered_publish_job_t *job,
+                                vdog_publish_result_t *out);
+int vdog_manifest_measure_recovered(const vdog_recovered_publish_job_t *job,
+                                    uint32_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

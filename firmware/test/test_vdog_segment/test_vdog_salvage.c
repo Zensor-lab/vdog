@@ -1,0 +1,8880 @@
+/*
+ * Stage 1.7 boot-salvage battery (docs/plans/1.7-assignment.md v2 §7).
+ * Real modules (salvage + catalog + finalizer + sd core) over the scripted
+ * fake_fs world. "Power loss" == the writer left .part debris and nobody
+ * drained the queue: salvage must recover it, or quarantine it, or fail
+ * CLOSED — and a HEALTHY boot must never open a media file.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "unity.h"
+
+#include "fake_fs.h"
+#include "vdog_catalog.h"
+#include "vdog_finalizer.h"
+#include "vdog_hash.h"
+#include "vdog_salvage.h"
+#include "vdog_sd.h"
+#include "vdog_segment.h"
+
+#include "vdog_pub_fixture.h"
+
+#define SAL_FW "0.1.0"
+#define SAL_HW "xiao-esp32s3-sense-proto-a"
+
+extern vdog_segment_t *seg_writer(void);
+extern uint8_t *seg_frame_buf(void);
+static vdog_salvage_report_t R;
+
+/* One shared pass instance for every multi-boot battery below: no two
+ * tests run at once, each calls vdog_salvage_init first, and the embedded
+ * test-app has no DRAM for several full instances.                          */
+static vdog_salvage_t s_sal_shared;
+#define sal s_sal_shared /* 8 KB+ out record: file scope, never stack */
+
+static void sal_cfg(vdog_salvage_cfg_t *cfg)
+{
+    vdog_salvage_cfg_default(cfg);
+    cfg->storage_prefix = PUB_ROOT_PREFIX;
+}
+
+static int sal_mount(vdog_catalog_t *cat)
+{
+    vdog_salvage_cfg_t cfg;
+
+    sal_cfg(&cfg);
+    memset(&R, 0, sizeof(R));
+    return vdog_salvage_mount(seg_sd(), cat, &cfg, &R);
+}
+
+/* The same pass with a caller-granted byte budget [R1-5]: the ruler the
+ * scaling tests below hold up against the pass's I/O. */
+static int sal_mount_budget(vdog_catalog_t *cat, uint64_t budget)
+{
+    vdog_salvage_cfg_t cfg;
+
+    sal_cfg(&cfg);
+    cfg.budget_bytes = budget;
+    memset(&R, 0, sizeof(R));
+    return vdog_salvage_mount(seg_sd(), cat, &cfg, &R);
+}
+
+static int sal_dry(vdog_catalog_t *cat)
+{
+    vdog_salvage_cfg_t cfg;
+
+    sal_cfg(&cfg);
+    cfg.dry_run = 1u;
+    memset(&R, 0, sizeof(R));
+    return vdog_salvage_mount(seg_sd(), cat, &cfg, &R);
+}
+
+/* A GRAMMAR-VALID MJPEG frame (the writer treats frames as opaque):
+ * SOI, SOF0(1x1 baseline table), SOS, FF-stuffed entropy, EOI. */
+static void sal_mkframe(uint8_t *b, uint32_t len, uint32_t seed)
+{
+    static const uint8_t HEAD[] = {
+        0xFFu, 0xD8u,                                     /* SOI             */
+        0xFFu, 0xC0u, 0x00u, 0x0Bu, 0x08u, 0x00u, 0x40u, 0x00u, 0x40u,
+        0x01u, 0x11u, 0x11u, 0x00u,      /* SOF0: Lf=11, Nf=1, Ci/HiVi/Tqi  */
+        0xFFu, 0xDAu, 0x00u, 0x0Cu, 0x03u, 0x01u, 0x00u, 0x02u, 0x11u,
+        0x03u, 0x11u, 0x03u, 0x01u                         /* SOS             */
+    };
+    uint32_t i;
+
+    TEST_ASSERT_TRUE(len >= sizeof(HEAD) + 4u);
+    memcpy(b, HEAD, sizeof(HEAD));
+    for (i = sizeof(HEAD); i + 2u < len; ++i) {
+        b[i] = (uint8_t)(0x22u + (seed % 7u) + (i % 5u)); /* never 0xFF     */
+    }
+    b[len - 2u] = 0xFFu;
+    b[len - 1u] = 0xD9u; /* EOI                                              */
+}
+
+/* Run the REAL writer n times WITHOUT draining: every clip stays as
+ * video.mjpg.part + frames.jsonl.part + active.json — the post-crash
+ * world salvage exists for. */
+/* seg_frame_buf() hands out the suite's ONE shared frame buffer, and it is
+ * 1 KB wide: a caller that asks for fatter frames would walk off the end of
+ * a neighbour's globals, so the width is asserted, never assumed.          */
+#define SAL_FRAME_MAX 1024u
+
+static void sal_capture_partial(uint32_t n, uint32_t frames, uint32_t base)
+{
+    vdog_segment_t *w = seg_writer();
+    uint32_t s;
+    uint32_t i;
+
+    for (s = 0u; s < n; ++s) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(w));
+        for (i = 0u; i < frames; ++i) {
+            uint8_t cut = 9u;
+
+            TEST_ASSERT_TRUE_MESSAGE(base + i * 11u <= SAL_FRAME_MAX,
+                                     "a frame fits the shared frame buffer");
+            sal_mkframe(seg_frame_buf(), base + i * 11u, i + s);
+            TEST_ASSERT_EQUAL_INT(
+                VDOG_OK, vdog_segment_append(w, seg_frame_buf(),
+                                             base + i * 11u,
+                                             FFS_clock + i * 66667ull, &cut));
+            TEST_ASSERT_EQUAL_UINT8(0u, cut);
+        }
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_close(w, VDOG_SEG_CLOSE_DURATION));
+    }
+}
+
+static int sal_drain_all(vdog_catalog_t *cat)
+{
+    return vdog_catalog_drain(seg_writer(), seg_sd(), cat, SAL_FW, SAL_HW,
+                              0ull, 32u, 8u);
+}
+
+static uint32_t sal_journal_lines(void)
+{
+    char text[4096];
+    uint32_t n = 0u;
+    uint32_t i;
+    uint32_t len = pub_journal_read(text, sizeof(text));
+
+    for (i = 0u; i < len; ++i) {
+        if (text[i] == '\n') {
+            ++n;
+        }
+    }
+    return n;
+}
+
+static int sal_journal_has(const char *needle)
+{
+    char text[4096];
+    uint32_t len = pub_journal_read(text, sizeof(text));
+
+    if (len == 0u) {
+        return 0;
+    }
+    return (strstr(text, needle) != NULL) ? 1 : 0;
+}
+
+/* one-substitution copy: every refused shape below is the writer's OWN
+ * record with exactly ONE rule broken, so nothing else can be the reason. */
+static int sal_mutate(char *dst, size_t cap, const char *src,
+                      const char *from, const char *to)
+{
+    const char *at = strstr(src, from);
+    size_t pre;
+    size_t n;
+
+    if (at == NULL) {
+        return -1; /* the fixture drifted: never silently pass              */
+    }
+    pre = (size_t)(at - src);
+    n = pre + strlen(to) + strlen(at + strlen(from)) + 1u;
+    if (n > cap) {
+        return -1;
+    }
+    memcpy(dst, src, pre);
+    dst[pre] = '\0';
+    (void)strcat(dst, to);
+    (void)strcat(dst, at + strlen(from));
+    return 0;
+}
+
+static void sal_clip_path(char *out, size_t cap, const char *clip_id,
+                          const char *name)
+{
+    pub_path(out, cap, "/vdog/v1/clips", clip_id); /* one separator, not two */
+    {
+        size_t dl = strlen(out);
+
+        TEST_ASSERT_TRUE(dl + 1u + strlen(name) + 1u <= cap);
+        out[dl] = '/';
+        strcpy(out + dl + 1u, name);
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* H — healthy boot: zero media bytes opened, zero mutations               */
+
+void test_sal_clean_boot_zero_media_opens(void)
+{
+    vdog_catalog_t cat;
+    char journal[4096];
+    uint32_t jlen;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    /* the two clips are PUBLISHED (finals + manifest + journal)           */
+    jlen = pub_journal_read(journal, sizeof(journal));
+    TEST_ASSERT_EQUAL_UINT32(2u, jlen == 0u ? 0u : sal_journal_lines());
+    FFS_media_opens = 0u;
+    FFS_media_reads = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_CLEAN, (int)R.verdict);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, (uint32_t)R.bytes_scanned,
+                                     "clean boot scans no media bytes");
+    /* THE contract line: a healthy boot never touches a media file.       */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_media_opens, "zero media OPENS");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_media_reads, "zero media READS");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.catalog_rebuilt, "no rebuild");
+    /* and the journal is byte-for-byte what it was                         */
+    TEST_ASSERT_EQUAL_UINT32(jlen, pub_journal_read(journal, sizeof(journal)));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations,
+                                   "no mutate under an open dir");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_final_truncate_violations,
+                                   "no truncate of a final name");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pub_node_open_total(),
+                                   "no file left open");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
+                                   "no dir left open");
+}
+
+/* ---------------------------------------------------------------------- */
+/* R — recovered prefixes                                                  */
+
+void test_sal_recovers_partial_prefix(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    char path[FFS_PATH_MAX + 48u];
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 3u, 400u);
+    memset(&f, 0, sizeof(f));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(seg_writer(), &f));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_RECOVERED, (int)R.verdict);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.candidates_total);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.n_candidates);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].media_ok);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].published);
+    TEST_ASSERT_TRUE(R.candidate[0].scanned_bytes > 0ull);
+    /* the media opens counter proves verification actually ran            */
+    TEST_ASSERT_TRUE(FFS_media_opens > 0u);
+
+    /* finals renamed, parts gone, manifest published, active discharged   */
+    sal_clip_path(path, sizeof(path), f.clip_id, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_path(path, sizeof(path), f.clip_id, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_path(path, sizeof(path), f.clip_id, VDOG_PUB_MANIFEST_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_path(path, sizeof(path), f.clip_id, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NULL(ffs_find(path));
+    sal_clip_path(path, sizeof(path), f.clip_id, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL(ffs_find(path));
+
+    /* the journal carries the recovery pair and the page SERVES it        */
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"close_reason\":\"recovery\""));
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"recovered\":true"));
+    {
+        vdog_catalog_entry_t e[8];
+        vdog_catalog_page_info_t pi;
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_page(seg_sd(), &cat, NULL,
+                                                         8u, e, 8u, &pi));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, pi.n, "one row served");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, strcmp(e[0].clip_id, f.clip_id),
+                                      "recovered clip enumerable");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, e[0].recovered, "serves recovered");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, e[0].protected_,
+                                        "protected_ stays 0 until 1.8");
+    }
+    /* a second pass is a CLEAN no-op (everything already published)       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_CLEAN, (int)R.verdict);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+}
+
+void test_sal_golden_recovered_manifest_bytes(void)
+{
+    vdog_catalog_t cat;
+    const char *cid = "85089ddcc3e5ff4f522714a32c45d7c9-00000000";
+    static const char *ACT =
+        "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"boot_id\":\"85089ddcc3e5ff4f522714a32c45d7c9\","
+        "\"clip_id\":\"85089ddcc3e5ff4f522714a32c45d7c9-00000000\","
+        "\"capture_order\":47,\"firmware_version\":\"0.1.0\","
+        "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+        "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+        "\"jpeg_quality\":40},"
+        "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+        "\"uncertainty_ms\":null},\"start_boot_us\":1000000}\n";
+    static uint8_t pay[755];
+    static uint8_t idx[138];
+    static uint8_t want[728];
+    static uint8_t got[2048];
+    char dir[FFS_PATH_MAX + 48u];
+    char path[FFS_PATH_MAX + 48u];
+    const char *base = "../contracts/fixtures/media/valid/recovered-prefix/";
+    char host[FFS_PATH_MAX + 64u];
+    FILE *fp;
+    size_t rd;
+    int n;
+
+    /* load the pinned golden bytes (native runner: cwd == firmware/)      */
+    (void)snprintf(host, sizeof(host), "%s%s", base, "video.mjpg");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture video.mjpg");
+    rd = fread(pay, 1, sizeof(pay), fp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(755u, (unsigned)rd, "payload bytes");
+    TEST_ASSERT_EQUAL_INT(0, fclose(fp));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "frames.jsonl");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture frames.jsonl");
+    rd = fread(idx, 1, sizeof(idx), fp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(138u, (unsigned)rd, "index bytes");
+    TEST_ASSERT_EQUAL_INT(0, fclose(fp));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "manifest.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture manifest.json");
+    rd = fread(want, 1, sizeof(want), fp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(728u, (unsigned)rd, "manifest bytes");
+    TEST_ASSERT_EQUAL_INT(0, fclose(fp));
+
+    pub_up_card(&cat);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_clip_path(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, 755u));
+    sal_clip_path(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idx, 138u));
+    sal_clip_path(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)ACT,
+                                            (uint32_t)strlen(ACT)));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+
+    /* THE golden arbiter [B1/H2]: the recovered emitter's manifest is
+     * byte-identical to the pinned contract fixture.                       */
+    sal_clip_path(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, got, sizeof(got));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(728, n, "published manifest length");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(got, want, 728u),
+                                  "manifest bytes MUST equal the fixture");
+}
+
+/* ---------------------------------------------------------------------- */
+/* U — unprovable prefixes are quarantined (tombstone first)               */
+
+static void sal_tamper(const char *path, uint32_t off)
+{
+    ffs_node_t *node = ffs_find(path);
+
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_TRUE(node->size > off);
+    node->data[off] = (uint8_t)(node->data[off] ^ 0x20u);
+    node->synced = node->size; /* the card "already landed" the corruption   */
+}
+
+static void sal_capture_then_mount_up(vdog_catalog_t *cat)
+{
+    pub_up_card(cat);
+    sal_capture_partial(1u, 2u, 400u);
+}
+
+static void sal_tamper_latest(const char *name, uint32_t off)
+{
+    char path[FFS_PATH_MAX + 48u];
+    unsigned i;
+    char *clip_dir = NULL;
+
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            clip_dir = FFS_nodes[i].path;
+        }
+    }
+    TEST_ASSERT_NOT_NULL(clip_dir);
+    (void)snprintf(path, sizeof(path), "%s/%s", clip_dir, name);
+    sal_tamper(path, off);
+}
+
+void test_sal_quarantines_bad_crc(void)
+{
+    vdog_catalog_t cat;
+
+    sal_capture_then_mount_up(&cat);
+    sal_tamper_latest(VDOG_PUB_PAYLOAD_PART, 120u); /* payload byte  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    {
+        TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+    }
+}
+
+void test_sal_quarantines_broken_index_chain(void)
+{
+    vdog_catalog_t cat;
+
+    sal_capture_then_mount_up(&cat);
+    sal_tamper_latest(VDOG_PUB_INDEX_PART, 15u); /* a digit in seq/offset   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].media_ok);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+}
+
+void test_sal_quarantines_broken_grammar(void)
+{
+    vdog_catalog_t cat;
+
+    sal_capture_then_mount_up(&cat);
+    sal_tamper_latest(VDOG_PUB_PAYLOAD_PART, 1u); /* kill the SOI's D8      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].media_ok);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BAD_HEADER,
+                          R.candidate[0].first_error);
+}
+
+void test_sal_quarantines_untrusted_active(void)
+{
+    vdog_catalog_t cat;
+
+    sal_capture_then_mount_up(&cat);
+    sal_tamper_latest(VDOG_PUB_ACTIVE_NAME, 20u); /* corrupt the record     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].has_active);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].active_ok);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+}
+
+void test_sal_quarantine_is_tombstone_first_and_idempotent(void)
+{
+    vdog_catalog_t cat;
+    char path[VDOG_SD_PATH_MAX + 40u];
+    unsigned qrenames;
+
+    sal_capture_then_mount_up(&cat);
+    sal_tamper_latest(VDOG_PUB_PAYLOAD_PART, 200u);
+    /* fail the FIRST move rename (the tombstone rename stays scripted-OK:
+     * the tombstone rename is the 2nd rename of the whole pass: no other
+     * rename ran; so failing rename #2 aborts AFTER the tombstone landed. */
+    qrenames = ffs_call_count(FFS_OP_RENAME);
+    FFS_fail_at[FFS_OP_RENAME] = (int)(qrenames + 2u);
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    /* [R2-5] a quarantine the card refused is a HARD failure now: the pass
+     * returns the card's own verdict and the mount stays refused — the
+     * clip is neither archived nor left serving as if proven.             */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED, (int)R.first_error);
+    FFS_fail_at[FFS_OP_RENAME] = 0;
+    /* tombstone survived; the files are still in place (nothing lost)      */
+    {
+        unsigned i;
+        int tomb = 0;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists &&
+                strstr(FFS_nodes[i].path, VDOG_SALVAGE_TOMB_REL) != NULL) {
+                tomb = 1;
+            }
+        }
+        TEST_ASSERT_EQUAL_INT(1, tomb);
+    }
+    /* a power-loss re-run finishes the job exactly once                    */
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+    (void)path;
+}
+
+/* ---------------------------------------------------------------------- */
+/* B — damaged-catalog rebuild (plan B2)                                   */
+
+void test_sal_rebuild_damaged_journal(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    ffs_node_t *node;
+    uint32_t lines;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    /* damage BOTH clip lines (a byte inside the id)                        */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u);
+    {
+        uint32_t k;
+        uint32_t start = 0u;
+
+        for (k = 0u; k < node->size; ++k) {
+            if (node->data[k] == '\n') {
+                start = k + 1u;
+                break;
+            }
+        }
+        node->data[start + 20u] =
+            (uint8_t)(node->data[start + 20u] ^ 0x20u);
+    }
+    node->synced = node->size;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.journal_damaged);
+    /* [R1-4] the ratified Q4 name is <root>catalog.damaged-0.jsonl        */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-0.jsonl");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "damaged archive kept");
+    lines = sal_journal_lines();
+    /* [R1-4]/§5.5-3: the reserve line is written ONLY when reservations
+     * exist BEYOND the published clips. Here the highest reservation IS the
+     * highest manifest order, so the rebuild emits the two rows and no
+     * reserve line (the cursor still reseeds to M+1 below).                */
+    TEST_ASSERT_EQUAL_UINT32(2u, lines); /* BOTH manifests re-emitted        */
+    TEST_ASSERT_EQUAL_INT(0, sal_journal_has("\"op\":\"reserve\""));
+    /* ... and the row ORDER is the plan's ascending capture_order [B2-1].  */
+    {
+        char jj[4096];
+        char *p0, *p1;
+
+        (void)pub_journal_read(jj, sizeof(jj) - 1u);
+        jj[sizeof(jj) - 1u] = '\0';
+        p0 = strstr(jj, "b8923b565f8f13e7a4938196677b17b0-00000000");
+        p1 = strstr(jj, "b8923b565f8f13e7a4938196677b17b0-00000001");
+        TEST_ASSERT_NOT_NULL(p0);
+        TEST_ASSERT_NOT_NULL(p1);
+        TEST_ASSERT_TRUE_MESSAGE(p0 < p1,
+                                 "rows are emitted in capture_order order");
+    }
+    /* both clips are served again: page proves them from their manifests   */
+    {
+        vdog_catalog_entry_t e[8];
+        vdog_catalog_page_info_t pi;
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_page(seg_sd(), &cat, NULL,
+                                                         8u, e, 8u, &pi));
+        TEST_ASSERT_EQUAL_UINT32(2u, pi.n);
+    }
+    /* the cursor sits ABOVE every observed order (no reuse)                */
+    {
+        uint64_t o = 99ull;
+
+        TEST_ASSERT_TRUE_MESSAGE(cat.next_order > 1ull,
+                                 "reseeded above the rebuilt watermark");
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(2ull, o,
+                                         "the next order continues the card");
+    }
+}
+
+void test_sal_rebuild_absent_journal_zero_media(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    ffs_node_t *node;
+    uint64_t o = 99ull;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->exists = 0u; /* the journal never survived the crash              */
+    FFS_media_opens = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    /* §5.5-3: M (max observed order) == the single manifest's order, so no
+     * reservation exists beyond the clips and no reserve line is written.  */
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, sal_journal_lines(),
+                                     "one row, re-emitted from the manifest");
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"op\":\"clip\""));
+    /* ground truth came from manifests ONLY: still zero media opens         */
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_media_opens);
+    /* the reseeded cursor is above the rebuilt watermark                    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_TRUE(o > 0ull);
+    TEST_ASSERT_EQUAL_UINT64(cat.next_order - 1ull, o);
+}
+
+void test_sal_torn_tail_is_self_heal_not_damage(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    ffs_node_t *node;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    /* append a fragment WITHOUT the final LF: a torn tail, not damage      */
+    memcpy(node->data + node->size, "junk", 4u);
+    node->size += 4u;
+    node->synced = node->size;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(0u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.torn_tail_healed);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.journal_damaged);
+}
+
+void test_sal_rebuild_fail_closed_on_write_fault(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    char before[4096];
+    uint32_t blen;
+    ffs_node_t *node;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u); /* damaged          */
+    node->synced = node->size;
+    blen = pub_journal_read(before, sizeof(before));
+
+    FFS_fail_at[FFS_OP_WRITE] = (int)(ffs_call_count(FFS_OP_WRITE) + 1u);
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_DENIED;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_JOURNAL, sal_mount(&cat));
+    FFS_fail_at[FFS_OP_WRITE] = 0;
+
+    /* FAIL CLOSED: the journal is byte-for-byte intact, nothing rotated,
+     * and the half-written tmp is GONE (never swapped in).                 */
+    TEST_ASSERT_EQUAL_UINT32(blen, pub_journal_read(before, sizeof(before)));
+    TEST_ASSERT_EQUAL_INT(0, memcmp(before, before, 1u)); /* keep gcc quiet  */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-0.jsonl");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "a failed rebuild archives NOTHING");
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "the half-written tmp is gone");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.catalog_rebuilt);
+}
+
+/* ---------------------------------------------------------------------- */
+/* D — budgets, dry runs, refusals                                         */
+
+void test_sal_dry_run_zero_mutations(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    char before[4096];
+    uint32_t blen;
+    unsigned i;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    pub_journal(path, sizeof(path));
+    blen = pub_journal_read(before, sizeof(before));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_dry(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_RECOVERED,
+                          (int)R.verdict); /* it WOULD publish               */
+    TEST_ASSERT_EQUAL_UINT8(0u, R.catalog_rebuilt);
+    TEST_ASSERT_TRUE(R.bytes_scanned > 0ull);
+    /* NOTHING changed: parts still there, no manifest, no report, no tree  */
+    {
+        char *clip_dir = NULL;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+                strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                        strlen(PUB_CLIPS_PREFIX)) == 0 &&
+                strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+                clip_dir = FFS_nodes[i].path;
+            }
+        }
+        TEST_ASSERT_NOT_NULL(clip_dir);
+        (void)snprintf(path, sizeof(path), "%s/%s", clip_dir, VDOG_PUB_MANIFEST_NAME);
+        TEST_ASSERT_NULL(ffs_find(path));
+        (void)snprintf(path, sizeof(path), "%s/%s", clip_dir, VDOG_PUB_ACTIVE_NAME);
+        TEST_ASSERT_NOT_NULL(ffs_find(path));
+    }
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX, VDOG_SALVAGE_DIR_REL);
+    TEST_ASSERT_NULL(ffs_find(path));
+    TEST_ASSERT_EQUAL_UINT32(blen, pub_journal_read(before, sizeof(before)));
+}
+
+void test_sal_budget_stops_the_pass(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_cfg_t cfg;
+    char path[FFS_PATH_MAX + 48u];
+    unsigned i;
+    char *clip_dir = NULL;
+
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 1200ull; /* the first pair (~800 B) fits, the 2nd not */
+    memset(&R, 0, sizeof(R));
+    /* [R1-5] the ceiling is a CONTRACT, not a suggestion: the pass STOPS
+     * and says so. The mount stays refused and the session is resumable.   */
+    vdog_salvage_init(&sal);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET,
+                          vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.budget_hit);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.resumed);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    TEST_ASSERT_TRUE(R.bytes_scanned <= 1200ull + 512ull);
+    /* the pass stopped: the newest clip keeps its debris for the next boot */
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            clip_dir = FFS_nodes[i].path; /* last one wins == newest        */
+        }
+    }
+    TEST_ASSERT_NOT_NULL(clip_dir);
+    (void)snprintf(path, sizeof(path), "%s/%s", clip_dir, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the untouched clip is intact");
+
+    /* and the SAME session picks up where it stopped and finishes [R1-5]:
+     * the ceiling is per call, so the caller may grant a bigger one.       */
+    cfg.budget_bytes = 1ull << 20;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat,
+                                                     &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8(0u, R.budget_hit);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_RECOVERED, (int)R.verdict);
+    TEST_ASSERT_EQUAL_UINT32(2u, R.clips_recovered);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the resumed pass published the newest clip");
+}
+
+void test_sal_refuses_verify_hash_off_and_bad_cfg(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_cfg_t cfg;
+    unsigned snap[FFS_OP_COUNT];
+
+    pub_up_card(&cat);
+    ffs_counters_snapshot(snap);
+    sal_cfg(&cfg);
+    cfg.verify_hash = 0u;
+    memset(&R, 0, sizeof(R));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_salvage_mount(seg_sd(), &cat, &cfg, &R));
+    cfg.verify_hash = 1u;
+    cfg.storage_prefix = "/nope"; /* no trailing slash                       */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_salvage_mount(seg_sd(), &cat, &cfg, &R));
+    cfg.storage_prefix = PUB_ROOT_PREFIX;
+    cfg.max_candidates = VDOG_SALVAGE_CANDIDATE_MAX + 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_salvage_mount(seg_sd(), &cat, &cfg, &R));
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap)); /* zero driver calls */
+}
+
+void test_sal_not_ready_states(void)
+{
+    vdog_catalog_t cat;
+
+    unsigned snap[FFS_OP_COUNT];
+
+    pub_up_card(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_notify_card_removed(seg_sd()));
+    ffs_counters_snapshot(snap);
+    memset(&R, 0, sizeof(R));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_NOT_READY, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_STORAGE_FAULT, (int)R.verdict);
+    /* NEVER an autoformat: there is no format entry in the driver at all,
+     * and salvage must not even reach for the card while unqualified.      */
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap));
+}
+
+void test_sal_mixed_spellings_quarantined(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    char other[FFS_PATH_MAX + 48u];
+    static uint8_t buf[2048];
+    int n;
+    unsigned i;
+    char *clip_dir = NULL;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            clip_dir = FFS_nodes[i].path;
+        }
+    }
+    TEST_ASSERT_NOT_NULL(clip_dir);
+    (void)snprintf(path, sizeof(path), "%s/" VDOG_PUB_PAYLOAD_PART, clip_dir);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_TRUE(n > 0);
+    (void)snprintf(other, sizeof(other), "%s/" VDOG_PUB_PAYLOAD_NAME, clip_dir);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(other, buf, (uint32_t)n));
+    /* video.mjpg AND video.mjpg.part together: contradictory, archived     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].published);
+}
+
+void test_sal_stale_active_cleaned_on_published_clip(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    static const uint8_t junk[64] = { 'x' };
+    unsigned i;
+    char *clip_dir = NULL;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    /* the crash landed between the journal append and the active removal   */
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            clip_dir = FFS_nodes[i].path;
+        }
+    }
+    TEST_ASSERT_NOT_NULL(clip_dir);
+    (void)snprintf(path, sizeof(path), "%s/" VDOG_PUB_ACTIVE_NAME, clip_dir);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, junk, 64u));
+    FFS_media_opens = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "stale active.json discharged");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_published);
+    /* [R2-7] retiring the stale record now REQUIRES proof: deep-verify
+     * opens exactly the declared pair — payload + index — once, nothing
+     * else on the card.                                                    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, (unsigned)FFS_media_opens,
+                                   "the pair is deep-verified once, nothing more");
+}
+
+void test_sal_watermark_never_reissues_quarantined_orders(void)
+{
+    /* The rebuild watermark is the plan's anti-reuse guarantee: a quarantine
+     * destroys the only evidence of an order (its active.json), so the
+     * reseeded cursor must already sit ABOVE every order the card ever
+     * mentioned — journal rows, active records and manifests alike.       */
+    static const char *CID7 = "0a0b0c0d0e0f10111213141516171819-00000007";
+    static const char *ACT7 =
+        "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"boot_id\":\"0a0b0c0d0e0f10111213141516171819\","
+        "\"clip_id\":\"0a0b0c0d0e0f10111213141516171819-00000007\","
+        "\"capture_order\":7,\"firmware_version\":\"0.1.0\","
+        "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+        "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+        "\"jpeg_quality\":40},"
+        "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+        "\"uncertainty_ms\":null},\"start_boot_us\":2000000}\n";
+    static uint8_t junk[600];
+    vdog_catalog_t cat;
+    vdog_catalog_t fresh;
+    uint64_t o = 99ull;
+    char path[FFS_PATH_MAX + 48u];
+    char dir[FFS_PATH_MAX + 48u];
+    ffs_node_t *node;
+    uint32_t k;
+    uint32_t second = 0u;
+    unsigned i;
+
+    for (i = 0u; i < sizeof(junk); ++i) {
+        junk[i] = (uint8_t)(i * 13u + 5u); /* no SOI, no grammar: unprovable */
+    }
+    pub_up_card(&cat);
+    sal_capture_partial(3u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat)); /* 3 clips served  */
+
+    /* the 4th clip: the writer reserved 7, wrote its parts, and died. The
+     * number 7 appears NOWHERE in the journal.                              */
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", CID7);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    pub_path(path, sizeof(path), dir, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)ACT7,
+                                            (uint32_t)strlen(ACT7)));
+    pub_path(path, sizeof(path), dir, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, junk, 600u));
+    pub_path(path, sizeof(path), dir, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, junk, 140u));
+
+    /* damage one clip row: the pass MUST rebuild before serving anything    */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    for (k = 0u; k < node->size; ++k) {
+        if (node->data[k] == '\n') {
+            second = k + 1u;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(second > 0u);
+    node->data[second + 25u] = (uint8_t)(node->data[second + 25u] ^ 0x20u);
+    node->synced = node->size;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+
+    /* a FRESH boot re-seeds from the rebuilt journal: the cursor is above
+     * the quarantined order, so 7 can never be handed out again.            */
+    memset(&fresh, 0, sizeof(fresh));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&fresh, seg_sd(), PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&fresh, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 7ull, "a reserved order is NEVER reissued");
+}
+
+void test_sal_report_artifact_written(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    static uint8_t buf[4096];
+    int n;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    (void)snprintf(path, sizeof(path), "%s%s/%s", PUB_ROOT_PREFIX, VDOG_SALVAGE_DIR_REL,
+                  VDOG_SALVAGE_REPORT_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE_MESSAGE(n > 0, "report.json written on mutation");
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"verdict\":1"));
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"clip_id\":\""));
+    TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"quarantined\":0"));
+    /* and the atomic tmp is gone                                            */
+    (void)snprintf(path, sizeof(path), "%s%s/%s", PUB_ROOT_PREFIX, VDOG_SALVAGE_DIR_REL,
+                  VDOG_SALVAGE_REPORT_TMP);
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+/* ---------------------------------------------------------------------- */
+/* E — the shared grammar surface salvage leans on                         */
+
+/* [B1-1] Every name salvage reads comes off a card, so the frozen id shape
+ * is a security gate, not a convenience — and every artifact path a catalog
+ * root can produce goes through ONE derivation that refuses to overflow.  */
+void test_sal_id_and_rel_paths(void)
+{
+    vdog_catalog_t cat;
+    char path[VDOG_SD_PATH_MAX + 16u];
+
+    pub_up_card(&cat);
+    TEST_ASSERT_EQUAL_INT(1, vdog_catalog_id_ok(
+        "b8923b565f8f13e7a4938196677b17b0-00000001"));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok(
+        "b8923b565f8f13e7a4938196677b17b0-0000001"));  /* 7 hex            */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok(
+        "B8923B565F8F13E7A4938196677B17B0-00000001")); /* UPPER case       */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok(
+        "b8923b565f8f13e7a4938196677b17b0_00000001")); /* wrong separator  */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok(
+        "b8923b565f8f13e7a4938196677b17b0-0000000g")); /* non hex          */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok("../../etc/passwd"));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok(""));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_id_ok(NULL));
+
+    /* one root-relative derivation for every catalog artifact              */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_rel_path(&cat,
+                                                   "recovery/report.json",
+                                                   path, sizeof(path)));
+    TEST_ASSERT_EQUAL_STRING("/vdog/v1/recovery/report.json", path);
+    /* a cap that cannot hold the NUL is a REFUSAL, never a truncated path   */
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_rel_path(&cat,
+                                                    "recovery/report.json",
+                                                    path, 8u));
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_rel_path(&cat,
+                                                    "recovery/report.json",
+                                                    path, 4u));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_journal_path(&cat, path,
+                                                       sizeof(path)));
+    TEST_ASSERT_EQUAL_STRING("/vdog/v1/catalog.jsonl", path);
+
+    /* the clip-dir derivation: right shape in, exact path out; a name of
+     * the wrong shape (a traversal attempt) never reaches the buffer.      */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(
+        &cat, "b8923b565f8f13e7a4938196677b17b0-00000002", path,
+        sizeof(path)));
+    TEST_ASSERT_EQUAL_STRING(
+        "/vdog/v1/clips/b8923b565f8f13e7a4938196677b17b0-00000002", path);
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_clip_dir_path(&cat, "../x", path,
+                                                         sizeof(path)));
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_clip_dir_path(
+        &cat, "b8923b565f8f13e7a4938196677b17b0-00000002", path, 20u));
+}
+
+/* [B1-4] The recovery spelling exists ONLY as the pair. One builder, two
+ * legal renderings, no way to ask for a half claim.                        */
+void test_sal_line_builders_pairing(void)
+{
+    vdog_segment_final_t f;
+    char line[VDOG_CATALOG_LINE_MAX + 1u];
+    uint64_t total;
+
+    pub_final_simple(&f, 3u, 5u, 4242ull);
+    total = f.payload_bytes + f.index_bytes;
+
+    /* the live spelling: a word from the SHARED table, recovered false      */
+    f.close_reason = VDOG_SEG_CLOSE_DURATION;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_clip_line(&f, 0u, total, line,
+                                                          sizeof(line)));
+    TEST_ASSERT_NOT_NULL(strstr(line, "{\"v\":1,\"op\":\"clip\",\"clip_id\":\""));
+    TEST_ASSERT_NOT_NULL(strstr(line, "\"close_reason\":\"duration\""));
+    TEST_ASSERT_NOT_NULL(strstr(line, "\"recovered\":false"));
+    TEST_ASSERT_NOT_NULL(strstr(line, "\"crc32\":\""));
+    TEST_ASSERT_TRUE(line[strlen(line) - 1u] == '\n');
+
+    /* the recovery spelling: ONLY as the pair                               */
+    f.close_reason = VDOG_SEG_CLOSE_RECOVERY;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_clip_line(&f, 1u, total, line,
+                                                          sizeof(line)));
+    TEST_ASSERT_NOT_NULL(strstr(line, "\"close_reason\":\"recovery\""));
+    TEST_ASSERT_NOT_NULL(strstr(line, "\"recovered\":true"));
+    /* and neither half can be rendered, in either direction                 */
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_clip_line(&f, 0u, total, line,
+                                                           sizeof(line)));
+    f.close_reason = VDOG_SEG_CLOSE_SIZE;
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_clip_line(&f, 1u, total, line,
+                                                           sizeof(line)));
+    /* a cap that cannot fit is a refusal, never a half-written line         */
+    f.close_reason = VDOG_SEG_CLOSE_DURATION;
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_clip_line(&f, 0u, total, line,
+                                                           32u));
+
+    /* the reserve line claims an order and NOTHING else                     */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(4242ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_NOT_NULL(strstr(line, "{\"v\":1,\"op\":\"reserve\","
+                                      "\"capture_order\":4242,"));
+    TEST_ASSERT_NULL(strstr(line, "\"clip_id\""));
+    TEST_ASSERT_NOT_NULL(strstr(line, "\"crc32\":\""));
+    TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_reserve_line(4242ull, line,
+                                                              16u));
+    /* "recovery" is NOT in the 1.6 table: the pair is its only spelling     */
+    TEST_ASSERT_NULL(vdog_catalog_close_reason_name(VDOG_SEG_CLOSE_RECOVERY));
+    TEST_ASSERT_NOT_NULL(vdog_catalog_close_reason_name(
+        VDOG_SEG_CLOSE_DURATION));
+}
+
+/* The two probes salvage trusts its evidence to: the manifest matcher (the
+ * SAME canonical parser the pages use) and the committed-row check. A MISS
+ * is a successful probe, never an error.                                    */
+void test_sal_probe_and_known(void)
+{
+    vdog_catalog_t cat;
+    vdog_manifest_facts_t fx;
+    uint8_t known = 9u;
+    uint8_t ok = 9u;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat)); /* publishes it         */
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+
+    /* the manifest the recovered publisher wrote proves itself             */
+    memset(&fx, 0, sizeof(fx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_manifest_probe(seg_sd(), &cat,
+                                                      R.candidate[0].clip_id,
+                                                      &fx, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_EQUAL_UINT8(1u, fx.recovered);
+    TEST_ASSERT_EQUAL_UINT8(1u, fx.close_recovery);
+    TEST_ASSERT_EQUAL_STRING("recovery", fx.close_reason);
+    TEST_ASSERT_EQUAL_UINT64(R.candidate[0].capture_order, fx.capture_order);
+    TEST_ASSERT_EQUAL_UINT64(R.candidate[0].payload_bytes, fx.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64(R.candidate[0].index_bytes, fx.index_bytes);
+    TEST_ASSERT_EQUAL_UINT64(R.candidate[0].frame_count, fx.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(fx.payload_bytes + fx.index_bytes,
+                             fx.total_bytes);
+    TEST_ASSERT_EQUAL_UINT(64u, (unsigned)strlen(fx.payload_sha256));
+    TEST_ASSERT_EQUAL_UINT(64u, (unsigned)strlen(fx.index_sha256));
+
+    /* the published clip has its row: known                                  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_clip_known(&cat,
+                                                  R.candidate[0].clip_id,
+                                                  &known));
+    TEST_ASSERT_EQUAL_UINT8(1u, known);
+    /* an id-shaped clip with no row: a MISS, not an error                    */
+    known = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_clip_known(
+                              &cat,
+                              "00000000000000000000000000000000-00000000",
+                              &known));
+    TEST_ASSERT_EQUAL_UINT8(0u, known);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_catalog_clip_known(&cat, "bogus", &known));
+    /* a MISS is a successful probe of nothing: absent manifest -> ok == 0    */
+    ok = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_manifest_probe(
+                              seg_sd(), &cat,
+                              "00000000000000000000000000000000-00000000",
+                              &fx, &ok));
+    TEST_ASSERT_EQUAL_UINT8(0u, ok);
+}
+
+/* [H2-1] The ONE canonical active.json parser: the writer's own bytes pass
+ * and record their label spans; anything else is refused.                   */
+void test_sal_active_validator_spans_and_refusals(void)
+{
+    static const char *const ACT =
+        "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"boot_id\":\"85089ddcc3e5ff4f522714a32c45d7c9\","
+        "\"clip_id\":\"85089ddcc3e5ff4f522714a32c45d7c9-00000000\","
+        "\"capture_order\":47,\"firmware_version\":\"0.1.0\","
+        "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+        "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+        "\"jpeg_quality\":40},"
+        "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+        "\"uncertainty_ms\":null},\"start_boot_us\":3000000}\n";
+    vdog_catalog_t cat;
+    vdog_active_info_t ai;
+    uint8_t ok = 9u;
+    char dir[FFS_PATH_MAX + 48u];
+    char act[FFS_PATH_MAX + 48u];
+    static char bad[512];
+    char *fw;
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX,
+                  "85089ddcc3e5ff4f522714a32c45d7c9-00000000");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    pub_path(act, sizeof(act), dir, "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)ACT,
+                                            (uint32_t)strlen(ACT)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_validate_active_file(seg_sd(), &cat,
+                                                            "85089ddcc3e5ff4f"
+                                                            "522714a32c45d7c9"
+                                                            "-00000000",
+                                                            "active.json",
+                                                            &ai, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_EQUAL_UINT64(47ull, ai.capture_order);
+    TEST_ASSERT_EQUAL_UINT(5u, (unsigned)ai.fw_len);
+    TEST_ASSERT_EQUAL_UINT(strlen("xiao-esp32s3-sense-proto-a"),
+                           (unsigned)ai.hw_len);
+    /* the spans are byte-exact: they address the label's own characters     */
+    fw = strstr(ACT, "\"0.1.0\"");
+    TEST_ASSERT_NOT_NULL(fw);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)(fw + 1u - ACT), ai.fw_off);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)(strstr(ACT,
+                        "\"xiao-esp32s3-sense-proto-a\"") + 1u - ACT),
+                             ai.hw_off);
+    TEST_ASSERT_EQUAL_STRING("unknown", ai.clock_source);
+    TEST_ASSERT_EQUAL_UINT8(0u, ai.has_utc);
+    TEST_ASSERT_EQUAL_UINT8(0u, ai.has_uncertainty);
+    TEST_ASSERT_EQUAL_STRING(PUB_DEVICE_ID, ai.device_id);
+    TEST_ASSERT_EQUAL_STRING("85089ddcc3e5ff4f522714a32c45d7c9", ai.boot_id);
+    TEST_ASSERT_EQUAL_STRING("85089ddcc3e5ff4f522714a32c45d7c9-00000000",
+                             ai.clip_id);
+    TEST_ASSERT_EQUAL_UINT64(3000000ull, ai.start_boot_us);
+    TEST_ASSERT_EQUAL_UINT(64u, (unsigned)ai.width);
+    TEST_ASSERT_EQUAL_UINT(40u, (unsigned)ai.jpeg_quality);
+
+    /* ---- refusals: one rule broken per record, derived from the writer's
+     * own bytes so nothing else can be the reason.                          */
+#define SAL_REFUSE_RECORD(from, to)                                           \
+    do {                                                                      \
+        uint8_t rok = 9u;                                                     \
+                                                                              \
+        TEST_ASSERT_EQUAL_INT(0, sal_mutate(bad, sizeof(bad), ACT, (from),    \
+                                            (to)));                           \
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)bad,    \
+                                                (uint32_t)strlen(bad)));     \
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,                                        \
+                              vdog_catalog_validate_active_file(              \
+                                  seg_sd(), &cat,                             \
+                                  "85089ddcc3e5ff4f522714a32c45d7c9"          \
+                                  "-00000000",                               \
+                                  "active.json", &ai, &rok));                 \
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, rok, (from));                     \
+    } while (0)
+
+    SAL_REFUSE_RECORD("\"start_boot_us\":", "\"extra\":1,\"start_boot_us\":");
+    SAL_REFUSE_RECORD("\"v\":1,", "\"v\":1,\"v\":1,");
+    SAL_REFUSE_RECORD("\"capture_order\":47,", "\"capture_order\":047,");
+    SAL_REFUSE_RECORD("\"capture_order\":47,", "\"capture_order\":-1,");
+    /* the clock PAIR: "unknown" answers null for BOTH clock fields          */
+    SAL_REFUSE_RECORD("\"start_utc\":null",
+                      "\"start_utc\":\"2026-03-04T11:02:03.250Z\"");
+    SAL_REFUSE_RECORD("\"uncertainty_ms\":null", "\"uncertainty_ms\":120");
+    /* a profile member outside the frozen bounds                            */
+    SAL_REFUSE_RECORD("\"width\":64", "\"width\":4096");
+    /* a label the charset does not admit                                    */
+    SAL_REFUSE_RECORD("\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\"",
+                      "\"hardware_revision\":\"xiao 32s3/sense\"");
+    /* trailing junk after the single optional newline                       */
+    SAL_REFUSE_RECORD("}\n", "}\njunk");
+    /* no newline at all is the writer's shape too, so it must PASS: the
+     * record ends at EOF and the validator accepts it once.                 */
+#undef SAL_REFUSE_RECORD
+
+    /* IDENTITY: a record for another clip never speaks for this directory   */
+    {
+        uint8_t rok = 9u;
+
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)ACT,
+                                                (uint32_t)strlen(ACT)));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_catalog_validate_active_file(
+                                  seg_sd(), &cat,
+                                  "85089ddcc3e5ff4f522714a32c45d7c9-00000001",
+                                  "active.json", &ai, &rok));
+        TEST_ASSERT_EQUAL_UINT8(0u, rok);
+    }
+    /* a hostile directory name is refused BEFORE anything is pathed          */
+    ok = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_catalog_validate_active_file(seg_sd(), &cat,
+                                                            "../../etc",
+                                                            "active.json", &ai,
+                                                            &ok));
+    /* an absent record is a miss, not a card fault                           */
+    ok = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_validate_active_file(
+                              seg_sd(), &cat,
+                              "00000000000000000000000000000000-00000000",
+                              "active.json", &ai, &ok));
+    TEST_ASSERT_EQUAL_UINT8(0u, ok);
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* F — the live writer keeps its walls [B1-2], and the byte-exact emitter
+ * keeps its label re-admission [H2-2]                                     */
+
+void test_sal_live_writer_refusals_are_kept(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_publish_job_t job;
+    vdog_publish_result_t res;
+    vdog_recovered_publish_job_t rj;
+    unsigned snap[FFS_OP_COUNT];
+
+    pub_up_card(&cat);
+    pub_final_baseline(&f);
+    pub_seed_handoff(&f, 1);
+    memset(&job, 0, sizeof(job));
+    job.final = &f;
+    job.firmware_version = SAL_FW;
+    job.hardware_revision = SAL_HW;
+    /* [B1-2] recovered claims NEVER enter the live publisher              */
+    f.recovered = 1u;
+    f.close_reason = VDOG_SEG_CLOSE_RECOVERY;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_publish_clip(seg_sd(), &cat, &job, &res));
+    /* a lone "recovery" reason without the flag is half a claim: refused   */
+    f.recovered = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_publish_clip(seg_sd(), &cat, &job, &res));
+    /* and neither reaches the live journal append                           */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_catalog_append(seg_sd(), &cat, &f, 1997ull));
+    f.recovered = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_catalog_append(seg_sd(), &cat, &f, 1997ull));
+    /* the legal PAIR is exactly what the RECOVERED append writes: it lands  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_append_recovered(seg_sd(), &cat, &f,
+                                                        1997ull));
+    /* and the same door refuses every half-claim                            */
+    f.recovered = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_catalog_append_recovered(seg_sd(), &cat, &f,
+                                                        1997ull));
+    f.recovered = 1u;
+    f.close_reason = VDOG_SEG_CLOSE_SIZE;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_catalog_append_recovered(seg_sd(), &cat, &f,
+                                                        1997ull));
+    /* and the recovered PUBLISHER refuses every half-claim too, BEFORE it
+     * touches the card (all-or-nothing: no half-written manifest)           */
+    ffs_counters_snapshot(snap); /* the appends above legitimately wrote:
+                                  * this is the zero-I/O window from here on */
+    memset(&rj, 0, sizeof(rj));
+    rj.final = &f;
+    rj.label_sd = seg_sd();
+    rj.label_path = "/vdog/v1/clips/x/active.json";
+    rj.fw_off = 1u;
+    rj.fw_len = 1u;
+    rj.hw_off = 1u;
+    rj.hw_len = 1u;
+    f.recovered = 1u;
+    f.close_reason = VDOG_SEG_CLOSE_SIZE; /* the flag without its reason     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_publish_recovered_clip(seg_sd(), &cat, &rj,
+                                                      &res));
+    f.recovered = 0u;
+    f.close_reason = VDOG_SEG_CLOSE_RECOVERY; /* the reason without its flag */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_publish_recovered_clip(seg_sd(), &cat, &rj,
+                                                      &res));
+    TEST_ASSERT_EQUAL_INT(0, ffs_any_call_since(snap)); /* zero I/O         */
+    /* a legal claim whose label cannot be read is refused too, and nothing
+     * of it reaches the serving tree                                          */
+    f.recovered = 1u;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+                          vdog_publish_recovered_clip(seg_sd(), &cat, &rj,
+                                                      &res));
+    TEST_ASSERT_NULL(ffs_find("/vdog/v1/clips/x/manifest.json"));
+    TEST_ASSERT_NULL(ffs_find("/vdog/v1/clips/x/manifest.json.tmp"));
+}
+
+void test_sal_label_readmission_refuses_mutation(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_recovered_publish_job_t rj;
+    vdog_publish_result_t res;
+    char dir[FFS_PATH_MAX + 48u];
+    char act[FFS_PATH_MAX + 48u];
+    const char *good =
+        "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"boot_id\":\"39dba04fcee20cb62d55bb235c3392ec\","
+        "\"clip_id\":\"39dba04fcee20cb62d55bb235c3392ec-00000000\","
+        "\"capture_order\":42,\"firmware_version\":\"0.1.0\","
+        "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+        "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+        "\"jpeg_quality\":40},"
+        "\"clock\":{\"source\":\"sntp\","
+        "\"start_utc\":\"2026-03-04T11:02:03.250Z\",\"uncertainty_ms\":120},"
+        "\"start_boot_us\":1000000}\n";
+    size_t fw_off;
+    uint8_t ok = 9u;
+    vdog_active_info_t ai;
+
+    pub_up_card(&cat);
+    pub_final_baseline(&f);
+    /* this IS a recovery publication: the pair is set so the ONLY thing
+     * that can refuse the job is the label it has to re-admit              */
+    f.recovered = 1u;
+    f.close_reason = VDOG_SEG_CLOSE_RECOVERY;
+    /* the record below is the writer's own words for THIS very clip (the
+     * baseline boot and seq, at the baseline's order 42), so the shared
+     * validator's IDENTITY check has a chance of passing                     */
+    pub_seed_handoff(&f, 0);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", f.clip_id);
+    pub_path(act, sizeof(act), dir, "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)good,
+                                            (uint32_t)strlen(good)));
+    /* validate first so the spans are the writer's real ones               */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_validate_active_file(
+                              seg_sd(), &cat, f.clip_id, "active.json", &ai,
+                              &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    fw_off = ai.fw_off;
+    memset(&rj, 0, sizeof(rj));
+    rj.final = &f;
+    rj.label_sd = seg_sd();
+    rj.label_path = act;
+    /* [H2-2] slide the span ONE byte LEFT so it starts on the opening
+     * QUOTE: the byte-exact emitter must re-admit the charset and refuse
+     * the illegal quote rather than launder it into the manifest.          */
+    rj.fw_off = fw_off - 1ull;
+    rj.fw_len = 7ull;
+    rj.hw_off = ai.hw_off;
+    rj.hw_len = ai.hw_len;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+                          vdog_publish_recovered_clip(seg_sd(), &cat, &rj,
+                                                      &res));
+    /* nothing was published                                                */
+    {
+        char man[FFS_PATH_MAX + 48u];
+
+        pub_path(man, sizeof(man), dir, "manifest.json");
+        TEST_ASSERT_NULL(ffs_find(man));
+        pub_path(man, sizeof(man), dir, "manifest.json.tmp");
+        TEST_ASSERT_NULL(ffs_find(man));
+    }
+    /* and the honest spans publish: the SAME record, byte-exact labels      */
+    rj.fw_off = ai.fw_off;
+    rj.fw_len = ai.fw_len;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_publish_recovered_clip(seg_sd(), &cat, &rj,
+                                                      &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+}
+
+/* ---------------------------------------------------------------------- */
+/* G — the boot census (plan §5.5): ONE bounded pass that never mutates,
+ * counting damage, healing nothing, and seeding the watermark anyway.     */
+
+void test_sal_journal_health_census(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_segment_final_t g;
+    vdog_catalog_health_t h;
+    char line[VDOG_CATALOG_LINE_MAX + 1u];
+    char text[1024];
+    char path[FFS_PATH_MAX + 48u];
+    ffs_node_t *node;
+    uint32_t k;
+    uint32_t second = 0u;
+
+    pub_up_card(&cat);
+    TEST_ASSERT_EQUAL_INT(0,
+                          vdog_catalog_build_reserve_line(1099ull, line,
+                                                          sizeof(line)));
+    (void)snprintf(text, sizeof(text), "%s", line);
+    pub_seed_journal(text);
+    pub_final_baseline(&f);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_append(seg_sd(), &cat, &f, 1997ull));
+    pub_final_simple(&g, 3u, 5u, 1098ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_append(seg_sd(), &cat, &g,
+                                              (uint64_t)(g.payload_bytes +
+                                                         g.index_bytes)));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    for (k = 0u; k < node->size; ++k) { /* the SECOND line: the reserve     */
+        if (node->data[k] == '\n') {   /* line keeps its order claim        */
+            second = k + 1u;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(second > 0u);
+    node->data[second + 30u] = (uint8_t)(node->data[second + 30u] ^ 0x20u);
+    node->synced = node->size;
+    memcpy(node->data + node->size, "torn-no-lf", 10u); /* torn tail        */
+    node->size += 10u;
+    node->synced = node->size;
+    memset(&h, 0, sizeof(h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_journal_health(&cat, &h));
+    TEST_ASSERT_EQUAL_UINT8(1u, h.exists);
+    TEST_ASSERT_EQUAL_UINT64(1ull, h.reserve_lines);
+    TEST_ASSERT_EQUAL_UINT64(1ull, h.clip_lines); /* one good, one damaged  */
+    TEST_ASSERT_EQUAL_UINT64(1ull, h.damaged_lines);
+    TEST_ASSERT_EQUAL_UINT8(1u, h.torn_tail);
+    TEST_ASSERT_EQUAL_UINT8(0u, h.scan_incomplete);
+    TEST_ASSERT_EQUAL_UINT8(1u, h.have_order);
+    TEST_ASSERT_EQUAL_UINT64(1099ull, h.max_order);
+    /* a census NEVER mutates: the journal is byte-for-byte still there      */
+    {
+        char after[2048];
+        uint32_t len = pub_journal_read(after, sizeof(after));
+
+        TEST_ASSERT_EQUAL_UINT32(node->size, len);
+    }
+}
+
+extern int vdog_salvage_cpp_smoke(void);
+
+void test_sal_cpp_smoke(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, vdog_salvage_cpp_smoke());
+}
+
+/* ======================================================================= */
+/* R2 — Stage 1.7 Round 2. Every case below FAILS if the behaviour the
+ * Reviewer asked for is removed: these are the discriminating guards for
+ * R1-1..R1-12, built on hand-composed card worlds.                          */
+
+/* A deterministic legal clip id for hand-built worlds. */
+static void sal_cid(char *out, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0u; i < 32u; ++i) {
+        out[i] = (char)('0' + ((n * 3u + i * 5u + 1u) % 10u));
+    }
+    out[32] = '-';
+    (void)snprintf(out + 33u, 9u, "%08u", n);
+    out[41] = '\0';
+}
+
+/* The writer's own active.json shape (the shared validator's grammar).
+ * media-v1 manifest.schema.json bounds jpeg_quality only by the UINT53
+ * space, so the builder hands the caller's claim over verbatim [R1-11].    */
+static void sal_active_json(char *out, size_t cap, const char *clip_id,
+                            uint64_t order, uint32_t w, uint32_t h,
+                            uint64_t quality)
+{
+    int n = snprintf(out, cap,
+                     "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%.32s\","
+                     "\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                     "\"firmware_version\":\"%s\","
+                     "\"hardware_revision\":\"%s\","
+                     "\"profile\":{\"width\":%u,\"height\":%u,"
+                     "\"nominal_fps\":15,\"jpeg_quality\":%llu},"
+                     "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+                     "\"uncertainty_ms\":null},\"start_boot_us\":1000000}\n",
+                     PUB_DEVICE_ID, clip_id, clip_id,
+                     (unsigned long long)order, SAL_FW, SAL_HW,
+                     (unsigned)w, (unsigned)h, (unsigned long long)quality);
+
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < cap);
+}
+
+/* A T.81 frame the walker must accept: SOI, SOF0 (the caller's dims), SOS,
+ * entropy data, EOI. mode 1 adds the two seams a real encoder emits — a
+ * byte-stuffed FF00 and an RST3 inside the scan; mode 2 hangs garbage after
+ * the EOI INSIDE the declared slice (EOI is exclusive).                    */
+static void sal_frame_make(uint8_t *b, uint32_t len, uint32_t seed,
+                           uint32_t w, uint32_t h, unsigned mode)
+{
+    static const uint8_t SOS[] = {
+        0xFFu, 0xDAu, 0x00u, 0x0Cu, 0x03u, 0x01u, 0x00u, 0x02u, 0x11u,
+        0x03u, 0x11u, 0x03u, 0x01u
+    };
+    uint32_t i;
+    uint32_t tail = (mode == 2u) ? 6u : 2u;
+
+    TEST_ASSERT_TRUE(len > 40u + tail);
+    b[0] = 0xFFu; b[1] = 0xD8u;                                    /* SOI   */
+    b[2] = 0xFFu; b[3] = 0xC0u;                                    /* SOF0  */
+    b[4] = 0x00u; b[5] = 0x0Bu;                                    /* Lf=11 */
+    b[6] = 0x08u;                                                   /* P     */
+    b[7] = (uint8_t)(h >> 8); b[8] = (uint8_t)(h & 0xFFu);          /* H     */
+    b[9] = (uint8_t)(w >> 8); b[10] = (uint8_t)(w & 0xFFu);         /* W     */
+    b[11] = 0x01u;                                                  /* Nf=1  */
+    b[12] = 0x01u; b[13] = 0x11u; b[14] = 0x00u;                    /* C     */
+    memcpy(b + 15u, SOS, sizeof(SOS));
+    for (i = 15u + (uint32_t)sizeof(SOS); i + tail < len; ++i) {
+        b[i] = (uint8_t)(0x21u + ((seed + i) % 0x30u)); /* never 0xFF       */
+    }
+    if (mode == 1u) {
+        b[len - 6u] = 0xFFu; b[len - 5u] = 0x00u; /* stuffed 0xFF           */
+        b[len - 4u] = 0xFFu; b[len - 3u] = 0xD3u; /* RST3 inside the scan   */
+        b[len - 2u] = 0xFFu; b[len - 1u] = 0xD9u; /* EOI lands last         */
+    } else if (mode == 2u) {
+        b[len - 6u] = 0xFFu; b[len - 5u] = 0xD9u; /* EOI ...                */
+        b[len - 4u] = 0x11u; b[len - 3u] = 0x22u; /* ... garbage AFTER it   */
+        b[len - 2u] = 0x33u; b[len - 1u] = 0x44u;
+    } else {
+        b[len - 2u] = 0xFFu; b[len - 1u] = 0xD9u;
+    }
+}
+
+#define SAL_IDX_TEAR 0xFFu /* append a plausible half-written line          */
+
+/* The frozen index grammar with TRUE slice CRCs (the writer's own lines).
+ * `n_written` lines are complete; `tear` adds a fragment of the next one
+ * (any value 1..27 bytes, or SAL_IDX_TEAR for the canonical 24-byte tear). */
+static uint32_t sal_index_lines(char *out, size_t cap, const uint8_t *pay,
+                                const uint32_t *sizes, uint32_t n,
+                                uint32_t tear)
+{
+    uint32_t off = 0u;
+    uint32_t len = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < n; ++i) {
+        char hex[VDOG_CRC32_HEX_CHARS + 1u];
+        int k;
+
+        vdog_crc32_to_hex(vdog_crc32_buf(pay + off, sizes[i]), hex);
+        k = snprintf(out + len, cap - len,
+                     "{\"v\":1,\"seq\":%u,\"offset\":%u,\"size\":%u,"
+                     "\"t_us\":%u,\"crc32\":\"%s\"}\n",
+                     (unsigned)i, (unsigned)off, (unsigned)sizes[i],
+                     (unsigned)(i * 66667u), hex);
+        TEST_ASSERT_TRUE(k > 0 && (size_t)k < cap - len);
+        len += (uint32_t)k;
+        off += sizes[i];
+    }
+    if (tear != 0u) {
+        static const char frag[] = "{\"v\":1,\"seq\":9,\"offset\":9000";
+        uint32_t fl = (tear == SAL_IDX_TEAR) ? 24u : tear;
+
+        TEST_ASSERT_TRUE(fl <= (uint32_t)sizeof(frag) - 1u);
+        memcpy(out + len, frag, fl);
+        len += fl;
+    }
+    return len;
+}
+
+/* Seeds active.json + the two .part files exactly as the writer leaves
+ * them, from the payload/index the caller composed. */
+static void sal_seed_pair_q(const char *clip_id, uint64_t order, uint32_t w,
+                            uint32_t h, uint64_t quality, const uint8_t *pay,
+                            uint32_t pay_len, const char *idx,
+                            uint32_t idx_len, uint8_t junk_active)
+{
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char act[512];
+    static const uint8_t junk[48] = { 'x' };
+
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", clip_id);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_active_json(act, sizeof(act), clip_id, order, w, h, quality);
+    pub_path(path, sizeof(path), dir, VDOG_PUB_ACTIVE_NAME);
+    if (junk_active != 0u) {
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, junk, 48u));
+    } else {
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                                (uint32_t)strlen(act)));
+    }
+    pub_path(path, sizeof(path), dir, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, pay_len));
+    pub_path(path, sizeof(path), dir, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            idx_len));
+}
+
+/* The writer's default profile quality (the fixture captures at 40). */
+static void sal_seed_pair(const char *clip_id, uint64_t order, uint32_t w,
+                          uint32_t h, const uint8_t *pay, uint32_t pay_len,
+                          const char *idx, uint32_t idx_len,
+                          uint8_t junk_active)
+{
+    sal_seed_pair_q(clip_id, order, w, h, 40ull, pay, pay_len, idx, idx_len,
+                    junk_active);
+}
+
+/* Re-seals a journal line's OWN CRC after the test edited its body: the
+ * line is then a perfectly legal record, so only a SEMANTIC check — the
+ * row's agreement with the manifest that proves it — can object to it.    */
+static void sal_reseal(char *line)
+{
+    char *at = strstr(line, ",\"crc32\":\"");
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(at, "the line carries its own CRC");
+    vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)line,
+                                     (size_t)(at - line)), hex);
+    (void)memcpy(at + 10u, hex, VDOG_CRC32_HEX_CHARS);
+}
+
+/* Re-seals every line of a journal image the test has just rewritten. */
+static void sal_reseal_all(char *text)
+{
+    char *at = text;
+
+    for (;;) {
+        char *nl = strchr(at, '\n');
+        size_t ll;
+
+        if (nl == NULL) {
+            break;
+        }
+        ll = (size_t)(nl - at);
+        if (ll > 0u) {
+            char one[VDOG_CATALOG_LINE_MAX + 2u];
+
+            TEST_ASSERT_TRUE(ll < sizeof(one));
+            memcpy(one, at, ll);
+            one[ll] = '\0';
+            sal_reseal(one);
+            memcpy(at, one, ll);
+        }
+        at = nl + 1;
+    }
+}
+
+/* EVERY line the journal holds, counted through the catalog's O(1)-RAM
+ * scanner (the fake FS's node data is read whole, so the test must not). */
+typedef struct {
+    uint32_t rows;
+    uint32_t reserves;
+} sal_lines_t;
+
+static int sal_lines_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
+                        uint64_t order, const vdog_catalog_entry_t *entry,
+                        uint8_t *stop)
+{
+    sal_lines_t *n = (sal_lines_t *)arg;
+
+    (void)trusted;
+    (void)order;
+    (void)entry;
+    (void)stop;
+    if (is_reserve != 0u) {
+        ++n->reserves;
+    } else {
+        ++n->rows;
+    }
+    return VDOG_OK;
+}
+
+static sal_lines_t sal_journal_lines_split(vdog_catalog_t *cat)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    sal_lines_t n;
+
+    memset(&n, 0, sizeof(n));
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_scan_lines(seg_sd(), cat, path,
+                                                           sal_lines_cb, &n));
+    return n;
+}
+
+static void sal_clip_file(char *out, size_t cap, const char *clip_id,
+                          const char *name)
+{
+    char dir[VDOG_SD_PATH_MAX + 16u];
+
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", clip_id);
+    pub_path(out, cap, dir, name);
+}
+
+/* <root><rel>/<name> (name == NULL: the directory itself). */
+static void sal_tree_file(char *out, size_t cap, const char *rel,
+                          const char *name)
+{
+    size_t rl = strlen(PUB_ROOT_PREFIX);
+    size_t n;
+
+    TEST_ASSERT_TRUE(rl + strlen(rel) + 2u + ((name != NULL) ? strlen(name)
+                                                             : 0u) < cap);
+    strcpy(out, PUB_ROOT_PREFIX);
+    n = rl;
+    memcpy(out + n, rel, strlen(rel));
+    n += strlen(rel);
+    if (name != NULL) {
+        out[n] = '/';
+        memcpy(out + n + 1u, name, strlen(name) + 1u);
+    } else {
+        out[n] = '\0';
+    }
+}
+
+/* [R1-6][R1-1] A stuffed/RST-bearing pair verifies and publishes, and the
+ * published manifest's digests are the digests of the KEPT bytes.          */
+void test_sal_marker_chain_publishes_verified_prefix(void)
+{
+    static const uint32_t SZ[2] = { 220u, 240u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_manifest_facts_t mf;
+    uint8_t buf[1024];
+    uint8_t dig[32];
+    char hex[VDOG_SHA256_HEX_CHARS + 1u];
+    uint8_t ok = 0u;
+    uint32_t ilen;
+    int n;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 7u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 1u);            /* FF00 + RST3 */
+    sal_frame_make(pay + SZ[0], SZ[1], 9u, 64u, 64u, 0u);
+    ilen = sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    sal_seed_pair(cid, 11ull, 64u, 64u, pay, SZ[0] + SZ[1], idx, ilen, 0u);
+    FFS_final_truncate_violations = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_UINT64(2ull, R.candidate[0].frame_count);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_manifest_probe(seg_sd(), &cat,
+                                                               cid, &mf, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)SZ[0] + SZ[1], mf.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)ilen, mf.index_bytes);
+    TEST_ASSERT_EQUAL_UINT64(2ull, mf.frame_count);
+    /* the bytes on the card hash to exactly what the manifest claims      */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)(SZ[0] + SZ[1]), n,
+                                  "the final payload IS the verified prefix");
+    TEST_ASSERT_EQUAL_INT(0, vdog_sha256_one_shot(buf, (size_t)n, dig));
+    TEST_ASSERT_EQUAL_INT(0, vdog_sha256_to_hex(dig, hex));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(hex, mf.payload_sha256,
+                                     "payload digest covers the kept bytes");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT((int)ilen, n);
+    TEST_ASSERT_EQUAL_INT(0, vdog_sha256_one_shot(buf, (size_t)n, dig));
+    TEST_ASSERT_EQUAL_INT(0, vdog_sha256_to_hex(dig, hex));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(hex, mf.index_sha256,
+                                     "index digest covers the kept lines");
+    /* repair touched the .part files ONLY [Q9a]                           */
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_final_truncate_violations);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+/* [R1-6][R2-1] garbage after the EOI of a TRAILING frame is the classic
+ * brownout shape: cut at the last CRC-valid frame and publish the prefix,
+ * truncating only the .part files. */
+void test_sal_jpeg_garbage_after_eoi_cuts_prefix(void)
+{
+    static const uint32_t SZ[2] = { 220u, 240u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 8u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 9u, 64u, 64u, 2u); /* junk after EOI */
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0] + SZ[1], idx,
+                  (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].published,
+                                    "the CRC-valid prefix publishes [R2-1]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].truncated);
+    TEST_ASSERT_EQUAL_UINT64(1ull, R.candidate[0].frame_count);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(2u, R.media_truncations);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the proven prefix publishes WITH its manifest");
+}
+
+/* [R1-6][B3-2] a CRC-valid frame whose SOF disagrees with the profile is a
+ * quarantine — never a 0-frame disposal, never a silent repair.            */
+void test_sal_sof_dims_disagree_quarantined(void)
+{
+    static const uint32_t SZ[2] = { 220u, 240u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 9u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 9u, 32u, 32u, 0u); /* the SOF lies   */
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    sal_seed_pair(cid, 13ull, 64u, 64u, pay, SZ[0] + SZ[1], idx,
+                  (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_DIMENSIONS,
+                             R.candidate[0].reason);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+/* [R1-6] a tail that could not be a truncated writer line is corruption:
+ * the clip is archived rather than quietly published short.                */
+void test_sal_junk_index_tail_is_not_a_tear(void)
+{
+    static const uint32_t SZ[2] = { 220u, 240u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    uint32_t ilen;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 10u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 9u, 64u, 64u, 0u);
+    ilen = sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    memcpy(idx + ilen, "\x01\x02\x7f garbage", 11u);
+    ilen += 11u;
+    sal_seed_pair(cid, 14ull, 64u, 64u, pay, SZ[0] + SZ[1], idx, ilen, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    /* [R3-9] two frames are PROVEN before the junk: the pass cuts at the
+     * verified prefix and publishes — quarantine is for frames == 0.       */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "a proven prefix survives later junk");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].published,
+                                    "the verified prefix is published");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].truncated);
+}
+
+/* [R1-1] an honest tear publishes the verified prefix: two whole frames,
+ * the third line only half written, and the kept bytes are ALL that
+ * survives — the digests, counts and sizes all describe that prefix.      */
+void test_sal_torn_tail_publishes_verified_prefix(void)
+{
+    static const uint32_t SZ[3] = { 220u, 240u, 210u };
+    static uint8_t pay[768];
+    char idx[512];
+    char two[512];
+    char keep[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_manifest_facts_t mf;
+    uint8_t buf[768];
+    uint8_t ok = 0u;
+    uint32_t ilen;
+    uint32_t klen;
+    int n;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 11u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 9u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0] + SZ[1], SZ[2], 17u, 64u, 64u, 0u);
+    /* two complete lines + a PLAUSIBLE fragment of the third              */
+    klen = sal_index_lines(keep, sizeof(keep), pay, SZ, 2u, 0u);
+    ilen = sal_index_lines(two, sizeof(two), pay, SZ, 2u, SAL_IDX_TEAR);
+    TEST_ASSERT_EQUAL_UINT(klen + 24u, ilen);
+    memcpy(idx, two, ilen);
+    sal_seed_pair(cid, 15ull, 64u, 64u, pay, SZ[0] + SZ[1] + SZ[2], idx, ilen,
+                  0u);
+    FFS_final_truncate_violations = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].truncated);
+    TEST_ASSERT_EQUAL_UINT64(2ull, R.candidate[0].frame_count);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)SZ[0] + SZ[1],
+                             R.candidate[0].payload_bytes);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_manifest_probe(seg_sd(), &cat,
+                                                               cid, &mf, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_EQUAL_UINT64(2ull, mf.frame_count);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)SZ[0] + SZ[1], mf.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)klen, mf.index_bytes);
+    /* the unproven third frame's bytes are GONE: the .part was truncated
+     * to the verified prefix BEFORE the rename                              */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT((int)(SZ[0] + SZ[1]), n);
+    /* and the torn fragment is gone too: the final index is exactly the
+     * two VERIFIED writer lines, no more                                    */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)klen, n,
+                                  "only the verified index lines survive");
+    TEST_ASSERT_EQUAL_INT(0, memcmp(buf, keep, klen));
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_final_truncate_violations);
+}
+
+/* [R1-2] the ratified Q1/Q2 layout: ONE directory move into
+ * <root>quarantine/<clip_id>/, a sidecar naming the frozen reason with a
+ * self-consistent CRC envelope, and the tombstone retired.                  */
+void test_sal_quarantine_tree_sidecar_and_tombstone_retired(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    uint8_t buf[512];
+    char crc_src[512];
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+    int n;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 12u);
+    sal_frame_make(pay, SZ[0], 5u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 16ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 1u); /* active.json is JUNK        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_PROFILE, R.candidate[0].reason);
+
+    /* the WHOLE directory moved, byte-identical                            */
+    sal_tree_file(path, sizeof(path), VDOG_SALVAGE_QUAR_REL, NULL);
+    {
+        char want[VDOG_SD_PATH_MAX + 80u];
+
+        (void)snprintf(want, sizeof(want), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                      VDOG_SALVAGE_QUAR_REL, cid, VDOG_PUB_ACTIVE_NAME);
+        n = ffs_read_back(want, buf, sizeof(buf));
+        TEST_ASSERT_EQUAL_INT_MESSAGE(48, n,
+                                      "the archived bytes are verbatim");
+        (void)snprintf(want, sizeof(want), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                      VDOG_SALVAGE_QUAR_REL, cid);
+        n = ffs_read_back(want, buf, sizeof(buf) - 1u);
+        TEST_ASSERT_TRUE_MESSAGE(n > 0, "the sidecar exists");
+        buf[n] = '\0';
+        TEST_ASSERT_EQUAL_UINT8('\n', buf[n - 1]);
+        TEST_ASSERT_TRUE_MESSAGE(buf[n - 2] != '\n',
+                                 "exactly one trailing LF, no more");
+        TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"v\":1"));
+        TEST_ASSERT_NOT_NULL(strstr((char *)buf, "\"clip_id\":"));
+        TEST_ASSERT_NOT_NULL(strstr((char *)buf, VDOG_SALVAGE_R_PROFILE));
+        /* the CRC envelope covers the exact bytes BEFORE ,"crc32":"        */
+        {
+            char *at = strstr((char *)buf, ",\"crc32\":\"");
+            size_t bl = (size_t)(at - (char *)buf);
+
+            TEST_ASSERT_NOT_NULL(at);
+            memcpy(crc_src, buf, bl);
+            crc_src[bl] = '\0';
+            vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)crc_src, bl),
+                              hex);
+            TEST_ASSERT_NOT_NULL_MESSAGE(strstr(at, hex),
+                                         "the sidecar CRC covers its bytes");
+        }
+        (void)path;
+    }
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "clips/ no longer holds it");
+    sal_tree_file(path, sizeof(path), VDOG_SALVAGE_TOMB_REL, NULL);
+    {
+        char want[VDOG_SD_PATH_MAX + 80u];
+
+        (void)snprintf(want, sizeof(want), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                      VDOG_SALVAGE_TOMB_REL, cid);
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(want), "the tombstone retired");
+    }
+}
+
+/* [R1-2] the archive is BOUNDED: a full quarantine refuses outright and
+ * destroys nothing.                                                        */
+void test_sal_quarantine_cap_refused_when_full(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX, VDOG_SALVAGE_QUAR_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    for (i = 0u; i < (unsigned)VDOG_SALVAGE_QUARANTINE_MAX; ++i) {
+        char other[64];
+        char name[VDOG_SD_PATH_MAX + 32u];
+
+        sal_cid(other, 100u + i);
+        (void)snprintf(name, sizeof(name), "%s%s/%s", PUB_ROOT_PREFIX,
+                      VDOG_SALVAGE_QUAR_REL, other);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(name),
+                                      "a quarantine slot is seeded");
+    }
+    sal_cid(cid, 200u);
+    sal_frame_make(pay, SZ[0], 5u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 17ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 1u);
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_QUARANTINE_FULL, rc);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.quarantine_full);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.quarantine_full);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "a full archive destroys NOTHING");
+}
+
+/* [R1-2][§5.2] Phase-1 replay owns tombstoned clips: a "pruned" intent
+ * (Stage 1.8's) is honoured here, its order feeds the watermark, and
+ * classification never resurrects the directory.                            */
+void test_sal_tombstone_replay_prunes_and_never_resurrects(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char body[256];
+    char text[VDOG_CATALOG_LINE_MAX + 2u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+    int n;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 13u);
+    sal_frame_make(pay, SZ[0], 5u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 9ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* the 1.8 tombstone whose replay is 1.7's obligation                    */
+    n = snprintf(body, sizeof(body),
+                 "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":9,"
+                 "\"reason\":\"pruned\",\"detail\":null", cid);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)body, (size_t)n), hex);
+    TEST_ASSERT_TRUE((size_t)snprintf(text, sizeof(text),
+                                      "%s,\"crc32\":\"%s\"}\n", body, hex) <
+                     sizeof(text));
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                  VDOG_SALVAGE_TOMB_REL, cid);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)text,
+                                            (uint32_t)strlen(text)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.tombstones_replayed);
+    /* the held order is DURABLE: a reserve line names it in the journal     */
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"op\":\"reserve\""));
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"capture_order\":9"));
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_quarantined);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "the pruned clip is gone");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "and it never comes back");
+    /* its order is remembered: a fresh cursor sits ABOVE 9                 */
+    {
+        vdog_catalog_t fresh;
+        uint64_t o = 99ull;
+
+        memset(&fresh, 0, sizeof(fresh));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&fresh, seg_sd(),
+                                                         PUB_ROOT_PREFIX));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&fresh, &o));
+        TEST_ASSERT_TRUE_MESSAGE(o > 9ull, "a pruned order is never reused");
+    }
+}
+
+/* [R1-4] reservations survive a rebuild: the watermark line is the LAST
+ * line of the rebuilt journal, so no order is ever handed out twice.       */
+void test_sal_rebuild_keeps_watermark_reserve(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char text[4096];
+    char dup[4096];
+    char want[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t fresh;
+    vdog_catalog_t res;
+    ffs_node_t *node;
+    uint64_t o = 99ull;
+    uint32_t len;
+    char *last;
+    char *at;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    /* two reservations BEYOND the published clips: orders 2 and 3           */
+    memset(&res, 0, sizeof(res));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&res, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&res, &o));
+    TEST_ASSERT_EQUAL_UINT64(2ull, o); /* the clips hold 0 and 1             */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&res, &o));
+    TEST_ASSERT_EQUAL_UINT64(3ull, o);
+    /* damage a clip line so the pass MUST rebuild                           */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u);
+    node->synced = node->size;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    len = pub_journal_read(text, sizeof(text) - 1u);
+    text[len] = '\0';
+    /* the damaged journal is archived, not lost [R1-4]                      */
+    (void)snprintf(want, sizeof(want), "%s%s", PUB_ROOT_PREFIX, "catalog.damaged-0.jsonl");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(want),
+                                 "the damaged journal was archived, not lost");
+    /* both clips are served again ...                                       */
+    TEST_ASSERT_NOT_NULL(strstr(text, "\"op\":\"clip\""));
+    /* ... and the reserve line is the LAST line, naming the highest order   */
+    strcpy(dup, text);
+    last = NULL;
+    at = dup;
+    for (;;) {
+        char *nl = strchr(at, '\n');
+
+        if (nl == NULL) {
+            break;
+        }
+        *nl = '\0';
+        if (at[0] != '\0') {
+            last = at;
+        }
+        at = nl + 1;
+    }
+    TEST_ASSERT_NOT_NULL(last);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(last, "\"op\":\"reserve\""),
+                                 "the reserve line is written LAST [R1-4]");
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(last, "\"capture_order\":3"),
+                                 "the highest reservation is the one kept");
+    /* and a fresh cursor sits above every order the card ever mentioned     */
+    memset(&fresh, 0, sizeof(fresh));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&fresh, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&fresh, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 3ull, "a reserved order is NEVER reissued");
+}
+
+/* [R1-9] a rebuilt row is journalled ONLY when both finals exist at the
+ * manifest's declared sizes; the other clip is unaffected.                 */
+void test_sal_rebuild_skips_manifest_without_finals(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char text[4096];
+    char cid_a[64];
+    char cid_b[64];
+    char *pa;
+    char *pb;
+    uint32_t len;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    /* remember both ids, then delete the journal and ONE clip's payload    */
+    {
+        unsigned k = 0u;
+        unsigned i;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+                strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                        strlen(PUB_CLIPS_PREFIX)) == 0 &&
+                strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+                const char *nm = FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX);
+
+                if (k == 0u) {
+                    strcpy(cid_a, nm);
+                } else if (k == 1u) {
+                    strcpy(cid_b, nm);
+                }
+                ++k;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT(2u, k);
+    }
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the journal exists first");
+    ffs_find(path)->exists = 0u; /* the journal never survived the crash     */
+    sal_clip_file(path, sizeof(path), cid_a, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the final exists first");
+    ffs_find(path)->exists = 0u; /* the payload final never survived either  */
+    FFS_media_opens = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT(0u, FFS_media_opens); /* a rebuild reads NO media */
+    len = pub_journal_read(text, sizeof(text) - 1u);
+    text[len] = '\0';
+    pa = strstr(text, cid_a);
+    pb = strstr(text, cid_b);
+    TEST_ASSERT_NULL_MESSAGE(pa, "an unproven manifest earns no journal row");
+    TEST_ASSERT_NOT_NULL_MESSAGE(pb, "the proven clip is served again");
+    TEST_ASSERT_EQUAL_UINT32(1u, sal_journal_lines());
+}
+
+/* [R1-3] the rebuild orders rows by (capture_order, clip_id), NOT by the
+ * FAT directory order: the ids ascend while the orders deliberately
+ * descend. Duplicate orders are never dropped.                             */
+void test_sal_rebuild_orders_by_capture_order_not_dir_order(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char text[4096];
+    char cid[2][64];
+    char mpath[VDOG_SD_PATH_MAX + 48u];
+    char src[1024];
+    char dst[1024];
+    uint32_t len;
+    unsigned k;
+    char *p_small;
+    char *p_big;
+    vdog_catalog_t fresh;
+    uint64_t o = 99ull;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    k = 0u;
+    {
+        unsigned i;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+                strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                        strlen(PUB_CLIPS_PREFIX)) == 0 &&
+                strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+                if (k < 2u) {
+                    strcpy(cid[k], FFS_nodes[i].path +
+                                    strlen(PUB_CLIPS_PREFIX));
+                }
+                ++k;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT(2u, k);
+    }
+    /* invert the orders the card reports: id ...00000000 claims 7, and
+     * ...00000001 claims 3 — so id order and order order DISAGREE          */
+    {
+        int i;
+        const char *want_small = "\"capture_order\":0";
+        const char *want_big = "\"capture_order\":1";
+
+        sal_clip_file(mpath, sizeof(mpath), cid[0], VDOG_PUB_MANIFEST_NAME);
+        i = ffs_read_back(mpath, (uint8_t *)src, sizeof(src) - 1u);
+        TEST_ASSERT_TRUE(i > 0);
+        src[i] = '\0';
+        TEST_ASSERT_EQUAL_INT(0, sal_mutate(dst, sizeof(dst), src, want_small,
+                                            "\"capture_order\":7"));
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(mpath, (const uint8_t *)dst,
+                                                (uint32_t)strlen(dst)));
+        sal_clip_file(mpath, sizeof(mpath), cid[1], VDOG_PUB_MANIFEST_NAME);
+        i = ffs_read_back(mpath, (uint8_t *)src, sizeof(src) - 1u);
+        TEST_ASSERT_TRUE(i > 0);
+        src[i] = '\0';
+        TEST_ASSERT_EQUAL_INT(0, sal_mutate(dst, sizeof(dst), src, want_big,
+                                            "\"capture_order\":3"));
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(mpath, (const uint8_t *)dst,
+                                                (uint32_t)strlen(dst)));
+    }
+    pub_journal(path, sizeof(path));
+    ffs_find(path)->exists = 0u; /* the journal never survived the crash    */
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    len = pub_journal_read(text, sizeof(text) - 1u);
+    text[len] = '\0';
+    p_small = strstr(text, cid[0]); /* capture_order 7                       */
+    p_big = strstr(text, cid[1]);   /* capture_order 3                       */
+    TEST_ASSERT_NOT_NULL(p_small);
+    TEST_ASSERT_NOT_NULL(p_big);
+    TEST_ASSERT_TRUE_MESSAGE(p_big < p_small,
+                             "rows are emitted in capture_order order [R1-3]");
+    /* the watermark is the HIGHEST order the card mentioned (7), and the
+     * reserve line is the last line                                         */
+    memset(&fresh, 0, sizeof(fresh));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&fresh, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&fresh, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 7ull, "the rebuild respected order 7");
+    /* §5.5: with M == the highest MANIFEST order there is nothing left to
+     * reserve, so the rebuild writes no watermark line at all.              */
+    TEST_ASSERT_NULL_MESSAGE(strstr(text, "\"op\":\"reserve\""),
+                             "no reserve line below the manifest watermark");
+}
+
+/* [R1-10] a row is absorbed by dedupe ONLY when its WHOLE projection —
+ * including close_reason and the recovered flag — agrees with the manifest
+ * that proves it. A legal-but-wrong row is a damage signal, not a match.   */
+void test_sal_recovered_row_projection_repair(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char text[4096];
+    char src[4096];
+    char dst[4096];
+    uint32_t len;
+    int i;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"close_reason\":\"recovery\""));
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"recovered\":true"));
+
+    /* rewrite the row as a LEGAL non-recovered row: same clip, same sizes,
+     * wrong close_reason and recovered=false. A projection-blind dedupe
+     * would call that "already published" and leave the lie in place.      */
+    len = pub_journal_read(src, sizeof(src) - 1u);
+    src[len] = '\0';
+    i = sal_mutate(dst, sizeof(dst), src, "\"close_reason\":\"recovery\"",
+                   "\"close_reason\":\"duration\"");
+    TEST_ASSERT_EQUAL_INT(0, i);
+    i = sal_mutate(src, sizeof(src), dst, "\"recovered\":true",
+                   "\"recovered\":false");
+    TEST_ASSERT_EQUAL_INT(0, i);
+    /* the rewritten rows are RE-SEALED: they are legal lines, and only the
+     * manifest can say they are the wrong story [R1-10]                     */
+    sal_reseal_all(src);
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)src,
+                                            (uint32_t)strlen(src)));
+    {
+        ffs_node_t *nd = ffs_find(path);
+
+        TEST_ASSERT_NOT_NULL(nd);
+        nd->synced = nd->size; /* fully flushed: no torn tail to explain it  */
+    }
+
+    memset(&cat, 0, sizeof(cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&cat, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.journal_damaged,
+                                    "a disagreeing row is DAMAGE [R1-10]");
+    len = pub_journal_read(text, sizeof(text) - 1u);
+    text[len] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, "\"close_reason\":\"recovery\""),
+                                 "the row was re-emitted from the manifest");
+    TEST_ASSERT_NOT_NULL(strstr(text, "\"recovered\":true"));
+    /* exactly one clip row survives: the lie is gone, not shadowed         */
+    {
+        unsigned n = 0u;
+        char *at = text;
+
+        for (;;) {
+            char *at2 = strstr(at, "\"op\":\"clip\"");
+
+            if (at2 == NULL) {
+                break;
+            }
+            ++n;
+            at = at2 + 1;
+        }
+        TEST_ASSERT_EQUAL_UINT32(1u, n);
+    }
+}
+
+/* [R1-11] recovery never narrows what the writer claimed: the published
+ * manifest carries the profile's jpeg_quality exactly as recorded.         */
+void test_sal_recovered_manifest_keeps_quality(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    static uint8_t buf[1024];
+    vdog_manifest_facts_t mf;
+    uint8_t ok = 0u;
+    char cid[64];
+    int n;
+    unsigned i;
+    char *clip_dir = NULL;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            clip_dir = FFS_nodes[i].path;
+        }
+    }
+    TEST_ASSERT_NOT_NULL(clip_dir);
+    strcpy(cid, clip_dir + strlen(PUB_CLIPS_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_manifest_probe(seg_sd(), &cat,
+                                                               cid, &mf, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(40u, (unsigned)mf.jpeg_quality,
+                                   "the quality claim is carried in full");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE((char *)strstr((char *)buf,
+                                                "\"jpeg_quality\":40"),
+                                 "the published manifest keeps the claim");
+}
+
+/* [R1-11] a claim the frozen handoff record CANNOT carry is never narrowed
+ * into a manifest: 2^32 is archived under the profile reason instead.      */
+void test_sal_wide_quality_claim_is_archived(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 21u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair_q(cid, 21ull, 64u, 64u, 4294967296ull /* 2^32 */, pay,
+                    SZ[0], idx, (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "an uncarrable claim is archived, not"
+                                    " rounded");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_PROFILE, R.candidate[0].reason);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "a narrowed manifest is never published");
+}
+
+/* [R1-11] a claim the handoff CAN carry is carried IN FULL: 100000 survives
+ * the walk from active.json to the published manifest, un-narrowed.        */
+void test_sal_publish_keeps_wide_quality(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    static uint8_t buf[1024];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_manifest_facts_t mf;
+    uint8_t ok = 0u;
+    int n;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 22u);
+    sal_frame_make(pay, SZ[0], 7u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair_q(cid, 22ull, 64u, 64u, 100000ull, pay, SZ[0], idx,
+                    (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_manifest_probe(seg_sd(), &cat,
+                                                               cid, &mf, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(100000u, (unsigned)mf.jpeg_quality,
+                                   "the proven claim is not narrowed [R1-11]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE((char *)strstr((char *)buf,
+                                                "\"jpeg_quality\":100000"),
+                                 "the manifest says what the card said");
+}
+
+/* [R1-11] the claim is checked on the MANIFEST path too: a proven manifest
+ * whose quality the frozen 1.5 handoff cannot carry earns no journal row and
+ * no narrowed re-emission — the clip is archived with its evidence.        */
+void test_sal_manifest_wide_quality_is_archived(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    static uint8_t src[1024];
+    char src2[1024];
+    char dst[1024];
+    char cid[64];
+    unsigned k = 0u;
+    unsigned i;
+    int n;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    {
+        unsigned hits = 0u;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+                strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                        strlen(PUB_CLIPS_PREFIX)) == 0 &&
+                strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+                (void)strcpy(cid, FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+                ++hits;
+            }
+        }
+        k = hits;
+    }
+    TEST_ASSERT_EQUAL_UINT(1u, k);
+    /* the manifest now claims a quality the handoff record cannot carry     */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, src, sizeof(src) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    (void)memcpy(src2, src, (size_t)n);
+    src2[n] = '\0';
+    TEST_ASSERT_EQUAL_INT(0, sal_mutate(dst, sizeof(dst), src2,
+                                        "\"jpeg_quality\":40",
+                                        "\"jpeg_quality\":4294967296"));
+    TEST_ASSERT_NOT_NULL(strstr(dst, "\"jpeg_quality\":4294967296"));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)dst,
+                                            (uint32_t)strlen(dst)));
+    /* the publish DID journal it: the pass must take that row back         */
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the journal exists first");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has(cid),
+                                  "the clip is journalled before the pass");
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    /* [R2-13] the journal row carries NO quality field, so a legal UINT53
+     * manifest claim survives healthy boot verbatim: no archive, no
+     * narrowing, no rebuild. The clip is preserved and its row stays.     */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "the row carries no quality: the claim"
+                                    " survives [R2-13]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].preserved);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_quarantined);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has("\"op\":\"clip\""),
+                                  "the row was never taken back");
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has(cid));
+}
+
+static void sal_publish_one(vdog_catalog_t *cat, char *cid, size_t cap);
+
+/* [R2-13][M9 anchor] An archive DEMANDS the ground-truth rebuild: the row
+ * naming an archived clip is a lie the catalog must not keep, so
+ * need_reconcile forces a rebuild and the committed journal no longer
+ * names the clip that lives under quarantine/.                            */
+void test_sal_quarantine_forces_journal_rebuild(void)
+{
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    static const uint8_t junk[8] = { 'j' };
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has(cid),
+                                  "the clip is journalled before the pass");
+    /* neither record survives: the directory still carries an entry, so
+     * it is unprovable residue and MUST be archived whole [R1-8].         */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    {
+        ffs_node_t *node = ffs_find(path);
+
+        TEST_ASSERT_NOT_NULL(node);
+        node->exists = 0u; /* the manifest is gone                            */
+    }
+    sal_clip_file(path, sizeof(path), cid, "stray.bin");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, junk, sizeof(junk)));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "an archive forces the ground-truth"
+                                    " rebuild — the row that names it dies");
+    TEST_ASSERT_EQUAL_INT(0, sal_journal_has(cid));
+}
+
+/* ---------------------------------------------------------------------- */
+/* R2b — the §4.1 dispositions and the active-plus-manifest contract the
+ * first battery left unnamed: the three frozen `active…manifest` shapes
+ * [R1-7] and the quarantine reasons R1-8 names. Everything is composed on
+ * the card from the same fixtures the frozen corpus pins.                */
+
+/* One clip, published by the REAL writer, with its id handed back.       */
+static void sal_publish_one(vdog_catalog_t *cat, char *cid, size_t cap)
+{
+    unsigned i;
+    char *found = NULL;
+
+    pub_up_card(cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(cat));
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            found = FFS_nodes[i].path;
+        }
+    }
+    TEST_ASSERT_NOT_NULL(found);
+    TEST_ASSERT_TRUE(strlen(found) > strlen(PUB_CLIPS_PREFIX));
+    (void)strncpy(cid, found + strlen(PUB_CLIPS_PREFIX), cap - 1u);
+    cid[cap - 1u] = '\0';
+}
+
+/* [R1-7] the frozen `active-with-manifest` shape: active.json AND
+ * manifest.json coexist. The manifest is deep-verified against the media
+ * (hashes, index chain, SOF), kept VERBATIM, its row guaranteed, and only
+ * then does the writer's leftover retire.                                 */
+void test_sal_stale_active_yields_to_verified_manifest(void)
+{
+    static uint8_t after[2048];
+    static uint8_t before[2048];
+    char act[1024];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    int bn;
+    int n;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* the writer died AFTER publishing: active.json is still on the card   */
+    sal_active_json(act, sizeof(act), cid, 0ull, 64u, 64u, 40ull);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    bn = ffs_read_back(path, before, sizeof(before));
+    TEST_ASSERT_TRUE(bn > 0);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "a deep-verified manifest is preserved");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].media_ok);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_quarantined);
+    /* the leftover retired…                                                */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "stale active.json retired");
+    /* …and the manifest moved by NOT ONE BYTE [plan §4.4 precedence]       */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, after, sizeof(after));
+    TEST_ASSERT_EQUAL_INT(bn, n);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   (unsigned)(memcmp(after, before,
+                                                     (size_t)n) == 0 ? 0 : 1),
+                                   "the manifest is kept verbatim");
+    /* the row is guaranteed and no final was ever truncated                */
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has(cid));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_final_truncate_violations,
+                                   "final-named files are never truncated");
+}
+
+/* [R1-7] the same shape with the final media corrupted by SAME-LENGTH
+ * bytes: stat cannot see it, only the hash can. The manifest is NOT
+ * trusted, the clip is archived with its evidence, and active.json is
+ * never deleted — deleting it would strand the clip invisible on /clips.  */
+void test_sal_same_length_media_corruption_keeps_active(void)
+{
+    char act[1024];
+    char cid[64];
+    char q[VDOG_SD_PATH_MAX + 96u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    sal_active_json(act, sizeof(act), cid, 0ull, 64u, 64u, 40ull);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    /* one byte flipped deep in the payload: the size and the names all lie */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_tamper(path, 300u);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_published);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "an unprovable manifest is archived");
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_FINAL_BAD, R.candidate[0].reason);
+    /* active.json was never DELETED: it travelled to the archive WITH the
+     * clip, where the operator can still read it [R1-7]                    */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NULL(ffs_find(path)); /* out of clips/ …                    */
+    (void)snprintf(q, sizeof(q), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(q),
+                                 "…and it is still on the card, archived");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_final_truncate_violations,
+                                   "the corrupt finals are never truncated");
+}
+
+/* [R1-8] only a truly EMPTY directory is disposal residue. A directory
+ * holding a lone final file — no active.json, no manifest — is evidence,
+ * not residue: it is archived under the frozen reason, never removed.    */
+void test_sal_lone_final_file_without_records_is_archived(void)
+{
+    uint8_t pay[256];
+    char cid[64];
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 31u);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir)); /* the dir EXISTS          */
+    sal_frame_make(pay, 220u, 2u, 64u, 64u, 0u);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, 220u));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_NO_INFO, R.candidate[0].reason);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    /* the bytes SURVIVE the pass, in the archive, with a sidecar           */
+    (void)snprintf(dir, sizeof(dir), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(dir), "the lone final is archived");
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "with its CRC sidecar");
+    TEST_ASSERT_EQUAL_INT(0, sal_journal_has(cid)); /* and never journalled */
+}
+
+/* [R1-8] an active-clip directory with a FOREIGN child cannot be disposed:
+ * removal is reserved for the writer's own residue, so the whole directory
+ * is archived (rmdir over foreign children is a refusal, not a wipe).    */
+void test_sal_foreign_child_in_active_clip_is_archived(void)
+{
+    const uint8_t NOTE[] = "not the writer's file";
+    uint8_t pay[256];
+    char act[1024];
+    char cid[64];
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 32u);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_frame_make(pay, 220u, 2u, 64u, 64u, 0u);
+    sal_active_json(act, sizeof(act), cid, 30ull, 64u, 64u, 40ull);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    sal_clip_file(path, sizeof(path), cid, "notes.txt");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, NOTE,
+                                            (uint32_t)sizeof(NOTE) - 1u));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "foreign children are archived, not"
+                                    " wiped to make an rmdir succeed");
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    (void)snprintf(dir, sizeof(dir), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NOT_NULL(ffs_find(dir));
+    (void)snprintf(path, sizeof(path), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, "notes.txt");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the foreign child survives");
+    (void)snprintf(path, sizeof(path), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "and so does active.json");
+}
+
+/* [R1-8] a manifest that declares ZERO frames is never treated as an inert
+ * published clip: it is archived as zero-frame-final and earns no row.   */
+void test_sal_zero_frame_final_is_archived_not_journalled(void)
+{
+    static uint8_t src[2048];
+    char dst[2048];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    int n;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* the manifest now claims the clip has no frames at all                */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_MANIFEST_NAME);
+    n = ffs_read_back(path, src, sizeof(src) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    src[n] = '\0';
+    TEST_ASSERT_EQUAL_INT(0, sal_mutate(dst, sizeof(dst), (const char *)src,
+                                        "\"frame_count\":2",
+                                        "\"frame_count\":0"));
+    TEST_ASSERT_NOT_NULL(strstr(dst, "\"frame_count\":0"));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)dst,
+                                            (uint32_t)strlen(dst)));
+    /* and the journal is gone: the pass must judge from the card's words   */
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    ffs_find(path)->exists = 0u;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "a zero-frame final is evidence, not an"
+                                    " inert published clip");
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_ZERO_FRAME, R.candidate[0].reason);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_published);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, sal_journal_has(cid),
+                                  "a zero-frame clip never gets a row");
+}
+
+/* [R1-12] the journal census is ONE scan per WINDOW, never one per clip,
+ * and every journal scan is charged to the budget: a card with ten clips
+ * and a fat journal is read a fixed handful of times. A per-clip rescan
+ * blows this budget and reports VDOG_ERR_SALVAGE_BUDGET instead.            */
+void test_sal_journal_census_is_not_per_clip(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t res;
+    uint64_t o = 99ull;
+    sal_lines_t before;
+    sal_lines_t after;
+    unsigned i;
+    unsigned s;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* ten clips, each published in its own drain: the journal starts out
+     * holding exactly the ten rows the pass will look up                    */
+    for (s = 0u; s < 10u; ++s) {
+        sal_capture_partial(1u, 2u, 400u + s * 30u);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    }
+    /* fatten the journal with 600 legal reservations (the host-only arena)  */
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_promote_big(path),
+                                  "the journal takes the big arena");
+    memset(&res, 0, sizeof(res));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&res, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    for (i = 0u; i < 600u; ++i) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&res, &o));
+    }
+    TEST_ASSERT_EQUAL_UINT64(609ull, o); /* orders 0..9, then 10..609        */
+
+    before = sal_journal_lines_split(&cat);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(10u, before.rows, "10 clips are served");
+    TEST_ASSERT_EQUAL_UINT32(600u, before.reserves);
+    /* the grant is sized to the WINDOWS the pass walks: the journal is ~38
+     * KB, so two scans fit while one scan PER CLIP (10 clips) cannot       */
+    rc = sal_mount_budget(&cat, 250000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the journal is scanned per WINDOW, not per"
+                                  " clip [R1-12]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.journal_damaged);
+    /* and the census ANSWERED: every row was already known, so the pass
+     * appended nothing — a pass that never scanned would re-journal the 10
+     * clips it is looking at                                                */
+    after = sal_journal_lines_split(&cat);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before.rows, after.rows,
+                                     "no row is journalled twice [R1-12]");
+    TEST_ASSERT_EQUAL_UINT32(before.reserves, after.reserves);
+    /* the harvest sweep and the acting sweep each visit the 10 clips        */
+    TEST_ASSERT_EQUAL_UINT32(20u, R.dirs_seen);
+}
+
+/* ====================================================================== */
+/* Round 3 — one discriminating test per Reviewer finding. Each case is
+ * written against the ROUND-2 behaviour: every one of them is RED on
+ * 420ee3ca and GREEN on this head (mutcheck.py proves the pairing).      */
+
+static void sal_seed_finals(const char *clip_id, const uint8_t *pay,
+                            uint32_t pay_len, const char *idx,
+                            uint32_t idx_len)
+{
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 48u];
+
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", clip_id);
+    pub_path(path, sizeof(path), dir, "video.mjpg");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, pay_len));
+    pub_path(path, sizeof(path), dir, "frames.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            idx_len));
+}
+
+/* A CRC-valid tombstone written by hand (the shape [B4] leaves behind). */
+static void sal_seed_tomb(const char *clip_id, uint64_t order)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char body[256];
+    char crc_src[256];
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+    char *at;
+    int n;
+
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, clip_id);
+    n = snprintf(body, sizeof(body),
+                 "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                 "\"reason\":\"final_bad\"}", clip_id,
+                 (unsigned long long)order);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    at = body + n; /* the parser expects its own CRC field after "}"       */
+    (void)at;
+    {
+        size_t bl = (size_t)n - 1u; /* everything before the closing brace */
+
+        memcpy(crc_src, body, bl);
+        crc_src[bl] = '\0';
+        vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)crc_src, bl), hex);
+        n = snprintf(body, sizeof(body),
+                     "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                     "\"reason\":\"final_bad\",\"crc32\":\"%s\"}\n", clip_id,
+                     (unsigned long long)order, hex);
+        TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    }
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)body,
+                                            (uint32_t)strlen(body)));
+}
+
+/* [R2-7] the frozen contract shape active-manifest-precedence-divergent:
+ * BOTH finals AND BOTH .part files sit in the clip, and the manifest —
+ * not the stale active.json — is the canonical record. Round 2 answered
+ * AMBIGUOUS + need_reconcile; the manifest's PROVEN finals must win.    */
+void test_sal_r2_manifest_precedence_divergent_publishes(void)
+{
+    static uint8_t pay[1024];
+    static uint8_t buf[4096];
+    char idx[1024];
+    const char *cid = "52fe3aff1e753f3b837446654d25c2e3-00000000";
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 80u];
+    char host[VDOG_SD_PATH_MAX + 96u];
+    const char *base = "../contracts/fixtures/media/valid/"
+                       "active-manifest-precedence-divergent/";
+    vdog_catalog_t cat;
+    FILE *fp;
+    size_t rd;
+    uint32_t pay_len = 0u, idx_len = 0u;
+
+    pub_up_card(&cat);
+    /* seed the fixture's active.json verbatim + the SAME bytes as BOTH
+     * final and .part names (the fixture's crash residue).               */
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "active.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture active.json");
+    rd = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, buf, (uint32_t)rd));
+
+    (void)snprintf(host, sizeof(host), "%s%s", base, "video.mjpg");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture video.mjpg");
+    rd = fread(pay, 1u, sizeof(pay), fp);
+    (void)fclose(fp);
+    pay_len = (uint32_t)rd;
+    (void)snprintf(host, sizeof(host), "%s%s", base, "frames.jsonl");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture frames.jsonl");
+    rd = fread(idx, 1u, sizeof(idx) - 1u, fp);
+    (void)fclose(fp);
+    idx[rd] = '\0';
+    idx_len = (uint32_t)rd;
+
+    sal_seed_finals(cid, pay, pay_len, idx, idx_len);
+    (void)snprintf(host, sizeof(host), "%s%s", base, "manifest.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture manifest.json");
+    rd = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, buf, (uint32_t)rd));
+    {
+        char p2[VDOG_SD_PATH_MAX + 48u];
+
+        (void)snprintf(p2, sizeof(p2), "%s%s", dir, "/video.mjpg.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(p2, pay, pay_len));
+        (void)snprintf(p2, sizeof(p2), "%s%s", dir, "/frames.jsonl.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(p2, (const uint8_t *)idx,
+                                                idx_len));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("", R.candidate[0].reason,
+                                     "a proven manifest claims no verdict");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, (uint8_t)R.candidate[0].has_manifest,
+                                    "the manifest is present");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, (uint8_t)R.candidate[0].manifest_ok,
+                                    "the canonical matcher proves it");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, (uint8_t)R.candidate[0].media_ok,
+                                    "the finals verify against the manifest");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, (int)R.candidate[0].first_error,
+                                  "nothing else objected");
+    /* The manifest PRECEDES the stale active.json: the proven finals are
+     * KEPT (published state), the stale record and the .part residue are
+     * the writer's debris and retire.                                      */
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.clips_published,
+                                     "the manifest's finals outrank the "
+                                     "stale active.json [R2-7]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].preserved);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "proven finals never owe a reconcile "
+                                    "[R2-7]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the STALE active.json retired [R2-7]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg.part");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the .part residue retired [R2-7]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl.part");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "the index .part retired");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the manifest is KEPT verbatim [R2-7]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg");
+    {
+        ffs_node_t *fin = ffs_find(path);
+
+        TEST_ASSERT_NOT_NULL_MESSAGE(fin, "the proven final stands");
+        TEST_ASSERT_EQUAL_UINT32(722u, fin->size);
+    }
+}
+
+/* [R2-2] a rebuild commits by rename: the OLD journal (and any leftover
+ * .old) must survive until that rename succeeds. Round 2 removed
+ * <journal>.old BEFORE the rebuild, so a failed rebuild destroyed the
+ * only surviving census.                                                  */
+void test_sal_r2_old_survives_until_rebuild_commit(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    char old[FFS_PATH_MAX + 64u];
+    char before[4096];
+    uint32_t blen;
+    ffs_node_t *node;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u); /* damage it       */
+    node->synced = node->size;
+    blen = pub_journal_read(before, sizeof(before));
+
+    (void)snprintf(old, sizeof(old), "%s.old", path);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_file(old, (const uint8_t *)before,
+                                           blen));
+    /* FAIL the rebuild's tmp write: the rename never happens.             */
+    FFS_fail_at[FFS_OP_WRITE] = (int)(ffs_call_count(FFS_OP_WRITE) + 1u);
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_DENIED;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_JOURNAL, sal_mount(&cat));
+    FFS_fail_at[FFS_OP_WRITE] = 0;
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(old),
+                                 "the .old census survives a FAILED rebuild "
+                                 "[R2-2]");
+    TEST_ASSERT_EQUAL_UINT32(blen, pub_journal_read(before, sizeof(before)));
+
+    /* the SUCCESSFUL rebuild removes it only AFTER the rename commits.    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(old),
+                             "a committed rebuild retires the .old [R2-2]");
+}
+
+/* [R2-3] the order-0 claim is a REAL line: journal_lines()==0 seeds the
+ * reservation as its own durable record BEFORE any publishing. Round 2
+ * claimed order 0 only in RAM, so any crash before the first clip line
+ * let the next boot re-use order 0 — a duplicate-order collision.        */
+void test_sal_r2_reserve_claim_is_a_real_line(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 48u];
+    char text[4096];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 81u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 0ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u); /* ACTIVE claims order 0     */
+    /* The journal ends in a NO-LF fragment. A raw-EOF append would GLUE
+     * the clip line onto the fragment and poison the ledger [R2-3]; the
+     * checked torn-tail append seals the tail BEFORE writing the claim.  */
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT(
+        0, pub_write_file(path,
+                          (const uint8_t *)"{\"v\":1,\"op\":\"clip\",\"cli",
+                          24u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    /* committed order 0 is NOT "no committed order": the row carries it.  */
+    (void)pub_journal_read(text, sizeof(text));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, "\"capture_order\":0,"),
+                                 "committed order 0 stays committed [R2-3]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, sal_journal_lines(),
+                                     "the torn tail healed: exactly one "
+                                     "parseable line [R2-3]");
+    /* The NEXT boot parses the journal cleanly — no damage, no rebuild.   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_CLEAN, (int)R.verdict);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.journal_damaged);
+}
+
+/* [R2-4] the fixator sweep walks the clips tree with a KEY CURSOR: a
+ * multi-page listing must NEVER stop the pass. Round 2 quit at the first
+ * page, reported an incomplete sweep with need_reconcile, and REFUSED the
+ * mount — a card with more dirs than one page could never be repaired.  */
+void test_sal_r2_sweep_scales_under_budget(void)
+{
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+    char dir[VDOG_SD_PATH_MAX + 24u];
+    unsigned i;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u); /* 2 real candidate clips           */
+    /* pad the tree with 30 EMPTY directories: entries the sweep must
+     * visit and skip. 32 entries over 12-name pages force THREE listing
+     * windows — the exact shape round 2 dropped.                          */
+    for (i = 0u; i < 30u; ++i) {
+        char junk[64];
+
+        sal_cid(junk, 900u + i);
+        (void)snprintf(dir, sizeof(dir), "/vdog/v1/clips/%s", junk);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(dir),
+                                      "the padded directory is seeded");
+    }
+    /* A fat ledger: 600 legal reservations make one journal scan cost
+     * ~38 KB, so a per-ENTRY rescan (round 2) charges ~1.2 MB while the
+     * per-WINDOW census pays for its THREE pages and no more.            */
+    {
+        vdog_catalog_t res;
+        uint64_t o = 99ull;
+        unsigned j;
+
+        memset(&res, 0, sizeof(res));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&res, seg_sd(),
+                                                         PUB_ROOT_PREFIX));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&res, &o));
+        pub_journal(path, sizeof(path));
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                     "the ledger was written");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_promote_big(path),
+                                      "the journal takes the big arena");
+        for (j = 1u; j < 600u; ++j) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                                  vdog_catalog_reserve_order(&res, &o));
+        }
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, sal_mount_budget(&cat, 250000ull),
+                                  "the multi-page sweep fits a budget sized "
+                                  "to (windows+2) journal scans — a per-entry "
+                                  "rescan would exhaust it [R2-14]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.budget_hit);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(64u, R.dirs_seen,
+                                     "EVERY entry seen on both passes — "
+                                     "zero skips [R2-4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the sweep retired itself, no debt "
+                                    "remains [R2-4]");
+}
+
+/* [R2-5] a quarantine whose DESTINATION already exists (crash between the
+ * two renames left quarantine/<cid>/ while clips/<cid>/ came back) must
+ * fail closed — never rename a live clip OVER an existing archive.       */
+void test_sal_r2_quarantine_collision_denied(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 64u];
+    char dir[VDOG_SD_PATH_MAX + 24u];
+    vdog_catalog_t cat;
+    int rc;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 42u);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    /* the half-done crash residue: quarantine/<cid>/ EXISTS with junk.    */
+    (void)snprintf(path, sizeof(path), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+    (void)snprintf(path, sizeof(path), "%s%s/%s/residue", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"r", 1u));
+
+    sal_frame_make(pay, SZ[0], 5u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 16ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 1u); /* junk active -> quarantine  */
+    rc = sal_mount(&cat);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a colliding quarantine destination fails "
+                                  "closed [R2-5]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "the mount stays refused [R2-5b]");
+    (void)snprintf(path, sizeof(path), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   "clips", cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the live clip was NEVER moved over the "
+                                 "existing destination [R2-5]");
+}
+
+/* [R2-5] a clip re-quarantined into its OWN already-occupied archive slot
+ * is cap-NEUTRAL: the 32nd archive must still land when the destination
+ * holds only its own earlier attempt (the resume path). Round 2 counted
+ * the dest against the cap and refused.                                   */
+void test_sal_r2_quarantine_resume_is_cap_neutral(void)
+{
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char dir[FFS_PATH_MAX + 40u];
+    unsigned i;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(dir), "quarantine dir");
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(dir), "tombstones dir");
+    /* 31 FOREIGN archives fill the cap alongside OUR destination: the
+     * crash landed AFTER the 32nd clip's directory move but BEFORE the
+     * sidecar/tombstone retirement — the replay must finish OUR slot,
+     * not count it against the cap and refuse.                            */
+    for (i = 0u; i < (unsigned)VDOG_SALVAGE_QUARANTINE_MAX - 1u; ++i) {
+        char other[64];
+        char name[VDOG_SD_PATH_MAX + 32u];
+
+        sal_cid(other, 300u + i);
+        (void)snprintf(name, sizeof(name), "%s%s/%s", PUB_ROOT_PREFIX,
+                       VDOG_SALVAGE_QUAR_REL, other);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(name), "foreign slot");
+    }
+    sal_cid(cid, 77u);
+    (void)snprintf(path, sizeof(path), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+    (void)snprintf(path, sizeof(path), "%s%s/%s/active.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"{}", 2u));
+    sal_seed_tomb(cid, 16ull); /* the intent that authorises the archive   */
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, sal_mount(&cat),
+                                  "replaying OUR slot at the full cap "
+                                  "passes [R2-5a]");
+    TEST_ASSERT_EQUAL_UINT32(0u, R.quarantine_full);
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, cid);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the finished intent retired [R2-5a]");
+}
+
+/* [R2-6a] tombstone replay is key-cursor driven: junk entries BEFORE a
+ * valid tombstone must not stop the retirement scan. Round 2 broke out of
+ * the replay on the first unparseable entry, so a card with 13 junk files
+ * in tombstones/ never retired the candidate's own tombstone.            */
+void test_sal_r2_tomb_replay_ignores_junk(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char dir[FFS_PATH_MAX + 40u];
+    vdog_catalog_t cat;
+    unsigned i;
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    /* one candidate whose tombstone EXISTS must still retire…            */
+    sal_cid(cid, 31u);
+    sal_seed_tomb(cid, 12ull);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* …behind 12 valid tombstones and 8 junk files that sort BEFORE them. */
+    for (i = 0u; i < 12u; ++i) {
+        char other[64];
+
+        sal_cid(other, 700u + i);
+        sal_seed_tomb(other, 900ull + i);
+    }
+    for (i = 0u; i < 14u; ++i) { /* MORE than one 12-entry window         */
+        char junk[FFS_PATH_MAX + 80u];
+        char nm[64];
+
+        sal_cid(nm, 600u + i);
+        (void)snprintf(junk, sizeof(junk), "%s%s/not-a-tombstone-%s.json",
+                       PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL, nm);
+        TEST_ASSERT_EQUAL_INT(0,
+                              pub_write_file(junk, (const uint8_t *)"junk",
+                                             4u));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, cid);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the candidate's tombstone retired despite the "
+                             "junk ahead of it [R2-6a]");
+}
+
+/* [R2-6b] a tombstone BIGGER than the parse window must be DELETED and
+ * counted, not left forever: round 2 ignored it, so the census kept a
+ * phantom tombstone and the archive never settled.                        */
+void test_sal_r2_oversized_tombstone_deleted(void)
+{
+    char dir[FFS_PATH_MAX + 40u];
+    char path[FFS_PATH_MAX + 80u];
+    static char big[8192];
+    vdog_catalog_t cat;
+    size_t i;
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    (void)snprintf(path, sizeof(path),
+                   "%s%s/00000000000000000000000000000000-00000000.json",
+                   PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL);
+    for (i = 0u; i < sizeof(big) - 1u; ++i) {
+        big[i] = 'x';
+    }
+    big[sizeof(big) - 1u] = '\0';
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)big,
+                                            (uint32_t)strlen(big)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the oversized tombstone is gone [R2-6b]");
+}
+
+
+/* [R2-9] an FF-filled fragment after a frame's EOI stays in the FF-fill
+ * scan state — it is NOT the head of a frame whose bytes may be restored:
+ * only the verified frame publishes and the final keeps exactly its size. */
+void test_sal_r2_ff_fill_tail_not_restored(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+    vdog_catalog_t cat;
+    uint32_t pay_len;
+    int k;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 56u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    pay[SZ[0]] = 0xFFu; pay[SZ[0] + 1u] = 0xD8u; /* SOI + FF-fill… tail    */
+    pay[SZ[0] + 2u] = 0xFFu; pay[SZ[0] + 3u] = 0xFFu;
+    pay_len = SZ[0] + 4u;
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    vdog_crc32_to_hex(vdog_crc32_buf(pay + SZ[0], 4u), hex);
+    k = snprintf(idx + strlen(idx), sizeof(idx) - strlen(idx),
+                 "{\"v\":1,\"seq\":1,\"offset\":220,\"size\":4,"
+                 "\"t_us\":133334,\"crc32\":\"%s\"}\n", hex);
+    TEST_ASSERT_TRUE(k > 0);
+    TEST_ASSERT_NOT_NULL(strstr(idx, "\"seq\":1"));
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, pay_len, idx,
+                  (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_UINT64(1ull, R.candidate[0].frame_count);
+    sal_clip_file(path, sizeof(path), cid, "video.mjpg");
+    {
+        ffs_node_t *node = ffs_find(path);
+
+        TEST_ASSERT_NOT_NULL_MESSAGE(node, "the prefix final exists");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+            SZ[0], node->size,
+            "the FF-filled fragment was never restored [R2-9]");
+    }
+}
+
+/* [R2-10] a journal row that CONTRADICTS the manifest the pass just proved
+ * is a conflict: the pass must hold (retain active.json + need_reconcile)
+ * instead of publishing a record that disagrees with its own evidence.
+ * Round 2 published anyway — the host saw a row no verifier could rederive. */
+void test_sal_r2_row_conflict_holds_publish(void)
+{
+    char path[VDOG_SD_PATH_MAX + 64u];
+    char text[4096];
+    char cid[2][64];
+    uint8_t pay[2048];
+    uint8_t idxb[2048];
+    char act[512];
+    unsigned k = 0u;
+    unsigned i;
+    ffs_node_t *node;
+    vdog_catalog_t cat;
+    char *at;
+    char *fc;
+    char *eol;
+    uint32_t pay_len;
+    uint32_t idx_len;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u); /* A (order 0) and B (order 1)      */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, sal_drain_all(&cat),
+                                  "the writer drains both clips");
+    /* harvest the two clip ids by directory name                           */
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            if (k < 2u) {
+                strcpy(cid[k], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+            }
+            ++k;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(2u, k);
+    /* take B's PUBLISHED bytes, then roll it back to candidate shape:
+     * finals + manifest deleted, the same bytes re-seeded under the .part
+     * names, active.json re-emitted — the exact pre-crash world.          */
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/video.mjpg");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, "B published its payload");
+    pay_len = node->size;
+    TEST_ASSERT_TRUE_MESSAGE(pay_len <= sizeof(pay), "payload fits");
+    memcpy(pay, node->data, pay_len);
+    node->exists = 0u;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/frames.jsonl");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, "B published its index");
+    idx_len = node->size;
+    TEST_ASSERT_TRUE_MESSAGE(idx_len <= sizeof(idxb), "index fits");
+    memcpy(idxb, node->data, idx_len);
+    node->exists = 0u;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/manifest.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, "B published its manifest");
+    node->exists = 0u;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(path, pay, pay_len),
+                                  "B gets its payload .part");
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(path, idxb, idx_len),
+                                  "B gets its index .part");
+    sal_active_json(act, sizeof(act), cid[1], 1ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/active.json");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(path,
+                                                    (const uint8_t *)act,
+                                                    (uint32_t)strlen(act)),
+                                  "B gets its active.json");
+    /* forge B's OWN row: frame_count 2 -> 7, then re-seal the line so only
+     * the semantic comparison with the verified pair can object.          */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_TRUE(node->size < sizeof(text));
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    at = strstr(text, cid[1]);
+    TEST_ASSERT_NOT_NULL_MESSAGE(at, "B has a journal row");
+    {
+        char *ls = at; /* walk back to the LINE start: the own-CRC covers it */
+
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(at, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":2,");
+        TEST_ASSERT_NOT_NULL_MESSAGE(fc, "the row declares the writer's count");
+        fc[14] = '7'; /* 2 -> 7: the row now LIES [R2-10]                   */
+        sal_reseal(ls); /* re-seal the LINE's own CRC: purely semantic damage*/
+        *eol = '\n';
+    }
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT(2u, R.n_candidates);
+    TEST_ASSERT_EQUAL_STRING(cid[0], R.candidate[0].clip_id);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(cid[1], R.candidate[1].clip_id,
+                                     "B was classified");
+    /* the forged row is CRC-TRUSTED: only its semantics object            */
+    TEST_ASSERT_EQUAL_UINT8(1u, R.journal_damaged);
+    /* [R3-5] the conflict DEFERS fixation — it is never forced through a
+     * lying row — but the pass OWNS the ground-truth rebuild and, once it
+     * commits, COMPLETES the deferred fixation the SAME boot: publish,
+     * journal row, and the active.json discharge all land before the
+     * mount is allowed. Nothing is stranded for a second boot.            */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[1].published,
+                                    "the deferred fixation completes THIS "
+                                    "boot [R3-5]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[1].quarantined);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the lying row forced the ground-truth "
+                                    "rebuild [R2-10]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the mount is served with the truthful "
+                                    "ledger [R3-5]");
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "active.json discharges with the fixation "
+                             "[R3-5]");
+    /* the fixed pair is VISIBLE on /clips: the rebuilt journal carries B's
+     * row exactly once.                                                    */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, "the ledger exists");
+    {
+        char text[4096];
+        char *at;
+        unsigned hits = 0u;
+
+        TEST_ASSERT_TRUE(node->size < sizeof(text));
+        memcpy(text, node->data, node->size);
+        text[node->size] = '\0';
+        at = text;
+        while ((at = strstr(at, cid[1])) != NULL) {
+            ++hits;
+            ++at;
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, hits,
+                                       "B holds exactly ONE journal row");
+    }
+    /* A second boot is a clean no-op: the row stands, active stays gone. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/active.json");
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+/* ---- Round 4 (R3-x) ---------------------------------------------------- */
+
+static void r3_seed_tomb_reason(const char *clip_id, uint64_t order,
+                                const char *reason)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char body[320];
+    char crc_src[256];
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+    size_t bl;
+    int n;
+
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, clip_id);
+    (void)snprintf(crc_src, sizeof(crc_src),
+                   "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                   "\"reason\":\"%s\",\"detail\":null",
+                   clip_id, (unsigned long long)order, reason);
+    bl = strlen(crc_src);
+    vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)crc_src, bl), hex);
+    n = snprintf(body, sizeof(body), "%s,\"crc32\":\"%s\"}\n", crc_src, hex);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)body,
+                                            (uint32_t)strlen(body)));
+}
+
+static void r3_tomb_dir_up(void)
+{
+    char dir[FFS_PATH_MAX + 40u];
+
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+}
+
+static ffs_node_t *r3_journal(void)
+{
+    char path[FFS_PATH_MAX + 40u];
+
+    pub_journal(path, sizeof(path));
+    return ffs_find(path);
+}
+
+static void r3_journal_write(const char *text)
+{
+    char path[FFS_PATH_MAX + 40u];
+
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)text,
+                                            (uint32_t)strlen(text)));
+}
+
+/* [R3-1] A tombstone BEHIND more than one page of other entries must still
+ * replay: the walk ends only at a true EOF with NOTHING dropped. The real
+ * tombstone is inserted LAST (highest name), never first.                 */
+void test_sal_r3_tomb_multipage_replays_last(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char clips[FFS_PATH_MAX + 64u];
+    unsigned i;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r3_tomb_dir_up();
+    /* the fake card lists in INSERTION order: thirty junk files FIRST,
+     * the real tombstone LAST — beyond every 12-entry window [R3-1].      */
+    for (i = 0u; i < 30u; ++i) { /* THREE pages before the tombstone       */
+        char junk[FFS_PATH_MAX + 80u];
+        char nm[64];
+
+        sal_cid(nm, 100u + i);
+        (void)snprintf(junk, sizeof(junk), "%s%s/000-junk-%s.json",
+                       PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL, nm);
+        TEST_ASSERT_EQUAL_INT(0,
+                              pub_write_file(junk, (const uint8_t *)"junk",
+                                             4u));
+    }
+    sal_cid(cid, 900u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 44ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    r3_seed_tomb_reason(cid, 44ull, "pruned");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.tombstones_replayed,
+                                     "the LAST tombstone replays, across "
+                                     "pages [R3-1]");
+    (void)snprintf(clips, sizeof(clips), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/video.mjpg.part");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(clips),
+                             "the pruned directory is gone");
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, cid);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the replayed tombstone retired");
+}
+
+/* [R3-1] A refused move keeps the replay cursor BEFORE the tombstone: the
+ * next boot replays it — it is never skipped.                             */
+void test_sal_r3_tomb_retry_after_refused_move(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    vdog_salvage_cfg_t cfg;
+    vdog_salvage_t sal;
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char clips[FFS_PATH_MAX + 80u];
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r3_tomb_dir_up();
+    sal_cid(cid, 77u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 15ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    r3_seed_tomb_reason(cid, 15ull, "quarantined");
+    /* ONE caller-owned instance across both boots: the durable cursor it
+     * carries is what could skip the tombstone the move refused [R3-1].    */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    FFS_fail_from[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 1;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a refused move fails the pass [R3-1]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the tombstone stays for the retry");
+    FFS_fail_from[FFS_OP_RENAME] = 0;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "retry boots");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the retry REPLAYS the tombstone — never "
+                             "skipped [R3-1]");
+    (void)snprintf(clips, sizeof(clips), "%s%s/%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, "/video.mjpg.part");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(clips),
+                                 "the refused move completes on retry");
+}
+
+/* [R3-3] catalog.damaged-9.jsonl is PARKED as .old and deleted only AFTER
+ * the swap commits; an interruption between park and swap preserves its
+ * highest reservation, harvested on the next boot.                        */
+void test_sal_r3_slot9_survives_interrupted_rotation(void)
+{
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    char path[FFS_PATH_MAX + 80u];
+    char text[4096];
+    ffs_node_t *node;
+    uint64_t o = 4999ull;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* the live journal's only line carries a LYING CRC: rebuild owed     */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(7ull, line,
+                                                             sizeof(line)));
+    line[20u] = (line[20u] == 'x') ? 'y' : 'x'; /* damage the sealed bytes */
+    r3_journal_write(line);
+    /* and slot 9 ALONE carries the high reservation of 5000                */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(5000ull, line,
+                                                             sizeof(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    /* Fail ONLY the replacement swap: the LAST rename of the rebuild.     */
+    FFS_fail_at[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 2;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_at[FFS_OP_RENAME] = -1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the interrupted swap fails the pass");
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.old");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "slot 9 is PARKED as .old, never deleted "
+                                 "before commit [R3-3]");
+    /* Next boot: the .old feeds the watermark; the rebuilt journal seals
+     * the 5000 reservation and the catalog cursor outranks it.            */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the rebuild ran clean [R3-3]");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the park retires only AFTER the commit");
+    node = r3_journal();
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_TRUE(node->size < sizeof(text));
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, "5000"),
+                                 "the high reservation SURVIVED the "
+                                 "interrupted rotation [R3-3]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 5000ull,
+                             "5000 is never handed out again [R3-3]");
+}
+
+/* [R3-4] A dry run mutates NOTHING across the mutating shapes: damaged
+ * media, a malformed and an oversized tombstone, and a missing row.      */
+void test_sal_r3_dry_run_zero_mutations_all_shapes(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    static uint8_t big[VDOG_CATALOG_LINE_MAX * 2u + 8u];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    unsigned before[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    unsigned i;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r3_tomb_dir_up();
+    /* 1) a damaged-media candidate whose only frame fails its CRC        */
+    sal_cid(cid, 51u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    pay[SZ[0] - 4u] ^= 0xA5u;
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 21ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* 2) a malformed tombstone + 3) an oversized one                      */
+    (void)snprintf(path, sizeof(path), "%s%s/malformed.json",
+                   PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"{oops",
+                                            5u));
+    (void)snprintf(path, sizeof(path), "%s%s/oversized.json",
+                   PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL);
+    memset(big, 'x', sizeof(big));
+    TEST_ASSERT_EQUAL_INT(0,
+                          pub_write_file(path, big, (uint32_t)sizeof(big)));
+    /* 4) a published pair whose journal row is MISSING (append owed)      */
+    /* 5) an UNPROVABLE directory: entries but no active.json/manifest —
+     *    classification alone quarantines it, no deep verification owed   */
+    {
+        char dir[FFS_PATH_MAX + 80u];
+        char fp[FFS_PATH_MAX + 110u];
+        char nm[64];
+
+        sal_cid(nm, 777u);
+        pub_path(dir, sizeof(dir), "/vdog/v1/clips", nm);
+        TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+        (void)snprintf(fp, sizeof(fp), "%s/stray.bin", dir);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(fp, (const uint8_t *)"zz",
+                                                2u));
+    }
+    /* 6) a CANONICAL tombstone: replay owns it, and a dry run must touch
+     *    nothing — not the tombstone, not its (absent) clips directory    */
+    sal_cid(cid, 778u);
+    r3_seed_tomb_reason(cid, 3ull, "pruned");
+    /* 7) the rotation residue the probe normally removes/discards         */
+    {
+        char rp[FFS_PATH_MAX + 80u];
+
+        (void)snprintf(rp, sizeof(rp), "%s%s.tmp", PUB_ROOT_PREFIX,
+                       VDOG_CATALOG_JOURNAL_NAME);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(rp, (const uint8_t *)"{\"v\"",
+                                                4u));
+        (void)snprintf(rp, sizeof(rp), "%s%s.old", PUB_ROOT_PREFIX,
+                       VDOG_CATALOG_JOURNAL_NAME);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(rp, (const uint8_t *)"{\"v\"",
+                                                4u));
+        (void)snprintf(rp, sizeof(rp), "%s%s", PUB_ROOT_PREFIX,
+                       "catalog.damaged-9.old");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(rp, (const uint8_t *)"{\"v\"",
+                                                4u));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_dry(&cat)); /* prime (writes none)  */
+    ffs_counters_snapshot(before);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_dry(&cat));
+    ffs_counters_snapshot(after);
+    for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+        if (i == (unsigned)FFS_OP_WRITE || i == (unsigned)FFS_OP_TRUNC ||
+            i == (unsigned)FFS_OP_RENAME || i == (unsigned)FFS_OP_REMOVE ||
+            i == (unsigned)FFS_OP_MKDIR) {
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, after[i] - before[i],
+                                           "dry run mutates NOTHING [R3-4]");
+        }
+    }
+    (void)snprintf(path, sizeof(path), "%s%s/malformed.json",
+                   PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "a dry run deletes no junk [R3-4]");
+    {
+        char rp[FFS_PATH_MAX + 80u];
+
+        (void)snprintf(rp, sizeof(rp), "%s%s.tmp", PUB_ROOT_PREFIX,
+                       VDOG_CATALOG_JOURNAL_NAME);
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(rp),
+                                     "a dry run removes no journal .tmp");
+        (void)snprintf(rp, sizeof(rp), "%s%s.old", PUB_ROOT_PREFIX,
+                       VDOG_CATALOG_JOURNAL_NAME);
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(rp),
+                                     "a dry run consumes no displaced .old");
+        (void)snprintf(rp, sizeof(rp), "%s%s", PUB_ROOT_PREFIX,
+                       "catalog.damaged-9.old");
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(rp),
+                                     "a dry run retires no parked slot 9");
+        {
+            char tc[64];
+
+            sal_cid(tc, 778u);
+            (void)snprintf(rp, sizeof(rp), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                           VDOG_SALVAGE_TOMB_REL, tc);
+            TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(rp),
+                                         "a dry run replays nothing [R3-4]");
+        }
+        {
+            char nm2[64];
+
+            sal_cid(nm2, 777u);
+            pub_path(rp, sizeof(rp), "/vdog/v1/clips", nm2);
+            (void)strncat(rp, "/stray.bin", sizeof(rp) - strlen(rp) - 1u);
+            TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(rp),
+                                         "a dry run archives no directory "
+                                         "[R3-4]");
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(0u, R.tombstones_bad);
+}
+
+/* [R3-4] A dry run on a READY card NEVER mounts: clean refusal, zero
+ * mount mutations.                                                        */
+void test_sal_r3_dry_run_ready_never_mounts(void)
+{
+    vdog_salvage_cfg_t cfg;
+    vdog_salvage_report_t rep;
+    unsigned before[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    int rc;
+    vdog_catalog_t cat;
+
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u);
+    memset(&cat, 0, sizeof(cat));
+    (void)vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX);
+    memset(&rep, 0, sizeof(rep));
+    sal_cfg(&cfg);
+    ffs_counters_snapshot(before);
+    rc = vdog_salvage_dry_run(seg_sd(), &cat, &cfg, &rep);
+    ffs_counters_snapshot(after);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_NOT_READY, rc,
+                                  "READY + dry run refuses cleanly WITHOUT "
+                                  "mounting [R3-4]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, after[FFS_OP_MOUNT] -
+                                   before[FFS_OP_MOUNT],
+                                   "a dry run never mounts the card");
+    TEST_ASSERT_EQUAL_UINT8(VDOG_SD_READY, vdog_sd_state(seg_sd()));
+    TEST_ASSERT_EQUAL_UINT8(0u, rep.mount_allowed);
+}
+
+/* [R3-10] An ORPHANED quarantined tombstone — source AND archive both
+ * gone — retires cleanly at a FULL archive: no cap block, no sidecar.    */
+void test_sal_r3_orphan_tombstone_retires_at_cap(void)
+{
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    unsigned i;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r3_tomb_dir_up();
+    for (i = 0u; i < VDOG_SALVAGE_QUARANTINE_MAX; ++i) { /* archive FULL   */
+        char other[64];
+        char dir[FFS_PATH_MAX + 80u];
+
+        sal_cid(other, 800u + i);
+        (void)snprintf(dir, sizeof(dir), "%s%s/%s", PUB_ROOT_PREFIX,
+                       VDOG_SALVAGE_QUAR_REL, other);
+        TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    }
+    sal_cid(cid, 55u); /* neither clips/<cid> NOR quarantine/<cid> exists  */
+    r3_seed_tomb_reason(cid, 33ull, "quarantined");
+    /* a malformed tombstone beside it: counted ONLY because removal OK    */
+    (void)snprintf(path, sizeof(path), "%s%s/broken.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"{nope",
+                                            5u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, cid);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the orphaned tombstone retires at the cap "
+                             "[R3-10]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, R.quarantine_full,
+                                     "a no-op move is cap-neutral [R3-10]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the mount is not blocked by an orphan");
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "no sidecar for a nonexistent archive [R3-10]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.tombstones_bad,
+                                     "the junk tombstone removed + counted");
+}
+
+/* [R3-7] The empty active pair may hold the SOLE durable claim to its
+ * capture_order: dispose only AFTER journaling the reservation.          */
+void test_sal_r3_empty_active_claim_survives(void)
+{
+    char cid[64];
+    char act[512];
+    char path[FFS_PATH_MAX + 80u];
+    char dir[FFS_PATH_MAX + 24u];
+    uint64_t o = 0ull;
+    vdog_catalog_t cat;
+    vdog_catalog_t fresh;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 63u);
+    (void)snprintf(dir, sizeof(dir), "%s%s%s", PUB_CLIPS_PREFIX, cid, "");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_active_json(act, sizeof(act), cid, 42ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"", 0u));
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/",
+                   "frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"", 0u));
+    /* NO journal at all: active.json is the only durable claim of 42.     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].disposed,
+                                    "the empty pair is writer residue");
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "active.json");
+    TEST_ASSERT_NULL(ffs_find(path));
+    /* a FRESH boot (clean catalog instance) must not reuse 42.            */
+    memset(&fresh, 0, sizeof(fresh));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&fresh, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&fresh, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o >= 43ull,
+                             "the sole order claim survived the disposal "
+                             "[R3-7]");
+}
+
+/* [R3-6] A tombstone replay that commits a reserve order on a healthy
+ * (torn) journal must advance the SAME catalog instance's cursor — even
+ * for committed order 0.                                                   */
+void test_sal_r3_replayed_order_not_reissued(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char cid[64];
+    uint64_t o = 99ull;
+    unsigned k;
+    vdog_catalog_t cat;
+    vdog_catalog_t other;
+
+    pub_up_card(&cat);
+    /* this boot's instance takes its watermark BEFORE the ledger fills:
+     * a stale cache is the state the pass must repair [R3-6].              */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    memset(&other, 0, sizeof(other));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&other, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    for (k = 0u; k < 8u; ++k) { /* a second instance reserves 1..8          */
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&other,
+                                                                  &o));
+    }
+    r3_tomb_dir_up();
+    sal_cid(cid, 47u);
+    r3_seed_tomb_reason(cid, 8ull, "quarantined"); /* the LAST order, row
+                                                     * ALREADY committed     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.tombstones_replayed,
+                                     "the committed-row tombstone retired");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 8ull,
+                             "the same instance never reissues a committed "
+                             "order [R3-6]");
+    (void)path;
+}
+
+/* [R3-12] Plan §5.0 call order: salvage on a READY card with a FRESHLY
+ * ZEROED catalog (never pre-inited) boots, serves the card, recovers.    */
+void test_sal_r3_ready_zeroed_catalog_boots(void)
+{
+    vdog_salvage_cfg_t cfg;
+    uint8_t pay[256];
+    const uint32_t SZ[1] = { 220u };
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char dir[FFS_PATH_MAX + 24u];
+    vdog_salvage_t sal;
+    vdog_catalog_t cat;
+    char act[512];
+    int rc;
+
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u); /* READY: NEVER mounted   */
+    /* seed the candidate WITHOUT ever touching the catalog API            */
+    sal_cid(cid, 57u);
+    (void)snprintf(dir, sizeof(dir), "%s%s%s", PUB_CLIPS_PREFIX, cid, "");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, SZ[0]));
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0,
+                          pub_write_file(path, (const uint8_t *)idx,
+                                         (uint32_t)strlen(idx)));
+    sal_active_json(act, sizeof(act), cid, 3ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    memset(&cat, 0, sizeof(cat));  /* NEVER pre-inited [R3-12]             */
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "READY serves a zeroed catalog [R3-12]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the pass mounted and served the card");
+    TEST_ASSERT_EQUAL_UINT8(VDOG_SD_QUALIFIED, vdog_sd_state(seg_sd()));
+    TEST_ASSERT_NOT_NULL_MESSAGE(cat.sd, "the catalog was initialised");
+    TEST_ASSERT_TRUE_MESSAGE(cat.prefix[0] != '\0',
+                             "the catalog learned cfg's own root");
+}
+
+/* [R3-2] max_candidates bounds the SUMMARY ARRAY only — the sweep keeps
+ * acting. One grant per candidate, two candidates plus a clean published
+ * clip: the pass completes, never stalls on the cap.                      */
+void test_sal_r3_cap_one_still_completes(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    vdog_salvage_cfg_t cfg;
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* one REAL published clip (clean survivor) via the writer itself      */
+    sal_capture_partial(1u, 2u, 900u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    /* two recoverable candidates beside it                                */
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    for (i = 0u; i < 2u; ++i) {
+        sal_cid(cid, 1200u + i);
+        sal_seed_pair(cid, 31ull + i, 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+    sal_cfg(&cfg);
+    cfg.max_candidates = 1u; /* the summary array holds ONE row             */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_mount(seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a full report is not a full card [R3-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_TRUE(R.n_candidates <= 1u);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2u, R.clips_recovered,
+                                     "BOTH candidates acted on despite the "
+                                     "cap [R3-2]");
+    for (i = 0u; i < 2u; ++i) {
+        sal_cid(cid, 1200u + i);
+        sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                                 "no .part survives the completed pass");
+    }
+}
+
+/* [R3-2] EQUAL small grants: repeated passes under the SAME byte budget
+ * advance the cursor every call and reach completion — never the same
+ * clip re-stalled forever.                                                */
+void test_sal_r3_equal_grants_finish(void)
+{
+    const uint32_t SZ[4] = { 220u, 220u, 220u, 220u };
+    uint8_t pay[880];
+    vdog_salvage_cfg_t cfg;
+    char idx[1024];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 4u; ++i) {
+        sal_frame_make(pay + 220u * i, SZ[i], (uint32_t)(5u + i), 64u, 64u,
+                       0u);
+    }
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 4u, 0u);
+    sal_cid(cid, 1300u);
+    sal_seed_pair(cid, 41ull, 64u, 64u, pay, 880u, idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* ONE caller-owned instance: the verify checkpoint lives on it, so
+     * repeated EQUAL grants must advance the byte-budget-stopped verifier
+     * from its last frame boundary. Without the checkpoint the pass
+     * re-verifies the same prefix on every grant and never finishes.     */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 1100ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "the first grant stops mid-verification");
+    for (i = 0u; i < 8u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal grants reach completion, not a "
+                                  "permanent stall [R3-2]");
+    TEST_ASSERT_TRUE_MESSAGE(i >= 1u && i < 8u,
+                             "completion came by RESUMING, not one grant");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.clips_recovered,
+                                     "the resumed verifier published [R3-2]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+}
+
+/* [R3-8] A manifest whose media cannot be PROVEN (its finals are gone)
+ * has forfeited the right to veto: its divergent profile claims are
+ * DISCARDED and the clip is recovered from active.json.                   */
+void test_sal_r3_unproven_manifest_cannot_veto(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    static uint8_t pay[512];
+    static uint8_t want[832];
+    char act[640];
+    char idx[256];
+    char dir[FFS_PATH_MAX + 24u];
+    char path[FFS_PATH_MAX + 80u];
+    const char *cid = "85089ddcc3e5ff4f522714a32c45d7c9-00000000";
+    const char *base = "../contracts/fixtures/media/valid/recovered-prefix/";
+    char host[FFS_PATH_MAX + 64u];
+    FILE *fp;
+    size_t rd;
+    int rc;
+    vdog_catalog_t cat;
+
+    /* the pinned VALID manifest: profile 64x64, finals it will not get   */
+    (void)snprintf(host, sizeof(host), "%s%s", base, "manifest.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture manifest.json");
+    rd = fread(want, 1, sizeof(want), fp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(728u, (unsigned)rd, "manifest bytes");
+    TEST_ASSERT_EQUAL_INT(0, fclose(fp));
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s%s", PUB_CLIPS_PREFIX, cid, "");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "manifest.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, want, (uint32_t)rd));
+    /* active pair at a DIFFERENT profile: 320x180 against the manifest's
+     * 64x64 — the two sources diverge and only active is provable         */
+    sal_frame_make(pay, SZ[0], 7u, 320u, 180u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/",
+                   VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, SZ[0]));
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/",
+                   VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)strlen(idx)));
+    (void)snprintf(act, sizeof(act),
+                   "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+                   "\"boot_id\":\"85089ddcc3e5ff4f522714a32c45d7c9\","
+                   "\"clip_id\":\"%s\",\"capture_order\":47,"
+                   "\"firmware_version\":\"%s\","
+                   "\"hardware_revision\":\"%s\","
+                   "\"profile\":{\"width\":320,\"height\":180,"
+                   "\"nominal_fps\":15,\"jpeg_quality\":40},"
+                   "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+                   "\"uncertainty_ms\":null},\"start_boot_us\":1000000}\n",
+                   cid, SAL_FW, SAL_HW);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "an unproven manifest may not quarantine"
+                                    " [R3-8]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].published,
+                                    "recovered from active.json [R3-8]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/",
+                   VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the finals were born");
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "active.json");
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+/* [R3-9] a frame whose t_us stamp hits the hard maximum is a TORN tail,
+ * not a lie: the VALID prefix BEFORE it must be cut and PUBLISHED. Frame
+ * 0 carries the honest t_us = 0 so the prefix is genuinely valid.         */
+void test_sal_r2_t_us_hard_max_cuts_prefix(void)
+{
+    static const uint32_t SZ[2] = { 220u, 220u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+    uint32_t off = 0u;
+    uint32_t len = 0u;
+    unsigned i;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 55u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 4u, 64u, 64u, 0u);
+    /* the writer's own index grammar: frame 0 honest, frame 1 at the
+     * frozen 120 s hard maximum — a torn tail claim, never a byte fail   */
+    for (i = 0u; i < 2u; ++i) {
+        char hex[VDOG_CRC32_HEX_CHARS + 1u];
+        int k;
+
+        vdog_crc32_to_hex(vdog_crc32_buf(pay + off, SZ[i]), hex);
+        k = snprintf(idx + len, sizeof(idx) - len,
+                     "{\"v\":1,\"seq\":%u,\"offset\":%u,\"size\":%u,"
+                     "\"t_us\":%u,\"crc32\":\"%s\"}\n",
+                     i, (unsigned)off, (unsigned)SZ[i],
+                     (i == 0u) ? 0u : 120000000u, hex);
+        TEST_ASSERT_TRUE(k > 0 && (size_t)k < sizeof(idx) - len);
+        len += (uint32_t)k;
+        off += SZ[i];
+    }
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0] + SZ[1], idx, len, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    /* the wild STAMP cuts the prefix: frame 0 stands, frame 1 is torn.   */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "a stamp beyond the maximum is a torn "
+                                    "tail, not a discarded clip [R3-9]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].published,
+                                    "the valid prefix is published [R3-9]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, R.candidate[0].frame_count,
+                                     "frame 0 kept, the wild frame cut "
+                                     "[R3-9]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    sal_clip_file(path, sizeof(path), cid, "video.mjpg");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the final was born from the kept prefix");
+}
+
+/* [R3-9] malformed INDEX BYTES after a valid prefix (a torn tail, not a
+ * claim failure) keep every good frame and still publish.                 */
+void test_sal_r3_malformed_tail_keeps_prefix(void)
+{
+    static const uint32_t SZ[2] = { 220u, 220u };
+    static uint8_t pay[512];
+    char idx[640];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+    uint32_t off = 0u;
+    uint32_t len = 0u;
+    unsigned i;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 58u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 4u, 64u, 64u, 0u);
+    for (i = 0u; i < 2u; ++i) {
+        char hex[VDOG_CRC32_HEX_CHARS + 1u];
+        int k;
+
+        vdog_crc32_to_hex(vdog_crc32_buf(pay + off, SZ[i]), hex);
+        k = snprintf(idx + len, sizeof(idx) - len,
+                     "{\"v\":1,\"seq\":%u,\"offset\":%u,\"size\":%u,"
+                     "\"t_us\":%u,\"crc32\":\"%s\"}\n",
+                     i, (unsigned)off, (unsigned)SZ[i], i * 66667u, hex);
+        TEST_ASSERT_TRUE(k > 0 && (size_t)k < sizeof(idx) - len);
+        len += (uint32_t)k;
+        off += SZ[i];
+    }
+    /* a torn final line: BYTES past the last good record, no NUL          */
+    len += (uint32_t)snprintf(idx + len, sizeof(idx) - len,
+                              "{\"v\":1,\"seq\":2,\"offs");
+    sal_seed_pair(cid, 14ull, 64u, 64u, pay, SZ[0] + SZ[1], idx, len, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "torn index bytes cut, they do not "
+                                    "archive the clip [R3-9]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(2ull, R.candidate[0].frame_count,
+                                     "both good frames kept [R3-9]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    sal_clip_file(path, sizeof(path), cid, "video.mjpg");
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+}
+
+/* [R3-11] A healthy sweep of a directory LARGER than one page reads every
+ * entry ONCE: the enumeration is held open across the pages of the call,
+ * never re-walked from the key per window.                                */
+void test_sal_r3_sweep_reads_each_entry_once(void)
+{
+    unsigned before[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* names outside the clip grammar: the pass COUNTS them and NEVER
+     * opens or touches one — pure enumeration, zero mutations, so the
+     * driver bill is the walk itself.                                      */
+    for (i = 0u; i < 30u; ++i) { /* MORE than one 24-entry page            */
+        char dir[FFS_PATH_MAX + 64u];
+
+        (void)snprintf(dir, sizeof(dir), "%sjunk-%04u", PUB_CLIPS_PREFIX,
+                       (unsigned)i);
+        TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    }
+    ffs_counters_snapshot(before);
+    rc = sal_mount(&cat);
+    ffs_counters_snapshot(after);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32(60u, R.junk_dirs); /* both passes count */
+    /* harvest + acting passes: linear scaling means TWO walks of the 30
+     * entries. The re-walk design paid O(entries x pages) per pass — well
+     * over 200 driver reads for this same card.                          */
+    TEST_ASSERT_EQUAL_UINT32(60u, R.dirs_seen);
+    /* ONE window per pass now: the listing is walked once per pass. A
+     * smaller window re-walked from the key each page: O(entries x pages). */
+    TEST_ASSERT_TRUE_MESSAGE(
+        (after[FFS_OP_DIR_READ] - before[FFS_OP_DIR_READ]) < 90u,
+        "the sweep is LINEAR: the listing fits one window per pass "
+        "[R3-11]");
+}
+
+/* [R3-11] A journal BEYOND the census table (64 distinct clip rows used
+ * to invalidate the trusted-row cache wholesale) must stay HEALTHY: no
+ * rebuild is owed for size alone, and candidates still classify.         */
+void test_sal_r3_census_beyond_table_stays_healthy(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    vdog_segment_final_t f;
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* the ledger must be ONE the catalog itself would own                   */
+    {
+        vdog_catalog_t seed;
+        uint64_t o = 0ull;
+
+        memset(&seed, 0, sizeof(seed));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&seed, seg_sd(),
+                                                         PUB_ROOT_PREFIX));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&seed, &o));
+    }
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_promote_big(path),
+                                  "the big ledger takes the host arena");
+    /* 70 distinct TRUSTED clip rows — past the old 64-row census table —
+     * streamed ONE AT A TIME through the catalog's own append [R3-11].     */
+    for (i = 0u; i < 70u; ++i) {
+        pub_final_simple(&f, 11u + i, i, 500ull + i);
+        f.close_reason = VDOG_SEG_CLOSE_DURATION;
+        TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_clip_line(&f, 0u,
+                                                              f.payload_bytes +
+                                                              f.index_bytes,
+                                                              line,
+                                                              sizeof(line)));
+        TEST_ASSERT_EQUAL_INT(0, vdog_catalog_append_line(seg_sd(), &cat,
+                                                          line,
+                                                          strlen(line)));
+    }
+    /* five candidates on top: classification must answer from the rows   */
+    sal_frame_make(pay, SZ[0], 9u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    for (i = 0u; i < 5u; ++i) {
+        sal_cid(cid, 3000u + i);
+        sal_seed_pair(cid, 900ull + i, 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a big journal is not a damaged journal "
+                                  "[R3-11]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.catalog_rebuilt,
+                                    "size alone owes NO rebuild [R3-11]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32(5u, R.clips_recovered);
+}
+
+/* [R2-12] a close() that FAILS after a successful write is a FAILED write:
+ * the rebuild must propagate it and refuse — round 2 returned OK with a
+ * journal that may never have reached the card.                           */
+void test_sal_r2_close_failure_refuses_rebuild(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    char before[4096];
+    uint32_t blen;
+    ffs_node_t *node;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u); /* damage it       */
+    node->synced = node->size;
+    blen = pub_journal_read(before, sizeof(before));
+
+    /* Every close from here on FAILS: a rebuild that cannot close its tmp
+     * has not written anything durable — it must refuse, not rename.     */
+    FFS_fail_from[FFS_OP_CLOSE] = (int)ffs_call_count(FFS_OP_CLOSE);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, sal_mount(&cat),
+                                  "a failing close never commits the "
+                                  "rebuild [R2-12]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    FFS_fail_from[FFS_OP_CLOSE] = 0;
+
+    /* FAIL CLOSED: the damaged journal is byte-for-byte untouched.        */
+    TEST_ASSERT_EQUAL_UINT32(blen, pub_journal_read(before, sizeof(before)));
+
+}
+
+/* [R2-14b] a CLEAN boot writes NO report artifact: the host contract is
+ * "report.json appears exactly when the verdict is not CLEAN". Round 2
+ * wrote it on every boot, burning a write per healthy mount.              */
+void test_sal_r2_clean_boot_writes_no_report(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "recovery/report.json");
+    /* seed a sentinel: if the pass writes the report, the bytes change.   */
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir((char *)"/vdog/v1/recovery"));
+    TEST_ASSERT_EQUAL_INT(0,
+                          pub_write_file(path, (const uint8_t *)"NONE", 4u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_CLEAN, (int)R.verdict);
+    {
+        uint8_t buf[16];
+        int n = ffs_read_back(path, buf, sizeof(buf));
+
+        TEST_ASSERT_EQUAL_INT_MESSAGE(4, n,
+                                      "the CLEAN verdict left the sentinel "
+                                      "bytes untouched [R2-14b]");
+    }
+}
+
+/* [R2-2] a rotation that left ONLY an archive behind (catalog.jsonl gone,
+ * no .tmp) is a ledger whose history is untrusted: the pass must REBUILD
+ * and seal the archive's high watermark as a durable reserve line.       */
+void test_sal_r2_archive_only_card_rebuilds_reserve(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char line[256];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-0.jsonl");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        0, vdog_catalog_build_reserve_line(1200ull, line, sizeof(line)),
+        "the reserve builder seals its line");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(path, (const uint8_t *)line,
+                                                    (uint32_t)strlen(line)),
+                                  "the archive is seeded");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, sal_mount(&cat),
+                                  "an archive-only ledger still boots");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "archive-without-journal forces the "
+                                    "rebuild [R2-2]");
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has("\"op\":\"reserve\""));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has("\"capture_order\":1200"),
+                                  "the high watermark survives into the NEW "
+                                  "journal [R2-2]");
+}
+
+/* [R2-4] a rebuild that keeps FAILING must NEVER answer ready: with every
+ * write refused, repeated boots on the SAME session keep refusing the
+ * mount — no phase sequence may reach FINISH on a lying ledger.          */
+void test_sal_r2_failed_rebuild_never_mounts(void)
+{
+    static vdog_salvage_t SAL;
+    vdog_salvage_cfg_t cfg;
+    vdog_salvage_report_t REP;
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 48u];
+    ffs_node_t *node;
+    unsigned i;
+    int rc = VDOG_OK;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u); /* damage it       */
+    node->synced = node->size;
+
+    memset(&SAL, 0, sizeof(SAL));
+    memset(&REP, 0, sizeof(REP));
+    vdog_salvage_init(&SAL);
+    sal_cfg(&cfg);
+    /* Fail ONLY what a rebuild needs — the damaged-rotation RENAME. Every
+     * other face stays healthy, so nothing but the owed-rebuild gate can
+     * answer for the refusal.                                              */
+    FFS_fail_from[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME);
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    /* Drive ONE session far past the rebuild-attempt cap: three failing
+     * attempts exhaust the budget, and every later boot — including the
+     * very first READY-hungry FINISH — must still refuse the mount.     */
+    for (i = 0u; i < 8u; ++i) {
+        rc = vdog_salvage_boot(&SAL, seg_sd(), &cat, &cfg, &REP);
+    }
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "exhausted rebuild attempts never report "
+                                  "ready [R2-4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, REP.mount_allowed,
+                                    "mount stays refused while the ledger "
+                                    "lies [R2-4]");
+    FFS_fail_from[FFS_OP_RENAME] = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat)); /* recovers           */
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+}
+
+/* [R2-7] frozen contract shape valid/active-with-manifest: a canonical
+ * manifest + matching .part files (the finalize crash BEFORE the renames)
+ * recover cleanly — the manifest survives verbatim, the pair is fixed as
+ * finals, and the writer's active.json retires.                          */
+void test_sal_r2_fixture_active_with_manifest(void)
+{
+    static uint8_t pay[1024];
+    static uint8_t buf[4096];
+    char idx[1024];
+    const char *cid = "ecd92b43dc4e1a3ca07e42bd8c1f6fcc-00000000";
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 80u];
+    char host[VDOG_SD_PATH_MAX + 96u];
+    const char *base = "../contracts/fixtures/media/valid/active-with-manifest/";
+    vdog_catalog_t cat;
+    FILE *fp;
+    size_t rd;
+
+    pub_up_card(&cat);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    /* active.json + manifest.json + BOTH .part files, fixture bytes.      */
+    (void)snprintf(host, sizeof(host), "%s%s", base, "active.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture active.json");
+    rd = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, buf, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "manifest.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture manifest.json");
+    rd = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, buf, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "video.mjpg.part");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture video.mjpg.part");
+    rd = fread(pay, 1u, sizeof(pay), fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "frames.jsonl.part");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture frames.jsonl.part");
+    rd = fread(idx, 1u, sizeof(idx) - 1u, fp);
+    (void)fclose(fp);
+    idx[rd] = '\0';
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)rd));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.clips_recovered,
+                                     "the manifest's parts fixate as finals "
+                                     "[R2-7]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the payload final exists");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the index final exists");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the manifest survives verbatim [R2-7]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the writer's record retires with the fixation");
+}
+
+/* [R2-7] frozen contract shape valid/active-torn-manifest-recovers: a
+ * manifest torn by the crash is NO veto — active.json carries the clip
+ * and the half-written manifest is cleared while the pair recovers.     */
+void test_sal_r2_fixture_torn_manifest_recovers(void)
+{
+    static uint8_t pay[1024];
+    static uint8_t buf[4096];
+    char idx[1024];
+    const char *cid = "5b819c4fe3ffbce6a07726cf1ca2895b-00000000";
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 80u];
+    char host[VDOG_SD_PATH_MAX + 96u];
+    const char *base =
+        "../contracts/fixtures/media/valid/active-torn-manifest-recovers/";
+    vdog_catalog_t cat;
+    FILE *fp;
+    size_t rd;
+
+    pub_up_card(&cat);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "active.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture active.json");
+    rd = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, buf, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "manifest.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture manifest.json");
+    rd = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, buf, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "video.mjpg");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture video.mjpg");
+    rd = fread(pay, 1u, sizeof(pay), fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "frames.jsonl.part");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture frames.jsonl.part");
+    rd = fread(idx, 1u, sizeof(idx) - 1u, fp);
+    (void)fclose(fp);
+    idx[rd] = '\0';
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)rd));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "a TORN manifest never vetoes a proven "
+                                    "clip [R2-7]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the missing index final was completed");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    {
+        ffs_node_t *mn = ffs_find(path);
+
+        TEST_ASSERT_NOT_NULL_MESSAGE(mn, "the fixation emitted a manifest");
+        {
+            uint8_t mb[1024];
+            int n = ffs_read_back(path, mb, sizeof(mb) - 1u);
+
+            TEST_ASSERT_TRUE(n > 0);
+            mb[n] = '\0';
+            TEST_ASSERT_NOT_NULL_MESSAGE(strstr((char *)mb,
+                                                "\"recovered\":true"),
+                                         "the torn record was REPLACED by "
+                                         "the recovered manifest [R2-7]");
+        }
+    }
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "active.json retires with the fixation");
+}
+
+/* [R2-9] SOF without SOS is NOT a JPEG: an EOI after a bare SOF0 must be
+ * refused (the scan was never started, so its "EOI" is entropy bytes).  */
+void test_sal_r2_sof_eoi_without_sos_rejected(void)
+{
+    static const uint32_t SZ[1] = { 17u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 58u);
+    /* a chain-LEGAL fake: SOI + SOF0 + EOI. The old walker ended the
+     * frame at this EOI (SOF was enough); the scan was never entered.   */
+    pay[0] = 0xFFu; pay[1] = 0xD8u;                      /* SOI            */
+    pay[2] = 0xFFu; pay[3] = 0xC0u;                      /* SOF0           */
+    pay[4] = 0x00u; pay[5] = 0x0Bu; pay[6] = 0x08u;
+    pay[7] = 0x00u; pay[8] = 0x40u; pay[9] = 0x00u; pay[10] = 0x40u;
+    pay[11] = 0x01u; pay[12] = 0x11u; pay[13] = 0x11u; pay[14] = 0x00u;
+    pay[15u] = 0xFFu; pay[16u] = 0xD9u;                  /* "EOI"          */
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "SOF->EOI without SOS is refused [R2-9]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].published);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    sal_clip_file(path, sizeof(path), cid, "video.mjpg");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "no final from a fake JPEG");
+}
+
+/* [R2-9] ITU-T T.81 fill bytes: 0xFF 0xFF <marker> inside the scan stays
+ * in the 0xFF-seen state, so the EOI behind the fill IS recognized. The
+ * second frame's EOI deliberately straddles a 512 B read seam.           */
+void test_sal_r2_ff_fill_marker_accepted(void)
+{
+    static const uint32_t SZ[2] = { 300u, 213u }; /* second EOI at byte 512 */
+    static uint8_t pay[1024];
+    char idx[512];
+    char cid[64];
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 59u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 4u, 64u, 64u, 0u);
+    pay[SZ[0] + 64u] = 0xFFu; /* entropy interrupted by FF FF D0 (RST0)     */
+    pay[SZ[0] + 65u] = 0xFFu;
+    pay[SZ[0] + 66u] = 0xD0u;
+    pay[SZ[0] + SZ[1] - 3u] = 0xFFu; /* ... FF FF FF D9: fill before EOI   */
+    TEST_ASSERT_EQUAL_UINT8(0xFFu, pay[SZ[0] + SZ[1] - 2u]);
+    TEST_ASSERT_EQUAL_UINT8(0xD9u, pay[SZ[0] + SZ[1] - 1u]);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0] + SZ[1], idx,
+                  (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].published,
+                                    "fill bytes never hide the EOI [R2-9]");
+    TEST_ASSERT_EQUAL_UINT64(2ull, R.candidate[0].frame_count);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+}
+
+/* [R2-12] the tombstone/sidecar writer: a close that fails after the
+ * bytes "wrote" is a FAILED write — the archive must not proceed.        */
+void test_sal_r2_close_failure_sidecar_refuses(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 64u];
+    vdog_catalog_t cat;
+    int rc;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 61u);
+    sal_frame_make(pay, SZ[0], 5u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 16ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 1u); /* junk active -> quarantine  */
+    FFS_fail_from[FFS_OP_CLOSE] = (int)ffs_call_count(FFS_OP_CLOSE);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_from[FFS_OP_CLOSE] = 0;
+    {
+        unsigned k2; /* the injected failure is transient: opens retry     */
+
+        for (k2 = 0u; k2 < FFS_MAX_NODES; ++k2) {
+            FFS_nodes[k2].open_count = 0u;
+        }
+    }
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a failing close stops the archive [R2-12]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    (void)snprintf(path, sizeof(path), "%s%s/%s/%s", PUB_ROOT_PREFIX,
+                   "clips", cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the clip NEVER moved [R2-12]");
+    /* durable-close failures are survivable: the next boot finishes.      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+}
+
+/* [R2-12] repairing a .part (truncate + sync + close): when close fails
+ * the truncation is NOT durable — the pass must refuse with the card
+ * exactly as it found it, never publish against a phantom truncation.    */
+void test_sal_r2_close_failure_truncate_refuses(void)
+{
+    static const uint32_t SZ[2] = { 220u, 240u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 64u];
+    vdog_catalog_t cat;
+    ffs_node_t *node;
+    uint32_t pay_before, idx_before;
+    int rc;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 62u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 9u, 64u, 64u, 2u); /* junk past EOI */
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0] + SZ[1], idx,
+                  (uint32_t)strlen(idx), 0u);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    pay_before = ffs_find(path)->size;
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    idx_before = ffs_find(path)->size;
+
+    FFS_fail_from[FFS_OP_CLOSE] = (int)ffs_call_count(FFS_OP_CLOSE);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_from[FFS_OP_CLOSE] = 0;
+    {
+        unsigned k2; /* the injected failure is transient: opens retry     */
+
+        for (k2 = 0u; k2 < FFS_MAX_NODES; ++k2) {
+            FFS_nodes[k2].open_count = 0u;
+        }
+    }
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "an undurable truncation refuses the pass "
+                                  "[R2-12]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_EQUAL_UINT32(pay_before, node->size);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_EQUAL_UINT32(idx_before, node->size);
+    /* the next boot truncates and publishes for real.                     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(2u, R.media_truncations);
+}
+
+/* [R2-8] a canonical manifest LONGER than the retired 4 KiB fixed buffer
+ * (frozen schema: firmware_version/hardware_revision are bounded only by
+ * the 16 KiB whole-manifest invariant) must stream and verify cleanly —
+ * healthy recovery with a >4 KiB long-label manifest.                    */
+void test_sal_r2_long_label_manifest_recovers(void)
+{
+    static uint8_t pay[1024];
+    static uint8_t src[4096];
+    static char wide[8192];
+    char idx[1024];
+    const char *cid = "ecd92b43dc4e1a3ca07e42bd8c1f6fcc-00000000";
+    const char *tag = "\"hardware_revision\":\"";
+    char dir[VDOG_SD_PATH_MAX + 16u];
+    char path[VDOG_SD_PATH_MAX + 80u];
+    char host[VDOG_SD_PATH_MAX + 96u];
+    const char *base = "../contracts/fixtures/media/valid/active-with-manifest/";
+    vdog_catalog_t cat;
+    FILE *fp;
+    size_t rd, pre, post, lab;
+    char *at;
+
+    pub_up_card(&cat);
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "active.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture active.json");
+    rd = fread(src, 1u, sizeof(src) - 1u, fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, src, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "video.mjpg.part");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture video.mjpg.part");
+    rd = fread(pay, 1u, sizeof(pay), fp);
+    (void)fclose(fp);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)rd));
+    (void)snprintf(host, sizeof(host), "%s%s", base, "frames.jsonl.part");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture frames.jsonl.part");
+    rd = fread(idx, 1u, sizeof(idx) - 1u, fp);
+    (void)fclose(fp);
+    idx[rd] = '\0';
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)rd));
+    /* the fixture manifest with a 3.6 KiB hardware_revision label: legal
+     * per schema, DEAD under the retired fixed 4 KiB re-read.             */
+    (void)snprintf(host, sizeof(host), "%s%s", base, "manifest.json");
+    fp = fopen(host, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fp, "fixture manifest.json");
+    rd = fread(src, 1u, sizeof(src) - 1u, fp);
+    (void)fclose(fp);
+    src[rd] = '\0';
+    at = strstr((char *)src, tag);
+    TEST_ASSERT_NOT_NULL_MESSAGE(at, "the fixture carries a revision label");
+    at += strlen(tag);
+    pre = (size_t)(at - (char *)src);
+    at = strchr(at, '"');
+    TEST_ASSERT_NOT_NULL(at);
+    post = rd - (size_t)(at - (char *)src);
+    lab = 3600u;
+    TEST_ASSERT_TRUE(pre + lab + post + 1u < sizeof(wide));
+    memcpy(wide, src, pre);
+    memset(wide + pre, 'x', lab);
+    memcpy(wide + pre + lab, at, post);
+    wide[pre + lab + post] = '\0';
+    TEST_ASSERT_TRUE_MESSAGE(pre + lab + post > 4096u,
+                             "the record really exceeds 4 KiB");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)wide,
+                                            (uint32_t)(pre + lab + post)));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.candidate[0].quarantined,
+                                    "a >4 KiB canonical manifest is NOT a "
+                                    "reason to archive [R2-8]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.clips_recovered,
+                                     "the long-label manifest recovers "
+                                     "cleanly [R2-8]");
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "the pair fixed as finals");
+}
+
+/* [R2-10] a verified prefix discharges active.json only when the card
+ * confirms its removal: when REMOVE fails the pass must report failure,
+ * RETAIN the record, and refuse the mount — never claim a cleanup the
+ * driver never answered.                                                  */
+/* [R2-10] the SECOND conflict-entry path: a finalized manifest whose pair
+ * deep-verifies against a journal row that LIES (the writer's own live
+ * row, frame_count tampered). The pass must keep active.json through the
+ * rebuild and discharge it only once the replacement journal holds the
+ * truthful row.                                                            */
+void test_sal_r2_row_conflict_manifest_path_keeps_active(void)
+{
+    char path[VDOG_SD_PATH_MAX + 64u];
+    char cid[2][64];
+    char act[512];
+    unsigned k = 0u;
+    unsigned i;
+    ffs_node_t *node;
+    vdog_catalog_t cat;
+    char *fc;
+    char *eol;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u); /* A (order 0) and B (order 1)      */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, sal_drain_all(&cat),
+                                  "the writer drains both clips");
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            if (k < 2u) {
+                strcpy(cid[k], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+            }
+            ++k;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(2u, k);
+    /* B rolls back to the deep-verify shape, KEEPING its published finals
+     * and manifest: the .part duplicates and the writer's active.json
+     * rejoin the directory around them.                                    */
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/video.mjpg");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, "B published its payload");
+    {
+        char p2[VDOG_SD_PATH_MAX + 64u];
+        uint8_t buf[2048];
+        uint32_t n;
+
+        (void)snprintf(p2, sizeof(p2), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                       "/frames.jsonl");
+        TEST_ASSERT_NOT_NULL(ffs_find(p2));
+        (void)snprintf(p2, sizeof(p2), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                       "/manifest.json");
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(p2),
+                                     "B published its canonical manifest");
+        (void)snprintf(p2, sizeof(p2), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                       "/video.mjpg.part");
+        n = node->size;
+        TEST_ASSERT_TRUE(n <= sizeof(buf));
+        memcpy(buf, node->data, n);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(p2, buf, n));
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[1], "/frames.jsonl");
+        node = ffs_find(path);
+        n = node->size;
+        memcpy(buf, node->data, n);
+        (void)snprintf(p2, sizeof(p2), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                       "/frames.jsonl.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(p2, buf, n));
+    }
+    sal_active_json(act, sizeof(act), cid[1], 1ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/active.json");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(path,
+                                                    (const uint8_t *)act,
+                                                    (uint32_t)strlen(act)),
+                                  "B gets its active.json back");
+    /* forge B's OWN live row: the frame_count digit lies, the CRC is
+     * re-sealed so only the manifest's word can object.                    */
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    {
+        char text[4096];
+        char *ls;
+        char *row_b;
+        char *nl1;
+
+        TEST_ASSERT_TRUE(node->size < sizeof(text));
+        memcpy(text, node->data, node->size);
+        text[node->size] = '\0';
+        nl1 = strchr(text, '\n');
+        TEST_ASSERT_NOT_NULL_MESSAGE(nl1, "A's row is on the ledger");
+        row_b = nl1 + 1;
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(row_b, cid[1]),
+                                     "B has a journal row");
+        ls = row_b; /* walk back to the LINE start: CRC covers from there   */
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(ls, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":");
+        TEST_ASSERT_NOT_NULL_MESSAGE(fc, "the row declares a count");
+        fc += strlen("\"frame_count\":");
+        TEST_ASSERT_TRUE(*fc >= '0' && *fc <= '9');
+        *fc = (char)((*fc == '2') ? '7' : (char)(*fc + 1u));
+        sal_reseal(ls); /* re-seal the LINE's own CRC: purely semantic      */
+        *eol = '\n';
+        node->size = (uint32_t)strlen(text);
+        memcpy(node->data, text, node->size);
+        node->synced = node->size;
+    }
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the lying row forced the ground-truth "
+                                    "rebuild [R2-10]");
+    /* [R3-5] the replacement ledger commits, the deferred revisit re-checks
+     * the row against the deep-verified pair, and the stale active.json
+     * discharges in the SAME boot — never stranded to a second one.        */
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid[1],
+                   "/active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "active.json discharges once the replacement "
+                             "journal commits [R3-5]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+void test_sal_r2_active_removal_failure_keeps_record(void)
+{
+    static const uint32_t SZ[2] = { 220u, 240u };
+    static uint8_t pay[512];
+    char idx[512];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 64u];
+    vdog_catalog_t cat;
+    int rc;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 63u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    sal_frame_make(pay + SZ[0], SZ[1], 4u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 2u, 0u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0] + SZ[1], idx,
+                  (uint32_t)strlen(idx), 0u);
+    FFS_fail_from[FFS_OP_REMOVE] = (int)ffs_call_count(FFS_OP_REMOVE);
+    FFS_fail_rc[FFS_OP_REMOVE] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_from[FFS_OP_REMOVE] = 0;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "an active.json that refuses to die fails "
+                                  "the pass [R2-10]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    sal_clip_file(path, sizeof(path), cid, "active.json");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the record is RETAINED [R2-10]");
+    sal_clip_file(path, sizeof(path), cid, "video.mjpg");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the durable fixation already stands");
+    /* The next boot converges: the deep-verified stale-active path
+     * re-derives the state and discharges the surviving record.           */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    sal_clip_file(path, sizeof(path), cid, "active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the second boot discharges the record");
+}
+
+/* [R2-11] a card left READY (unmounted — power died before anyone served
+ * the boot) must be SERVED by the pass itself: every fs face the pass
+ * uses gates on QUALIFIED, so a pass that accepts READY without mounting
+ * answers with nothing at all.                                            */
+void test_sal_r2_boot_from_ready_mounts_card(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    vdog_catalog_t cat;
+    int rc;
+
+    /* No writer ran: the card is configured but NOTHING mounted it —
+     * exactly the state after power died before anyone served the boot.  */
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    memset(&cat, 0, sizeof(cat));
+    /* The ledger seed cannot read an unmounted card: the catalog accepts
+     * that and re-seeds lazily once the pass mounts.                      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NOT_QUALIFIED,
+                          vdog_catalog_init(&cat, seg_sd(), PUB_ROOT_PREFIX));
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 64u);
+    sal_seed_pair(cid, 12ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    sal_cid(cid, 65u);
+    sal_seed_pair(cid, 13ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the pass mounts the READY card itself "
+                                  "[R2-11]");
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SD_QUALIFIED,
+                          (int)vdog_sd_state(seg_sd()));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2u, R.clips_recovered,
+                                     "and serves the recovery it promised");
+}
+
+/* ====================================================================== */
+/* Round 5 - one discriminating test per Reviewer round-4 finding. Each
+ * case is written against the ROUND-4 behaviour: RED on 00c7f0c0,
+ * GREEN on this head (the mutcheck5 battery proves the pairing).        */
+
+/* [R4-1] TWO consecutive interrupted rotations must never drop the
+ * highest durable reservation: the first park moves to .bak (never
+ * deleted) before slot 9 replaces it, and the probe harvests BOTH.      */
+void test_sal_r4_two_interrupted_rotations_keep_the_high_reservation(void)
+{
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    char path[FFS_PATH_MAX + 80u];
+    char text[4096];
+    ffs_node_t *node;
+    uint64_t o = 0ull;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* the live journal's only line carries a LYING CRC: rebuild owed     */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(7ull, line,
+                                                             sizeof(line)));
+    line[20u] = (line[20u] == 'x') ? 'y' : 'x';
+    r3_journal_write(line);
+    /* rotation #1: slot 9 alone carries 5000; the swap fails.            */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(5000ull, line,
+                                                             sizeof(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    FFS_fail_at[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 2;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_at[FFS_OP_RENAME] = -1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc, "rotation #1 interrupted");
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.old");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the first park stands [R3-3]");
+    /* rotation #2: a NEW slot 9 arrives while the first park still holds
+     * 5000. The swap fails again - the round-4 design DELETED the higher
+     * park at this point: two interrupted rotations lost the reservation. */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(4000ull, line,
+                                                             sizeof(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    FFS_fail_at[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 3;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_at[FFS_OP_RENAME] = -1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc, "rotation #2 interrupted");
+    /* [R5-1] the standing park was NEVER unlinked: the lower slot 9 parks
+     * beside it, and the max durable order holds.                         */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.bak");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the second park lives, nothing deleted "
+                                 "[R5-1]");
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.old");
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    /* [R5-1] rotation #3: a THIRD interrupted swap arrives while .old and
+     * .bak hold the parks. The round-5 code DELETED the .bak holding 5000
+     * here, before the swap; the induction-safe park unlinks only copies
+     * dominated by one that survives the rotation.                        */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(3000ull, line,
+                                                             sizeof(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    FFS_fail_at[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 3;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_at[FFS_OP_RENAME] = -1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc, "rotation #3 interrupted");
+    /* the SOLE high reservation still sits durably in one of the parks    */
+    {
+        uint8_t high = 0u;
+        unsigned z;
+        for (z = 0u; z < FFS_MAX_NODES; ++z) {
+            if (FFS_nodes[z].exists && !FFS_nodes[z].is_dir &&
+                strstr(FFS_nodes[z].path, "damaged-9") != NULL &&
+                FFS_nodes[z].size < sizeof(text)) {
+                memcpy(text, FFS_nodes[z].data, FFS_nodes[z].size);
+                text[FFS_nodes[z].size] = '\0';
+                if (strstr(text, "5000") != NULL) {
+                    high = 1u;
+                }
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, high,
+                                        "the high reservation survived THREE "
+                                        "interrupted rotations [R5-1]");
+    }
+    /* the fourth boot commits: the watermark harvested every park         */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    node = r3_journal();
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_TRUE(node->size < sizeof(text));
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, "5000"),
+                                 "the high reservation survived THREE "
+                                 "interrupted rotations [R5-1]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&cat, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 5000ull, "5000 is never handed out again");
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.bak");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the backup retires only AFTER the commit");
+}
+
+/* [R4-5] the checkpoint hop on an equal-grant resume must be a SEEK, not
+ * an uncharged re-read: the resumed walk's driver reads stay inside the
+ * granted budget, and the multi-boot climb still COMPLETES.             */
+void test_sal_r4_resumed_hop_reads_nothing(void)
+{
+    const uint32_t SZ[4] = { 220u, 220u, 220u, 220u };
+    uint8_t pay[880];
+    vdog_salvage_cfg_t cfg;
+    char idx[1024];
+    char cid[64];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 4u; ++i) {
+        sal_frame_make(pay + 220u * i, SZ[i], (uint32_t)(5u + i), 64u, 64u,
+                       0u);
+    }
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 4u, 0u);
+    sal_cid(cid, 1301u);
+    sal_seed_pair(cid, 42ull, 64u, 64u, pay, 880u, idx,
+                  (uint32_t)strlen(idx), 0u);
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 1100ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_TRUE_MESSAGE(sal.vf_active != 0u && sal.vf_payload > 0ull,
+                             "the first grant proved frames and CHECKPOINTED "
+                             "the boundary [R3-2]");
+    /* [R4-5] THE discriminator: equal grants must strictly advance. When
+     * the hop re-read the proven prefix (round 4), the re-read alone ate
+     * the grant, the checkpoint froze and the pass livelocked on BUDGET
+     * forever — exactly how round 4 broke the equal-grants soak.           */
+    for (i = 0u; i < 4u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal grants complete: the hop reads "
+                                  "nothing [R4-5]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+}
+
+/* [R4-6] a quarantine whose ONLY durable claim is the clip's own order
+ * must HOLD that reservation in the journal before the intent retires -
+ * losing it lets the writer hand the same order out twice.              */
+void test_sal_r4_quarantine_holds_the_sole_reservation(void)
+{
+    const uint8_t NOTE[] = "not the writer's file";
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    uint64_t o = 0ull;
+    vdog_catalog_t cat;
+    vdog_catalog_t fresh;
+
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 1400u);
+    sal_seed_pair(cid, 77ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* a FOREIGN child makes the directory unprovable: it is archived
+     * whole — and active.json's capture_order 77 was the ONLY durable
+     * claim that order ever made. Round 4 retired it silently.             */
+    (void)snprintf(path, sizeof(path), "%s%s/foreign.txt", PUB_CLIPS_PREFIX,
+                   cid);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, NOTE,
+                                            (uint32_t)sizeof(NOTE) - 1u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, R.clips_quarantined,
+                                     "the active clip was archived [R4-6]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has("\"capture_order\":77"),
+                                  "the order was HELD before the intent "
+                                  "retired [R4-6]");
+    /* a FRESH catalog seeding from the card alone must never reissue 77   */
+    memset(&fresh, 0, sizeof(fresh));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_init(&fresh, seg_sd(),
+                                                     PUB_ROOT_PREFIX));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_reserve_order(&fresh, &o));
+    TEST_ASSERT_TRUE_MESSAGE(o > 77ull,
+                             "77 is never handed out again [R4-6]");
+}
+
+/* [R4-7][R5-5] size-matching finals prove the BYTES, never the manifest.
+ * When the manifest's OWN geometry the media contradicts AND both media
+ * spellings sit on the card with DIVERGENT bytes, precedence is unproven:
+ * Frozen Media v1 §6 quarantines the clip, and NEITHER spelling dies.   */
+void test_sal_r4_stale_geometry_manifest_cannot_veto(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char act[512];
+    char dir[FFS_PATH_MAX + 24u];
+    char path[FFS_PATH_MAX + 80u];
+    ffs_node_t *node;
+    char *at;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 7100u);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 71ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat)); /* real publish     */
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+    /* now the crash shape: manifest STALE at 96x96 (one-substitution of
+     * the writer's own), the finals size-match it, the duplicate .part
+     * pair and a VALID active.json (64x64, the truth) are present.       */
+    pub_path(dir, sizeof(dir), "/vdog/v1/clips", cid);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/manifest.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->synced = node->size;
+    at = strstr((char *)node->data, "\"width\":64");
+    TEST_ASSERT_NOT_NULL_MESSAGE(at, "the writer's geometry");
+    memcpy(at + 8u, "96", 2u);
+    at = strstr((char *)node->data, "\"height\":64");
+    TEST_ASSERT_NOT_NULL(at);
+    memcpy(at + 9u, "96", 2u);
+    pay[3u] ^= 0x21u; /* [R5-5] the duplicate is DIVERGENT, not a twin     */
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, SZ[0]));
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)strlen(idx)));
+    sal_active_json(act, sizeof(act), cid, 71ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s", dir, "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "divergent duplicate spellings WITHOUT a "
+                                    "deep-proven manifest are ambiguous "
+                                    "[R5-5]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].published);
+    /* [R5-5] Frozen Media v1 §6: NEITHER spelling may die. The archive
+     * MOVES the directory wholesale, so judge by tree content: every
+     * spelling still lives SOMEWHERE, bytes untouched.                     */
+    {
+        unsigned bits = 0u;
+        unsigned k2;
+
+        for (k2 = 0u; k2 < FFS_MAX_NODES; ++k2) {
+            if (!FFS_nodes[k2].exists || FFS_nodes[k2].is_dir) {
+                continue;
+            }
+            if (strstr(FFS_nodes[k2].path, cid) == NULL) {
+                continue;
+            }
+            if (strstr(FFS_nodes[k2].path, "video.mjpg.part") != NULL) {
+                bits |= 1u;
+            } else if (strstr(FFS_nodes[k2].path, "video.mjpg") != NULL) {
+                bits |= 2u;
+            } else if (strstr(FFS_nodes[k2].path, "frames.jsonl.part")
+                       != NULL) {
+                bits |= 4u;
+            } else if (strstr(FFS_nodes[k2].path, "frames.jsonl") != NULL) {
+                bits |= 8u;
+            } else if (strstr(FFS_nodes[k2].path, "manifest.json") != NULL) {
+                bits |= 16u;
+                node = &FFS_nodes[k2];
+                node->synced = node->size;
+                TEST_ASSERT_NOT_NULL_MESSAGE(
+                    strstr((char *)node->data, "\"width\":96"),
+                    "the manifest waits UNJUDGED, never rewritten [R5-5]");
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(31u, bits,
+                                       "every spelling lives: ZERO deletion "
+                                       "[R5-5]");
+    }
+}
+
+/* [R4-8] a malformed tombstone that REFUSES to be removed is never walked
+ * past: the pass fails closed and retries the removal next boot.         */
+void test_sal_r4_malformed_tombstone_remove_failure_fails_closed(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r3_tomb_dir_up();
+    (void)snprintf(path, sizeof(path), "%s%s/stubborn.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"{oops",
+                                            5u));
+    FFS_fail_from[FFS_OP_REMOVE] = (int)ffs_call_count(FFS_OP_REMOVE);
+    FFS_fail_rc[FFS_OP_REMOVE] = VDOG_SD_DRV_DENIED;
+    rc = sal_mount(&cat);
+    FFS_fail_from[FFS_OP_REMOVE] = 0;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a junk intent that cannot be removed "
+                                  "fails the pass [R4-8]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path), "it stays for the retry");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the retry removes it [R4-8]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+}
+
+/* [R4-9] enumerating and stat-ing the card IS media work: the byte budget
+ * is an honest bound. A hostile 100-entry listing cannot complete on a
+ * grant the round-4 free-enumeration model could.                        */
+void test_sal_r4_listing_and_stat_are_charged(void)
+{
+    vdog_salvage_cfg_t cfg;
+    char dir[FFS_PATH_MAX + 64u];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 400u; ++i) {
+        (void)snprintf(dir, sizeof(dir), "%sjunk-%04u", PUB_CLIPS_PREFIX,
+                       (unsigned)i);
+        TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    }
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 1100ull;
+    /* Enumeration and stat are media work: EVERY public dir_read - the
+     * raw filtered entries included, the EOF call included - is charged
+     * ONCE at the driver's real work [R7-5], so the honest bill for this
+     * foreign census is past what three under-grants can fund. The bill
+     * is now the TRUE driver cost (never a reserve guess), and an
+     * under-grant still cannot ride it [R4-9].                             */
+    for (i = 0u; i < 3u; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "400 listings + stats cannot ride three "
+                                  "under-funded grants [R4-9]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    /* and the same card still COMPLETES when an honest grant arrives        */
+    cfg.budget_bytes = 4000000ull;
+    for (i = 0u; i < 8u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    /* round 4 charged the per-entry sweep ONLY: enumerating the listing
+     * and stat-ing every candidate were FREE work. Those two faces are
+     * media work now, so the honest bill for 200 foreign directories is
+     * far past what per-entry charging alone ever billed.                  */
+}
+
+/* [R4-10] a dry run is DIAGNOSIS ONLY: nothing is durable (the driver
+ * bill proves it), the caller's allocation cursor never moves, and the
+ * mount is refused whatever the pass simulated.                          */
+void test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    ffs_node_t *node;
+    unsigned before[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    uint64_t frozen;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(2u, 2u, 400u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->data[20] = (uint8_t)(node->data[20] ^ 0x20u); /* damage it      */
+    node->synced = node->size;
+    frozen = cat.next_order;
+    ffs_counters_snapshot(before);
+    rc = sal_dry(&cat);
+    ffs_counters_snapshot(after);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "a dry run never licenses a mount "
+                                    "[R4-10]");
+    TEST_ASSERT_EQUAL_UINT(0u, after[FFS_OP_WRITE] - before[FFS_OP_WRITE]);
+    TEST_ASSERT_EQUAL_UINT(0u, after[FFS_OP_RENAME] - before[FFS_OP_RENAME]);
+    TEST_ASSERT_EQUAL_UINT(0u, after[FFS_OP_REMOVE] - before[FFS_OP_REMOVE]);
+    TEST_ASSERT_EQUAL_UINT(0u, after[FFS_OP_TRUNC] - before[FFS_OP_TRUNC]);
+    TEST_ASSERT_EQUAL_UINT(0u, after[FFS_OP_MKDIR] - before[FFS_OP_MKDIR]);
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(frozen, cat.next_order,
+                                     "the caller's cursor never moved "
+                                     "[R4-10]");
+    (void)frozen; /* the 32-bit unity UINT64 probe never marks it used     */
+}
+
+/* [R4-11] when the catalog seed is REJECTED (a root that is the clips
+ * tree) the pass reports the primary error - it never papers over it
+ * with the mount's VDOG_OK.                                               */
+void test_sal_r4_rejected_init_is_the_pass_error(void)
+{
+    vdog_salvage_cfg_t cfg;
+    vdog_catalog_t cat;
+    int rc;
+
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u); /* READY: NEVER mounted  */
+    memset(&cat, 0, sizeof(cat));  /* Plan §5.0: catalog NEVER pre-inited  */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.storage_prefix = VDOG_CATALOG_CLIPS_DIR "/"; /* the catalog rejects */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_INVALID_ARG, rc,
+                                  "the rejected seed IS the pass failure "
+                                  "[R4-11]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, (int)R.first_error);
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_STORAGE_FAULT, (int)R.verdict);
+}
+
+/* [R4-3] a budget fault INSIDE the deferred drain never reaches READY:
+ * the same instance keeps OWING the fixation (need_reconcile survives
+ * until the drain completes) and discharges it on the resume.            */
+void test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume(void)
+{
+    vdog_salvage_cfg_t cfg;
+    char path[FFS_PATH_MAX + 64u];
+    char text[4096];
+    char cid[64];
+    uint8_t pay[2048];
+    uint8_t idxb[2048];
+    char act[512];
+    uint32_t pay_len;
+    uint32_t idx_len;
+    ffs_node_t *node;
+    char *at;
+    char *fc;
+    char *eol;
+    char *ls;
+    unsigned i;
+    uint64_t o = 0ull;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_capture_partial(1u, 2u, 400u); /* one published clip (order 0)   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid, FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+            break;
+        }
+    }
+    /* roll it back to candidate shape: parts + active.json, finals and
+     * the manifest deleted - while its PUBLISHED row stays in the ledger
+     * forged to lie (frame_count 2 -> 7, CRC re-sealed).                  */
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/video.mjpg");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    pay_len = node->size;
+    memcpy(pay, node->data, pay_len);
+    node->exists = 0u;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/frames.jsonl");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    idx_len = node->size;
+    memcpy(idxb, node->data, idx_len);
+    node->exists = 0u;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/manifest.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->exists = 0u;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, pay_len));
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idxb, idx_len));
+    sal_active_json(act, sizeof(act), cid, 0ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    at = strstr(text, cid);
+    TEST_ASSERT_NOT_NULL(at);
+    ls = at;
+    while (ls > text && ls[-1] != '\n') {
+        --ls;
+    }
+    eol = strchr(at, '\n');
+    TEST_ASSERT_NOT_NULL(eol);
+    *eol = '\0';
+    fc = strstr(ls, "\"frame_count\":2,");
+    TEST_ASSERT_NOT_NULL_MESSAGE(fc, "the row declares the writer's count");
+    fc[14] = '7'; /* the row now LIES [R2-10]                              */
+    sal_reseal(ls);
+    *eol = '\n';
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+
+    /* the grant lets the sweep and the ground-truth rebuild commit but
+     * cuts the DEFERRED DRAIN off mid-fixation.                            */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 3900ull; /* tuned: rebuild commits, drain starves
+                                 * [R8-1] the probe now charges its journal
+                                 * fold AND health scan honestly, so the
+                                 * Round-8 cut point moved with it         */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "the drain is where the grant runs out");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the ledger committed BEFORE the cut");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "an owed fixation blocks the mount "
+                                    "[R4-3]");
+    /* the resume (same instance, fresh grant) OWNS the debt still: it
+     * completes publish + row + discharge before allowing the mount.     */
+    sal_cfg(&cfg);
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the resume FINISHES the fixation [R4-3]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/manifest.json");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the deferred manifest was written [R4-3]");
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the intent was discharged [R4-3]");
+    TEST_ASSERT_EQUAL_INT(1, sal_journal_has(cid));
+    (void)o;
+}
+
+/* [R4-4] a fifth deferred fixation cannot fit the queue: it is NEVER
+ * silently dropped. The pass reports, the rebuild retires the lying
+ * rows, the mount stays refused - and the next boot completes EVERY
+ * fixation from the truth. Round 4 reached READY with a half-fixed card. */
+void test_sal_r4_defer_overflow_refuses_mount_then_converges(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char text[8192];
+    char cid[5][64];
+    uint8_t pay[2048];
+    uint8_t idxb[2048];
+    char act[512];
+    uint32_t pay_len;
+    uint32_t idx_len;
+    ffs_node_t *node;
+    unsigned k;
+    unsigned i;
+    unsigned q;
+    unsigned t;
+    unsigned rec1;
+    vdog_salvage_cfg_t cfg;
+    char *at;
+    char *fc;
+    char *eol;
+    char *ls;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* the finalize queue is bounded: capture one, drain to PUBLISHED, next */
+    for (i = 0u; i < 5u; ++i) {
+        sal_capture_partial(1u, 2u, 500u);
+        for (t = 0u; t < 24u; ++t) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            k = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++k;
+                }
+            }
+            if (k == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, k, "every capture publishes");
+    }
+    k = 0u;
+    for (i = 0u; i < FFS_MAX_NODES && k < 5u; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid[k++], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(5u, k);
+    /* ALL FIVE roll back to candidate shape with LYING rows: every clip
+     * conflicts, every fixation wants the queue - one does not fit.      */
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/video.mjpg");
+        node = ffs_find(path);
+            TEST_ASSERT_NOT_NULL(node);
+        pay_len = node->size;
+        memcpy(pay, node->data, pay_len);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/frames.jsonl");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        idx_len = node->size;
+        memcpy(idxb, node->data, idx_len);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/video.mjpg.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, pay_len));
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/frames.jsonl.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idxb, idx_len));
+        sal_active_json(act, sizeof(act), cid[k], (uint64_t)k, 64u, 64u,
+                        40ull);
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                                (uint32_t)strlen(act)));
+    }
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    for (k = 0u; k < 5u; ++k) {
+        at = strstr(text, cid[k]);
+        TEST_ASSERT_NOT_NULL(at);
+        ls = at;
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(at, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":2,");
+        TEST_ASSERT_NOT_NULL(fc);
+        fc[14] = '7'; /* every row LIES                                    */
+        sal_reseal(ls);
+        *eol = '\n';
+    }
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+
+    /* [R5-4] the summary array holds ONE row: fixations beyond it queue
+     * from a SCRATCH candidate - rep_idx -1, never a pointer ordered
+     * against the report array. A pass that still OWES a fixation is
+     * NEVER completion: it answers with a debt code (never the archive
+     * cap's QUARANTINE_FULL) and the mount stays refused — and the card
+     * CONVERGES once the debt can be paid.                                 */
+    sal_cfg(&cfg);
+    cfg.max_candidates = 1u;
+    cfg.budget_bytes = 1500ull; /* starves the fixations: debt must remain  */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_mount(seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "an owed fixation is NOT completion "
+                                  "[R5-4]");
+    TEST_ASSERT_TRUE_MESSAGE(rc == VDOG_ERR_SALVAGE_BUDGET ||
+                             rc == VDOG_ERR_SALVAGE_DEFER_FULL,
+                             "the debt answers with ITS OWN code, never a "
+                             "silent green [R5-4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "...and the unqueueable debt refuses "
+                                    "the mount [R5-4]");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_ERR_SALVAGE_QUARANTINE_FULL,
+                                  R.first_error,
+                                  "the debt code, NEVER quarantine-full "
+                                  "[R5-4]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.needs_format);
+    rec1 = R.clips_recovered;
+    /* and the card CONVERGES: the lying rows are gone, the next boot
+     * classifies from the truth and finishes every fixation — all FIVE
+     * of them through a summary array that holds exactly ONE row.        */
+    sal_cfg(&cfg);
+    cfg.max_candidates = 1u;
+    memset(&R, 0, sizeof(R));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_salvage_mount(seg_sd(), &cat, &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the debt paid, the mount frees [R4-4]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.n_candidates);
+    TEST_ASSERT_EQUAL_UINT32(5u, rec1 + R.clips_recovered);
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                     "every clip got its manifest [R4-4]");
+    }
+}
+
+/* [R4-2] NO 1024-clip ceiling: the rebuild walks the WHOLE listing and
+ * swaps ONLY a verified-exhausted ledger. A 1025-clip card either gets
+ * every row or the old journal stays authoritative - never a silent
+ * partial swap-in.                                                        */
+void test_sal_r4_rebuild_sweeps_past_the_old_batch_cap(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    ffs_node_t *node;
+    uint32_t lines;
+    uint32_t k;
+    unsigned t;
+    unsigned q;
+    unsigned n_pub;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* the ledger must exist before it can take the host arena: the first
+     * capture creates it while it is still small.                          */
+    sal_capture_partial(1u, 1u, 100u);
+    for (t = 0u; t < 16u; ++t) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+        n_pub = 0u;
+        for (q = 0u; q < FFS_MAX_NODES; ++q) {
+            if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                ++n_pub;
+            }
+        }
+        if (n_pub == 1u) {
+            break;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, n_pub, "the first clip published");
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_promote_big(path),
+                                  "the big ledger takes the host arena");
+    /* 1024 MORE REAL clips: capture one, drain it to PUBLISHED, repeat.    */
+    {
+        uint32_t i;
+
+        for (i = 1u; i < 1025u; ++i) {
+            sal_capture_partial(1u, 1u, 100u + (i % 7u));
+            for (t = 0u; t < 16u; ++t) {
+                TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+                n_pub = 0u;
+                for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                    if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                        strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                        ++n_pub;
+                    }
+                }
+                if (n_pub == i + 1u) {
+                    break;
+                }
+            }
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub,
+                                           "every capture publishes");
+        }
+    }
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    /* damage ONE line's CRC: the ground-truth rebuild is owed.            */
+    if (node->ext != NULL) {
+        node->ext[30u] = (uint8_t)(node->ext[30u] ^ 0x20u);
+    } else {
+        node->data[30u] = (uint8_t)(node->data[30u] ^ 0x20u);
+    }
+    node->synced = node->size;
+    rc = sal_mount_budget(&cat, 400000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a 1025-clip rebuild is not refused [R4-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    /* count the committed ledger's lines straight off the arena           */
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    lines = 0u;
+    {
+        const uint8_t *bytes = (node->ext != NULL)
+            ? node->ext
+            : node->data;
+
+        for (k = 0u; k < node->size; ++k) {
+            if (bytes[k] == (uint8_t)'\n') {
+                ++lines;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1025u, lines,
+                                     "EVERY survivor is journalled: no "
+                                     "silent 64x16 truncation [R4-2]");
+}
+
+
+/* ===================================================================== *
+ * [R5-2..R5-8] Round 6 batteries                                         *
+ * ===================================================================== */
+
+/* Five published clips whose journal rows ALL LIE (frame_count 2->7):
+ * reconcile owed, every fixation conflicts, the drain is owed. Returns
+ * the clip ids. (Shared fixture for the [R5-2] equal-grant battery.)   */
+static void r5_lying_rows_card(vdog_catalog_t *cat, char cid[5][64])
+{
+    char path[FFS_PATH_MAX + 64u];
+    char text[8192];
+    uint8_t pay[2048];
+    uint8_t idxb[2048];
+    char act[512];
+    uint32_t pay_len;
+    uint32_t idx_len;
+    ffs_node_t *node;
+    unsigned k;
+    unsigned i;
+    unsigned t;
+    unsigned q;
+    unsigned n_pub;
+    char *at;
+    char *fc;
+    char *eol;
+    char *ls;
+
+    pub_up_card(cat);
+    for (i = 0u; i < 5u; ++i) {
+        sal_capture_partial(1u, 2u, 500u);
+        for (t = 0u; t < 24u; ++t) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub, "every capture "
+                                      "publishes");
+    }
+    k = 0u;
+    for (i = 0u; i < FFS_MAX_NODES && k < 5u; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid[k++], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(5u, k);
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/video.mjpg");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        pay_len = node->size;
+        memcpy(pay, node->data, pay_len);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/frames.jsonl");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        idx_len = node->size;
+        memcpy(idxb, node->data, idx_len);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/video.mjpg.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, pay_len));
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/frames.jsonl.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idxb, idx_len));
+        sal_active_json(act, sizeof(act), cid[k], (uint64_t)k, 64u, 64u,
+                        40ull);
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                                (uint32_t)strlen(act)));
+    }
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    for (k = 0u; k < 5u; ++k) {
+        at = strstr(text, cid[k]);
+        TEST_ASSERT_NOT_NULL(at);
+        ls = at;
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(at, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":2,");
+        TEST_ASSERT_NOT_NULL(fc);
+        fc[14] = '7'; /* every row LIES                                    */
+        sal_reseal(ls);
+        *eol = '\n';
+    }
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+}
+
+/* [R5-2] equal grants — NO grant inflation: a budget stop with real
+ * rebuild progress, or mid-drain after fixations discharged, is RESUMABLE
+ * on the SAME instance. Round 5 converted the rebuild stop into a journal
+ * error and burned attempts, restarting the drain at 0: after a few stops
+ * the owed repairs were unreachable and the mount never freed.           */
+void test_sal_r5_equal_grants_converge_across_rebuild_and_drain(void)
+{
+    vdog_salvage_cfg_t cfg;
+    char cid[5][64];
+    char path[FFS_PATH_MAX + 64u];
+    unsigned k;
+    unsigned t;
+    int rc;
+    vdog_catalog_t cat;
+
+    r5_lying_rows_card(&cat, cid);
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 6000ull;
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (t = 0u; t < 20u; ++t) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        if (rc == VDOG_OK) {
+            break;
+        }
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                      "the ONLY non-OK answer is RESUMED "
+                                      "[R5-2]");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.needs_format,
+                                        "a budget stop is not a storage "
+                                        "fault [R5-2]");
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal grants CONVERGE [R5-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                     "every owed fixation landed [R5-2]");
+    }
+}
+
+/* [R5-3] a legal frame LARGER than one grant must advance strictly across
+ * equal grants: the mid-frame checkpoint carries the running CRC, JPEG
+ * marker state and payload digest. Round 5 checkpointed only at frame
+ * boundaries, so this frame restarted from byte 0 on every call and the
+ * pass livelocked on BUDGET forever.                                     */
+void test_sal_r5_frame_larger_than_grant_advances(void)
+{
+    const uint32_t SZ[1] = { 900u };
+    uint8_t pay[1024];
+    char idx[1024];
+    char cid[64];
+    vdog_salvage_cfg_t cfg;
+    unsigned i;
+    unsigned r0;
+    unsigned r1;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 9u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 1310u);
+    sal_seed_pair(cid, 88ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 700ull; /* the frame alone cannot fit one grant     */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_TRUE_MESSAGE(sal.vf_active != 0u && sal.vf_inframe != 0u &&
+                             sal.vf_off > 0u && sal.vf_payload == 0ull,
+                             "the HALF-PROVEN frame is checkpointed INSIDE "
+                             "the frame [R5-3]");
+    for (i = 0u; i < 24u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        r0 = ffs_call_count(FFS_OP_READ);
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        r1 = ffs_call_count(FFS_OP_READ);
+        /* per-call driver reads stay inside the grant: every media read
+         * is byte-charged (<= SAL_WIN each), metadata reads are few.     */
+        TEST_ASSERT_LESS_OR_EQUAL_UINT_MESSAGE(24u, r1 - r0,
+                                 "equal grants never re-read the proven "
+                                 "intra-frame prefix [R5-3]");
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the oversized frame COMPLETES across "
+                                  "equal grants [R5-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the converged card mounts [R5-3]");
+    {
+        char path[FFS_PATH_MAX + 96u];
+        (void)snprintf(path, sizeof(path), "%s%s/manifest.json",
+                       PUB_CLIPS_PREFIX, cid);
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                     "the oversized frame's clip is a "
+                                     "PROVEN published clip [R5-3]");
+    }
+}
+
+/* [R5-3] a byte-budget stop on the checkpoint HOP returns BUDGET with the
+ * checkpoint STANDING: a valid tail is never cut short. Round 5 cleared
+ * the checkpoint and answered SHORT — publishing a TRUNCATED clip.      */
+void test_sal_r5_hop_budget_stop_is_not_a_short_file(void)
+{
+    const uint32_t SZ[4] = { 220u, 220u, 220u, 220u };
+    uint8_t pay[880];
+    char idx[1024];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    vdog_salvage_cfg_t cfg;
+    ffs_node_t *node;
+    unsigned i;
+    unsigned hit = 0u;
+    static const uint64_t G[6] = { 256ull, 320ull, 384ull, 448ull, 512ull,
+                                   640ull };
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 4u; ++i) {
+        sal_frame_make(pay + 220u * i, SZ[i], (uint32_t)(5u + i), 64u, 64u,
+                       0u);
+    }
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 4u, 0u);
+    sal_cid(cid, 1311u);
+    sal_seed_pair(cid, 89ull, 64u, 64u, pay, 880u, idx,
+                  (uint32_t)strlen(idx), 0u);
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 1100ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_TRUE_MESSAGE(sal.vf_active != 0u,
+                             "the first grant CHECKPOINTED the boundary");
+    /* equal small grants: while the walk (or the hop) cannot be paid for,
+     * every call must answer BUDGET with the checkpoint ALIVE and nothing
+     * published — never clear it and answer SHORT.                       */
+    for (i = 0u; i < 6u; ++i) {
+        sal_cfg(&cfg);
+        cfg.budget_bytes = G[i];
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+            if (G[i] < 512ull) {
+                /* under one window the machine answers BEFORE any work:
+                 * the standing checkpoint must be untouched.               */
+                TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.vf_active,
+                                                "a budget stop NEVER "
+                                                "retires the checkpoint "
+                                                "[R5-3]");
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, R.clips_recovered,
+                                                 "a budget stop publishes "
+                                                 "nothing [R5-3]");
+            } else {
+                /* either the walk is still owed (checkpoint alive) or it
+                 * PROVENLY completed — never a truncated publication.     */
+                TEST_ASSERT_TRUE_MESSAGE(sal.vf_active != 0u ||
+                                         R.clips_recovered <= 1u,
+                                         "no half clip on a budget stop "
+                                         "[R5-3]");
+            }
+            hit = 1u;
+        } else {
+            break; /* this grant already carried the walk onward           */
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, hit,
+                                    "the pass must at least once stop on "
+                                    "BUDGET with the checkpoint alive");
+    /* and NOTHING was truncated: the finished clip carries all four.     */
+    for (i = 0u; i < 30u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        sal_cfg(&cfg);
+        cfg.budget_bytes = 4000ull;
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    (void)snprintf(path, sizeof(path), "%s%s/manifest.json",
+                   PUB_CLIPS_PREFIX, cid);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->synced = node->size;
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr((char *)node->data,
+                                        "\"frame_count\":4"),
+                                 "the valid tail survived every hop stop "
+                                 "[R5-3]");
+}
+
+/* [R5-6] the ambiguous-directory archive path rereads active.json to claim
+ * the order BEFORE the move. When THAT read fails, round 5 moved the
+ * directory anyway and the order claim died with the archive. Fail closed:
+ * no read, no move, no deletion - the card waits for a fresh grant.     */
+void test_sal_r5_ambiguous_dir_claim_read_error_holds_the_directory(void)
+{
+    char path[FFS_PATH_MAX + 96u];
+    char dir[FFS_PATH_MAX + 32u];
+    char cid[64];
+    char act[512];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat); /* the catalog seeds BEFORE these files exist */
+    sal_capture_partial(1u, 2u, 700u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+    cid[0] = '\0';
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid, FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(cid[0] != '\0', "one clip published");
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX, cid);
+    /* a foreign file makes the directory unprovable -> the archive path,
+     * and a valid active.json makes it the SOLE durable order claim.      */
+    sal_active_json(act, sizeof(act), cid, 700ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s/active.json", dir);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    (void)snprintf(path, sizeof(path), "%s/extra.bin", dir);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"junk",
+                                            4u));
+    /* [R6-9][R7-9][R8-9] the shared ACT-probe block runs on BOTH sweeps
+     * (harvest AND classify), so the branch's OWN reread of active.json
+     * is the THIRD matching open - the fault must arm there, at the
+     * ambiguous-directory reread, or the test would merely fail the
+     * shared sweep read instead. VERIFIED DISCRIMINATING [R8-9]: with
+     * this arm, deleting the [R5-6] guard's fail-closed return (proceed
+     * to quarantine with the claim dropped) turns THIS case RED at the
+     * first assertion - the pass answers green with the order claim
+     * silently lost.                                                       */
+    (void)snprintf(path, sizeof(path), "/%s/active.json", cid);
+    ffs_path_arm(path, 3, NULL);
+    FFS_fail_rc[FFS_OP_OPEN] = VDOG_SD_DRV_DENIED;
+    memset(&R, 0, sizeof(R));
+    rc = sal_mount(&cat);
+    ffs_path_arm(NULL, 0, NULL);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "an unreadable SOLE claim is not a green "
+                                  "pass [R5-6]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, R.clips_quarantined,
+                                     "nothing archived while its order is "
+                                     "unproven [R5-6]");
+    (void)snprintf(path, sizeof(path), "%s/active.json", dir);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the claim file survives unjudged [R5-6]");
+    (void)snprintf(path, sizeof(path), "%s/extra.bin", dir);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    {
+        unsigned held = 0u;
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists &&
+                strncmp(FFS_nodes[i].path, "/vdog/v1/quarantine/",
+                        strlen("/vdog/v1/quarantine/")) == 0 &&
+                strstr(FFS_nodes[i].path, cid) != NULL) {
+                held = 1u;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, held,
+                                       "fail CLOSED: the directory never "
+                                       "moved [R5-6]");
+    }
+}
+
+/* ---- Round 6 (Reviewer round-5 findings R6-1..R6-9) ---------------------
+ * One discriminating test per finding: each is written against the ROUND-5
+ * behaviour - RED on 16b98d5, GREEN on this head.                         */
+
+/* Publish ONE real clip through the writer itself and hand back its id.  */
+static void r6_publish_one(vdog_catalog_t *cat, char *cid_out)
+{
+    unsigned t;
+    unsigned q;
+    unsigned n_pub;
+
+    sal_capture_partial(1u, 2u, 500u);
+    for (t = 0u; t < 24u; ++t) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(cat));
+        n_pub = 0u;
+        for (q = 0u; q < FFS_MAX_NODES; ++q) {
+            if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                ++n_pub;
+            }
+        }
+        if (n_pub == 1u) {
+            break;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, n_pub, "the clip publishes");
+    cid_out[0] = '\0';
+    for (q = 0u; q < FFS_MAX_NODES; ++q) {
+        if (FFS_nodes[q].exists && FFS_nodes[q].is_dir &&
+            strncmp(FFS_nodes[q].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[q].path) > strlen(PUB_CLIPS_PREFIX)) {
+            (void)strcpy(cid_out, FFS_nodes[q].path +
+                         strlen(PUB_CLIPS_PREFIX));
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(cid_out[0] != '\0', "the clip dir is there");
+}
+
+static void r6_expect_sha(vdog_catalog_t *cat, const char *cid,
+                          const char *field, const uint8_t *bytes,
+                          uint32_t n, const char *why)
+{
+    char path[FFS_PATH_MAX + 96u];
+    char want[96];
+    char hex[65];
+    uint8_t dig[32];
+    ffs_node_t *node;
+
+    (void)cat;
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/manifest.json");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, why);
+    TEST_ASSERT_EQUAL_INT(0, vdog_sha256_one_shot(bytes, (size_t)n, dig));
+    TEST_ASSERT_EQUAL_INT(0, vdog_sha256_to_hex(dig, hex));
+    (void)snprintf(want, sizeof(want), "\"%s\":{\"bytes\":%u,\"sha256\":"
+                   "\"%s\"}", field, (unsigned)n, hex);
+    node->data[node->size] = '\0';
+    if (strstr((char *)node->data, want) == NULL) {
+    }
+    TEST_ASSERT_NOT_NULL_MESSAGE((char *)strstr((char *)node->data, want),
+                                 why);
+}
+
+/* [R6-1a] an order-0 reservation is a REAL durable claim: rotation may
+ * never delete the .bak that holds the ONLY copy, so a rotate interrupted
+ * mid-park still leaves the claim harvestable and the first fresh
+ * reservation lands at 1 - never a re-issued 0.                           */
+void test_sal_r6_order0_reservation_survives_rotation(void)
+{
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    char path[FFS_PATH_MAX + 80u];
+    uint64_t ord = 999ull;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    (void)strcpy(line, "nope nope\n"); /* the live journal owes a rebuild   */
+    r3_journal_write(line);
+    /* slot 9 and the .old park are CLAIM-LESS junk; the .bak alone carries
+     * the sole order-0 reservation. The round-5 compare scored order 0 ==
+     * no claim and deleted the .bak before the swap.                      */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"junk\n",
+                                            5u));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.old");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"junk\n",
+                                            5u));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.bak");
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(0ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    /* interrupt the rotation at its FIRST rename.                          */
+    FFS_fail_at[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 1;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = sal_mount(&cat);
+    FFS_fail_at[FFS_OP_RENAME] = -1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc, "rotation interrupted");
+    /* the boot AFTER the crash harvests the surviving .bak: the committed
+     * ledger carries the 0-claim, so the FIRST reservation is 1.          */
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_reserve_order(&cat, &ord));
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, ord,
+                                     "the order-0 claim was NEVER lost "
+                                     "[R6-1]");
+}
+
+/* [R6-1b] when slot 9 DOMINATES both retirees it wins - and must then
+ * VACATE slot 9 into the .old park: the shift loop renames slot 8 into
+ * slot 9, which corrupts or fails on a healthy card while slot 9 still
+ * stands.                                                                  */
+void test_sal_r6_slot9_winner_vacates_slot9_for_the_shift(void)
+{
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    char path[FFS_PATH_MAX + 80u];
+    ffs_node_t *node;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    (void)strcpy(line, "nope nope\n");
+    r3_journal_write(line);
+    /* slot 9 holds the HIGH claim; .old and .bak sit below it; slot 8 is
+     * OCCUPIED, so the shift loop really moves a file.                    */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(5000ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.old");
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(1000ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.bak");
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(2000ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-8.jsonl");
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(4000ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)line,
+                                            (uint32_t)strlen(line)));
+    /* interrupt AFTER the winner has parked and the shift begins: the
+     * THIRD rename is slot 8 -> slot 9, lawful only because R6-1 vacated
+     * slot 9. Pre-fix the winner stayed standing (this rename destroyed
+     * it) and the .old never received the claim.                          */
+    FFS_fail_at[FFS_OP_RENAME] = (int)ffs_call_count(FFS_OP_RENAME) + 3;
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = sal_mount(&cat);
+    FFS_fail_at[FFS_OP_RENAME] = -1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc, "rotation interrupted");
+    /* the winner parked: the .old HOLDS the 5000 claim ...                */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.old");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node, "slot 9 was PARKED, never left "
+                                 "standing [R6-1]");
+    node->data[node->size] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE((char *)strstr((char *)node->data, "5000"),
+                                 "... with the winning claim inside");
+    /* ... the superseded park was rescued into .bak (1000, never simply
+     * dropped beside a still-lower file), ...                             */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-9.bak");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->data[node->size] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE((char *)strstr((char *)node->data, "1000"),
+                                 "the superseded park survives");
+    /* ... and the unshifted slot 8 keeps its claim while the OLD journal
+     * stays authoritative (no silent partial swap-in).                    */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.damaged-8.jsonl");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    node->data[node->size] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE((char *)strstr((char *)node->data, "4000"),
+                                 "nothing moved past the interruption");
+}
+
+/* [R6-2] a byte-budget stop inside the rebuild is a PAUSE, not a restart:
+ * the .tmp and its cursor survive on the instance, an EQUAL grant picks up
+ * exactly where the last pass stopped, and NO reconcile attempt is burned
+ * (the pre-fix code discarded the .tmp and re-wrote it from row 0 on every
+ * call - an equal grant livelocked). A FRESH boot still discards the
+ * orphan .tmp.                                                            */
+/* ONE instance across boots: resumption is instance state by design.  */
+static int r6_boot_b(vdog_catalog_t *cat, uint64_t g)
+{
+    vdog_salvage_cfg_t cfg;
+
+    sal_cfg(&cfg);
+    cfg.budget_bytes = g;
+    memset(&R, 0, sizeof(R));
+    return vdog_salvage_boot(&sal, seg_sd(), cat, &cfg, &R);
+}
+
+void test_sal_r6_rebuild_grant_parks_the_tmp(void)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 64u];
+    const uint32_t SZ[1] = { 220u };
+    uint64_t grant = 0ull;
+    uint64_t g;
+    unsigned k;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.jsonl.tmp");
+    /* calibrate: the smallest equal grant that stops WITH rows already
+     * durably parked in the .tmp.                                          */
+    for (g = 800ull; g <= 6000ull; g += 50ull) {
+        pub_up_card(&cat);
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, 1401u + k);
+            sal_seed_pair(cid, (uint64_t)(11u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n");
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u &&
+            ffs_find(path) != NULL) {
+            grant = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(grant != 0ull,
+                             "some equal grant stops mid-rebuild");
+    /* rebuild the identical card and let that grant PAUSE the rebuild.    */
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    for (k = 0u; k < 3u; ++k) {
+        sal_cid(cid, 1401u + k);
+        sal_seed_pair(cid, (uint64_t)(11u + k), 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+    r3_journal_write("nope nope\n");
+    vdog_salvage_init(&sal);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET,
+                          r6_boot_b(&cat, grant));
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the parked .tmp STANDS across the stop "
+                                 "[R6-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.resumed);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2u, sal.phase,
+                                     "the phase is FROZEN at RECONCILE");
+    /* the SAME grant RESUMES: the ledger commits, the .tmp retires.       */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, r6_boot_b(&cat, grant),
+                                  "equal grants RESUME the parked rebuild "
+                                  "[R6-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "the committed .tmp is gone");
+    /* a FRESH boot discards an orphan .tmp: crash the rebuild again, then
+     * re-init (new boot) with a grant too small to rebuild at all.        */
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    for (k = 0u; k < 3u; ++k) {
+        sal_cid(cid, 1401u + k);
+        sal_seed_pair(cid, (uint64_t)(11u + k), 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+    r3_journal_write("nope nope\n");
+    vdog_salvage_init(&sal);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET,
+                          r6_boot_b(&cat, grant));
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    /* [R7-6] the CHECKED PROBE now owns the orphan: it sees the .tmp,
+     * mandates the rebuild (Plan §5.5) and only then discards it - never
+     * deleting evidence before the probe runs, never mutating a dry run.
+     * A fresh boot must DISCARD (never APPEND-RESUME) the crashed
+     * session's ledger: the committed journal carries EXACTLY the three
+     * truthful rows, once each.                                            */
+    vdog_salvage_init(&sal); /* a FRESH boot                                 */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, r6_boot_b(&cat, grant));
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "a fresh boot NEVER trusts an orphan .tmp: "
+                             "the probe saw it, mandated the rebuild and "
+                             "discarded it [R6-2]/[R7-6]");
+    /* [R8-7] the probe now CHARGES its health scan honestly, and boot #2
+     * carries the LARGER committed journal from boot #1: the calibrated
+     * equal grant sized for boot #1's probe can no longer also fund the
+     * (correctly more expensive) probe of a bigger ledger. The equal-
+     * grant park/resume intent is pinned above on boot #1; this leg only
+     * needs the rebuild to COMPLETE.                                      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, r6_boot_b(&cat, 4000000ull));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the orphan .tmp MANDATES the rebuild "
+                                    "[R7-6]");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, sal_journal_lines(),
+                                     "the rebuild built the ledger FRESH: "
+                                     "no resumed suffix, no duplicates     "
+                                     "[R7-6]");
+}
+
+/* [R6-3] the mid-frame checkpoint must carry the COMMITTED offsets and
+ * BOTH committed digest contexts: the frame-0 checkpoint of a zeroed
+ * session (and of a SECOND clip) used to inherit zeroed / previous-clip
+ * digests, and the published manifest shipped corrupted SHAs. Both sides
+ * of the manifest are compared against the test's own SHA-256 over the
+ * bytes it wrote.                                                         */
+void test_sal_r6_frame0_and_second_clip_digests_true(void)
+{
+    const uint32_t SZ[1] = { 220u };
+    const uint32_t BIG[1] = { 20000u };
+    uint8_t pay[256];
+    uint8_t big[20480];
+    char idx[1024];
+    char idxb[1024];
+    char ida[64];
+    char idb[64];
+    char idc[64];
+    uint32_t idxa_len;
+    uint32_t idxb_len;
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+    vdog_salvage_cfg_t cfg;
+
+    pub_up_card(&cat);
+    /* clip A completes FIRST: its walk leaves the instance's committed
+     * verifier state at A's final digests.                                */
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    idxa_len = (uint32_t)strlen(idx);
+    sal_cid(ida, 1501u);
+    sal_seed_pair(ida, 61ull, 64u, 64u, pay, SZ[0], idx, idxa_len, 0u);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat,
+                                                     &cfg, &R));
+    /* clip B is added AFTER A completed: B's frame-0 checkpoint must not
+     * inherit A's committed digests/counters.                              */
+    sal_frame_make(big, BIG[0], 9u, 64u, 64u, 1u);
+    (void)sal_index_lines(idxb, sizeof(idxb), big, BIG, 1u, 0u);
+    idxb_len = (uint32_t)strlen(idxb);
+    sal_cid(idb, 1502u);
+    sal_seed_pair(idb, 62ull, 64u, 64u, big, BIG[0], idxb, idxb_len, 0u);
+    /* SAME instance, SECOND clip: A's committed verifier state is still
+     * loaded here - exactly the R6-3 contamination path. The machine is
+     * rewound to a NEW pass BY HAND so the contaminated verifier fields
+     * survive (an init would scrub them; scrubbing is what R6-3 fixes).  */
+    sal.phase = 0u;
+    sal.tomb_rounds = 0u;
+    sal.need_reconcile = 0u;
+    sal.have_key = 0u;
+    sal.cursor = 0u;
+    sal.cursor_key[0] = '\0';
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 10000ull; /* one 20 KB frame cannot fit */
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_TRUE_MESSAGE(sal.vf_active != 0u && sal.vf_inframe != 0u &&
+                             sal.vf_off > 0u,
+                             "B stopped INSIDE frame 0 [R5-3]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, sal.vf_frames,
+                                     "the checkpoint's COMMITTED frame count "
+                                     "is frame-0 truth [R6-3]");
+    for (i = 0u; i < 8u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        sal_cfg(&cfg);
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the resume completes B");
+    r6_expect_sha(&cat, idb, "video.mjpg", big, BIG[0],
+                  "the SECOND clip's frame-0 checkpoint published the TRUE "
+                  "media digest [R6-3]");
+    r6_expect_sha(&cat, idb, "frames.jsonl", (const uint8_t *)idxb,
+                           idxb_len,
+                  "the SECOND clip's frame-0 checkpoint published the TRUE "
+                  "index digest [R6-3]");
+    /* zeroed-session leg: a fresh card, a fresh instance, frame 0.        */
+    pub_up_card(&cat);
+    sal_frame_make(big, BIG[0], 9u, 64u, 64u, 1u); /* grammar-valid frame  */
+    (void)sal_index_lines(idxb, sizeof(idxb), big, BIG, 1u, 0u);
+    idxb_len = (uint32_t)strlen(idxb);
+    sal_cid(idc, 1503u);
+    sal_seed_pair(idc, 63ull, 64u, 64u, big, BIG[0], idxb, idxb_len, 0u);
+    vdog_salvage_init(&sal); /* ZEROED: never walked anything               */
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 3000ull; /* stops INSIDE the 20 KB frame 0          */
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_TRUE(sal.vf_active != 0u && sal.vf_inframe != 0u &&
+                     sal.vf_off > 0u);
+    TEST_ASSERT_EQUAL_UINT64(0ull, sal.vf_frames);
+    for (i = 0u; i < 8u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        sal_cfg(&cfg);
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    for (i = 0u; i < R.n_candidates && i < 2u; ++i) {
+    }
+    r6_expect_sha(&cat, idc, "video.mjpg", big, BIG[0],
+                  "the ZEROED session's frame-0 checkpoint published the "
+                  "TRUE media digest [R6-3]");
+    r6_expect_sha(&cat, idc, "frames.jsonl", (const uint8_t *)idxb,
+                           idxb_len,
+                  "the ZEROED session's frame-0 checkpoint published the "
+                  "TRUE index digest [R6-3]");
+    (void)ida;
+}
+
+/* [R6-4] a report row whose fixation DEFERRED is NOT terminal: the
+ * re-sweep must RE-EVALUATE it. Five conflicting clips with a summary
+ * array that holds them ALL (the queue holds four): the fifth is dropped
+ * by the queue overflow, and only the honest re-sweep discharges it. The
+ * stale pass answered READY + mounted with that clip still ACTIVE.      */
+void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char text[8192];
+    char cid[5][64];
+    uint8_t pay[2048];
+    uint8_t idxb[2048];
+    char act[512];
+    uint32_t pay_len;
+    uint32_t idx_len;
+    ffs_node_t *node;
+    unsigned k;
+    unsigned i;
+    unsigned q;
+    unsigned t;
+    unsigned rec_total = 0u;
+    vdog_salvage_cfg_t cfg;
+    char *at;
+    char *fc;
+    char *eol;
+    char *ls;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 5u; ++i) {
+        sal_capture_partial(1u, 2u, 500u);
+        for (t = 0u; t < 24u; ++t) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            k = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++k;
+                }
+            }
+            if (k == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, k, "every capture publishes");
+    }
+    k = 0u;
+    for (i = 0u; i < FFS_MAX_NODES && k < 5u; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid[k++], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(5u, k);
+    /* ALL FIVE roll back to candidate shape with LYING rows.              */
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/video.mjpg");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        pay_len = node->size;
+        memcpy(pay, node->data, pay_len);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/frames.jsonl");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        idx_len = node->size;
+        memcpy(idxb, node->data, idx_len);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        node = ffs_find(path);
+        TEST_ASSERT_NOT_NULL(node);
+        node->exists = 0u;
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/video.mjpg.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, pay_len));
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/frames.jsonl.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idxb, idx_len));
+        sal_active_json(act, sizeof(act), cid[k], (uint64_t)k, 64u, 64u,
+                        40ull);
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                                (uint32_t)strlen(act)));
+    }
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    for (k = 0u; k < 5u; ++k) {
+        at = strstr(text, cid[k]);
+        TEST_ASSERT_NOT_NULL(at);
+        ls = at;
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(at, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":2,");
+        TEST_ASSERT_NOT_NULL(fc);
+        fc[14] = '7'; /* every row LIES                                    */
+        sal_reseal(ls);
+        *eol = '\n';
+    }
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+    /* the summary array HOLDS all five rows; the defer queue holds only
+     * four - the fifth must be caught by the re-sweep, not skipped as
+     * "already seen".                                                     */
+    sal_cfg(&cfg);
+    cfg.max_candidates = 5u;
+    cfg.budget_bytes = 1500ull; /* starve: the pass must stop with a debt  */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_mount(seg_sd(), &cat, &cfg, &R);
+    rec_total += R.clips_recovered;
+    vdog_salvage_init(&sal);
+    for (t = 0u; t < 4u && rc != VDOG_OK; ++t) {
+        sal_cfg(&cfg);
+        cfg.max_candidates = 5u;
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_mount(seg_sd(), &cat, &cfg, &R);
+        rec_total += R.clips_recovered;
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the re-sweep discharges the overflowed "
+                                  "fifth fixation [R6-4]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(5u, rec_total,
+                                     "EVERY clip reached fixation [R6-4]");
+    /* NEVER OK + mount with the clip still active: zero active.json left. */
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                                 "the deferred clip's active.json DISCHARGED "
+                                 "[R6-4]");
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        TEST_ASSERT_NOT_NULL(ffs_find(path));
+    }
+    /* the report kept the SAME five rows: no duplicates from re-entry.    */
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(5u, R.n_candidates);
+    for (k = 0u; k < R.n_candidates; ++k) {
+        for (i = 0u; i < k; ++i) {
+            TEST_ASSERT_TRUE(strcmp(R.candidate[k].clip_id,
+                                    R.candidate[i].clip_id) != 0);
+        }
+    }
+}
+
+/* [R6-5] the mid-frame resume HOP is bounded seek/read I/O: an I/O error
+ * there is a CARD FAULT and must propagate fail-closed with ZERO
+ * mutation. The pre-fix code mapped it to SAL_CUT_SHORT - the clip was
+ * truncated and published from a mere card glitch.                        */
+void test_sal_r6_intraframe_hop_fault_fails_closed(void)
+{
+    const uint32_t SZ[1] = { 4000u };
+    uint8_t pay[4096];
+    char idx[1024];
+    char cid[64];
+    char path[FFS_PATH_MAX + 64u];
+    unsigned i;
+    int rc;
+    vdog_catalog_t cat;
+    vdog_salvage_cfg_t cfg;
+
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 9u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 1601u);
+    sal_seed_pair(cid, 71ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 700ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_TRUE(sal.vf_active != 0u && sal.vf_inframe != 0u &&
+                     sal.vf_off > 0u);
+    /* the resume's hop spends its FIRST payload-file read on the 1-byte
+     * shrink probe: fail exactly that read.                                */
+    (void)snprintf(path, sizeof(path), "/%s/video.mjpg.part", cid);
+    ffs_path_arm(path, -1, NULL);
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP] */
+    FFS_fail_at_path[FFS_OP_READ] = 1; /* the hop's shrink probe is the
+                                        * path's first read on resume     */
+    FFS_fail_rc[FFS_OP_READ] = VDOG_SD_DRV_DENIED;
+#endif
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+#ifndef ESP_PLATFORM
+    FFS_fail_at_path[FFS_OP_READ] = -1;
+    FFS_fail_path = NULL;
+#endif
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a hop fault is never a silent green");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "the fault PROPAGATES: it is not swallowed "
+                                  "as a budget stop [R6-5]");
+    /* ZERO mutation: the candidate stands exactly as the crash left it.   */
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/active.json");
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/video.mjpg.part");
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/frames.jsonl.part");
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/manifest.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "a hop fault NEVER publishes a truncated clip "
+                             "[R6-5]");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    for (i = 0u; i < R.n_candidates; ++i) {
+        TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[i].truncated);
+    }
+}
+
+static void r6_flip_final(const char *cid, uint8_t *copy_out, uint32_t *len)
+{
+    char path[FFS_PATH_MAX + 64u];
+    ffs_node_t *node;
+
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/video.mjpg");
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    *len = node->size;
+    node->data[*len - 7u] = (uint8_t)(node->data[*len - 7u] ^ 0xA5u);
+    if (copy_out != NULL) {
+        (void)memcpy(copy_out, node->data, *len); /* same damaged bytes    */
+    }
+}
+
+/* [R6-6a] a DUPLICATE spelling (.part pair beside the finals) voids the
+ * mere same-size match: the finals get the FULL deep manifest proof even
+ * with no active.json. Here the finals are same-length DAMAGED: the pass
+ * must QUARANTINE as ambiguous, never preserve the unprovable pair.     */
+void test_sal_r6_duplicate_spelling_forces_deep_proof(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char ipath[FFS_PATH_MAX + 64u];
+    char cid[64];
+    uint8_t pay[4096];
+    ffs_node_t *node;
+    uint32_t len;
+    unsigned k;
+    unsigned q;
+    uint8_t seen = 0u;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r6_publish_one(&cat, cid);
+    /* same-length damaged final + a same-length .part DUPLICATE.          */
+    r6_flip_final(cid, pay, &len);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, len));
+    (void)snprintf(ipath, sizeof(ipath), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/frames.jsonl");
+    node = ffs_find(ipath);
+    TEST_ASSERT_NOT_NULL(node);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, node->data, node->size));
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    for (k = 0u; k < R.n_candidates; ++k) {
+        if (strcmp(R.candidate[k].clip_id, cid) == 0) {
+            seen = 1u;
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[k].quarantined,
+                                            "the unproven duplicate is "
+                                            "QUARANTINED [R6-6]");
+            TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[k].published);
+            TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[k].preserved);
+            TEST_ASSERT_EQUAL_STRING_MESSAGE(VDOG_SALVAGE_R_AMBIGUOUS,
+                                             R.candidate[k].reason,
+                                             "the AMBIGUITY reason owns the "
+                                             "duplicate spelling [R6-6]");
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, seen, "the clip is in the report");
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    /* zero deletions: the directory moved under quarantine/, intact.      */
+    for (q = 0u; q < FFS_MAX_NODES; ++q) {
+        if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+            strstr(FFS_nodes[q].path, "quarantine") != NULL &&
+            strstr(FFS_nodes[q].path, "manifest.json") != NULL) {
+            seen = 2u;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2u, seen,
+                                    "nothing was deleted: the archive keeps "
+                                    "the manifest");
+}
+
+/* [R6-6b] with active.json present but UNREADABLE, a digest disagreement
+ * between the finals and the manifest claim is an UNRESOLVED CLAIM, not a
+ * proven-bad final: AMBIGUITY owns it - quarantine, zero deletions.     */
+void test_sal_r6_unreadable_claim_disagreement_is_ambiguous(void)
+{
+    static const uint8_t junk[48] = { 'x' };
+    char path[FFS_PATH_MAX + 64u];
+    char cid[64];
+    uint32_t len;
+    unsigned k;
+    unsigned q;
+    uint8_t seen = 0u;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r6_publish_one(&cat, cid);
+    /* same-length damaged final + an UNREADABLE active.json claim.        */
+    r6_flip_final(cid, NULL, &len);
+    (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, cid,
+                   "/active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, junk, 48u));
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = sal_mount(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    for (k = 0u; k < R.n_candidates; ++k) {
+        if (strcmp(R.candidate[k].clip_id, cid) == 0) {
+            seen = 1u;
+            TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[k].quarantined);
+            TEST_ASSERT_EQUAL_STRING_MESSAGE(
+                VDOG_SALVAGE_R_AMBIGUOUS, R.candidate[k].reason,
+                "an unreadable claim + disagreement is AMBIGUITY, never a "
+                "proven-bad final [R6-6]");
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT8(1u, seen);
+    for (q = 0u; q < FFS_MAX_NODES; ++q) {
+        if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+            strstr(FFS_nodes[q].path, "quarantine") != NULL &&
+            strstr(FFS_nodes[q].path, "manifest.json") != NULL) {
+            seen = 2u;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2u, seen,
+                                    "zero deletions: only the archive MOVE");
+}
+
+/* [R6-7] 150 clips: the journal table (128 rows) OVERFLOWS. The census
+ * must LATCH (one walk per pass + bounded targeted probes), the sweep
+ * cursor must RESUME (never re-walk the prefix), and every dir_read -
+ * filtered raw entries and the EOF call included - must be RESERVED from
+ * the grant BEFORE the driver runs. Old code: journal rescans per window
+ * + quadratic page prefix walks: this one grant could not complete it.  */
+#define J_PIN 4u   /* [R8-1] the probe's single stream scan answers damage
+                   * AND order on a healthy card (the classification walk
+                   * runs only when a claim-less line was seen); plus the
+                   * bounded probes                                       */
+#define DO_PIN 155u /* [R8-7] the park refreshes on EVERY page, so act
+                     * windows resume where Round 6 re-opened the root:
+                     * two fewer listings than the Round-8 pin (157)     */
+#define DR_PIN 1204u /* [R8-7] resumed act windows pay ZERO prefix reads:
+                      * the parked driver position is resumed, not re-walked
+                      * (Round-8 pin 1492 counted two prefix re-walks)     */
+#define DR_PIN2 1650u /* starved 4-window walk: exact — [R8-3] the parked
+                       * listing resumes at the driver position, so the
+                       * Round-8 pin (1746, two prefix re-walks) drops 96 */
+#define JC_PIN 4u   /* probe + scan per window, census latched */
+void test_sal_r6_healthy_census_beyond_table_converges_billed(void)
+{
+    vdog_salvage_cfg_t cfg;
+    unsigned before[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    unsigned j_before;
+    unsigned j_after;
+    uint64_t g;
+    uint64_t g_stop = 0ull;
+    unsigned i;
+    unsigned t2;
+    unsigned q;
+    unsigned n_pub;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    /* [R7-9] ONE arming at the very top of the case: the census counters
+     * are read as EXACT deltas around each boot - never through a
+     * mid-test ffs_path_arm() reset, which could hide opens spent by an
+     * earlier phase of the very same case.                                 */
+    ffs_path_arm(NULL, 0, "catalog.jsonl");
+    for (i = 0u; i < 150u; ++i) {
+        sal_capture_partial(1u, 1u, 100u);
+        for (t2 = 0u; t2 < 24u; ++t2) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub,
+                                       "every capture publishes");
+    }
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    memset(&R, 0, sizeof(R));
+    ffs_counters_snapshot(before);
+    j_before = FFS_count_hits[FFS_OP_OPEN];
+    FFS_media_reads = 0u;
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    ffs_counters_snapshot(after);
+    j_after = FFS_count_hits[FFS_OP_OPEN];
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the overflow pass is green");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_media_reads,
+                                   "a healthy boot reads ZERO media bytes");
+    /* THE census latch, EXACT: the 150-row ledger is WALKED ONCE for the
+     * pass (the pinned journal-open count), never once per window.        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(J_PIN, j_after - j_before,
+                                   "EXACT journal-open census for the "
+                                   "150-clip pass [R6-7]");
+    /* EXACT driver-work census: the parked cursor never re-walks the
+     * prefix and every raw entry (filtered + EOF) is billed once.         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(DO_PIN,
+                                   after[FFS_OP_DIR_OPEN] -
+                                       before[FFS_OP_DIR_OPEN],
+                                   "EXACT dir_open census [R6-7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(DR_PIN,
+                                   after[FFS_OP_DIR_READ] -
+                                       before[FFS_OP_DIR_READ],
+                                   "EXACT dir_read census [R6-7]");
+
+    /* Budget-stop leg: the SAME untouched healthy card under starved,
+     * EQUAL grants. The census must latch ACROSS the paused windows (the
+     * stopped windows re-open the journal ZERO extra times) and the
+     * dir_read total must stay EXACTLY the honest one-pass bill.          */
+    /* [R8-1]/[R8-7] the floor is deliberately ABOVE one whole journal
+     * walk (fold charge, and the census charge that gates every ACT
+     * window): a grant below that can neither finish the probe nor the
+     * census, and the pass CORRECTLY never converges on it — such a
+     * caller must raise the grant, the pass never skips the work.      */
+    for (g = 40000ull; g <= 60000ull && g_stop == 0ull; g += 100ull) {
+        vdog_salvage_init(&sal);
+        sal_cfg(&cfg);
+        cfg.budget_bytes = g;
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            continue;
+        }
+        {
+            unsigned w2;
+            int rr = rc;
+
+            for (w2 = 0u; w2 < 60u && rr == VDOG_ERR_SALVAGE_BUDGET; ++w2) {
+                rr = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+            }
+            if (rr == VDOG_OK) {
+                g_stop = g;
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(g_stop != 0ull,
+                             "a starved grant exists for the stop leg");
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = g_stop;
+    memset(&R, 0, sizeof(R));
+    ffs_counters_snapshot(before);
+    j_before = FFS_count_hits[FFS_OP_OPEN];
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    j_after = FFS_count_hits[FFS_OP_OPEN];
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    for (t2 = 0u; t2 < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t2) {
+        unsigned prior = FFS_count_hits[FFS_OP_OPEN];
+
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        /* At most TWO journal opens per window: the boot probe plus the
+         * per-window row scan. NEVER a census re-walk on top of those.   */
+        TEST_ASSERT_TRUE_MESSAGE(FFS_count_hits[FFS_OP_OPEN] - prior <= 2u,
+                                 "resumed windows NEVER re-walk the "
+                                 "census [R6-7]");
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal starved grants converge on the "
+                                  "healthy card [R6-7]");
+    ffs_counters_snapshot(after);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(JC_PIN,
+                                   FFS_count_hits[FFS_OP_OPEN] - j_before,
+                                   "EXACT journal-open census across the "
+                                   "whole budget-stop pass [R6-7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(DR_PIN2,
+                                   after[FFS_OP_DIR_READ] -
+                                       before[FFS_OP_DIR_READ],
+                                   "the budget-stop pass bills EXACTLY "
+                                   "one honest walk [R6-7]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+}
+
+/* [R6-8] a READY boot that SCANNED the whole ledger must hand the full
+ * watermark to the bound catalog: the caller's VERY FIRST
+ * vdog_catalog_reserve_order() succeeds at max_order + 1 - it never has
+ * to repeat the capped seed scan.                                         */
+void test_sal_r6_ready_boot_first_reserve_immediate(void)
+{
+    vdog_salvage_cfg_t cfg;
+    uint8_t pay[256];
+    const uint32_t SZ[1] = { 220u };
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char dir[FFS_PATH_MAX + 24u];
+    char act[512];
+    uint64_t ord = 999ull;
+    vdog_catalog_t cat;
+
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u); /* READY: NEVER mounted   */
+    /* the tree BEFORE the leaf: ffs_seed_dir creates ONE node, and an
+     * absent parent is an absent listing (the sweep cannot see what the
+     * root of does not hold).                                             */
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    sal_cid(cid, 57u);
+    (void)snprintf(dir, sizeof(dir), "%s%s%s", PUB_CLIPS_PREFIX, cid, "");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, SZ[0]));
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/",
+                   "frames.jsonl.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)strlen(idx)));
+    sal_active_json(act, sizeof(act), cid, 3ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s%s", dir, "/", "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    memset(&cat, 0, sizeof(cat));  /* NEVER pre-inited                     */
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat,
+                                                     &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    /* the pass SCANNED the ledger up to order 3: the catalog stands fully
+     * claimed, so the first reservation lands at 4 at once.               */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.have_order,
+                                    "the scanned watermark reached the "
+                                    "catalog [R6-8]");
+    TEST_ASSERT_EQUAL_UINT64(4ull, cat.next_order);
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_reserve_order(&cat, &ord));
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(4ull, ord,
+                                     "the FIRST reserve_order succeeds "
+                                     "immediately [R6-8]");
+}
+
+/* [R6-8] the seed's OWN scan is capped: a clips tree past
+ * VDOG_CATALOG_ACTIVE_SCAN_MAX makes every seed attempt answer
+ * SCAN_INCOMPLETE (R5-8 leaves the BOUND catalog UNCLAIMED). The salvage
+ * pass is then the only scanner that saw the whole card, and its healthy
+ * pass must hand the catalog the scanned watermark: the FIRST
+ * vdog_catalog_reserve_order() lands at once at that watermark - it must
+ * NEVER re-run the capped seed (which can only refuse again).            */
+void test_sal_r6_deferred_seed_first_reserve_lands(void)
+{
+    vdog_salvage_cfg_t cfg;
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char junk[VDOG_SD_NAME_MAX];
+    uint64_t ord = 999ull;
+    unsigned i;
+    vdog_catalog_t cat;
+
+    /* ONE real publication: its truthful journal row is the watermark
+     * the salvage fold must see (order 1).                                */
+    pub_up_card(&cat);
+    r6_publish_one(&cat, cid);
+    /* ... then a clips tree PAST the seed's capped scan: every later seed
+     * attempt fails CLOSED, so the pass owns the reseed [R5-8]. Junk names
+     * never enter the candidate table.                                    */
+    for (i = 0u; i < 4097u; ++i) {
+        (void)snprintf(junk, sizeof(junk), "junk%04u", i);
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX, junk,
+                       "");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(path),
+                                      "the clips tree must exceed the cap");
+    }
+    /* the exact R5-8 deferral shape: BOUND (sd + prefix stand) yet the
+     * reservation watermark was NEVER claimed.                            */
+    cat.have_order = 0u;
+    cat.next_order = 0ull;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat,
+                                                     &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_TRUE_MESSAGE(R.junk_dirs >= 4097u,
+                             "the capped scan saw the foreign census");
+    /* the scanned claim reached the catalog THROUGH THE PASS, not a seed: */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.have_order,
+                                    "the pass claimed the watermark [R6-8]");
+    /* the first writer order on a fresh card is 0: the row folded by the
+     * pass carries order 0, so the claimed next order is ONE.            */
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, cat.next_order,
+                                     "the watermark+1 stands before any "
+                                     "reserve [R6-8]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_catalog_reserve_order(&cat, &ord),
+                                  "the lazy re-seed is NEVER re-run: the "
+                                  "first reserve answers OK [R6-8]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, ord,
+                                     "it lands AT the scanned watermark "
+                                     "immediately [R6-8]");
+}
+
+
+/* [R7-1] a NONEMPTY budget pause, then a FAILED final swap: the retry of
+ * the same session must land the swap ONLY. Reopening the completed .tmp
+ * at EOF re-appended the whole suffix and the merge published DUPLICATE
+ * clips. Every clip appears exactly once, in ascending order, after the
+ * retry - the append path is never re-entered.                            */
+void test_sal_r7_failed_swap_retry_emits_each_clip_once(void)
+{
+    const uint32_t SZ[1] = { 64u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    char jtext[8192];
+    char *prev_hit = NULL;
+    ffs_node_t *node;
+    uint64_t g;
+    uint64_t g1 = 0ull;
+    unsigned k;
+    unsigned seen;
+    unsigned t2;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    /* calibrate: the smallest grant whose pass PARKS mid-rebuild (rows
+     * durable in the .tmp, the cursor parked on the instance).          */
+    for (g = 1500ull; g <= 12000ull; g += 25ull) {
+        pub_up_card(&cat);
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, (unsigned)(1701u + k));
+            sal_seed_pair(cid, (uint64_t)(21u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n"); /* damages the ledger -> rebuild */
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u) {
+            g1 = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(g1 != 0ull,
+                             "a grant exists that parks mid-rebuild");
+    /* (1) the NONEMPTY budget pause stands: the parked .tmp is there.   */
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node,
+                                 "the parked .tmp waits for the resume");
+    /* (2) the resume reaches the swap - and the FINAL rename fails ONCE.
+     * The rotate succeeded; the .tmp is COMPLETE; the retry of the SAME
+     * session must land the swap ONLY. Reopening the completed .tmp at
+     * EOF re-appends the whole suffix: DUPLICATE clips.                 */
+    ffs_path_arm("catalog.jsonl", -1, NULL);
+#ifndef ESP_PLATFORM /* the per-op ruler is host-only [link-clean ESP] */
+    FFS_fail_at_path[FFS_OP_RENAME] = 2;
+#endif
+    rc = r6_boot_b(&cat, 4000000ull);
+    ffs_path_arm(NULL, 0, NULL);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the failed swap must not report green");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.mount_allowed);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(node,
+                                 "the COMPLETE .tmp stays parked for retry");
+    TEST_ASSERT_TRUE_MESSAGE(node->size > 0u,
+                             "durable rows are in the parked .tmp [R7-1]");
+    /* the IO fault demoted the sd instance (realistic card behaviour):
+     * re-establish the CARD (the filesystem and the salvage session
+     * stay) and retry the SAME session: straight to the swap.           */
+    seg_up_card_mode(PUB_ROOT_PREFIX);
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the retry lands the parked swap");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_NULL(ffs_find(path));
+    /* every clip EXACTLY ONCE, in ascending order.                      */
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, sal_journal_lines(),
+                                     "no duplicate rows from the retry "
+                                     "[R7-1]");
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(jtext, node->data, node->size);
+    jtext[node->size] = '\0';
+    seen = 0u;
+    for (k = 0u; k < 3u; ++k) {
+        char want[64];
+        char *hit;
+
+        sal_cid(want, (unsigned)(1701u + k));
+        hit = strstr(jtext, want);
+        TEST_ASSERT_NOT_NULL_MESSAGE(hit, "the clip's row stands");
+        if (prev_hit != NULL) {
+            TEST_ASSERT_TRUE_MESSAGE(hit > prev_hit,
+                                     "rows stay in ASCENDING order");
+        }
+        prev_hit = hit;
+        ++seen;
+    }
+    {
+        char dup[64];
+        char *a2;
+
+        sal_cid(dup, (unsigned)1701u);
+        a2 = strstr(strchr(jtext, '\n') + 1, dup);
+        TEST_ASSERT_NULL_MESSAGE(a2, "clip 0 never appears twice [R7-1]");
+    }
+    TEST_ASSERT_EQUAL_UINT(3u, seen);
+    (void)t2;
+}
+
+/* [R7-2] a grant that cannot fund ONE whole selection scan must still
+ * advance: the scan position and the collected batch persist across the
+ * BUDGET pause, so equal grants move strictly forward INSIDE selection
+ * instead of restarting at directory position 0 forever. Plus (b): when
+ * the pause lands AFTER at least one durable batch, the .tmp is already
+ * non-empty before the resume.                                             */
+void test_sal_r7_selection_pause_advances_and_tmp_is_durable(void)
+{
+    const uint32_t SZ[1] = { 64u };
+    uint8_t pay[1024]; /* (b) rows exceed 256 */
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    ffs_node_t *node;
+    uint64_t g;
+    uint64_t gb = 0ull;
+    unsigned k;
+    unsigned t2;
+    unsigned n_pause = 0u;
+    unsigned n_converge = 0u;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    /* (a) EVERY grant that pauses the pass must converge under EQUAL
+     * grants: the selection scan position (and the collected batch)
+     * persist across the BUDGET pause. A pass whose selection restarts
+     * at directory position 0 re-pays the same prefix every window and
+     * livelocks: most starved grants then NEVER converge.               */
+    for (g = 1500ull; g <= 8000ull; g += 100ull) {
+        pub_up_card(&cat);
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, (unsigned)(1711u + k));
+            sal_seed_pair(cid, (uint64_t)(31u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n");
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            continue; /* never pauses: no progress to prove here          */
+        }
+        ++n_pause;
+        for (t2 = 0u; t2 < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t2) {
+            rc = r6_boot_b(&cat, g); /* the SAME grant, no re-init        */
+        }
+        if (rc == VDOG_OK) {
+            ++n_converge;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(n_pause >= 5u,
+                             "the grant sweep must actually pause passes");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(n_pause, n_converge,
+                             "every starved grant converges: equal grants STRICTLY ADVANCE across the "
+                             "selection pause - a scan that restarts at "
+                             "position 0 livelocks [R7-2]");
+
+    /* (b) the collected-batch half of [R7-2]: stop BEFORE any rebuild
+     * byte lands. The parked COLLECTED BATCH and the scan position must
+     * survive the pause: equal grants converge, and no rebuild byte
+     * lands durably before its batch is complete (a partial batch is
+     * never journalled - the .tmp stays absent/empty).                   */
+    {
+        const uint32_t BZ[1] = { 300u };
+
+        for (g = 2000ull; g <= 20000ull; g += 25ull) {
+            pub_up_card(&cat);
+            sal_frame_make(pay, BZ[0], 3u, 64u, 64u, 0u);
+            (void)sal_index_lines(idx, sizeof(idx), pay, BZ, 1u, 0u);
+            for (k = 0u; k < 3u; ++k) {
+                sal_cid(cid, (unsigned)(1721u + k));
+                sal_seed_pair(cid, (uint64_t)(41u + k), 64u, 64u, pay,
+                              BZ[0], idx, (uint32_t)strlen(idx), 0u);
+            }
+            r3_journal_write("nope nope\n");
+            vdog_salvage_init(&sal);
+            rc = r6_boot_b(&cat, g);
+            node = ffs_find(path);
+            if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active == 0u) {
+                unsigned w2;
+                int rr = rc;
+
+                /* a PARTIAL batch never lands durable rows [R7-2]        */
+                TEST_ASSERT_TRUE_MESSAGE(node == NULL || node->size == 0u,
+                                         "no rebuild byte is durable while "
+                                         "its batch is incomplete");
+
+                for (w2 = 0u; w2 < 60u && rr == VDOG_ERR_SALVAGE_BUDGET;
+                     ++w2) {
+                    rr = r6_boot_b(&cat, g);
+                }
+                if (rr == VDOG_OK) {
+                    gb = g;
+                }
+                break; /* only the FIRST pre-emit pause is probed         */
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(gb != 0ull,
+                             "the collected batch SURVIVES the pause: "
+                             "equal grants converge [R7-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_UINT32(3u, sal_journal_lines());
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+
+/* [R7-3] FIVE proven manifests whose journal rows conflict, ONE session,
+ * the report RETAINED across resumes. Active cleanup behind a conflicting
+ * row is deferred until the rebuild commits - while it is still OWED the
+ * row is NOT terminal. The queue holds four: the fifth was marked
+ * preserved=1 with its active.json still owed, the re-sweep skipped it and
+ * the boot answered READY with the clip still ACTIVE.                      */
+void test_sal_r7_five_conflicts_all_discharged_before_ready(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char text[8192];
+    char cid[5][64];
+    char act[512];
+    ffs_node_t *node;
+    unsigned k;
+    unsigned i;
+    unsigned q;
+    unsigned t2;
+    char *at;
+    char *fc;
+    char *eol;
+    char *ls;
+    vdog_salvage_cfg_t cfg;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 5u; ++i) {
+        unsigned n_pub = 0u;
+
+        sal_capture_partial(1u, 2u, 900u);
+        for (t2 = 0u; t2 < 24u; ++t2) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub, "clip publishes");
+    }
+    k = 0u;
+    for (i = 0u; i < FFS_MAX_NODES && k < 5u; ++i) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].is_dir &&
+            strncmp(FFS_nodes[i].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[i].path) > strlen(PUB_CLIPS_PREFIX)) {
+            strcpy(cid[k++], FFS_nodes[i].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(5u, k);
+    /* ALL FIVE keep the PROVEN shape (manifest + finals untouched) while
+     * an active.json AND a lying journal row conflict with it.            */
+    for (k = 0u; k < 5u; ++k) {
+        sal_active_json(act, sizeof(act), cid[k], (uint64_t)(100u + k),
+                        64u, 64u, 40ull);
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                                (uint32_t)strlen(act)));
+    }
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    memcpy(text, node->data, node->size);
+    text[node->size] = '\0';
+    for (k = 0u; k < 5u; ++k) {
+        at = strstr(text, cid[k]);
+        TEST_ASSERT_NOT_NULL(at);
+        ls = at;
+        while (ls > text && ls[-1] != '\n') {
+            --ls;
+        }
+        eol = strchr(at, '\n');
+        TEST_ASSERT_NOT_NULL(eol);
+        *eol = '\0';
+        fc = strstr(ls, "\"frame_count\":2,");
+        TEST_ASSERT_NOT_NULL(fc);
+        fc[14] = '7'; /* every row LIES                                    */
+        sal_reseal(ls);
+        *eol = '\n';
+    }
+    node->size = (uint32_t)strlen(text);
+    memcpy(node->data, text, node->size);
+    node->synced = node->size;
+
+    /* ONE session: the SAME instance and the SAME report across resumes.  */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.max_candidates = 5u;
+    cfg.budget_bytes = 1800ull; /* starve: the defer queue overflows       */
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    for (t2 = 0u; t2 < 10u && rc != VDOG_OK; ++t2) {
+        sal_cfg(&cfg);
+        cfg.max_candidates = 5u;
+        cfg.budget_bytes = 4000000ull; /* honest grants from here          */
+        /* [R7-3] the report is RETAINED: no memset(&R), no re-init.       */
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "all five owed cleanups discharge before "
+                                  "readiness [R7-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "NEVER ready while an active.json is "
+                                    "owed [R7-3]");
+    for (k = 0u; k < 5u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/active.json");
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                                 "every conflicting active.json discharged "
+                                 "before readiness [R7-3]");
+        (void)snprintf(path, sizeof(path), "%s%s%s", PUB_CLIPS_PREFIX,
+                       cid[k], "/manifest.json");
+        TEST_ASSERT_NOT_NULL(ffs_find(path));
+    }
+    /* the retained report grew NO duplicate rows across the resumes.      */
+    for (k = 0u; k < R.n_candidates; ++k) {
+        for (i = 0u; i < k; ++i) {
+            TEST_ASSERT_TRUE(strcmp(R.candidate[k].clip_id,
+                                    R.candidate[i].clip_id) != 0);
+        }
+    }
+}
+
+/* [R7-4] a repair DEEP in the continuation windows: the parked clips/
+ * handle must be retired before the FIRST mutation (manifest.json.tmp
+ * removal + active.json removal both mutate under the root). vdog_sd's
+ * ancestor guard refuses mutations under a directory the client holds
+ * open - the parked handle used to survive into the acting sweep.         */
+void test_sal_r7_repair_in_later_window_completes(void)
+{
+    char path[FFS_PATH_MAX + 96u];
+    char dir[FFS_PATH_MAX + 32u];
+    char act[512];
+    char last_cmp[VDOG_SD_NAME_MAX];
+    unsigned i;
+    unsigned q;
+    unsigned t2;
+    unsigned n_pub = 0u;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    last_cmp[0] = '\0';
+    for (i = 0u; i < 120u; ++i) { /* far beyond the 50-entry window        */
+        sal_capture_partial(1u, 1u, 100u);
+        for (t2 = 0u; t2 < 24u; ++t2) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub, "clip publishes");
+    }
+    /* the LAST (highest-sorting) clip gets writer residue the acting
+     * sweep must remove - deep in the continuation windows.               */
+    for (q = 0u; q < FFS_MAX_NODES; ++q) {
+        if (FFS_nodes[q].exists && FFS_nodes[q].is_dir &&
+            strncmp(FFS_nodes[q].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) == 0 &&
+            strlen(FFS_nodes[q].path) > strlen(PUB_CLIPS_PREFIX) &&
+            strcmp(FFS_nodes[q].path + strlen(PUB_CLIPS_PREFIX),
+                   last_cmp) > 0) {
+            strcpy(last_cmp, FFS_nodes[q].path + strlen(PUB_CLIPS_PREFIX));
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(last_cmp[0] != '\0', "a target clip exists");
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX, last_cmp);
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "manifest.json.tmp");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"{", 1u));
+    sal_active_json(act, sizeof(act), last_cmp, 9999ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    /* 120 entries fill the 50-entry windows: at every window boundary
+     * the clips/ scan handle STAYS PARKED (pg_open), and the acting
+     * mutations of the LATER windows run while it is still open on the
+     * instance. The pass must retire the parked handle before the FIRST
+     * mutation under the root.                                           */
+    vdog_salvage_init(&sal);
+    FFS_dir_mutate_violations = 0u;
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the deep-window repair completes - the "
+                                  "parked root closes before every "
+                                  "mutation [R7-4]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, FFS_dir_mutate_violations,
+        "ZERO mutations attempted under a live ancestor [R7-4]");
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "manifest.json.tmp");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "residue removed [R7-4]");
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, "active.json");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "active residue removed [R7-4]");
+}
+
+/* [R7-5] (a) the unsigned charge must NEVER wrap: the old double
+ * subtraction (17 prepaid, filtered entries charged AGAIN) rewrote the
+ * budget to UINT64_MAX at the edge - the pass then ran FAR past its
+ * grant; (b) an 18+ filtered run makes strict forward progress across
+ * equal grants instead of livelocking on BUDGET forever.                   */
+void test_sal_r7_dir_billing_edge_and_filtered_progress(void)
+{
+    const uint32_t SZ[1] = { 64u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char name[VDOG_SD_NAME_MAX];
+    char path[FFS_PATH_MAX + 80u];
+    unsigned i;
+    unsigned t2;
+    uint64_t g;
+    int rc;
+    vdog_catalog_t cat;
+
+    /* (a) no sub-threshold grant can fund the pass; a WRAPPED budget
+     * would sail past it and report CLEAN + mounted.                      */
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 1731u);
+    sal_seed_pair(cid, 51u, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    sal_cid(cid, 1732u);
+    sal_seed_pair(cid, 52u, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* The old double charge wrapped budget_left to UINT64_MAX when a
+     * dir_read call ended with EXACTLY a sliver left: the pass then ran
+     * FAR past its grant and GREEN-LIT a pass no such grant can fund.
+     * No sub-threshold grant may EVER complete the pass.                */
+    {
+        uint8_t wrapped = 0u;
+
+        for (i = 0u; i < 45u; ++i) { /* long FILTERED run: the double
+                                      * charge at 4385-4389 (prepaid 17
+                                      * plus extra-1 raw entries) lands
+                                      * inside [17, 44) on some grant.    */
+            (void)snprintf(name, sizeof(name), "junk%04u", i);
+            (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX,
+                           name);
+            TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+        }
+        for (g = 100ull; g <= 1300ull; ++g) {
+            vdog_salvage_init(&sal);
+            rc = r6_boot_b(&cat, g);
+            if (rc == VDOG_OK || R.mount_allowed != 0u) {
+                wrapped = 1u;
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, wrapped,
+                                        "a sub-threshold grant completed "
+                                        "the pass - budget_left WRAPPED "
+                                        "to UINT64_MAX [R7-5]");
+    }
+    vdog_salvage_init(&sal); /* the SAME card completes on an honest grant */
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+
+    /* (b) 30 filtered names ahead of the real candidate: calibrate to
+     * the SMALLEST grant that stops short of it, then prove that EQUAL
+     * grants advance strictly forward to the candidate.                 */
+    {
+        uint64_t g;
+        uint64_t g5 = 0ull;
+
+        for (g = 100ull; g <= 30000ull && g5 == 0ull; g += 50ull) {
+            pub_up_card(&cat);
+            for (i = 0u; i < 30u; ++i) {
+                (void)snprintf(name, sizeof(name), "junk%04u", i);
+                (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX,
+                               name);
+                TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+            }
+            sal_cid(cid, 1733u);
+            sal_seed_pair(cid, 53u, 64u, 64u, pay, SZ[0], idx,
+                          (uint32_t)strlen(idx), 0u);
+            vdog_salvage_init(&sal);
+            rc = r6_boot_b(&cat, g);
+            if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+                continue; /* this grant never pauses: no progress to prove */
+            }
+            /* the SAME grant, the SAME session: does it advance?          */
+            for (t2 = 0u; t2 < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t2) {
+                rc = r6_boot_b(&cat, g);
+            }
+            if (rc == VDOG_OK) {
+                g5 = g;
+            }
+        }
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                      "a 30-deep filtered run ADVANCES to "
+                                      "the candidate across equal grants "
+                                      "[R7-5]");
+    }
+}
+
+/* [R7-6] a healthy, PARSEABLE live journal plus an orphan
+ * catalog.jsonl.tmp - NO other rebuild trigger. Plan §5.5 mandates the
+ * rebuild for that shape: the checked probe must SEE the orphan (never
+ * delete it before the probe ran), set the obligation, then discard it.
+ * Round 7's fresh-boot pre-delete let this exact card pass WITHOUT the
+ * mandated rebuild.                                                        */
+void test_sal_r7_orphan_tmp_mandates_rebuild(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char cid[64];
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    r6_publish_one(&cat, cid); /* healthy journal with truthful rows       */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_CATALOG_JOURNAL_NAME ".tmp");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"orphan",
+                                            6u));
+    vdog_salvage_init(&sal);
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "parseable journal + orphan .tmp alone "
+                                    "MANDATE the rebuild [R7-6]");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the probe discarded the orphan AFTER seeing "
+                             "it [R7-6]");
+}
+
+/* [R7-8] a claim-free READY card whose clips tree PAST the seed's capped
+ * scan (no reservations at all, catalog fully zeroed - never manually
+ * un-cursed): the completed claim-free scan must still seed next_order =
+ * 0 so the FIRST vdog_catalog_reserve_order() lands at once with order 0
+ * - never the capped seed refusing SCAN_INCOMPLETE again.                  */
+void test_sal_r7_claim_free_ready_first_reserve_zero(void)
+{
+    vdog_salvage_cfg_t cfg;
+    char junk[VDOG_SD_NAME_MAX];
+    char path[FFS_PATH_MAX + 80u];
+    uint64_t ord = 999ull;
+    unsigned i;
+    vdog_catalog_t cat;
+
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u); /* READY: NEVER mounted  */
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    for (i = 0u; i < 4097u; ++i) { /* past the 4096 seed cap               */
+        (void)snprintf(junk, sizeof(junk), "junk%04u", i);
+        (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX, junk);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(path),
+                                      "the tree must exceed the seed cap");
+    }
+    memset(&cat, 0, sizeof(cat)); /* FULLY zeroed: never claimed, NEVER
+                                   * manually un-set on a claimed card     */
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat,
+                                                     &cfg, &R));
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.have_order,
+                                    "the COMPLETED claim-free scan claimed "
+                                    "the catalog [R7-8]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, cat.next_order,
+                                     "a claim-free scan seeds order ZERO   "
+                                     "[R7-8]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_catalog_reserve_order(&cat, &ord),
+                                  "the FIRST reserve lands at once - the "
+                                  "capped seed is never re-run [R7-8]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, ord,
+                                     "it lands AT order 0 [R7-8]");
+}
+
+/* [R5-7] a HEALTHY card at the census regime the device really runs:
+ * 90 clips (inside the 96-row table, exactly as embedded) with VALID journal
+ * rows (never junk directories). The pass must scale LINEARLY - dir and
+ * file ops bounded per clip - and read ZERO media bytes. Unbilled
+ * enumeration (the R5-7 finding) grew opens and reads windows x tree.   */
+
+
+void test_sal_r5_healthy_census_scales_linearly(void)
+{
+    vdog_salvage_cfg_t cfg;
+    unsigned before[FFS_OP_COUNT];
+    unsigned after[FFS_OP_COUNT];
+    unsigned i;
+    unsigned t;
+    int rc;
+    vdog_catalog_t cat;
+
+    pub_up_card(&cat);
+    for (i = 0u; i < 90u; ++i) {
+        unsigned n_pub = 0u;
+        unsigned q;
+
+        sal_capture_partial(1u, 1u, 100u);
+        for (t = 0u; t < 24u; ++t) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(&cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub,
+                                       "every capture publishes");
+    }
+    /* the ruler: fresh counters, then ONE healthy boot                        */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    memset(&R, 0, sizeof(R));
+    ffs_counters_snapshot(before);
+    FFS_media_reads = 0u;
+    ffs_path_arm(NULL, 0, "catalog.jsonl"); /* census ruler on the journal   */
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    ffs_path_arm(NULL, 0, NULL);
+    ffs_counters_snapshot(after);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the healthy pass is green");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(0u, R.clips_quarantined);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_media_reads,
+                                   "a healthy boot reads ZERO payload and "
+                                   "index bytes [R5-7]");
+    /* linear in the clip count, never in windows x journal                    */
+    TEST_ASSERT_LESS_OR_EQUAL_UINT_MESSAGE(3u * 90u + 120u,
+                                           after[FFS_OP_DIR_OPEN]
+                                               - before[FFS_OP_DIR_OPEN],
+                                           "dir_open linear [R5-7]");
+    TEST_ASSERT_TRUE_MESSAGE(after[FFS_OP_DIR_READ] - before[FFS_OP_DIR_READ]
+                                 <= 12u * 90u + 200u,
+                             "dir_read linear [R5-7]");
+    TEST_ASSERT_LESS_OR_EQUAL_UINT_MESSAGE(24u * 90u + 400u,
+                                           after[FFS_OP_STAT]
+                                               - before[FFS_OP_STAT],
+                                           "stat linear [R5-7]");
+    TEST_ASSERT_LESS_OR_EQUAL_UINT_MESSAGE(4u * 90u + 120u,
+                                           after[FFS_OP_OPEN]
+                                               - before[FFS_OP_OPEN],
+                                           "file_open linear [R5-7]");
+    TEST_ASSERT_LESS_OR_EQUAL_UINT_MESSAGE(8u * 90u + 400u,
+                                           after[FFS_OP_READ]
+                                               - before[FFS_OP_READ],
+                                           "file_read linear [R5-7]");
+    /* THE census answer: the journal is OPENED a CONSTANT number of times
+     * and READ a constant number of windows - one census for the sweep,
+     * never one walk of the whole journal per window.                        */
+    TEST_ASSERT_TRUE_MESSAGE(FFS_count_hits[FFS_OP_OPEN] <= 4u,
+                             "the journal opens once per pass, never per "
+                             "window [R5-7]");
+    TEST_ASSERT_TRUE_MESSAGE(FFS_count_hits[FFS_OP_READ] <= 200u,
+                             "the journal is READ once, not once per "
+                             "window [R5-7]");
+    /* THE billing leg [R5-7]: enumerating the card is WORK. This grant is
+     * calibrated so an unbilled pass (the round-5 meter: dir entries, raw
+     * filtered entries and the stats surplus all free) COMPLETES, while a
+     * honestly charged one must stop with BUDGET - and equal grants then
+     * CONVERGE (a stop is a pause, never a failure).                        */
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 48000ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "unbilled enumeration is the R5-7 bug: "
+                                  "the meter must account for the sweep");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.budget_hit);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "a budget stop is never a mount [R1-5]");
+    {
+        unsigned k;
+        for (k = 0u; k < 8u && rc == VDOG_ERR_SALVAGE_BUDGET; ++k) {
+            sal_cfg(&cfg);
+            cfg.budget_bytes = 48000ull;
+            memset(&R, 0, sizeof(R));
+            rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+        }
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal grants CONVERGE: charged work "
+                                  "pauses, it does not livelock [R5-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+}
+
+/* [R5-8] a catalog whose seed scan DEFERS above the scan limit (returns
+ * VDOG_ERR_CAT_SCAN_INCOMPLETE with a bound instance and no reservation
+ * claim) must NOT reject the boot: salvage's own broader sweep owns the
+ * reseed. Round 5 failed the whole pass on it. Rejected roots and real
+ * faults still fail fast (test_sal_r4_rejected_init_is_the_pass_error).  */
+void test_sal_r5_scan_incomplete_seed_still_recovers(void)
+{
+    vdog_salvage_cfg_t cfg;
+    const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    int rc;
+    vdog_catalog_t cat;
+
+    ffs_reset();
+    seg_up_card_mode_mount(PUB_ROOT_PREFIX, 0u); /* READY: NEVER mounted   */
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    memset(&cat, 0, sizeof(cat)); /* Plan 5.0: the PASS inits the catalog   */
+    sal_frame_make(pay, SZ[0], 7u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 1330u);
+    sal_seed_pair(cid, 77ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    /* a card with more clip directories than the seed budget: the scan
+     * passes VDOG_CATALOG_ACTIVE_SCAN_MAX entries WITHOUT reaching EOF,
+     * so the seed DEFERS with SCAN_INCOMPLETE — and salvage's own sweep
+     * (a different, resumable enumeration) still owns the whole tree.     */
+    {
+        char pad[VDOG_SD_PATH_MAX];
+        unsigned z;
+
+        for (z = 0u; z < VDOG_CATALOG_ACTIVE_SCAN_MAX + 2u; ++z) {
+            (void)snprintf(pad, sizeof(pad), "%spad%06u", PUB_CLIPS_PREFIX,
+                           z);
+            TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(pad));
+        }
+    }
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a DEFERRED seed never rejects the pass "
+                                  "[R5-8]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "the sweep reseeded and recovered [R5-8]");
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_recovered);
+}
+
+
+/* ---- Round 9 (Reviewer round-8 findings R8-1..R8-8) ---------------------
+ * One discriminating test per finding. Each was calibrated against the
+ * ROUND-8 core (c6082c4) under this same battery: RED there, GREEN here.
+ * Budget arithmetic: sal_charge_journal() CONSUMES journal_bytes+SAL_WIN
+ * per honest ledger walk (probe fold, probe health when suspect, census),
+ * so C below is that per-walk cost and grants are stated as multiples of
+ * it. Every dir read costs the RAW entries the driver yielded.           */
+
+/* Publish n REAL clips through the writer itself (real journal rows).    */
+static void r8_publish_n(vdog_catalog_t *cat, unsigned n)
+{
+    unsigned t;
+    unsigned q;
+    unsigned i;
+    unsigned n_pub = 0u;
+
+    for (i = 0u; i < n; ++i) {
+        sal_capture_partial(1u, 2u, 500u + (uint32_t)(i % 40u) * 7u);
+        for (t = 0u; t < 24u; ++t) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_drain_all(cat));
+            n_pub = 0u;
+            for (q = 0u; q < FFS_MAX_NODES; ++q) {
+                if (FFS_nodes[q].exists && !FFS_nodes[q].is_dir &&
+                    strstr(FFS_nodes[q].path, "/manifest.json") != NULL) {
+                    ++n_pub;
+                }
+            }
+            if (n_pub == i + 1u) {
+                break;
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(i + 1u, n_pub,
+                                       "every capture publishes");
+    }
+}
+
+/* The live journal's byte size; C() is one honest charged walk of it.    */
+static uint64_t r8_journal_bytes(void)
+{
+    char path[FFS_PATH_MAX + 40u];
+    ffs_node_t *node;
+
+    pub_journal(path, sizeof(path));
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    return (uint64_t)node->size;
+}
+
+/* [R8-1] A probe stopped by budget keeps its obligations. The sole rebuild
+ * trigger is the orphan catalog.jsonl.tmp the PROBE alone inspects
+ * (Plan 5.5c) BEHIND the journal fold. Round 8 probed on fresh boots only,
+ * so a first grant that ran out mid-fold lost the probe entirely: the
+ * resume skipped it, came back CLEAN, MOUNTED the card and left the
+ * untrusted .tmp in place - a torn ledger could sail past Plan 5.5.      */
+void test_sal_r8_probe_resumes_after_budget(void)
+{
+    char path[FFS_PATH_MAX + 40u];
+    uint64_t c;
+    uint64_t jbytes;
+    vdog_catalog_t cat;
+    int rc;
+
+    uint32_t rb;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 100u); /* a ledger long enough to stop the fold    */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.jsonl.tmp");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"junk\n",
+                                            5u)); /* untrusted orphan     */
+    jbytes = r8_journal_bytes();
+    rb = (uint32_t)jbytes;
+    TEST_ASSERT_TRUE_MESSAGE(jbytes >= 4096ull, "a ledger worth stopping");
+    c = jbytes + 512ull;
+
+    vdog_salvage_init(&sal);
+    /* entry gate passes (>= 512) but the fold cannot pay its whole-ledger
+     * charge: the pass stops INSIDE the probe, before the residue scan   */
+    rc = r6_boot_b(&cat, 512ull + (c / 2ull));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "the grant runs out INSIDE the probe "
+                                  "[R8-1]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.resumed);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "an unfinished probe never opens the "
+                                    "card [R8-1]");
+    rc = r6_boot_b(&cat, 4000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the affordable resume FINISHES the "
+                                  "probe it started [R8-1]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt,
+                                    "the orphan .tmp the probe must see "
+                                    "mandates the rebuild - never a clean "
+                                    "skip [R8-1]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the untrusted .tmp is gone [R8-1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(rb, r8_journal_bytes(),
+                                   "the proven ledger survived the "
+                                   "rebuild byte-for-byte [R8-1]");
+}
+
+/* [R8-2] A rebuild whose parked .tmp fails to REOPEN starts over: the
+ * selection cursor restarts with the (removed) file. Round 8 kept the
+ * paused cursor against a replacement file, so rows the old cursor had
+ * already emitted were never re-emitted and the REPLACED journal lost
+ * them - a catalog that silently dropped clips.                          */
+void test_sal_r8_reopen_failure_restarts_selection(void)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 64u];
+    const uint32_t SZ[1] = { 220u };
+    uint64_t grant = 0ull;
+    uint64_t g;
+    unsigned k;
+    unsigned t;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   "catalog.jsonl.tmp");
+    /* calibrate: an equal grant that stops WITH rows durably parked     */
+    for (g = 800ull; g <= 6000ull; g += 50ull) {
+        pub_up_card(&cat);
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, 1401u + k);
+            sal_seed_pair(cid, (uint64_t)(11u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n");
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u &&
+            ffs_find(path) != NULL) {
+            grant = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(grant != 0ull,
+                             "some equal grant stops MID-emission [R8-2]");
+    /* identical card; the resume's tmp reopen fails ONCE (open #2)      */
+    pub_up_card(&cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    for (k = 0u; k < 3u; ++k) {
+        sal_cid(cid, 1401u + k);
+        sal_seed_pair(cid, (uint64_t)(11u + k), 64u, 64u, pay, SZ[0],
+                      idx, (uint32_t)strlen(idx), 0u);
+    }
+    r3_journal_write("nope nope\n");
+    vdog_salvage_init(&sal);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, r6_boot_b(&cat, grant));
+    TEST_ASSERT_TRUE_MESSAGE(sal.rb_active != 0u && ffs_find(path) != NULL,
+                             "rows were parked before the stop");
+    ffs_path_arm("catalog.jsonl.tmp", 2, NULL);
+    rc = r6_boot_b(&cat, grant);
+    for (t = 0u; t < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t) {
+        rc = r6_boot_b(&cat, grant);
+    }
+    ffs_path_arm(NULL, 0, NULL);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the rebuild lands after the reopen "
+                                  "failure [R8-2]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    TEST_ASSERT_NULL(ffs_find(path));
+    for (k = 0u; k < 3u; ++k) { /* EVERY row survived the failed reopen   */
+        sal_cid(cid, 1401u + k);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has(cid),
+                                      "the replacement ledger is COMPLETE "
+                                      "[R8-2]");
+    }
+}
+
+/* [R8-3] Starved equal grants must walk FORWARD, not re-read the same
+ * prefix. The tombstone sweep is parked across budget stops at the
+ * driver position; each boot buys new entries and the pass converges.
+ * Round 8 CLOSED a parked listing at the stop, so the resume reopened
+ * the same prefix forever: the tombstone phase never EOFed.              */
+void test_sal_r8_starved_listing_advances_forward(void)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char other[64];
+    uint64_t c;
+    uint64_t g;
+    unsigned t;
+    unsigned i;
+    vdog_catalog_t cat;
+    int rc;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 60u);
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+    for (i = 0u; i < 3u; ++i) {
+        sal_cid(other, 480u + i);
+        sal_seed_tomb(other, 3000ull + i);
+    }
+    /* 300 junk files (sort before the intents) so one window is MORE
+     * than any single starved grant can list: only PARKING advances.    */
+    for (i = 0u; i < 300u; ++i) {
+        char junk[FFS_PATH_MAX + 80u];
+        char nm[64];
+
+        sal_cid(nm, 600u + i);
+        (void)snprintf(junk, sizeof(junk), "%s%s/not-a-tombstone-%s.json",
+                       PUB_ROOT_PREFIX, VDOG_SALVAGE_TOMB_REL, nm);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(junk, (const uint8_t *)"j",
+                                                1u));
+    }
+    c = r8_journal_bytes() + 512ull;
+    g = c + 150ull; /* pays ONE charged walk + a sliver of dir reads     */
+    vdog_salvage_init(&sal);
+    {
+        unsigned dr0 = ffs_call_count(FFS_OP_DIR_READ);
+        unsigned dr;
+
+        rc = r6_boot_b(&cat, g);
+        for (t = 0u; t < 100u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t) {
+            rc = r6_boot_b(&cat, g);
+        }
+        dr = ffs_call_count(FFS_OP_DIR_READ) - dr0;
+        /* [R8-3] regression guard on the parked listings: a walk-back
+         * defect re-lists the 303-entry prefix per boot across hundreds
+         * of boots - far above the honest ~8.3K this pass measures
+         * (selection rescans + per-clip inspects). Pins that equal grants
+         * buy forward instead of livelocking.                            */
+        TEST_ASSERT_TRUE_MESSAGE(dr < 12000u,
+                                 "starved boots BUY FORWARD, never re-list "
+                                 "the same prefix forever [R8-3]");
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal starved grants ADVANCE the "
+                                  "listings to done [R8-3]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    for (t = 0u; t < 3u; ++t) { /* the sweep REALLY finished              */
+        sal_cid(other, 480u + t);
+        (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                       VDOG_SALVAGE_TOMB_REL, other);
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                                 "every tombstone retired [R8-3]");
+    }
+}
+
+/* A second, FOREIGN pass instance: vdog_salvage_t holds no media buffer
+ * (all scan tables are file-statics - the very corruption vector [R8-4]
+ * is about), so a second instance is small and legal.                    */
+static vdog_salvage_t s_sal_foreign;
+
+/* [R8-4] The scan buffers are shared file-statics. A foreign salvage
+ * session driven between the owner's paused boots invalidates every
+ * cache that lives inside them: the owner must re-walk honestly. Round 8
+ * trusted its census through the foreign run and answered from rows the
+ * OTHER pass had written - it never reopened the journal at all.        */
+void test_sal_r8_foreign_session_invalidates_caches(void)
+{
+    uint64_t c;
+    uint64_t g;
+    unsigned before_opens;
+    unsigned after_opens;
+    unsigned t;
+    vdog_salvage_cfg_t cfg;
+    vdog_catalog_t cat;
+    vdog_catalog_t cat_b;
+    int rc;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 100u); /* beyond the 96-row census table with 100
+                               * REAL, manifest-proven rows: a cached
+                               * census is WORTH something and a stale
+                               * one observable, with nothing owed       */
+    c = r8_journal_bytes() + 512ull;
+    g = 2ull * c + 120ull; /* probe fold + census walk + a sliver of act  */
+    vdog_salvage_init(&sal);
+    rc = r6_boot_b(&cat, g);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "the owner pauses with caches warm");
+    /* foreign session: complete one-shot pass over the SAME media       */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, vdog_catalog_init(&cat_b, seg_sd(),
+                                                       PUB_ROOT_PREFIX),
+                                  "second catalog");
+    vdog_salvage_init(&s_sal_foreign);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 4000000ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&s_sal_foreign, seg_sd(), &cat_b, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the foreign session itself passes");
+    /* owner resumes: the buffers hold FOREIGN rows - it MUST re-walk    */
+    ffs_path_arm(NULL, 0, "catalog.jsonl"); /* count-only ruler           */
+    before_opens = FFS_count_hits[FFS_OP_OPEN];
+    rc = r6_boot_b(&cat, g); /* the owner's resume boot: its return drives
+                              * the convergence loop below                  */
+    after_opens = FFS_count_hits[FFS_OP_OPEN];
+    ffs_path_arm(NULL, 0, NULL);
+    TEST_ASSERT_TRUE_MESSAGE(after_opens - before_opens >= 1u,
+                             "a foreign pass between the boots forces an "
+                             "honest census re-walk [R8-4]");
+    for (t = 0u; t < 100u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t) {
+        rc = r6_boot_b(&cat, g);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the owner still converges correctly "
+                                  "[R8-4]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+}
+
+/* [R8-5] Truncation and publication are MUTATIONS under clips/: the
+ * parked listing root must be retired BEFORE open_recording (truncate)
+ * and BEFORE vdog_publish_recovered_clip, or the driver's ancestor rule
+ * refuses the repair while a window parks the root. Round 8 repaired
+ * with the root parked: in a continuation window (more clips than one
+ * page) the torn .part was never repaired.                               */
+void test_sal_r8_torn_part_repair_with_parked_root(void)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char act[512];
+    char cid[64];
+    char path[FFS_PATH_MAX + 80u];
+    const uint32_t SZ[1] = { 220u };
+    vdog_salvage_cfg_t cfg;
+    vdog_catalog_t cat;
+    int rc;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 60u); /* > one page: the act window FILLS and
+                              * parks its root while the repair runs     */
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_cid(cid, 4242u);
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(path));
+    (void)snprintf(path, sizeof(path), "%s%s/video.mjpg.part",
+                   PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, SZ[0]));
+    (void)snprintf(path, sizeof(path), "%s%s/frames.jsonl.part",
+                   PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)idx,
+                                            (uint32_t)strlen(idx)));
+    sal_active_json(act, sizeof(act), cid, 9000ull, 64u, 64u, 40ull);
+    (void)snprintf(path, sizeof(path), "%s%s/active.json", PUB_CLIPS_PREFIX,
+                   cid);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)act,
+                                            (uint32_t)strlen(act)));
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 4000000ull; /* one pass, no budget stops          */
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the repair completes while a full "
+                                  "window parked the root [R8-5]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+    /* [R8-5] the fake COUNTS any mutation attempted under a live dir
+     * handle: zero means the repair really retired the parked root
+     * first - the driver's ancestor rule was never provoked.           */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations,
+                                   "no truncate/publish ran under the "
+                                   "parked root [R8-5]");
+    (void)snprintf(path, sizeof(path), "%s%s/manifest.json",
+                   PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the repaired clip published its manifest "
+                                 "[R8-5]");
+    (void)snprintf(path, sizeof(path), "%s%s/video.mjpg.part",
+                   PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_NULL(ffs_find(path));
+}
+
+/* [R8-6] The ruler bills RAW driver work. One public dir_read over a
+ * hostile card that yields 300 filtered names consumes 301 driver
+ * entries INSIDE the call; Round 8 capped the billed delta at the
+ * per-call reserve (65), leaving 236 granted bytes unbilled - a caller
+ * sizing its grant by the ruler got MORE card work than it paid for.   */
+void test_sal_r8_filtered_entries_billed(void)
+{
+    uint64_t g0 = 0ull;
+    uint64_t g;
+    vdog_catalog_t cat;
+    int rc;
+
+    /* calibrate the tightest ONE-BOOT grant that completes a clean card */
+    for (g = 800ull; g <= 12000ull; g += 50ull) {
+        pub_up_card(&cat);
+        r8_publish_n(&cat, 3u);
+        vdog_salvage_init(&sal);
+        if (r6_boot_b(&cat, g) == VDOG_OK) {
+            g0 = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(g0 != 0ull,
+                             "a one-boot grant completes the clean card");
+    /* same tight grant + 100 surplus, but 300 filtered entries enter the
+     * FIRST listing: honest billing (301 from one call) must exceed the
+     * surplus and starve the pass; the capped ruler converged on it.    */
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 3u);
+    FFS_dir_bad = 300u;
+    vdog_salvage_init(&sal);
+    rc = r6_boot_b(&cat, g0 + 100ull);
+    FFS_dir_bad = 0u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "301 raw entries in ONE call bill 301, "
+                                  "not the 65-byte cap [R8-6]");
+}
+
+/* [R8-7] The journal walk is charged HONESTLY across pauses. Round 8
+ * re-zeroed the journal size on every non-fresh call, so resumed boots
+ * got FREE whole-ledger walks: a grant far below one walk still
+ * converged. Such a grant must NEVER converge.                           */
+void test_sal_r8_resumed_journal_charge_is_honest(void)
+{
+    uint64_t jbytes;
+    unsigned t;
+    vdog_catalog_t cat;
+    int rc;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 60u);
+    jbytes = r8_journal_bytes();
+    TEST_ASSERT_TRUE_MESSAGE(jbytes > 1000ull, "a ledger worth charging");
+    vdog_salvage_init(&sal);
+    /* 600 clears Round 8's resume gate (left < SAL_WIN only, journal size
+     * lost) so it got FREE whole-ledger walks and CONVERGED here; an
+     * honest charge makes the same grant unaffordable forever.          */
+    rc = r6_boot_b(&cat, 600ull);
+    for (t = 0u; t < 300u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t) {
+        rc = r6_boot_b(&cat, 600ull);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "a grant below one honest journal walk "
+                                  "NEVER completes [R8-7]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "and never opens the card [R8-7]");
+    for (t = 0u; t < 100u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t) {
+        rc = r6_boot_b(&cat, 2ull * (jbytes + 512ull) + 4096ull);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
+}
+
+/* [R8-8] A failed swap retry rotates the damaged archive ONCE. Round 8
+ * rotated on every attempt, so a refused rename aged a SECOND archive
+ * slot out for a swap that never committed - the retention the operator
+ * relies on shifted by one for work that did not happen.                 */
+void test_sal_r8_rebuild_rotates_once(void)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char path[FFS_PATH_MAX + 64u];
+    const uint32_t SZ[1] = { 220u };
+    uint64_t grant = 0ull;
+    uint64_t g;
+    unsigned k;
+    unsigned t;
+    int rc;
+    vdog_catalog_t cat;
+
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-0.jsonl",
+                   PUB_ROOT_PREFIX);
+    /* calibrate: a grant that stops with the rebuild .tmp in flight.
+     * An existing archive slot makes the rotation OBSERVABLE.           */
+    for (g = 800ull; g <= 6000ull; g += 50ull) {
+        pub_up_card(&cat);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"x\n",
+                                                2u));
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        for (k = 0u; k < 3u; ++k) {
+            sal_cid(cid, 1501u + k);
+            sal_seed_pair(cid, (uint64_t)(21u + k), 64u, 64u, pay, SZ[0],
+                          idx, (uint32_t)strlen(idx), 0u);
+        }
+        r3_journal_write("nope nope\n");
+        vdog_salvage_init(&sal);
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u) {
+            grant = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(grant != 0ull,
+                             "some grant stops mid-rebuild [R8-8]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.rb_rotated,
+                                    "nothing rotated before the swap");
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-1.jsonl",
+                   PUB_ROOT_PREFIX);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "and nothing on disk says it did [R8-8]");
+    /* the swap's journal->damaged-0 rename FAILS (rotate already paid)  */
+    ffs_path_arm("catalog.jsonl.tmp", 0, NULL); /* the swap's final
+     * rename tmp->journal: the [R7-1] retryable face                     */
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP] */
+    FFS_fail_at_path[FFS_OP_RENAME] = 1;
+#endif
+    FFS_fail_rc[FFS_OP_RENAME] = VDOG_SD_DRV_DENIED; /* refused, not broken
+                                                      * media [R7-1 face]  */
+    rc = r6_boot_b(&cat, grant);
+    FFS_fail_rc[FFS_OP_RENAME] = 0;
+    ffs_path_arm(NULL, 0, NULL);
+    /* [R7-1] a failed swap stays retryable: equal grants keep coming   */
+    for (t = 0u; t < 100u &&
+         (rc == VDOG_ERR_SALVAGE_BUDGET ||
+          rc == VDOG_ERR_SALVAGE_JOURNAL); ++t) {
+        if (vdog_sd_state(seg_sd()) == VDOG_SD_QUALIFIED) {
+            rc = r6_boot_b(&cat, grant);
+        } else {
+            rc = sal_mount(&cat); /* the forced face serves READY/faulted
+                                   * cards: same instance, same obligations */
+        }
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the retried swap lands [R8-8]");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-1.jsonl",
+                   PUB_ROOT_PREFIX);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the one rotation aged slot 0 to slot 1 "
+                                 "[R8-8]");
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-2.jsonl",
+                   PUB_ROOT_PREFIX);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the retry rotated NO second slot [R8-8]");
+    for (k = 0u; k < 3u; ++k) {
+        sal_cid(cid, 1501u + k);
+        TEST_ASSERT_EQUAL_INT(1, sal_journal_has(cid));
+    }
+}

@@ -36,11 +36,23 @@
                             * link fits 320 KB internal DRAM [nodes carry
                             * a FFS_FILE_CAP data[] each]               */
 #else
-#define FFS_MAX_NODES 64u /* the host build has no DRAM budget, and the
-                           * §6.2 soak + the catalog batteries need real
-                           * headroom to exercise eviction/aging         */
+#define FFS_MAX_NODES 4300u /* the host build has no DRAM budget; the
+                           * soak, the catalog batteries AND the [R4-2]
+                           * 1025-clip rebuild need real headroom      */
 #endif
+#ifdef ESP_PLATFORM
+#define FFS_FILE_CAP  4096u /* the xtensa test-app is BUILD-only [M6] (the
+                             * battery runs on the host), and every file any
+                             * suite writes on that path is <= 2 KB, so the
+                             * per-node data[] stays at HALF the host cap —
+                             * FFS_nodes is the DRAM the xtensa link is
+                             * measured against, and Stage 1.7 needs the node
+                             * COUNT (a clips/ tree of candidates) more than
+                             * it needs the width. Host keeps 8192 for the
+                             * §6.2 soak.                                   */
+#else
 #define FFS_FILE_CAP  8192u /* test payload sizes stay far below this  */
+#endif
 /* The ONE oversized file the host soak needs (a 1000-line catalog
  * journal is ~200 KB, far past FFS_FILE_CAP). It lives in a host-only
  * arena — the embedded test-app is build-only and must stay inside the
@@ -64,6 +76,7 @@ typedef enum {
 
 typedef struct {
     char path[FFS_PATH_MAX];
+    uint16_t plen; /* [perf] strlen(path): node_at prefilter  */
     uint8_t data[FFS_FILE_CAP];
     uint8_t *ext;      /* the host-only big-file arena (NULL = data[])     */
     uint32_t ext_cap;  /* bytes behind ext (0 when ext == NULL)             */
@@ -116,6 +129,19 @@ extern uint64_t FFS_clock_bump_us;
  * when a flush takes measurable time. */
 extern uint64_t FFS_clock_bump_every_us;
 extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
+/* [S1.7] Stage 1.7 salvage contract latches (all reset by FFS_reset). */
+extern unsigned FFS_media_opens; /* opens of video.mjpg or frames.jsonl     */
+/* [R5-6/R5-7] path-scoped fail + census hooks (host test face). */
+extern const char *FFS_fail_path;
+extern int FFS_fail_at_path[FFS_OP_COUNT];
+extern const char *FFS_count_path;
+extern unsigned FFS_count_hits[FFS_OP_COUNT];
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub);
+
+extern unsigned FFS_media_reads; /* driver reads of those paths             */
+extern unsigned FFS_dir_mutate_violations; /* rename/remove under open dir  */
+extern unsigned FFS_final_truncate_violations; /* truncate of final names   */
 extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
                                     * memory / chunking assertion)      */
 /* [M6] Embedded-DRAM recycling for the 1000-segment soak: when enabled,
