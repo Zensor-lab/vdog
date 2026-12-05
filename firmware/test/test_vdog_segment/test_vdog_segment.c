@@ -724,6 +724,14 @@ void test_sal_r8_torn_part_repair_with_parked_root(void);
 void test_sal_r8_filtered_entries_billed(void);
 void test_sal_r8_resumed_journal_charge_is_honest(void);
 void test_sal_r8_rebuild_rotates_once(void);
+void test_sal_r9_rotate_retry_keeps_slot9(void);
+void test_sal_r9_selection_reserve_boundary(void);
+void test_sal_r9_abandoned_session_releases_park(void);
+void test_sal_r9_raw_calls_fit_the_grant(void);
+void test_sal_r9_post_swap_drain_is_charged(void);
+void test_sal_r9_archive_charge_bounded(void);
+void test_sal_r9_partial_page_no_prefix_rewalk(void);
+void test_sal_r9_selection_second_stop_no_dupes(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
 void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
 void test_sal_r6_intraframe_hop_fault_fails_closed(void);
@@ -1022,12 +1030,20 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r6_rebuild_grant_parks_the_tmp)                                                   \
     X(test_sal_r8_probe_resumes_after_budget)                                                    \
     X(test_sal_r8_reopen_failure_restarts_selection)                                             \
-    X(test_sal_r8_starved_listing_advances_forward)                                              \
     X(test_sal_r8_foreign_session_invalidates_caches)                                            \
     X(test_sal_r8_torn_part_repair_with_parked_root)                                             \
     X(test_sal_r8_filtered_entries_billed)                                                       \
     X(test_sal_r8_resumed_journal_charge_is_honest)                                              \
     X(test_sal_r8_rebuild_rotates_once)                                                          \
+    X(test_sal_r8_starved_listing_advances_forward)                                                   \
+    X(test_sal_r9_partial_page_no_prefix_rewalk)                                                      \
+    X(test_sal_r9_post_swap_drain_is_charged)                                                         \
+    X(test_sal_r9_archive_charge_bounded)                                                             \
+    X(test_sal_r9_rotate_retry_keeps_slot9)                                                      \
+    X(test_sal_r9_selection_second_stop_no_dupes)                                                \
+    X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
+    X(test_sal_r9_selection_reserve_boundary)                                                   \
+    X(test_sal_r9_abandoned_session_releases_park)                                               \
     X(test_sal_r6_frame0_and_second_clip_digests_true)                                           \
     X(test_sal_r6_deferred_row_reevaluated_not_stale_ok)                                         \
     X(test_sal_r6_intraframe_hop_fault_fails_closed)                                             \

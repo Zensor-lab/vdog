@@ -94,7 +94,13 @@ typedef struct {
     vdog_salvage_report_t *rep;
     vdog_salvage_t *sal;
     uint64_t budget_left;
+    uint8_t budget_starved; /* [R9-5c] a dir_read burst outran the grant:
+                             * the pass may NOT claim convergence         */
     uint64_t journal_bytes; /* the journal's size, charged per scan [R1-12]  */
+    uint8_t jsize_valid; /* [R9-6] journal_bytes is TRUSTWORTHY: set when
+                          * something stats the journal, cleared by EVERY
+                          * journal mutation (append, health-heal, swap)
+                          * so the next scan pays the REAL bytes           */
     uint64_t durable_order; /* highest order the journal already names       */
     uint8_t have_durable;   /* durable_order has been read from the journal  */
     uint8_t have_durable_value; /* [R2-3] durable_order is a REAL claim     */
@@ -186,74 +192,108 @@ static int sal_remove_ok(vdog_sd_t *sd, const char *path)
  * filtered run can never overrun the grant within one call. The EOF call
  * pays through this same gate.                                             */
 #define SAL_RAW_RESERVE 16u
+#define SAL_PARK_PG 0u /* [R9-4] registry slots: sweep page cursor and    */
+#define SAL_PARK_RP 1u /* the selection listing (see sal_park_release)    */
 static int sal_bill_dir_read(sal_t *S, vdog_sd_dir_t *d,
                              vdog_sd_dirent_t *de, uint8_t *found)
 {
     vdog_sd_stats_t st0, st1;
-    const uint64_t reserve = 1ull + SAL_RAW_RESERVE;
-    uint64_t before, extra;
+    const uint64_t allowance = 1ull + SAL_RAW_RESERVE;
+    uint64_t billed, extra;
     int rc;
 
-    /* [R7-5] charge ACTUAL driver work ONCE, overflow- and underflow-safe:
-     * only a full reserve's worth of grant may enter the wrapper, and the
-     * bill settled after the call is the RAW entries the driver really
-     * consumed (filtered ones included) plus the EOF read - never more
-     * than what was reserved, so an unsigned subtraction can NEVER wrap.
-     * The surplus returns to the grant, so a long filtered run advances
-     * strictly forward across calls instead of livelocking on BUDGET.   */
-    if (S->budget_left < reserve) {
+    /* [R9-5] The call runs ONLY on PREPAID allowance: 1 unit for the
+     * public call itself (the EOF call included, always) plus a reserve
+     * of SAL_RAW_RESERVE raw entries the sd core may consume filtering
+     * inside this one call. A grant below the allowance can no longer
+     * enter a call that performs thousands of driver reads on credit —
+     * the post-read subtraction pinned here could not enforce the bound
+     * after the fact. Work above the prepaid reserve is still billed to
+     * the grant (saturating, never wrapping) and remains bounded per
+     * call by the sd core's own scan guard; after the settle the budget
+     * is zero and the pass stops. The unused allowance is refunded, so
+     * equal grants keep advancing forward instead of livelocking.        */
+    if (S->budget_left < allowance) {
         return VDOG_ERR_SALVAGE_BUDGET;
     }
+    S->budget_left -= allowance; /* PAID before the driver runs           */
     memset(de, 0, sizeof(*de));
     (void)vdog_sd_stats(S->sd, &st0);
     rc = vdog_sd_dir_read(S->sd, d, de, found);
     (void)vdog_sd_stats(S->sd, &st1);
-    before = S->budget_left;
     if (st1.dir_entries > st0.dir_entries) {
         extra = st1.dir_entries - st0.dir_entries;
     } else {
         extra = 0ull; /* stats never go backwards; defend the subtraction */
     }
-    /* [R8-6] bill the RAW entries the wrapper REALLY inspected, not a
-     * cap: a single public call may chew through thousands of filtered
-     * entries (vdog_sd.c bounds it at 2x4096 per handle); charging 17
-     * for that work hands out free I/O and lets one call overrun the
-     * whole grant. The reserve pre-check still bounds WHAT MAY ENTER;
-     * the settle bills what actually happened, saturating at zero so
-     * the subtraction can never wrap.                                    */
-    if (*found == 0u) {
-        if (extra < reserve) {
-            extra += 1ull; /* the EOF call is driver work too [R6-7]      */
+    /* [R9-5] The EOF call examines no entry, so the stats never count it:
+     * it pays its own unit ALWAYS, burst or not. The pre-fix gate added
+     * that unit only when the run was shorter than the reserve, so one
+     * public call ending a 17+ entry filtered run got its final driver
+     * read for free - grant-buying fewer calls than it billed. A
+     * delivered entry's own read is already inside `extra`, so the call
+     * pays its scan, plus one unit exactly when it answered EOF.        */
+    billed = extra + ((found != 0u) ? 0ull : 1ull);
+    if (billed == 0ull) {
+        billed = 1ull; /* never a free public call [R9-5]                  */
+    }
+    if (billed > allowance) {
+        /* The burst outran the prepaid allowance: bill the deficit to
+         * the grant. If the grant cannot pay it, THAT is a stop - never
+         * a silent under-bill (see budget_starved below).                */
+        uint64_t charge = billed - allowance;
+
+        if (charge > S->budget_left) {
+            /* [R9-5c] The grant could not honestly pay this call. The
+             * cap must never silently under-bill: remember it, so the
+             * pass cannot CLAIM convergence on work it did not pay for
+             * (a converged boot at an under-priced grant is exactly the
+             * grant-buys-more-than-it-billed defect).                    */
+            S->budget_left = 0u;
+            S->budget_starved = 1u;
+        } else {
+            S->budget_left -= charge;
         }
+    } else {
+        S->budget_left += allowance - billed; /* refund the unused prepaid */
     }
-    if (extra > before) {
-        extra = before; /* saturate at zero - NEVER wrap [R7-5]            */
-    }
-    S->budget_left = before - extra;
     return rc;
 }
 
 /* [R6-7] Retire the sweep's open dir cursor: ANY directory mutation (or
  * phase reset) invalidates the position it holds.                        */
+static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner);
 static void sal_page_close(sal_t *S)
 {
     if (S->sal != NULL) {
         /* [R7-5] ANY mutation under the tree can SHIFT the listing: the
          * paused ENTRY position dies with it (entries SHIFTED must be
          * re-seen, never skipped - the [R2-4] zero-skip guarantee). The
-         * position only survives a pure-budget pause.                     */
+         * position only survives a pure-budget pause. [R9-1]/[R9-2] the
+         * cached FULL PAGE too: its contents may shift under a mutation,
+         * so it may never answer an entry resume after one.               */
         S->sal->sweep_rk_valid = 0u;
         S->sal->sweep_ei = 0u;
+        S->sal->sw_pg_valid = 0u;
+        S->sal->sw_pg_n = 0u;
+        S->sal->sw_pg_total = 0u;
+        S->sal->sel_pg_ok = 0u;
+        S->sal->sel_pg_n = 0u;
+        S->sal->sel_pg_total = 0u;
     }
     if (S->sal != NULL && S->sal->pg_open != 0u) {
         (void)vdog_sd_dir_close(S->sd, &S->sal->pg_d);
         S->sal->pg_open = 0u;
+        S->sal->pg_inpage = 0u;
+        S->sal->pg_kept = 0u;
+        sal_park_clear(SAL_PARK_PG, S->sal);
     }
     if (S->sal != NULL && S->sal->rp_open != 0u) {
         /* [R8-3] a paused selection listing is retired by every mutation
          * too: the shifted listing must be re-seen, never half-trusted.  */
         (void)vdog_sd_dir_close(S->sd, &S->sal->rp_d);
         S->sal->rp_open = 0u;
+        sal_park_clear(SAL_PARK_RP, S->sal);
     }
 }
 
@@ -1793,14 +1833,16 @@ static int sal_count_dirs(sal_t *S, const char *dir, uint32_t *count)
         vdog_sd_dirent_t de;
         uint8_t found = 0u;
 
-        /* [R4-9] enumerating the card IS media work: every dir_read pays. */
-        if (S->budget_left == 0ull) {
+        /* [R4-9]/[R9-5] enumerating the archive IS media work: EVERY
+         * public dir_read - the EOF call included, and any filtered run
+         * the sd core burns inside one call - pays through the SAME
+         * prepaid gate the sweep uses. A one-unit manual charge would
+         * let a hostile archive buy 8192 raw reads per grant unit.      */
+        rc = sal_bill_dir_read(S, &d, &de, &found);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
             (void)vdog_sd_dir_close(S->sd, &d);
             return VDOG_ERR_SALVAGE_BUDGET;
         }
-        S->budget_left -= 1ull;
-        memset(&de, 0, sizeof(de));
-        rc = vdog_sd_dir_read(S->sd, &d, &de, &found);
         if (rc != VDOG_OK) {
             (void)vdog_sd_dir_close(S->sd, &d);
             return rc;
@@ -2095,22 +2137,51 @@ static int sal_probe_fold_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
                              is_reserve, order, entry, stop);
 }
 
-/* [R1-12] A journal scan is charged to the budget, so the pass's cost is
- * bounded by what the caller granted — and scales with the number of
- * WINDOWS it walks, never with the number of clips. */
+/* [R1-12][R9-6] A journal scan is charged to the budget, so the pass's cost
+ * is bounded by what the caller granted — and scales with the number of
+ * WINDOWS it walks, never with the number of clips. [R9-6] The charge is
+ * computed from the REAL size of the file that is about to be read:
+ *   - the LIVE journal uses the cached size, which every mutation
+ *     (append, health-heal, swap-commit) invalidates, so the next scan
+ *     re-stats and pays the NEW bytes — a deferred drain after a rebuild
+ *     can no longer read a grown journal against a stale bill;
+ *   - ARCHIVES and residue (.old/.bak) are stat'd here and billed at
+ *     their own size + one window walk: the downstream reader takes no
+ *     grant parameter, so this is the ONLY place their work can be paid
+ *     for. A large archive on a small grant now stops with BUDGET.        */
 static int sal_charge_journal(sal_t *S, const char *path)
 {
-    const char *tail = path + strlen(path);
+    const size_t plen = strlen(path);
     const size_t nl = strlen(VDOG_CATALOG_JOURNAL_NAME);
+    uint8_t is_journal;
     uint64_t cost;
 
-    if (S->journal_bytes == 0ull || strlen(path) < nl) {
-        return VDOG_OK;
+    if (plen < nl) {
+        return VDOG_OK; /* cannot be one of the catalog's line files       */
     }
-    if (memcmp(tail - nl, VDOG_CATALOG_JOURNAL_NAME, nl) != 0) {
-        return VDOG_OK; /* an archived copy: charged by its own reader      */
+    is_journal = (memcmp(path + plen - nl, VDOG_CATALOG_JOURNAL_NAME, nl) == 0)
+                    ? 1u : 0u;
+    if (is_journal != 0u && S->jsize_valid != 0u) {
+        cost = (S->journal_bytes != 0ull)
+                   ? S->journal_bytes + (uint64_t)SAL_WIN
+                   : 1ull; /* an absent/empty journal still costs the open */
+    } else {
+        uint8_t exists = 0u;
+        uint64_t size = 0ull;
+        int rc = sal_stat(S->sd, path, &exists, NULL, &size);
+
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (is_journal != 0u) {
+            S->journal_bytes = (exists != 0u) ? size : 0ull;
+            S->jsize_valid = 1u;
+            if (S->sal != NULL) {
+                S->sal->journal_state = (exists != 0u) ? 1u : 2u;
+            }
+        }
+        cost = (exists != 0u) ? size + (uint64_t)SAL_WIN : 1ull;
     }
-    cost = S->journal_bytes + (uint64_t)SAL_WIN;
     if (S->budget_left < cost) {
         return VDOG_ERR_SALVAGE_BUDGET;
     }
@@ -2176,6 +2247,62 @@ static sal_jrow_t g_jrow[SAL_JROW_MAX];
  * between invalidates every one of them, so a paused pass can never
  * consume another pass' rows or candidates — including dry runs.        */
 static vdog_salvage_t *g_sal_data; /* whose data is inside them right now */
+
+static sal_ent_t g_ents[SAL_LIST_MAX * 4u]; /* [R3-11] sweep window; the
+                                             * parked partial page lives
+                                             * here, so the resume guard
+                                             * compares against THIS array */
+
+/* [R9-4] EVERY parked real dir handle is registered here together with the
+ * sd it belongs to and the session that parked it. A parked handle must
+ * have a release path that does NOT depend on reaching the owning session:
+ * that storage may already be abandoned (a stack session left behind, a
+ * re-init that drops the flags without closing). sal_park_release() closes
+ * through the saved sd pointer, so a foreign session starting on the same
+ * card can never be blocked by a dead owner's ancestor handle.            *
+ * Slots: 0 = the sweep page cursor (sal->pg_d), 1 = the selection listing
+ * (sal->rp_d). A stale mirror (double release) is harmless: vdog_sd
+ * validates every handle id/generation against its stamped open-dir
+ * ledger and refuses closes it does not recognise.                         */
+static struct {
+    vdog_sd_dir_t d;
+    vdog_sd_t *sd;
+    vdog_salvage_t *owner;
+    uint8_t open;
+} g_sal_park[2]; /* slots named by SAL_PARK_PG/SAL_PARK_RP [R9-4]         */
+
+static void sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
+{
+    g_sal_park[slot].d = *d;
+    g_sal_park[slot].sd = S->sd;
+    g_sal_park[slot].owner = S->sal;
+    g_sal_park[slot].open = 1u;
+}
+
+static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner)
+{
+    if (owner != NULL && g_sal_park[slot].owner != owner) {
+        return; /* not this session's registration: leave it alone        */
+    }
+    g_sal_park[slot].open = 0u;
+    g_sal_park[slot].owner = NULL;
+}
+
+/* Explicit release path [R9-4]: close every parked handle still open for
+ * `owner` (NULL = ANY owner, the abandonment path). Idempotent.          */
+static void sal_park_release(const vdog_salvage_t *owner)
+{
+    unsigned i;
+
+    for (i = 0u; i < 2u; ++i) {
+        if (g_sal_park[i].open != 0u &&
+            (owner == NULL || g_sal_park[i].owner == owner)) {
+            (void)vdog_sd_dir_close(g_sal_park[i].sd, &g_sal_park[i].d);
+            g_sal_park[i].open = 0u;
+            g_sal_park[i].owner = NULL;
+        }
+    }
+}
 
 static int sal_rows_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
                        uint64_t order, const vdog_catalog_entry_t *entry,
@@ -2366,27 +2493,35 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
      * the previous prefix again on every page made the healthy census
      * quadratic (Plan §6 wants ONE listing pass). The cursor is retired
      * by every directory mutation (sal_page_close), so what it resumes
-     * past is exactly what this pass has already read.                     */
+     * past is exactly what this pass has already read.                    *
+     * [R9-1] TWO park kinds, matched by the caller's cursor key:
+     *   - PARTIAL PAGE (pg_inpage): the listing stopped mid-page on
+     *     budget. Nothing of the page was processed yet, so the caller
+     *     retries with its ORIGINAL cursor key (unchanged until entries
+     *     are marked) — that key is what the park stored, NOT the last
+     *     name the driver read, and the buffered entries (g_ents up to
+     *     pg_kept) continue onward. No prefix re-walk, no skipped entry.
+     *   - DELIVERED PAGE: the window filled and was processed; the park
+     *     stores the LAST PROCESSED name, which the caller's cursor
+     *     convention makes the next incoming key.                        *
+     * The partial-page park may only be consumed by the SAME buffer that
+     * holds the buffered entries (g_ents), so a foreign sweep can never
+     * resume into someone else's half-page. Mode tokens keep harvest,
+     * act and tombstone listings from resuming each other.               */
     if (S->sal != NULL && S->sal->pg_open != 0u &&
         S->sal->pg_mode == mode && strcmp(S->sal->pg_dir, dir) == 0 &&
-        strcmp(S->sal->pg_key, key) == 0) {
-        /* [R8-7]/[R8-3] a parked position of THIS sweep resumes exactly
-         * where the driver stood — no reopen, no prefix rewalk — for the
-         * incoming cursor key, WHICH IS BY CONVENTION THE LAST PROCESSED
-         * NAME of the parked window (the caller advances its cursor to
-         * it). The Round-6 defect was that a RESUMED full page never
-         * refreshed the park, stranding the key one page behind; [R8-7]
-         * now refreshes every field on EVERY park, resumed or not. The
-         * mode token keeps harvest, act and tombstone sweeps from
-         * resuming each other's parks, and the park survives a budget
-         * pause, so equal grants advance the listing forward forever.    */
+        ents == g_ents &&
+        ((S->sal->pg_inpage != 0u)
+             ? ((have == 0u) ? (S->sal->pg_key[0] == '\0')
+                             : (strcmp(S->sal->pg_key, key) == 0))
+             : (have != 0u && strcmp(S->sal->pg_key, key) == 0))) {
         resume = 1u;
         d = &S->sal->pg_d;
         past = S->sal->pg_past;
-        (void)strncpy(last, S->sal->pg_key, sizeof(last) - 1u);
-        last[sizeof(last) - 1u] = '\0';
         total = S->sal->pg_total;
         after = S->sal->pg_after;
+        kept = (S->sal->pg_inpage != 0u) ? S->sal->pg_kept : 0u;
+        last[0] = '\0';
     } else {
         sal_page_close(S); /* [R6-7] a stale cursor is never trusted        */
         memset(&freshd, 0, sizeof(freshd));
@@ -2410,23 +2545,31 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
          * call — is reserved from the grant BEFORE the driver runs.       */
         rc = sal_bill_dir_read(S, d, &de, &found);
         if (rc == VDOG_ERR_SALVAGE_BUDGET) {
-            /* [R8-3] PARK, don't discard: the grant is spent, but the
-             * DRIVER POSITION is real forward progress. The next call
-             * resumes this same listing here (the handle survives a
-             * budget pause; only a finished pass retires it) instead of
-             * re-reading the prefix — the pre-first-page stop that
-             * livelocked equal grants below the listing cost.            */
+            /* [R8-3]/[R9-1] PARK, don't discard. The partial page keeps
+             * the caller's ORIGINAL cursor key (it has processed none of
+             * this page yet, so that key is still its cursor) plus the
+             * buffered count: the retry with the same key continues the
+             * parked handle at the driver position and fills g_ents on
+             * from pg_kept — forward progress without prefix re-reads
+             * and without skipping a single entry.                        */
             if (S->sal != NULL) {
                 if (resume == 0u) {
                     S->sal->pg_d = freshd;
+                    sal_park_note(S, SAL_PARK_PG, &freshd);
                     (void)strncpy(S->sal->pg_dir, dir,
                                   sizeof(S->sal->pg_dir) - 1u);
                     S->sal->pg_dir[sizeof(S->sal->pg_dir) - 1u] = '\0';
                 }
                 S->sal->pg_mode = mode; /* refresh on EVERY park [R8-7]    */
-                (void)strncpy(S->sal->pg_key, last,
-                              sizeof(S->sal->pg_key) - 1u);
-                S->sal->pg_key[sizeof(S->sal->pg_key) - 1u] = '\0';
+                if (have == 0u) {
+                    S->sal->pg_key[0] = '\0'; /* top-of-dir listing        */
+                } else {
+                    (void)strncpy(S->sal->pg_key, key,
+                                  sizeof(S->sal->pg_key) - 1u);
+                    S->sal->pg_key[sizeof(S->sal->pg_key) - 1u] = '\0';
+                }
+                S->sal->pg_inpage = 1u;
+                S->sal->pg_kept = kept;
                 S->sal->pg_past = past;
                 S->sal->pg_total = total;
                 S->sal->pg_after = after;
@@ -2440,6 +2583,9 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
             (void)vdog_sd_dir_close(S->sd, d); /* closed before ANY action  */
             if (S->sal != NULL) {
                 S->sal->pg_open = 0u;
+                S->sal->pg_inpage = 0u;
+                S->sal->pg_kept = 0u;
+                sal_park_clear(SAL_PARK_PG, S->sal);
             }
             return rc;
         }
@@ -2476,16 +2622,22 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         (void)vdog_sd_dir_close(S->sd, d); /* listing ended: retire it      */
         if (S->sal != NULL) {
             S->sal->pg_open = 0u;
+            S->sal->pg_inpage = 0u;
+            S->sal->pg_kept = 0u;
+            sal_park_clear(SAL_PARK_PG, S->sal);
         }
     } else if (stop_early != 0u && past != 0u && kept == cap &&
                S->sal != NULL) {
         if (resume == 0u) {
             S->sal->pg_d = freshd; /* PARK the open handle at this position */
             S->sal->pg_open = 1u;
+            sal_park_note(S, SAL_PARK_PG, &freshd);
             (void)strncpy(S->sal->pg_dir, dir, sizeof(S->sal->pg_dir) - 1u);
             S->sal->pg_dir[sizeof(S->sal->pg_dir) - 1u] = '\0';
         }
         S->sal->pg_mode = mode; /* refresh on EVERY park [R8-7]            */
+        S->sal->pg_inpage = 0u; /* DELIVERED page: cursor is last processed */
+        S->sal->pg_kept = 0u;
         /* [R7-7]/[R8-7] park the LAST PROCESSED name — and refresh it on
          * a RESUMED full page too (the Round-6 strand: the key stayed one
          * page behind and forced a root reopen). The incoming key equals
@@ -2499,6 +2651,9 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         rc = vdog_sd_dir_close(S->sd, d);
         if (S->sal != NULL) {
             S->sal->pg_open = 0u;
+            S->sal->pg_inpage = 0u;
+            S->sal->pg_kept = 0u;
+            sal_park_clear(SAL_PARK_PG, S->sal);
         }
         if (rc != VDOG_OK) {
             return rc;
@@ -2593,7 +2748,10 @@ static int sal_journal_append(sal_t *S, const char *line)
 
     rc = vdog_catalog_append_line(S->sd, S->cat, line, (size_t)len);
     if (rc == VDOG_OK) {
-        S->journal_bytes += (uint64_t)len;
+        /* [R9-6] the append may ALSO have healed a torn tail (truncate
+         * then write), so no arithmetic on the old size is trusted: the
+         * next scan re-stats and pays the REAL bytes.                     */
+        S->jsize_valid = 0u;
         S->rep->journal_exists = 1u;
         if (S->sal != NULL) {
             S->sal->journal_state = 1u; /* [R5-2] survives the resume     */
@@ -2601,6 +2759,7 @@ static int sal_journal_append(sal_t *S, const char *line)
         S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
         S->sal->census_n = 0u;
         S->sal->census_overflow = 0u;
+        S->jsize_valid = 0u; /* [R9-6] the journal GREW: next scan re-stats */
     }
     return rc;
 }
@@ -2817,7 +2976,9 @@ static void sal_tomb_mark(sal_t *S, const char *name)
 int sal_replay_tombstones(sal_t *S, sal_wm_t *wm, uint8_t *done)
 {
     char dir[VDOG_SD_PATH_MAX];
-    sal_ent_t ents[SAL_LIST_MAX];
+    sal_ent_t *const ents = g_ents; /* [R9-1] the shared window: a partial
+                                      * page survives the budget stop and
+                                      * resumes without a prefix re-walk   */
     uint32_t n = 0u, total = 0u, i;
     uint8_t missed = 0u, ended = 0u;
     int rc;
@@ -3250,6 +3411,7 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
         S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
         S->sal->census_n = 0u;
         S->sal->census_overflow = 0u;
+        S->jsize_valid = 0u; /* [R9-6] the journal GREW: next scan re-stats */
     }
     /* [R2-10] a MATCHING row already in the ledger (crash between an
      * earlier fixation and its cleanup) is left exactly as it is: the
@@ -3366,6 +3528,7 @@ static int sal_journal_facts(sal_t *S, const char *clip_id,
         S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
         S->sal->census_n = 0u;
         S->sal->census_overflow = 0u;
+        S->jsize_valid = 0u; /* [R9-6] the journal GREW: next scan re-stats */
     }
     return rc;
 }
@@ -4517,7 +4680,7 @@ typedef struct {
 } sal_sel_t;
 
 static sal_sel_t g_sel[SAL_SEL_K];
-static sal_ent_t g_ents[SAL_LIST_MAX * 4u]; /* [R3-11] sweep window   */
+/* g_ents (sweep window) lives with the [R9-1] park registry.           */
 static vdog_salvage_candidate_t g_scand; /* [R3-2] over-cap action row */
 /* [R1-12] the window's journal rows, filled by ONE scan per window.        */
 static sal_row_t g_rows[SAL_LIST_MAX * 4u];
@@ -4538,6 +4701,7 @@ static void sal_rp_park(sal_t *S, const vdog_sd_dir_t *d, const char *dir,
     }
     S->sal->rp_d = *d;
     S->sal->rp_open = 1u;
+    sal_park_note(S, SAL_PARK_RP, d); /* [R9-4] release path for this handle */
     (void)strncpy(S->sal->rp_dir, dir, sizeof(S->sal->rp_dir) - 1u);
     S->sal->rp_dir[sizeof(S->sal->rp_dir) - 1u] = '\0';
     S->sal->rp_skip = skip;
@@ -4551,8 +4715,6 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
                     uint32_t cap, uint32_t *n_out, uint32_t *total_out)
 {
     vdog_sd_dir_t d;
-    vdog_sd_stats_t st0, st1;
-    uint64_t extra;
     uint32_t seen = 0u, kept = 0u, total = 0u;
     uint8_t resume = 0u;
     int rc;
@@ -4570,6 +4732,7 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
         } else {
             (void)vdog_sd_dir_close(S->sd, &S->sal->rp_d);
             S->sal->rp_open = 0u; /* a different window: re-list fresh     */
+            sal_park_clear(SAL_PARK_RP, S->sal);
         }
     }
     if (resume == 0u) {
@@ -4585,34 +4748,20 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
         vdog_sd_dirent_t de;
         uint8_t found = 0u;
 
-        /* [R4-9] enumerating the card IS media work: every dir_read pays. */
-        if (S->budget_left == 0ull) {
+        /* [R4-9][R9-5] enumerating the card IS media work: every dir_read
+         * pays, and it runs ONLY on the prepaid bounded allowance — the
+         * same single-step wrapper the sweeps use, so a grant below the
+         * allowance can no longer buy thousands of driver reads.        */
+        rc = sal_bill_dir_read(S, &d, &de, &found);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
             sal_rp_park(S, &d, dir, skip, seen, kept, total);
-            return VDOG_ERR_SALVAGE_BUDGET;
-        }
-        S->budget_left -= 1ull;
-        memset(&de, 0, sizeof(de));
-        (void)vdog_sd_stats(S->sd, &st0);
-        rc = vdog_sd_dir_read(S->sd, &d, &de, &found);
-        (void)vdog_sd_stats(S->sd, &st1);
-        /* [R5-7] bill EVERY raw driver entry the core filtered inside
-         * this one public call, not merely the public call itself.
-         * [R8-3] saturating, never a discard-on-shortfall: the entry the
-         * driver just handed us MUST be counted before any budget exit,
-         * or the parked listing would silently skip a clip.              */
-        extra = st1.dir_entries - st0.dir_entries;
-        if (extra > 1ull) {
-            uint64_t more = extra - 1ull;
-
-            if (more > S->budget_left) {
-                more = S->budget_left; /* saturate at zero - never wrap    */
-            }
-            S->budget_left -= more;
+            return rc;
         }
         if (rc != VDOG_OK) {
             (void)vdog_sd_dir_close(S->sd, &d); /* closed before ANY action */
             if (S->sal != NULL) {
                 S->sal->rp_open = 0u;
+                sal_park_clear(SAL_PARK_RP, S->sal);
             }
             return rc;
         }
@@ -4642,6 +4791,7 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
     rc = vdog_sd_dir_close(S->sd, &d);
     if (S->sal != NULL) {
         S->sal->rp_open = 0u;
+        sal_park_clear(SAL_PARK_RP, S->sal);
     }
     if (rc != VDOG_OK) {
         return rc;
@@ -4819,17 +4969,39 @@ static int sal_select_next(sal_t *S, const char *clips, uint64_t prev_order,
         sal_ent_t *ents = g_ents;
         uint32_t n = 0u, total = 0u, i;
 
-        rc = sal_page(S, clips, skip, ents, (uint32_t)(sizeof(g_ents) /
-                                                       sizeof(g_ents[0])),
-                      &n, &total);
-        if (rc != VDOG_OK) {
-            if (S->sal != NULL && rc == VDOG_ERR_SALVAGE_BUDGET) {
-                S->sal->sel_have = 1u; /* [R7-2] park the position         */
-                S->sal->sel_skip = skip;
-                S->sal->sel_k = k;
-                S->sal->sel_i = 0u;    /* the page itself is unfinished    */
+        if (first != 0u && S->sal != NULL && S->sal->sel_have != 0u &&
+            S->sal->sel_pg_ok != 0u && S->sal->sel_i <= S->sal->sel_pg_n) {
+            /* [R9-2] the SELECTION cursor resumes on the CACHED page: no
+             * listing runs at all, so a smaller grant that would stop in
+             * a listing phase can never reset the selection progress —
+             * entries already picked are picked exactly once.            */
+            n = S->sal->sel_pg_n;
+            total = S->sal->sel_pg_total;
+        } else {
+            if (S->sal != NULL) {
+                S->sal->sel_k0 = k; /* picks to roll back if this page dies */
             }
-            return rc;
+            rc = sal_page(S, clips, skip, ents, (uint32_t)(sizeof(g_ents) /
+                                                           sizeof(g_ents[0])),
+                          &n, &total);
+            if (rc != VDOG_OK) {
+                if (S->sal != NULL && rc == VDOG_ERR_SALVAGE_BUDGET) {
+                    /* the page itself is unfinished: its picks (if any
+                     * survived from a retired cache) roll back [R9-2]     */
+                    k = S->sal->sel_k0;
+                    S->sal->sel_have = 1u; /* [R7-2] park the position     */
+                    S->sal->sel_skip = skip;
+                    S->sal->sel_k = k;
+                    S->sal->sel_i = 0u;
+                    S->sal->sel_pg_ok = 0u;
+                }
+                return rc;
+            }
+            if (S->sal != NULL) {
+                S->sal->sel_pg_ok = 1u; /* [R9-2] cache the delivered page */
+                S->sal->sel_pg_n = n;
+                S->sal->sel_pg_total = total;
+            }
         }
         for (i = (first != 0u && S->sal != NULL &&
                   S->sal->sel_have != 0u) ? S->sal->sel_i : 0u;
@@ -4837,13 +5009,22 @@ static int sal_select_next(sal_t *S, const char *clips, uint64_t prev_order,
             uint64_t order = 0ull;
 
             first = 0u; /* [R7-2] later pages of this scan start at entry 0 */
-            if (S->budget_left < (uint64_t)SAL_WIN) {
+            /* [R9-7] RESERVE THE COMBINED COST UP FRONT: the manifest
+             * check pays 3 and a surviving candidate pays SAL_WIN. The
+             * old gate accepted >= SAL_WIN and the two subtractions
+             * (3 + 512) could then UNDERFLOW the unsigned budget, which
+             * bypassed every later check. Nothing enters the manifest
+             * probe unless both payments are already affordable.         */
+            if (S->budget_left < (uint64_t)SAL_WIN + 3ull) {
                 if (S->sal != NULL) {
                     S->sal->sel_have = 1u; /* [R7-2] park mid-entry        */
                     S->sal->sel_skip = skip;
                     S->sal->sel_k = k;
                     S->sal->sel_i = i; /* the grant already PAID for
                                         * entries below i: never redo them */
+                    S->sal->sel_pg_ok = 1u; /* [R9-2] the page survives   */
+                    S->sal->sel_pg_n = n;
+                    S->sal->sel_pg_total = total;
                 }
                 return VDOG_ERR_SALVAGE_BUDGET;
             }
@@ -4863,7 +5044,7 @@ static int sal_select_next(sal_t *S, const char *clips, uint64_t prev_order,
             if (!sal_after_prev(order, ents[i].name, prev_order, prev_id)) {
                 continue;
             }
-            S->budget_left -= (uint64_t)SAL_WIN;
+            S->budget_left -= (uint64_t)SAL_WIN; /* affordable: reserved    */
             if (k < SAL_SEL_K) {
                 (void)memcpy(g_sel[k].name, ents[i].name,
                              sizeof(g_sel[k].name));
@@ -4917,6 +5098,10 @@ static int sal_select_next(sal_t *S, const char *clips, uint64_t prev_order,
         S->sal->sel_skip = 0u;
         S->sal->sel_k = 0u;
         S->sal->sel_i = 0u;
+        S->sal->sel_pg_ok = 0u; /* [R9-2] the scan is done: no cached page */
+        S->sal->sel_pg_n = 0u;
+        S->sal->sel_pg_total = 0u;
+        S->sal->sel_k0 = 0u;
     }
     *k_out = k;
     *exhausted = (k < SAL_SEL_K) ? 1u : 0u;
@@ -4953,9 +5138,18 @@ static int sal_rotate(sal_t *S)
      * whose rename last failed (the rename itself is idempotent: source
      * still there, target just vacated), and the journal move below is
      * guarded by its own exists-check. A swap retry therefore never
-     * shifts the archive chain a SECOND time.                            */
+     * shifts the archive chain a SECOND time.                            *
+     * [R9-3] Once the chain has COMPLETED (255), the slot-9 PARK must
+     * not run again on the retry either: its present content is the
+     * archive the first attempt just shifted out of slot 8, and parking
+     * it would move a surviving archive into .old — where the post-commit
+     * sweep discards it. The completed rotation is honored BEFORE the
+     * first slot-9 access.                                                 */
     int start_i = (S->sal != NULL) ? (int)S->sal->rb_chain_i : 8;
 
+    if (S->sal != NULL && S->sal->rb_rotated != 0u) {
+        return VDOG_OK; /* [R9-3] rotation PAID: the retry lands the swap  */
+    }
     (void)snprintf(rel, sizeof(rel), "catalog.damaged-9.jsonl");
     rc = sal_cat_path(S, rel, from, sizeof(from));
     if (rc != VDOG_OK) {
@@ -4965,7 +5159,7 @@ static int sal_rotate(sal_t *S)
     if (rc != VDOG_OK) {
         return rc;
     }
-    if (exists != 0u) {
+    if (exists != 0u && start_i != 255) {
         /* [R3-3] slot 9 is NEVER deleted before the replacement journal
          * commits: it is PARKED as catalog.damaged-9.old (removed only
          * after the swap succeeds) and its orders are harvested from the
@@ -5120,6 +5314,8 @@ static int sal_rotate(sal_t *S)
         if (rc != VDOG_OK) {
             return rc;
         }
+        S->jsize_valid = 0u; /* [R9-6] the live journal just MOVED: nothing
+                              * cached about it may be trusted             */
         ++S->rep->journal_archived;
     }
     return VDOG_OK;
@@ -5199,6 +5395,9 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
     S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
     S->sal->census_n = 0u;
     S->sal->census_overflow = 0u;
+    S->jsize_valid = 0u; /* [R9-6] the NEW journal has its own size: the
+                          * deferred drain must pay for it, not for the
+                          * bytes the probe once measured.                */
     S->cat->next_order = (wm->have != 0u) ? wm->max_order + 1ull : 0ull;
     S->cat->have_order = (wm->have != 0u) ? 1u : 0u;
     S->sal->swap_done = 1u; /* [R5-2] the swap COMMITTED: retries drain    *
@@ -5500,23 +5699,40 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
         uint8_t missed = 0u;
         uint8_t first = 1u;
 
-        rc = sal_page_at(S, clips, g_ents,
-                         (uint32_t)(sizeof(g_ents) / sizeof(g_ents[0])),
-                         S->sal->cursor_key, S->sal->have_key, &n, &total,
-                         &missed, NULL, (S->sal->have_key != 0u) ? 1u : 0u,
-                         (uint8_t)(2u + ((acting != 0u) ? 1u : 0u)));
-                         /* [R8-3] harvest = mode 2, act = mode 3: each
-                          * sweep resumes ONLY its own parked listing    */
-        if (rc != VDOG_OK) {
-            return rc;
-        }
-        if (missed != 0u) {
-            /* [R2-4] the entry the cursor rested on was archived under us:
-             * restart from the top. Entries already acted on answer from
-             * the candidate table (no re-action, no re-charge); entries
-             * that SHIFTED are simply seen again — zero skips.             */
-            S->sal->have_key = 0u;
-            continue;
+        if (S->sal->sw_pg_valid != 0u && S->sal->sweep_rk_valid != 0u &&
+            S->sal->sweep_rk_act == acting && S->sal->have_key != 0u &&
+            strcmp(S->sal->cursor_key, S->sal->sweep_rk) == 0 &&
+            S->sal->sweep_ei <= S->sal->sw_pg_n) {
+            /* [R9-2] LISTING cursor and SELECTION cursor are separate: the
+             * paused ENTRY cursor resumes on the cached delivered page,
+             * so no listing runs and a small grant can never reset (or
+             * re-charge) the walk of entries this page holds.            */
+            n = S->sal->sw_pg_n;
+            total = S->sal->sw_pg_total;
+        } else {
+            rc = sal_page_at(S, clips, g_ents,
+                             (uint32_t)(sizeof(g_ents) / sizeof(g_ents[0])),
+                             S->sal->cursor_key, S->sal->have_key, &n, &total,
+                             &missed, NULL,
+                             (S->sal->have_key != 0u) ? 1u : 0u,
+                             (uint8_t)(2u + ((acting != 0u) ? 1u : 0u)));
+                             /* [R8-3] harvest = mode 2, act = mode 3: each
+                              * sweep resumes ONLY its own parked listing*/
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            if (missed != 0u) {
+                /* [R2-4] the entry the cursor rested on was archived under
+                 * us: restart from the top. Entries already acted on answer
+                 * from the candidate table (no re-action, no re-charge);
+                 * entries that SHIFTED are simply seen again — zero skips. */
+                S->sal->have_key = 0u;
+                S->sal->sw_pg_valid = 0u; /* [R9-2] page identity died    */
+                continue;
+            }
+            S->sal->sw_pg_valid = 1u; /* [R9-2] cache the delivered page   */
+            S->sal->sw_pg_n = n;
+            S->sal->sw_pg_total = total;
         }
         if (acting != 0u && n > 0u) {
             /* [R1-12] one journal scan for the WHOLE window, before any of
@@ -5557,6 +5773,9 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
                 S->sal->sweep_rk[sizeof(S->sal->sweep_rk) - 1u] = '\0';
                 S->sal->sweep_rk_valid = S->sal->have_key;
                 S->sal->sweep_rk_act = acting;
+                S->sal->sw_pg_valid = 1u; /* [R9-2] the page rides along:  */
+                S->sal->sw_pg_n = n;      /* the entry resume needs NO     */
+                S->sal->sw_pg_total = total; /* listing at all             */
                 return VDOG_ERR_SALVAGE_BUDGET;
             }
             S->budget_left -= 1ull;
@@ -5672,6 +5891,9 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
             }
             sal_mark(S, g_ents[i].name);
         }
+        S->sal->sw_pg_valid = 0u; /* [R9-2] page CONSUMED: the next window
+                                   * must be a real listing, never a
+                                   * replay of these entries               */
         if (n < (uint32_t)(sizeof(g_ents) / sizeof(g_ents[0]))) {
             break; /* the listing ENDED inside this page                     */
         }
@@ -5681,6 +5903,9 @@ static int sal_sweep(sal_t *S, sal_wm_t *wm, uint8_t acting, uint8_t *done)
     S->sal->sweep_rk_valid = 0u; /* [R7-5] the sweep COMPLETED: no
                                        * paused entry survives it        */
     S->sal->sweep_ei = 0u;
+    S->sal->sw_pg_valid = 0u;
+    S->sal->sw_pg_n = 0u;
+    S->sal->sw_pg_total = 0u;
     return VDOG_OK;
 }
 /* The committed-catalog facts that decide the rebuild, folded into the
@@ -5706,6 +5931,8 @@ static int sal_journal_probe(sal_t *S, sal_wm_t *wm, uint8_t *need)
     if (exists == 0u) {
         S->journal_bytes = 0ull;
     }
+    S->jsize_valid = 1u; /* [R9-6] freshly measured: the cache is honest
+                          * until the next append/heal/swap clears it      */
     S->rep->journal_exists = (exists != 0u) ? 1u : 0u;
     S->sal->journal_state = (exists != 0u) ? 1u : 2u; /* [R5-2]           */
     memset(&health, 0, sizeof(health));
@@ -5747,6 +5974,8 @@ static int sal_journal_probe(sal_t *S, sal_wm_t *wm, uint8_t *need)
                 if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
                     return rc;
                 }
+                S->jsize_valid = 0u; /* [R9-6] health may have HEALED the
+                                      * tail: the size on disk is new       */
                 if (S->sal != NULL) {
                     if (rc == VDOG_OK) {
                         if (health.damaged_lines > 0ull) {
@@ -5875,6 +6104,7 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
     for (;;) {
         uint8_t done = 0u;
         int rc;
+
 
         if (S->budget_left < (uint64_t)SAL_WIN) {
             return VDOG_ERR_SALVAGE_BUDGET;
@@ -6047,7 +6277,13 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
             S->sal->phase = SAL_PH_FINISH;
             break;
         default:
-            return VDOG_OK;
+            /* [R9-5c] If any dir_read burst outran the grant, the cap
+             * (or its refund path) could not honestly bill that call:
+             * the pass must not CLAIM convergence on work it never
+             * paid for. Stop as if on budget - a fresh, honest grant
+             * finishes and converges.                                    */
+            return (S->budget_starved != 0u) ? VDOG_ERR_SALVAGE_BUDGET
+                                             : VDOG_OK;
         }
     }
 }
@@ -6251,9 +6487,18 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->rb_id[0] = '\0';
         sal->rb_haveman = 0u;
         sal->rb_maxman = 0ull;
+        sal_park_release(sal); /* [R9-4] close MY parked handles too: the
+                                * flags below are cleared, so nothing else
+                                * on this instance could ever reach them  */
         sal->pg_open = 0u;   /* [R6-7] a stale dir handle is never trusted   */
         sal->pg_past = 0u;    /* [R8-3] parked position state is fresh too   */
         sal->pg_mode = 0u;
+        sal->pg_inpage = 0u;  /* [R9-1] no partial-page park across a boot   */
+        sal->pg_kept = 0u;
+        sal->sel_pg_ok = 0u;  /* [R9-2] no cached selection page either      */
+        sal->sw_pg_valid = 0u;
+        sal->sw_pg_n = 0u;
+        sal->sw_pg_total = 0u;
         sal->rp_open = 0u;    /* [R8-3] no stale selection listing either    */
         sal->probe_done = 0u; /* [R8-1] a fresh boot probes from scratch     */
         sal->jp_fold = 0u;
@@ -6264,6 +6509,7 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->jp_res_i = 0u;
         sal->jp_arch_i = 0u;
         sal->journal_bytes_saved = 0ull; /* [R8-7] re-statted by the probe   */
+        sal->jsize_valid = 0u; /* [R9-6] nothing is cached on a fresh boot   */
         sal->rb_rotated = 0u;  /* [R8-8] a fresh rebuild rotates exactly once*/
         sal->rb_chain_i = 8u;
         sal->jprobe_left = SAL_JROW_PROBE_MAX; /* [R6-7] fresh probe budget  */
@@ -6290,16 +6536,24 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->sel_skip = 0u;
         sal->sel_k = 0u;
         sal->sel_i = 0u;
+        sal->sel_pg_ok = 0u;   /* [R9-2] the cached page held THEIR rows    */
+        sal->sel_pg_n = 0u;
+        sal->sel_pg_total = 0u;
+        sal->sw_pg_valid = 0u; /* [R9-2] and so did the cached sweep page   */
+        sal->sw_pg_n = 0u;
+        sal->sw_pg_total = 0u;
         sal->sweep_ei = 0u;
         sal->sweep_rk_valid = 0u;
-        if (sal->pg_open != 0u) {
-            (void)vdog_sd_dir_close(sd, &sal->pg_d);
-            sal->pg_open = 0u;
-        }
-        if (sal->rp_open != 0u) {
-            (void)vdog_sd_dir_close(sd, &sal->rp_d);
-            sal->rp_open = 0u;
-        }
+        /* [R9-4] release EVERY parked real handle through the registry —
+         * including one whose owning session's storage is already gone
+         * (a dead owner could never be reached through its flags, and the
+         * reviewer pinned exactly that: a foreign live handle blocking
+         * this session's repairs). My own flags are cleared below.        */
+        sal_park_release(NULL);
+        sal->pg_open = 0u;
+        sal->pg_inpage = 0u;
+        sal->pg_kept = 0u;
+        sal->rp_open = 0u;
     }
     budget = (cfg->budget_bytes != 0ull) ? cfg->budget_bytes
               : (uint64_t)(VDOG_SEG_PAYLOAD_MAX + VDOG_SEG_INDEX_MAX);
@@ -6317,6 +6571,8 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
                                                  * charges real journal
                                                  * bytes, not a zeroed     *
                                                  * per-call report field   */
+    S.jsize_valid = sal->jsize_valid; /* [R9-6] trustworthy only until the
+                                       * next mutation clears it           */
     wm.max_order = sal->watermark;
     wm.have = sal->have_order;
     /* [R7-6] NO orphan .tmp discard here: the checked journal probe below
@@ -6357,6 +6613,8 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
     sal->busy = 0u;
     sal->watermark = wm.max_order;
     sal->have_order = wm.have;
+    sal->journal_bytes_saved = S.journal_bytes; /* [R9-6] the measured size */
+    sal->jsize_valid = S.jsize_valid;           /* and its trust survive    */
     if (rc != VDOG_ERR_SALVAGE_BUDGET || one_shot != 0u) {
         /* [R6-7]/[R8-3] a FINISHED (or one-shot) pass retires every parked
          * dir handle; a budget pause PARKS them so the next equal grant
@@ -6402,6 +6660,12 @@ void vdog_salvage_init(vdog_salvage_t *sal)
              * the stamp so the next session invalidates honestly.         */
             g_sal_data = NULL;
         }
+        /* [R9-4] abandonment has an explicit cleanup path: any parked
+         * REAL dir handle — this session's or a dead owner's — closes
+         * through the registry before its flags are forgotten. A session
+         * re-initialized while paused can no longer leave a live
+         * ancestor handle blocking another session's repairs.            */
+        sal_park_release(NULL);
         memset(sal, 0, sizeof(*sal));
     }
 }
@@ -6418,11 +6682,18 @@ int vdog_salvage_mount(vdog_sd_t *sd, vdog_catalog_t *cat,
                        vdog_salvage_report_t *report)
 {
     vdog_salvage_t sal;
+    int rc;
 
     vdog_salvage_init(&sal);
-    /* [R8-4] one-shot: its session dies with the call, so it must never
-     * stay owner — it releases on every return path.                      */
-    return sal_start(&sal, sd, cat, cfg, report, 0u, 1u);
+    /* [R8-4]/[R9-4] one-shot: its session dies with the call, so it must
+     * never stay owner and must leave NO parked handle behind: release on
+     * EVERY return path, exactly as the release comment promised.         */
+    rc = sal_start(&sal, sd, cat, cfg, report, 0u, 1u);
+    if (g_sal_data == &sal) {
+        g_sal_data = NULL;
+    }
+    sal_park_release(&sal);
+    return rc;
 }
 
 int vdog_salvage_dry_run(vdog_sd_t *sd, vdog_catalog_t *cat,
@@ -6430,9 +6701,15 @@ int vdog_salvage_dry_run(vdog_sd_t *sd, vdog_catalog_t *cat,
                          vdog_salvage_report_t *report)
 {
     vdog_salvage_t sal;
+    int rc;
 
     vdog_salvage_init(&sal);
-    return sal_start(&sal, sd, cat, cfg, report, 1u, 1u);
+    rc = sal_start(&sal, sd, cat, cfg, report, 1u, 1u);
+    if (g_sal_data == &sal) { /* [R9-4] same release discipline */
+        g_sal_data = NULL;
+    }
+    sal_park_release(&sal);
+    return rc;
 }
 
 void vdog_salvage_cfg_default(vdog_salvage_cfg_t *cfg)

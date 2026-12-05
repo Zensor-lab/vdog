@@ -169,6 +169,10 @@ extern unsigned FFS_dir_bad;
  * stay below the 4,096 per-call scan guard so that call answers EOF rather
  * than the guard. Cleared by ffs_reset(). */
 extern unsigned FFS_dir_tail_bad;
+/* Optional scope for the suffix: only the listing of the directory whose
+ * NAME (last path component) is this string yields the filtered tail
+ * (NULL = the first listing to finish).                                  */
+extern const char *FFS_dir_tail_bad_dir;
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);

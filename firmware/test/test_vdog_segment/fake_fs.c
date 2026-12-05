@@ -43,6 +43,7 @@ int FFS_reclaim_enabled;
 unsigned FFS_dir_extra;
 unsigned FFS_dir_bad;
 unsigned FFS_dir_tail_bad;
+const char *FFS_dir_tail_bad_dir; /* NULL = any directory */
 static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 #ifndef ESP_PLATFORM
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
@@ -1113,8 +1114,12 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
      * real listing is exhausted — the dir_read call that ANSWERS EOF then
      * spends its whole internal scan on names the core filters away, which
      * is the run a scan that charges only after a delivered entry would
-     * never bill. */
-    if (FFS_dir_tail_bad != 0u) {
+     * never bill. [R9-5] FFS_dir_tail_bad_dir scopes the suffix to ONE
+     * directory so a test can price the listing it means to price.        */
+    if (FFS_dir_tail_bad != 0u &&
+        (FFS_dir_tail_bad_dir == NULL ||
+         strcmp((strrchr(dir, '/') != NULL) ? strrchr(dir, '/') + 1 : dir,
+                FFS_dir_tail_bad_dir) == 0)) {
         FFS_dir_tail_bad--;
         memset(out_entry, 0, sizeof(*out_entry));
         strcpy(out_entry->name, "zz-suffix");
@@ -1315,6 +1320,7 @@ void ffs_reset(void)
     FFS_dir_extra = 0u;
     FFS_dir_bad = 0u;
     FFS_dir_tail_bad = 0u;
+    FFS_dir_tail_bad_dir = NULL;
     s_born = 0u; /* [M6] aging restarts with the world                      */
     memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;

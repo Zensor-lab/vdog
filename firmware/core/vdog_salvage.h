@@ -221,6 +221,14 @@ typedef struct {
     char     pg_key[VDOG_SD_NAME_MAX];
     uint32_t pg_total;    /* [R6-7] entries counted from the head         */
     uint32_t pg_after;    /* [R6-7] entries past the cursor key           */
+    /* [R9-1] a listing that stops BELOW a full page parks the caller's
+     * ORIGINAL cursor key (not the last name the driver read) plus the
+     * buffered entry count, so the retry with the same key continues the
+     * parked handle at the driver position and FILLS g_ents onward from
+     * pg_kept — no prefix re-walk, no skipped entries. 0/"" when the park
+     * is a DELIVERED page (then pg_key is the last PROCESSED name).      */
+    uint32_t pg_kept;     /* [R9-1] g_ents slots already filled            */
+    uint8_t  pg_inpage;   /* [R9-1] 1 = partial-page park (in progress)    */
     uint8_t  jprobe_left; /* [R6-7] targeted census probes left this pass */
     uint8_t  rb_ready;    /* [R7-1] .tmp COMPLETE+synced: only the swap
                            * remains; a retry skips ALL append work        */
@@ -229,6 +237,18 @@ typedef struct {
     uint32_t sel_skip;    /* [R7-2] page offset when the scan paused       */
     uint32_t sel_k;       /* [R7-2] batch entries held in g_sel            */
     uint32_t sel_i;       /* [R7-2] entry index inside the paused page     */
+    /* [R9-2] the LISTING cursor and the SELECTION cursor are SEPARATE:
+     * sel_pg_ok says g_ents still holds the FULLY LISTED page the paused
+     * selection cursor (sel_i) walks. A later, smaller grant that stops
+     * in a LISTING phase can then never reset sel_i — the cached page is
+     * reused, entries already selected are never selected twice, and the
+     * batch in g_sel stays exactly one entry per chosen clip.            */
+    uint8_t  sel_pg_ok;   /* 1 = g_ents holds the fully listed page        */
+    uint32_t sel_pg_n;    /* entries in that cached page                   */
+    uint32_t sel_pg_total;/* window total reported by its listing          */
+    uint32_t sel_k0;      /* [R9-2] batch size when THIS page's scan began:
+                           * picks after it belong to a page that died and
+                           * roll back on a forced re-listing              */
     /* [R8-3] the rebuild SELECTION listing parks across budget stops:
      * the open handle AND the exact enumeration position survive, so
      * equal grants advance strictly forward instead of restarting the
@@ -254,6 +274,10 @@ typedef struct {
     uint8_t  jp_arch_i;   /* next archive slot (0..10)                     */
     uint64_t journal_bytes_saved; /* [R8-7] the size persists: a RESUMED
                                    * pass still charges real journal bytes */
+    uint8_t  jsize_valid; /* [R9-6] the saved size is TRUSTWORTHY: every
+                           * mutation of the journal (append, truncate,
+                           * swap-commit, health-heal) clears it, and the
+                           * next scan re-stats and bills the REAL bytes */
     uint8_t  rb_rotated;  /* [R8-8] this swap already paid sal_rotate(): a
                            * failed final rename retries the rename ONLY   */
 
@@ -266,6 +290,11 @@ typedef struct {
     char     sweep_rk[VDOG_SD_NAME_MAX]; /* the page key sweep_ei belongs to */
     uint8_t  sweep_rk_valid;             /* the pair above is a REAL pause  */
     uint8_t  sweep_rk_act;               /* the acting mode of that pause   */
+    uint8_t  sw_pg_valid; /* [R9-2] g_ents still holds the delivered page
+                           * the paused sweep entry cursor walks: an entry
+                           * resume runs NO listing at all                 */
+    uint32_t sw_pg_n;     /* entries in that cached page                   */
+    uint32_t sw_pg_total; /* window total its listing reported             */
     uint32_t census_n;    /* [R7-7] census rows: PERSIST across resumed
                            * calls; zeroed at init and by every journal
                            * mutation, so it can never answer stale        */
