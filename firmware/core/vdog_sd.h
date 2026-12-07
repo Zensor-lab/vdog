@@ -694,12 +694,14 @@ int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out);
 int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
                      vdog_sd_dirent_t *out_entry, uint8_t *out_found);
 
-/* [R11-3] THE SAME STEP, WITH THIS CALL'S RAW DRIVER WORK BOUNDED BY THE
- * CALLER. `max_raw_reads` is how many RAW driver entries this one call may
- * examine, filtered ones included; 0 means "no caller cap" and leaves the
- * core's own per-call scan guard (VDOG_SD_DIR_SCAN_GUARD) as the only bound,
- * which is exactly what vdog_sd_dir_read() asks for — that entry is this one
- * with max_raw_reads == 0, so every existing caller is unaffected.
+/* [R11-3]/[R12-6] THE SAME STEP, WITH THIS CALL'S RAW DRIVER WORK BOUNDED BY
+ * THE CALLER. `max_raw_reads` is how many RAW driver entries this one call may
+ * examine, filtered ones included, and MUST be >= 1: 0 is refused with
+ * VDOG_ERR_INVALID_ARG without touching the driver, because a bound of zero
+ * asks for a call that can make no progress. (The internal shared body uses 0
+ * to mean "no caller cap" — that is what vdog_sd_dir_read() passes, so that
+ * entry point is unchanged and every existing caller is unaffected; it is NOT
+ * reachable through this public entry.)
  *
  * WHY A CALLER NEEDS IT. The core's guard bounds a call at 4092 raw entries.
  * A caller that budgets its own allowance in units of ONE CALL — which is
@@ -709,14 +711,26 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
  * done AFTER the call can take that work back. Bounding the raw work INSIDE
  * the wrapper is what makes "one call, prepaid allowance" mean what it says.
  *
+ * POINTERS. `out_entry` and `out_found` are REQUIRED: either one NULL is
+ * VDOG_ERR_INVALID_ARG with zero driver calls. `out_capped` is OPTIONAL
+ * (NULL allowed) but SHOULD be given: it is the only thing that separates
+ * the two answers that both leave *out_found == 0.
+ *
  * ANSWERS. Cap reached without an entry: VDOG_OK, *out_found == 0 and
  * *out_capped == 1 — the enumeration is PAUSED, not finished; calling again
  * continues at the driver position and pays again. A real, repeatable EOF
  * answers the same way with *out_capped == 0, so a caller can never mistake
- * a bound for the end of a directory (the false-EOF class [R3-3]). Both out
- * pointers may be NULL. Any other verdict is the same bounded/fatal mapping
- * vdog_sd_dir_read() uses, and the forged-handle, pre-QUALIFIED and
- * missing-entry refusals are identical and take ZERO driver calls.        */
+ * a bound for the end of a directory (the false-EOF class [R3-3]).
+ *
+ * [R12-6] WHO WRITES THE FLAG. An ACCEPTED call writes *out_capped before it
+ * reports (cleared first, then set only for a paused bound), so a caller can
+ * never read back the previous call's verdict. A REFUSED call — NULL
+ * out_entry or out_found, max_raw_reads == 0, a forged handle, a
+ * pre-QUALIFIED card or a vanished entry — writes NOTHING AT ALL: it made no
+ * enumeration, so it has no verdict to report, and the caller's own value
+ * stands. Never read the flag after a refusal. Any other verdict is the same
+ * bounded/fatal mapping vdog_sd_dir_read() uses, and those refusals take
+ * ZERO driver calls.                                                       */
 int vdog_sd_dir_read_bounded(vdog_sd_t *sd, const vdog_sd_dir_t *d,
                              vdog_sd_dirent_t *out_entry, uint8_t *out_found,
                              uint32_t max_raw_reads, uint8_t *out_capped);

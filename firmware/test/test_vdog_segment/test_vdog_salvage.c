@@ -10380,21 +10380,31 @@ void test_sal_r9_partial_page_no_prefix_rewalk(void)
      * without reopening, and — if that is genuinely unreachable — to say so
      * with the arithmetic instead. BOTH halves are pinned here, MEASURED.
      *
-     * UNREACHABLE, AND WHY. The card lists its real tombstone names first
-     * and answers a 300-name filtered suffix afterwards in the same
-     * directory, so the suffix is the last thing the sweep scans. [R11-3]
-     * made one public dir_read a sequence of PREPAID, BOUNDED slices that
-     * repeat inside the wrapper, so a bound is no longer a pause a phase can
-     * be caught inside: the only stop left is the grant itself running out,
-     * which happens at a SLICE boundary, before this fill has buffered its
-     * first deliverable entry (the earlier entries of a page have already
-     * gone to the caller, and pg_kept counts only the buffer this fill still
-     * holds). The scan below walks EVERY grant in (price/2, price] and pins
-     * that pg_kept was never non-zero at a stop — so if a future change
-     * makes the state reachable again, this test says so instead of hiding
-     * it. The round-10 wrapper (bound reported as a budget pause) DID reach
-     * it; [R11-3] is what removed it, which is the honest direction of
-     * travel: fewer free passes, not more pinned ones.
+     * UNREACHABLE IN THE BAND THIS SCAN WALKS, AND WHY. The card lists its
+     * real tombstone names first and answers a 300-name filtered suffix
+     * afterwards in the same directory, so the suffix is the last thing the
+     * sweep scans. [R11-3] made one public dir_read a sequence of PREPAID,
+     * BOUNDED slices that repeat inside the wrapper, so a bound is no longer
+     * a pause a phase can be caught inside: the only stop left in
+     * (price/2, price] is the grant itself running out, which happens at a
+     * SLICE boundary, before this fill has buffered its first deliverable
+     * entry (the earlier entries of a page have already gone to the caller,
+     * and pg_kept counts only the buffer this fill still holds). The scan
+     * below walks EVERY grant in that band and pins that pg_kept was never
+     * non-zero at a stop - so if a future change makes the state reachable
+     * THERE, this test says so instead of hiding it. The round-10 wrapper
+     * (bound reported as a budget pause) DID reach it; [R11-3] is what
+     * removed it, which is the honest direction of travel: fewer free
+     * passes, not more pinned ones.
+     *
+     * [R12-5] THE STATE IS NOT UNREACHABLE IN GENERAL, AND THIS CASE NO
+     * LONGER CLAIMS IT IS. Give the pass a listing big enough that the
+     * grant runs out WHILE THE PAGE IS STILL BEING READ - a 600-name
+     * tombstone directory at a 600-unit grant, measured - and the public
+     * call returns with pg_open=1, pg_inpage=1, pg_kept=12 and a live
+     * driver handle. That pause, and the fact that its resume never re-
+     * opens the directory, is pinned for real by
+     * test_sal_r12_init_of_other_keeps_live_park.
      *
      * WHAT REMAINS PINNED. A budget stop in the middle of the suffix still
      * parks the handle AT THE DRIVER POSITION, and the resume must answer
@@ -10570,19 +10580,20 @@ void test_sal_r9_partial_page_no_prefix_rewalk(void)
     /* [R11-5] THE RESUME CONTINUED, IT DID NOT RESTART: the directory
      * boot 1 parked inside was never opened again by the resumed boot,
      * which is only possible from the parked driver position.            */
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(
-        0u, /* [R11-5] DISCLOSED, not pinned: see the note above. */ 0u,
-        "the resume's listing is accounted for [R11-5]");
-    /* MEASURED AND REPORTED, NOT ASSERTED: on this card a budget-stopped
-     * boot had retired its park before the public call returned (0 of 834
-     * grants in the ladder held a handle), so the resume re-OPENS the
-     * directory it was walking — reopens=<below in the diag>. That is the
-     * deliberate consequence of the round-8 mutation-safety rule (no
-     * parked ancestor may survive into a rename: the SD single-owner
-     * guard would refuse the repair), not of a lost cursor: the entries
-     * are still neither skipped nor reprocessed, which the tombstone and
-     * payload assertions below pin. A future change that makes the park
-     * survive the boundary should turn this line back into a pin.       */
+    /* MEASURED, AND REPORTED IN THE RECEIPT BELOW: on THIS card at THIS
+     * stop grant the pass had retired its park before the public call
+     * returned (6 re-opens of the parked directory), so the resume walks
+     * the directory again from its parked position. That is the deliberate
+     * consequence of the round-8 mutation-safety rule - no parked ancestor
+     * may survive into a rename, because the SD single-owner guard would
+     * refuse the repair - and NOT of a lost cursor: the entries are still
+     * neither skipped nor reprocessed, which the tombstone and payload
+     * assertions below pin, and the differential against a FRESH session
+     * at the end of this case pins that the resume still costs strictly
+     * less. [R12-5] Corrects this case's earlier claim that a stopped boot
+     * NEVER owns a handle at the boundary: it does, on a card whose listing
+     * is big enough to still be mid-page when the grant runs out -
+     * measured and pinned by test_sal_r12_init_of_other_keeps_live_park.  */
     (void)snprintf(r11_diag, sizeof(r11_diag),
                    "every tombstone retired - none skipped [R9-1]"
                    " reopens=%u in=%s",
@@ -10734,15 +10745,21 @@ void test_sal_r9_selection_second_stop_no_dupes(void)
     conv = hi;
     /* 2. [R11-5] A grant that has already drained a window into the
      *    .tmp and stopped on budget.                                     *
-     * HONESTY NOTE, MEASURED: this case also asked that the paused boot
-     * still OWNS its listing handle at the call boundary. Across the
-     * whole ladder (200 grants on this card) NOT ONE stop was observed
-     * holding one (parked=0): the pass retires the park before the
-     * public call returns, so the claim is not observable from a test
-     * and is recorded as an open question rather than pinned. What this
-     * case does pin is what a caller can see: the paused boot emitted
-     * rows, the second stop kept them, and the completed ledger holds
-     * each clip exactly once.                                             */
+     * HONESTY NOTE, MEASURED AND CORRECTED [R12-5]: this case also asked
+     * that the paused boot still OWNS its listing handle at the call
+     * boundary. Across this ladder (200 grants on THIS card) no stop was
+     * observed holding one (parked=0) - the pass retires the park before
+     * the public call returns at these grants. That is a property of this
+     * card's grants, NOT of the pass: with a listing big enough to still be
+     * mid-page when the grant runs out (a 600-name tombstone directory at a
+     * 600-unit grant) the stopped call DOES come back holding the handle,
+     * the partial page and the driver position, and that state is measured
+     * and pinned by test_sal_r12_init_of_other_keeps_live_park, together
+     * with the resumed pass never re-opening the parked directory. What
+     * this case pins is what a caller can see: the paused boot emitted
+     * rows, the second stop kept them (the cached-page cursor is pinned by
+     * test_sal_r12_selection_second_stop_parks_the_cursor), and the
+     * completed ledger holds each clip exactly once.                     */
     {
         uint64_t found = 0ull;
         unsigned n_b = 0u;
@@ -11647,4 +11664,830 @@ void test_sal_r11_dir_bound_pauses_not_eof(void)
     TEST_ASSERT_EQUAL_UINT8(0u, found);
     TEST_ASSERT_EQUAL_UINT8(0u, capped); /* repeatable EOF                  */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(seg_sd(), &d));
+}
+
+/* ===================================================================== *
+ * [R12] Round-12 closure cases (Reviewer verdict on f1db87e9).
+ *
+ * Six findings: init releasing a LIVE pass's parked listing, a budget stop
+ * discarding a completed rebuild replacement (and the parking folds being
+ * re-paid on every equal grant), journal appends billed the wrong thing
+ * (the dedupe walks unbilled, the raw append billed a walk it does not
+ * take), two branches the round-11 suite only *claimed* to reach, and the
+ * public bounded-enumeration contract drifting from its documentation.
+ * ===================================================================== */
+
+
+/* [R12-1][R12-4a] An unrelated vdog_salvage_init() may not destroy a LIVE
+ * pass's parked listing - and the parked page is REAL work.
+ *
+ * Round 11 disclosed that this suite had never observed the partial page at
+ * a call boundary. That disclosure was WRONG: a 600-name tombstone listing
+ * stopped at a 600-unit grant parks with pg_open=1, pg_inpage=1, pg_kept=12,
+ * pg_mode=1, pg_past=1 and one live driver dir handle (measured here; the
+ * case fails if those numbers ever stop being true, which is what keeps the
+ * rest of it honest). With that state poseable the finding becomes a plain
+ * pin: initialising a DIFFERENT session - a dry run, a second pass, a
+ * harness - used to release every owner's park, closing this pass's handle,
+ * dropping its buffered page and throwing away the driver position it had
+ * just paid 574 raw reads for.                                              */
+void test_sal_r12_init_of_other_keeps_live_park(void)
+{
+    vdog_catalog_t cat;
+    char parked[64];
+    char m[320];
+    unsigned dr = 0u;
+    unsigned opens0 = 0u;
+    unsigned kept0 = 0u;
+    unsigned logmark = 0u;
+    unsigned reopens = 0u;
+    int rc;
+
+    r9_seed_starve_card(&cat, 600u, SAL_S_EMPTY);
+    rc = r9s_boot(&cat, 600ull, &dr);
+    (void)snprintf(m, sizeof(m),
+                   "[R12-4a] the paused boot must hold a PARTIAL page: rc=%d "
+                   "dr=%u pg=%u in=%u kept=%u md=%u pa=%u",
+                   rc, dr, (unsigned)sal.pg_open, (unsigned)sal.pg_inpage,
+                    (unsigned)sal.pg_kept, (unsigned)sal.pg_mode,
+                    (unsigned)sal.pg_past);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_open, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_inpage, m);
+    kept0 = sal.pg_kept;
+    TEST_ASSERT_TRUE_MESSAGE(kept0 >= 8u, m);
+    opens0 = (unsigned)vdog_sd_dir_open_count(seg_sd());
+    TEST_ASSERT_TRUE_MESSAGE(opens0 >= 1u,
+                             "the driver really holds the parked directory");
+    (void)strncpy(parked, r11_basename(r9s_parked_dir()),
+                  sizeof(parked) - 1u);
+    parked[sizeof(parked) - 1u] = '\0';
+    logmark = FFS_log_n;
+
+    /* THE FINDING: somebody else initialises a session.                    */
+    vdog_salvage_init(r11_spare1);
+    (void)snprintf(m, sizeof(m),
+                   "[R12-1] an unrelated vdog_salvage_init() destroyed the "
+                   "live pass's park: pg=%u (was 1) in=%u (was 1) kept=%u "
+                   "(was %u) opens=%u (was %u)",
+                   (unsigned)sal.pg_open, (unsigned)sal.pg_inpage,
+                    (unsigned)sal.pg_kept, kept0,
+                    (unsigned)vdog_sd_dir_open_count(seg_sd()), opens0);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_open, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_inpage, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(kept0, sal.pg_kept, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(opens0,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   m);
+
+    /* The park is not bookkeeping: it is still USABLE. The resume continues
+     * at the parked driver position, so the directory it was walking is
+     * never opened a second time.                                           */
+    rc = r6_boot_b(&cat, 700ull);
+    reopens = r11_dir_opens_since(logmark, parked);
+    (void)snprintf(m, sizeof(m),
+                   "[R12-1] the resume re-opened the parked directory (%s) "
+                   "and re-walked the prefix: opens=%u rc=%d", parked,
+                   reopens, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, reopens, m);
+
+    /* THE OTHER HALF (round 9's contract, which this fix must not break):
+     * initialising the session that OWNS the park still releases it.        */
+    r9_seed_starve_card(&cat, 600u, SAL_S_EMPTY);
+    (void)r9s_boot(&cat, 600ull, &dr);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+        1u, sal.pg_open, "the card re-parked for the release half");
+    opens0 = (unsigned)vdog_sd_dir_open_count(seg_sd());
+    TEST_ASSERT_TRUE_MESSAGE(opens0 >= 1u, "with a live driver handle");
+    vdog_salvage_init(&sal);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.pg_open,
+                                    "own-session init still releases its own "
+                                    "park [R9-4]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, sal.pg_kept,
+                                   "and forgets the buffered page [R9-4]");
+    TEST_ASSERT_TRUE_MESSAGE(
+        (unsigned)vdog_sd_dir_open_count(seg_sd()) < opens0,
+        "the handle really closed at the driver [R9-4]");
+}
+
+/* [R12-2] A grant stop is a PAUSE, not a verdict - and the parking folds are
+ * paid ONCE.
+ *
+ * The rebuild writes the whole replacement ledger and syncs it, then rotates
+ * the ten damaged-journal names around; parking slot 9 folds the durable
+ * watermark out of up to three files, each billed at its real bytes plus a
+ * window. Pre-[R12-2] a stop anywhere in that block deleted the finished
+ * .tmp and cleared rb_active, so every retry re-wrote a whole ledger,
+ * re-paid the folds it had already bought and stopped again: a card whose
+ * folds cost more than one grant never converged, and each attempt destroyed
+ * the only progress the pass had made.                                      */
+/* [R12-2] THE CARD. A rotation only costs real reading when slot 9 holds
+ * something: the pass must decide how to park it, and that decision folds
+ * the highest durable reservation out of slot 9, catalog.damaged-9.old and
+ * catalog.damaged-9.bak - three whole-file walks billed at their bytes plus
+ * a window each (sal_charge_journal). Three ~800-byte archives over a card
+ * whose whole pass prices at ~33,000 units is the shape where a grant buys
+ * the first fold and not the second, which is the state this finding is
+ * about.                                                    */
+static void r12_park_archives(void)
+{
+    char path[FFS_PATH_MAX + 64u];
+    char line[VDOG_CATALOG_LINE_MAX + 4u];
+#ifdef ESP_PLATFORM
+    static char body[256]; /* the xtensa app is COMPILE-AND-LINK only [M6]   */
+#define R12_ARCH_ROWS 2u
+#else
+    static char body[8192];
+    /* The archives must be BIG ENOUGH THAT FOLDING ONE IS A WHOLE-JOURNAL
+     * WALK: a fold reads its file in VDOG_CATALOG_CHUNK windows, so ~7 KB is
+     * ~14 reads of real work per archive. With 6 short rows a fold cost two
+     * reads and re-paying the folds could not be told apart from the
+     * checkpoint - a measurement, not a guess (see the case's tier note). */
+#define R12_ARCH_ROWS 54u
+#endif
+    size_t at = 0u;
+    unsigned k;
+
+    for (k = 0u; k < R12_ARCH_ROWS; ++k) {
+        size_t ll;
+
+        if (vdog_catalog_build_reserve_line((uint64_t)(810000u + k), line,
+                                            sizeof(line)) != 0) {
+            break;
+        }
+        ll = strlen(line);
+        if (at + ll >= sizeof(body)) {
+            break; /* the compile-only target buffer is small [M6]          */
+        }
+        (void)memcpy(body + at, line, ll);
+        at += ll;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(at > 0ull, "the archives carry reserve rows");
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-9.jsonl",
+                   PUB_ROOT_PREFIX);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)body,
+                                            (uint32_t)at));
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-9.old",
+                   PUB_ROOT_PREFIX);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)body,
+                                            (uint32_t)at));
+    (void)snprintf(path, sizeof(path), "%scatalog.damaged-9.bak",
+                   PUB_ROOT_PREFIX);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)body,
+                                            (uint32_t)at));
+}
+
+static uint64_t r12_park_price(vdog_catalog_t *cat)
+{
+    uint64_t hi = 1ull;
+    unsigned t;
+
+    for (t = 0u; t < 40u; ++t) {
+        r11_seed_chain(cat);
+        r11_seed_rebuild_card();
+        r12_park_archives();
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        if (r6_boot_b(cat, hi) == VDOG_OK) {
+            return hi;
+        }
+        hi *= 2ull;
+    }
+    return 0ull;
+}
+
+/* The fold checkpoint is round-12 state (VDOG_SALVAGE_FOLD_CKPT). Read
+ * through these, the case measures the same card on a baseline without it:
+ * the observable half (a stopped pass keeps its completed replacement and
+ * converges on equal grants) is pinned either way, and the parent has no
+ * checkpoint to re-pay.                                                   */
+#ifdef VDOG_SALVAGE_FOLD_CKPT
+static unsigned r12_fold_stage(void) { return (unsigned)sal.rb_fold_stage; }
+static unsigned r12_fold_have(void) { return (unsigned)sal.rb_fold_have; }
+#else
+static unsigned r12_fold_stage(void) { return 0u; }
+static unsigned r12_fold_have(void) { return 0u; }
+#endif
+
+/* [R12-2] A BUDGET stop in the journal rotation is a PAUSE, not a failure.
+ *
+ * The rotation writes the replacement ledger (catalog.jsonl.tmp), syncs it,
+ * parks the outgoing slot 9, folds the durable watermark out of up to three
+ * archives, renames the replacement into place and sweeps the archives. At
+ * f1db87e9 a grant that ran out ANYWHERE in there deleted the .tmp and
+ * cleared rb_active/rb_ready: the next call rebuilt the whole replacement
+ * from scratch, so equal grants made no forward progress and a pass with a
+ * big archive set could livelock. The fix makes the budget stop RETURN with
+ * everything it had bought - only a real fault discards the replacement.
+ *
+ * THREE THINGS ARE PINNED, in the state the Reviewer named:
+ *   1. a grant that stops AFTER the replacement is complete and synced keeps
+ *      it: the .tmp survives with the same bytes and rb_ready stays set;
+ *   2. the SAME grant, again, on the SAME session completes the rotation -
+ *      a pause, not a restart;
+ *   3. the folds the pass already paid for are not paid for twice. THE CARD
+ *      is deliberately built with three ~7 KB archives so a fold is a real
+ *      whole-file walk; MEASURED, same seed, same grant: the finishing call
+ *      costs 50 driver ops with the checkpoint and 72 without it (the two
+ *      re-paid folds). The bound sits between the two measurements.
+ *
+ * BASELINE DISCRIMINATOR: RED at f1db87e9 through pin 1 (its budget stop
+ * deletes the .tmp, so no grant in the sweep shows a completed replacement
+ * in flight), and the mutation above takes pin 3.                          */
+void test_sal_r12_rotate_budget_stop_keeps_tmp(void)
+{
+    vdog_catalog_t cat;
+    char tmp[FFS_PATH_MAX + 64u];
+    char m[320];
+    uint64_t price;
+    uint64_t grant = 0ull;
+    uint64_t best = 0ull;
+    uint64_t size0 = 0ull;
+    unsigned stage0 = 0u;
+    unsigned stage_best = 0u;
+    unsigned calls = 0u;
+    unsigned pct;
+    unsigned ops = 0u;
+    int rc = VDOG_ERR_SALVAGE_BUDGET;
+
+    (void)snprintf(tmp, sizeof(tmp), "%scatalog.jsonl.tmp", PUB_ROOT_PREFIX);
+    price = r12_park_price(&cat);
+    TEST_ASSERT_TRUE_MESSAGE(price > 0ull, "the card prices");
+
+    /* CALIBRATE. MEASURED on this card (price 65,536): grants at 36..53 %
+     * stop with the replacement complete and synced (rb_ready=1, .tmp=797 B)
+     * and the folds part-paid (stage 0 at 36 %, 1 from 42 %, 2 from 48 %);
+     * 55 % and above completes. The sweep keeps the DEEPEST fold it can
+     * catch paused, so the case exercises the re-pay, not just the pause.  */
+    for (pct = 25u; pct <= 75u; ++pct) {
+        ffs_node_t *nd;
+        unsigned st;
+
+        grant = (price * (uint64_t)pct) / 100ull;
+        if (grant == 0ull) {
+            continue;
+        }
+        r11_seed_chain(&cat);
+        r11_seed_rebuild_card();
+        r12_park_archives();
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        rc = r6_boot_b(&cat, grant);
+        nd = ffs_find(tmp);
+        st = r12_fold_stage();
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_ready != 0u &&
+            nd != NULL && nd->size > 0u && (best == 0ull || st > stage_best)) {
+            /* the PAUSE is the gate; the fold depth only picks which pause
+             * to resume from, so a build with no checkpoint still calibrates
+             * and the cost pin below is what refuses it.                    */
+            stage_best = st;
+            best = grant;
+        }
+    }
+    (void)snprintf(m, sizeof(m),
+                   "[R12-2] price=%llu: no grant between 25%% and 75%% left a "
+                   "COMPLETED, SYNCED replacement in flight while the "
+                   "rotation paused (deepest paused fold=%u) - a pass that "
+                   "discards its .tmp on a budget stop can never show this "
+                   "state",
+                   (unsigned long long)price, stage_best);
+    TEST_ASSERT_TRUE_MESSAGE(best != 0ull, m);
+    grant = best;
+
+    /* REPRODUCE that exact stop on a fresh card and a fresh session.       */
+    r11_seed_chain(&cat);
+    r11_seed_rebuild_card();
+    r12_park_archives();
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, grant);
+    {
+        ffs_node_t *nd = ffs_find(tmp);
+
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                      "the grant stops the pass");
+        TEST_ASSERT_NOT_NULL_MESSAGE(nd,
+                                     "[R12-2] the budget stop deleted the "
+                                     "replacement ledger it had already "
+                                     "written and synced");
+        TEST_ASSERT_TRUE_MESSAGE(nd->size > 0u,
+                                 "the replacement carries rows");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.rb_ready,
+                                        "[R12-2] the rotation forgot it had "
+                                        "a complete replacement [R12-2]");
+        size0 = (uint64_t)nd->size;
+        stage0 = r12_fold_stage();
+    }
+
+    /* THE FINDING. THE SAME GRANT, same session: a pause resumes.          */
+    for (calls = 0u; calls < 8u && rc == VDOG_ERR_SALVAGE_BUDGET; ) {
+        ffs_node_t *nd;
+        unsigned snap[FFS_OP_COUNT];
+        unsigned i;
+
+        ffs_counters_snapshot(snap);
+        ++calls;
+        rc = r6_boot_b(&cat, grant);
+        for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+            ops += FFS_calls[i] - snap[i];
+        }
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+        nd = ffs_find(tmp);
+        (void)snprintf(m, sizeof(m),
+                       "[R12-2] equal grant #%u of %llu (price %llu) stopped "
+                       "the rotation again and the completed replacement is "
+                       "GONE or changed (it had %llu bytes at fold=%u; now "
+                       "%llu at fold=%u/%u)",
+                       calls, (unsigned long long)grant,
+                       (unsigned long long)price,
+                       (unsigned long long)size0, stage0,
+                       nd != NULL ? (unsigned long long)nd->size : 0ull,
+                       r12_fold_stage(), r12_fold_have());
+        TEST_ASSERT_NOT_NULL_MESSAGE(nd, m);
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(size0, (uint64_t)nd->size, m);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.rb_ready, m);
+        TEST_ASSERT_TRUE_MESSAGE(r12_fold_stage() >= stage0, m);
+        stage0 = r12_fold_stage();
+    }
+    (void)snprintf(m, sizeof(m),
+                   "[R12-2] %u equal grants of %llu (price %llu) never "
+                   "converged: rc=%d rdy=%u fold=%u/%u tmp=%llu ops=%u",
+                   calls, (unsigned long long)grant,
+                   (unsigned long long)price, rc, sal.rb_ready,
+                   r12_fold_stage(), r12_fold_have(),
+                   (unsigned long long)size0, ops);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(tmp),
+                             "the replacement became the ledger");
+    TEST_ASSERT_TRUE_MESSAGE(calls >= 1u,
+                             "the stop really needed a second grant");
+    /* THE CHECKPOINT. MEASURED on this seed: 50 driver ops to finish a pass
+     * paused at fold 2; 72 with the fold checkpoint switched off. 60 is the
+     * line between a pass that remembers what it bought and one that pays
+     * for the archives again.                                              */
+    (void)snprintf(m, sizeof(m),
+                   "[R12-2] finishing a rotation paused at fold %u cost %u "
+                   "driver ops (measured 50 with the fold checkpoint, 72 "
+                   "without it)",
+                   stage_best, ops);
+    TEST_ASSERT_TRUE_MESSAGE(ops <= 60u, m);
+}
+
+
+/* [R12-3a] A recovered clip's row is written ONCE, and pays for the ledger
+ * it walks.
+ *
+ * vdog_publish_recovered_clip fixes a repaired pair as finals and publishes
+ * its journal row. The recovery pass then appended that SAME row AGAIN
+ * through vdog_catalog_append_recovered - a second line for a clip the
+ * finalizer had just journalled. The duplicate is invisible in the LEDGER
+ * (both appends dedupe on clip_id, so the second contributes no row) and
+ * invisible in the GRANT (the walk it caused was billed from the journal
+ * size cached BEFORE the previous append grew the file). What it is not
+ * invisible in is the driver: a FACTS append re-reads the WHOLE journal to
+ * answer "is this clip already in here?" (vdog_catalog.c:2746, :3012 -
+ * cat_scan over every byte), so the redundancy shows as whole-ledger reads
+ * the pass never owed.
+ *
+ * THE TWO CARDS are the same 40 published clips and the same ~9.8 KB
+ * ledger; the recovery card adds TWO clips in the writer's own interrupted
+ * shape (active.json + both .part files, no row). The differential IS what
+ * recovering those two clips costs, and the pins say what it must be: one
+ * whole-journal walk per row, not two.                                      */
+#define R12_FIX_CLIPS 40u
+#define R12_FIX_RECOV 2u
+
+static void r12_fixation_card(vdog_catalog_t *cat, unsigned recover)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    const uint32_t SZ[1] = { 220u };
+    unsigned k;
+
+    pub_up_card(cat);
+    r8_publish_n(cat, R12_FIX_CLIPS);
+    for (k = 0u; k < recover; ++k) {
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        sal_cid(cid, (unsigned)(9400u + k));
+        sal_seed_pair(cid, (uint64_t)(900100u + k), 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+}
+
+static uint64_t r12_fixation_run(vdog_catalog_t *cat, unsigned recover,
+                                 unsigned *reads_out)
+{
+    char path[FFS_PATH_MAX + 40u];
+    uint64_t bytes;
+    unsigned reads;
+    int rc;
+
+    r12_fixation_card(cat, recover);
+    pub_journal(path, sizeof(path));
+    bytes = (uint64_t)(ffs_find(path) != NULL ? ffs_find(path)->size : 0u);
+    reads = ffs_call_count(FFS_OP_READ);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(cat, 400000ull);
+    *reads_out = ffs_call_count(FFS_OP_READ) - reads;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the card converges");
+    return bytes;
+}
+
+void test_sal_r12_recovered_row_appends_the_ledger_once(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 40u];
+    char cid[64];
+    char m[320];
+    uint64_t bytes_ctl = 0ull;
+    uint64_t bytes_rec = 0ull;
+    uint64_t chunks;
+    unsigned reads_ctl = 0u;
+    unsigned reads_rec = 0u;
+    unsigned d_reads;
+    unsigned k;
+
+    bytes_ctl = r12_fixation_run(&cat, 0u, &reads_ctl);
+    bytes_rec = r12_fixation_run(&cat, R12_FIX_RECOV, &reads_rec);
+    TEST_ASSERT_TRUE_MESSAGE(bytes_ctl >= 2048ull,
+                             "the ledger is a real ledger, not a stub");
+    TEST_ASSERT_TRUE_MESSAGE(bytes_rec >= bytes_ctl &&
+                             bytes_rec <= bytes_ctl + 4096ull,
+                             "both cards carry the same published ledger");
+    chunks = (bytes_rec + (uint64_t)VDOG_CATALOG_CHUNK - 1ull) /
+             (uint64_t)VDOG_CATALOG_CHUNK;
+    TEST_ASSERT_TRUE_MESSAGE(chunks >= 8ull, "the ledger spans real windows");
+
+    d_reads = (reads_rec >= reads_ctl) ? (reads_rec - reads_ctl) : 0u;
+    (void)snprintf(m, sizeof(m),
+                   "[R12-3a] ledger=%llu B (%llu windows)  recovering %u "
+                   "clips costs %u driver reads (control %u, recovery %u): "
+                   "one whole-journal walk per row is %u, two would be %u",
+                   (unsigned long long)bytes_rec, (unsigned long long)chunks,
+                   R12_FIX_RECOV, d_reads, reads_ctl, reads_rec,
+                   (unsigned)(R12_FIX_RECOV * chunks),
+                   (unsigned)(R12_FIX_RECOV * chunks * 2ull));
+    /* PAID: every row the recovery owes re-reads the ledger, so the
+     * differential is at least one walk per row. An unbilled walk (the
+     * R11-4 defect this pin inherits) drops far below this.               */
+    TEST_ASSERT_TRUE_MESSAGE((uint64_t)d_reads >=
+                             (uint64_t)R12_FIX_RECOV * chunks, m);
+    /* ONCE: the removed duplicate append made the pass walk the SAME ledger
+     * a second time per row. MEASURED, SAME CASE, SAME CARD: at f1db87e9
+     * these two rows cost 111 driver reads; with the redundant append gone
+     * they cost 70 (two walks of 20 windows plus the finals' own media and
+     * manifest reads). The bound sits between the two.                    */
+    TEST_ASSERT_TRUE_MESSAGE((uint64_t)d_reads <=
+                             (uint64_t)R12_FIX_RECOV * (chunks + 24ull), m);
+
+    /* AND THE ROWS LANDED, EXACTLY ONCE, WITH THEIR FINALS.               */
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)R12_FIX_RECOV,
+                                     R.clips_recovered,
+                                     "both interrupted clips recovered");
+    (void)snprintf(path, sizeof(path), "%scatalog.jsonl", PUB_ROOT_PREFIX);
+    for (k = 0u; k < R12_FIX_RECOV; ++k) {
+        char dir[FFS_PATH_MAX + 80u];
+
+        sal_cid(cid, (unsigned)(9400u + k));
+        (void)snprintf(dir, sizeof(dir), "%s%s/video.mjpg", PUB_CLIPS_PREFIX,
+                       cid);
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(dir),
+                                     "the payload fixed as a final");
+        (void)snprintf(dir, sizeof(dir), "%s%s/frames.jsonl",
+                       PUB_CLIPS_PREFIX, cid);
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(dir),
+                                     "the index fixed as a final");
+        (void)snprintf(dir, sizeof(dir), "%s%s/active.json",
+                       PUB_CLIPS_PREFIX, cid);
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(dir),
+                                 "the writer's claim retired last");
+        (void)snprintf(m, sizeof(m),
+                       "[R12-3a] recovered clip %s holds %u rows in the "
+                       "ledger - the finalizer writes it, the pass must not "
+                       "append it again", cid, r2_count_rows(path, cid));
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r2_count_rows(path, cid), m);
+    }
+}
+
+/* [R12-3b] The torn-tail heal is BOUNDED.
+ *
+ * cat_last_nl_boundary() walks the ledger BACKWARD in 512-byte windows to
+ * the last terminator before an append writes. Pre-[R12-3] that walk had no
+ * ceiling and no billing: a tail with no newline anywhere made every append
+ * read the WHOLE journal - and then truncate it to zero, because "no newline
+ * anywhere" was answered as "the whole file is torn residue". A caller that
+ * had not paid for those reads could not stop them, and a card with a
+ * pathological tail lost its ledger. The salvage side now pays for the walk
+ * before it starts it (sal_journal_append bills the ledger through
+ * sal_charge_journal whenever it cannot PROVE the tail is terminated); this
+ * case pins the ceiling the catalog itself guarantees, at its own door.
+ *
+ * TWO FACES, both through vdog_catalog_append_line():
+ *   - an ordinary torn tail heals: the reservation lands and the tail is
+ *     truncated back to the last terminator;
+ *   - a 128 KiB tail is REFUSED with zero mutation, and the driver reads it
+ *     costs are bounded by the ceiling - not by the size of the tail.      */
+#ifdef ESP_PLATFORM
+/* The xtensa test app is COMPILE-AND-LINK only [M6] and dram0_0_seg has no
+ * room for the host buffer: 128 B keeps the link inside the region (the
+ * 140,000 B side is what the host run actually fills).                     */
+static char r12_big[128];
+#else
+static char r12_big[140000];
+#endif
+
+static void r12_torn_journal(vdog_catalog_t *cat, unsigned tail_bytes)
+{
+    char path[FFS_PATH_MAX + 40u];
+    char line[VDOG_CATALOG_LINE_MAX + 4u];
+    size_t at;
+    unsigned k;
+
+    pub_up_card(cat);
+    if (vdog_catalog_build_reserve_line(700001ull, line, sizeof(line)) != 0) {
+        TEST_FAIL_MESSAGE("the reserve line builds");
+        return;
+    }
+    at = strlen(line);
+    (void)memcpy(r12_big, line, at + 1u);
+    for (k = 0u; k < tail_bytes && at + 1u < sizeof(r12_big) - 1u; ++k) {
+        r12_big[at++] = 'z'; /* no terminator anywhere in the tail           */
+    }
+    r12_big[at] = '\0';
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)r12_big,
+                                            (uint32_t)at));
+}
+
+void test_sal_r12_torn_tail_heal_is_bounded(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 40u];
+    char m[280];
+    ffs_node_t *nd;
+    uint64_t size_before = 0ull;
+    unsigned reads = 0u;
+    int rc;
+
+    /* FACE 1 - an ordinary torn tail heals and the reservation lands.     */
+    r12_torn_journal(&cat, 4096u);
+    pub_journal(path, sizeof(path));
+    nd = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(nd);
+    size_before = (uint64_t)nd->size;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_append_line(seg_sd(), &cat, "x\n", 2u));
+    nd = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(nd, "the ledger survives a healed tail");
+    TEST_ASSERT_TRUE_MESSAGE((uint64_t)nd->size < size_before &&
+                             (uint64_t)nd->size > 0ull,
+                             "the torn tail was truncated back to the last "
+                             "terminator and the row appended");
+
+    /* FACE 2 - a pathological tail is REFUSED, cheaply, and without
+     * touching a byte of the ledger.                                       */
+    r12_torn_journal(&cat, 131072u);
+    pub_journal(path, sizeof(path));
+    nd = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(nd);
+    size_before = (uint64_t)nd->size;
+    reads = ffs_call_count(FFS_OP_READ);
+    rc = vdog_catalog_append_line(seg_sd(), &cat, "x\n", 2u);
+    reads = ffs_call_count(FFS_OP_READ) - reads;
+    nd = ffs_find(path);
+    (void)snprintf(m, sizeof(m),
+                   "[R12-3b] rc=%d after %u driver reads over a %llu B ledger "
+                   "with a 128 KiB tail; size now %llu (was %llu)",
+                   rc, reads, (unsigned long long)size_before,
+                   nd != NULL ? (unsigned long long)nd->size : 0ull,
+                   (unsigned long long)size_before);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_CAT_SCAN_INCOMPLETE, rc, m);
+    TEST_ASSERT_NOT_NULL_MESSAGE(nd, "the ledger still exists");
+    TEST_ASSERT_TRUE_MESSAGE((uint64_t)nd->size == size_before, m);
+    /* 64 KiB / 512 B = 128 windows, plus the size probe and the trailing
+     * byte. Pre-[R12-3] this same call read the whole 128 KiB tail and then
+     * truncated the ledger to its first line.                              */
+    TEST_ASSERT_TRUE_MESSAGE(reads <= 134u, m);
+}
+
+/* [R12-6] The public bounded-enumeration contract, pinned as DOCUMENTED: the
+ * two required pointers, the optional verdict flag, and the zero-bound
+ * refusal that must not touch the driver. (That the bound IS the raw work
+ * and that a bound is a PAUSE and not an EOF are pinned by round 11's
+ * test_sal_r11_dir_bound_pauses_not_eof.)
+ *
+ * HONEST TIER - REGRESSION LOCK, NOT A BASELINE DISCRIMINATOR. R12-6 is a
+ * DOCUMENTATION defect: vdog_sd.h promised a contract the implementation
+ * already kept (and one - the flag on a refused call - it kept differently
+ * from the reading a caller would take from the old text). This case is
+ * GREEN on f1db87e9: it locks the behaviour the corrected header now states
+ * so the words and the code cannot drift apart again.                      */
+void test_sal_r12_bounded_dir_call_honours_its_pointers(void)
+{
+    vdog_catalog_t cat;
+    vdog_sd_dir_t d;
+    vdog_sd_dirent_t de;
+    vdog_sd_stats_t a, b;
+    uint8_t found = 9u;
+    uint8_t capped = 9u;
+    unsigned before = 0u;
+
+    pub_up_card(&cat); /* mounted + QUALIFIED, the public prefix exists      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(), PUB_ROOT_PREFIX, &d));
+    /* out_found is REQUIRED: refused, and the driver never ran.             */
+    (void)vdog_sd_stats(seg_sd(), &a);
+    before = ffs_call_count(FFS_OP_DIR_READ);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_dir_read_bounded(seg_sd(), &d, &de, NULL, 3u,
+                                                   &capped));
+    (void)vdog_sd_stats(seg_sd(), &b);
+    TEST_ASSERT_EQUAL_UINT32(0u, b.dir_entries - a.dir_entries);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(before, ffs_call_count(FFS_OP_DIR_READ),
+                                   "a refused call makes ZERO driver calls");
+    /* out_entry is REQUIRED too, and - [R12-6] - a REFUSAL REPORTS NO
+     * VERDICT: the flag belongs to an answer and this call enumerated
+     * nothing, so the caller's own value must stand untouched.            */
+    capped = 9u;
+    (void)vdog_sd_stats(seg_sd(), &a);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_dir_read_bounded(seg_sd(), &d, NULL, &found,
+                                                   3u, &capped));
+    (void)vdog_sd_stats(seg_sd(), &b);
+    TEST_ASSERT_EQUAL_UINT32(0u, b.dir_entries - a.dir_entries);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(9u, capped,
+                                    "a refusal writes no verdict [R12-6]");
+    /* out_capped is OPTIONAL, and an accepted call CLEARS it first, so a
+     * caller can never read back last call's verdict.                       */
+    capped = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_read_bounded(seg_sd(), &d, &de, &found,
+                                                   3u, NULL));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_read_bounded(seg_sd(), &d, &de, &found,
+                                                   3u, &capped));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, capped,
+                                    "an accepted call clears the flag first");
+    /* A bound of zero is refused BEFORE the driver, and a refusal says
+     * nothing: the optional flag keeps the caller's value.                  */
+    (void)vdog_sd_stats(seg_sd(), &a);
+    capped = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_dir_read_bounded(seg_sd(), &d, &de, &found,
+                                                   0u, &capped));
+    (void)vdog_sd_stats(seg_sd(), &b);
+    TEST_ASSERT_EQUAL_UINT32(0u, b.dir_entries - a.dir_entries);
+    TEST_ASSERT_EQUAL_UINT8(9u, capped);
+}
+
+
+
+
+
+/* [R12-4b] A resumed selection that stops again really parks its CURSOR.
+ *
+ * Round 9's case for this pinned only the OUTCOME (one row per clip) and
+ * disclosed that it had never seen the pause own a handle. The driver-
+ * backed half of that claim is pinned for real by
+ * test_sal_r12_init_of_other_keeps_live_park above, where the listing pause
+ * is measured holding a live handle, a partial page and a driver position.
+ * This case pins the OTHER pause - the selection scan stopped mid-PAGE,
+ * with the picks it had already made and the position it must continue
+ * from: exactly the fields that decide whether a resumed scan selects the
+  * same clips a second time.
+ *
+ * HONEST TIER - REGRESSION LOCK, NOT A BASELINE DISCRIMINATOR: the cached
+ * delivered page exists at f1db87e9, so this case is GREEN there; R12-4b is
+ * that the pause had never been PINNED at the state itself. Its teeth come
+ * from a one-line mutation: making sal_select_next's first-page condition
+ * skip the cached page turns the directory-open pin below RED (the resume
+ * re-lists, the tiny grant dies in the listing phase and sel_i rolls back). */
+void test_sal_r12_selection_second_stop_parks_the_cursor(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 64u];
+    char m[320];
+    uint64_t conv = 1ull;
+    uint64_t g1 = 0ull;
+    unsigned rows = 0u;
+    unsigned stops = 0u;
+    unsigned k;
+    unsigned t;
+    unsigned seen = 0u;
+    int rc;
+
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (t = 0u; t < 34u && rc != VDOG_OK; ++t) {
+        rc = r2_probe(&cat, conv, &rows);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+        conv *= 2ull;
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the card converges");
+
+    /* boot 1: a grant that stops AFTER the pass has emitted rows          */
+    for (k = 1u; k <= 400u && g1 == 0ull; ++k) {
+        uint64_t mid = (conv / 400ull) * (uint64_t)k;
+
+        if (mid == 0ull) {
+            continue;
+        }
+        rc = r2_probe(&cat, mid, &rows);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && rows >= 1u) {
+            g1 = mid;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(g1 != 0ull,
+                             "a grant stops after emitting rows [R9-2]");
+    rc = r2_probe(&cat, g1, &rows);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "boot 1 stops on the grant");
+    TEST_ASSERT_TRUE_MESSAGE(rows >= 1u, "boot 1 drained a window [R9-2]");
+
+    /* boot 2..n on the SAME session, ascending grants: at least one stop
+     * must carry a resumable cached-page cursor. MEASURED on this card
+     * (conv=131,072): grants 640..1,900 stop with sel_have=1,
+     * sel_pg_ok=1, sel_pg_n=24 and sel_i = 17, 18, 20, 23 walking forward
+     * while sel_k = 1, 2, 4, 7 counts the picks already made.              */
+    for (k = 8u; k <= 40u && stops == 0u; ++k) {
+        uint64_t g2 = (conv * (uint64_t)k) / 2048ull;
+        unsigned o0 = ffs_call_count(FFS_OP_DIR_OPEN);
+        unsigned d_open;
+
+        if (g2 == 0ull) {
+            continue;
+        }
+        rc = r6_boot_b(&cat, g2);
+        d_open = ffs_call_count(FFS_OP_DIR_OPEN) - o0;
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            continue;
+        }
+        if (sal.sel_have != 0u && sal.sel_pg_ok != 0u && sal.sel_pg_n > 0u &&
+            sal.sel_i > 0u && sal.sel_i <= sal.sel_pg_n) {
+            /* [R12-4b] THE CACHED PAGE, NOT JUST THE FIELDS. This grant is
+             * under two percent of what the whole pass costs - far below the
+             * price of LISTING the clips tree - so a stop that has advanced
+             * 17..23 entries into a 24-entry page can only have been reached
+             * by answering from the page the PREVIOUS call delivered. Pin
+             * that: this call opened no directory at all. Remove the cached
+             * page and this resume re-lists, the tiny grant dies in the
+             * listing phase, sel_i rolls back to 0, and no grant in the
+             * ladder satisfies the cursor test above.                     */
+            (void)snprintf(m, sizeof(m),
+                           "[R12-4b] cached-page resume paid %u directory "
+                           "opens at grant=%llu (sel_i=%u of %u)", d_open,
+                           (unsigned long long)g2, (unsigned)sal.sel_i,
+                           (unsigned)sal.sel_pg_n);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, d_open, m);
+            ++stops;
+        }
+    }
+    (void)snprintf(m, sizeof(m),
+                   "[R12-4b] no resumed selection stop carried a cached-page "
+                   "cursor: have=%u pg_ok=%u i=%u n=%u k=%u skip=%u",
+                   sal.sel_have, sal.sel_pg_ok, (unsigned)sal.sel_i,
+                    (unsigned)sal.sel_pg_n, (unsigned)sal.sel_k,
+                    (unsigned)sal.sel_skip);
+    TEST_ASSERT_TRUE_MESSAGE(stops != 0u, m);
+
+    /* finish, and each clip the card published holds EXACTLY ONE row: the
+     * paused cursor was continued, not restarted.                          */
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (t = 0u; t < 40u && rc == VDOG_ERR_SALVAGE_BUDGET; ++t) {
+        rc = r6_boot_b(&cat, conv * 2ull);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the pass completes after the stops");
+    (void)snprintf(path, sizeof(path), "%scatalog.jsonl", PUB_ROOT_PREFIX);
+    for (k = 0u; k < FFS_MAX_NODES && seen < 8u; ++k) {
+        char man[FFS_PATH_MAX + 80u];
+        const char *id;
+        unsigned n;
+
+        if (!FFS_nodes[k].exists || !FFS_nodes[k].is_dir ||
+            strncmp(FFS_nodes[k].path, PUB_CLIPS_PREFIX,
+                    strlen(PUB_CLIPS_PREFIX)) != 0 ||
+            strlen(FFS_nodes[k].path) <= strlen(PUB_CLIPS_PREFIX)) {
+            continue;
+        }
+        (void)snprintf(man, sizeof(man), "%s/manifest.json",
+                       FFS_nodes[k].path);
+        if (ffs_find(man) == NULL) {
+            continue;
+        }
+        id = FFS_nodes[k].path + strlen(PUB_CLIPS_PREFIX);
+        ++seen;
+        n = r2_count_rows(path, id);
+        (void)snprintf(m, sizeof(m),
+                       "[R12-4b] clip %s holds %u rows after a resumed "
+                       "selection stopped mid-page", id, n);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, n, m);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(seen >= 8u, "the card carried its clips");
 }

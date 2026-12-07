@@ -104,6 +104,9 @@ typedef struct {
     uint64_t durable_order; /* highest order the journal already names       */
     uint8_t have_durable;   /* durable_order has been read from the journal  */
     uint8_t have_durable_value; /* [R2-3] durable_order is a REAL claim     */
+    uint8_t torn_charged;   /* [R12-3] THIS call has already paid for the
+                             * append's backward torn-tail scan; the heal
+                             * terminates the tail, so it is not bought twice */
     uint32_t rebuilt_rows;  /* [R5-2] rows the rebuild wrote THIS call   */
     /* [R7-7] the row census MOVED to the instance (census_valid,
      * census_overflow, census_n): a resumed invocation reuses the cached
@@ -2202,42 +2205,36 @@ static int sal_charge_journal(sal_t *S, const char *path)
     return VDOG_OK;
 }
 
-/* [R11-4] An APPEND is not free either. Every catalog append call
- * (vdog_catalog_append / vdog_catalog_append_recovered) re-walks the
- * WHOLE journal through the card to dedupe the clip_id before it writes
- * a line (its own trusted scan, vdog_catalog.c). The rebuild and the
- * deferred drain call it once per
- * fixation, so an unbilled scan meant a pass could read the ledger a
- * hundred times on a grant that paid for two reads - the same
- * "grant buys more than it billed" class [R9-5] closed for directory
- * listings. The walk is priced HERE, in front, at exactly the price
- * every other whole-journal read in this file pays (sal_charge_journal:
- * the real bytes plus the open/close window), re-measured per append
- * because the ledger GROWS as it is appended to. A grant that cannot
- * read the ledger cannot write it either: it stops with BUDGET instead
- * of converging on work it never paid for.                               */
-/* [R11-4] MEASURED, NOT SHIPPED — see the round-11 record.
-
-The review's face was "a recovery append performs a whole-journal dedupe
-scan that no grant pays for". Measured here (test_sal_r11_append_*, kept
-out) the append path performs NO extra driver reads beyond the walk the
-pass already pays for: vdog_catalog_append_line() answers its dedupe from
-the line scan the SAME vdog_catalog_t instance already holds, and the
-first (cold) walk of a pass is charged by sal_rows_scan/sal_fold_order,
-which bill journal_bytes + SAL_WIN before they read. Charging another
-whole walk per append therefore bought no bounded work — it only pushed
-the pinned pricing contracts (test_sal_r9_archive_charge_bounded,
-test_sal_r9_rotate_retry_keeps_slot9) past their honest windows and
-turned funded passes into reconcile-exhaustion journal faults.
-
-The sites stay compiled out so the arithmetic is one edit away if a
-driver-call-level reproduction of the claim appears; the progress-aware
-reconcile accounting below stays IN, because a stalled rebuild must not
-burn attempts it did not use.                                            */
+/* [R11-4]/[R12-3] AN APPEND IS NOT FREE. The two FACTS appends
+ * (vdog_catalog_append, vdog_catalog.c:2746, and
+ * vdog_catalog_append_recovered, :3012) each re-walk the WHOLE journal
+ * through the card to dedupe the clip_id before they write a line. The
+ * rebuild and the deferred drain call them once per fixation, so an
+ * unbilled scan let a pass read the ledger a hundred times on a grant that
+ * paid for two reads - the same "grant buys more than it billed" class
+ * [R9-5] closed for directory listings. The walk is priced HERE, in front,
+ * at exactly the price every other whole-journal read in this file pays
+ * (sal_charge_journal: the real bytes plus the open/close window),
+ * re-measured per append because the ledger GROWS as it is appended to. A
+ * grant that cannot read the ledger cannot write it either: it stops with
+ * BUDGET instead of converging on work it never paid for.
+ *
+ * THE THIRD APPEND SITE IS A DIFFERENT SHAPE. The reservation line goes
+ * through vdog_catalog_append_line, which performs NO dedupe walk at all
+ * (it opens, stats, probes ONE byte and writes) — so billing it a
+ * whole-journal walk bought nothing. Its real work is the torn-tail heal:
+ * when the last byte is not '\n' it scans BACKWARD through the whole
+ * journal in 512-byte windows before it writes (cat_last_nl_boundary).
+ * That scan is charged AT THAT SITE [R12-3], once per call, and only when
+ * the pass cannot prove the tail is terminated — billing a clean append a
+ * walk it will not take is what pushed the pinned pricing contracts
+ * (test_sal_r9_archive_charge_bounded, test_sal_r9_rotate_retry_keeps_slot9)
+ * past their honest windows in round 11.                                   */
 #ifndef SAL_BILL_APPEND
-#define SAL_BILL_APPEND 6u /* bits: 2 publication, 4 row (NOT 1: MEASURED —
-                            * cat_append_line opens, stats, probes ONE byte
-                            * and writes; it performs no journal walk)     */
+#define SAL_BILL_APPEND 6u /* bits: 2 publication, 4 row. NOT bit 1: the
+                            * raw append_line's cost is the torn-tail
+                            * backward scan, charged in sal_journal_append
+                            * [R12-3], not a dedupe walk.                   */
 #endif
 
 #if SAL_BILL_APPEND
@@ -2265,6 +2262,59 @@ static int sal_fold_order(sal_t *S, const char *path, sal_wm_t *wm)
         return rc;
     }
     return vdog_catalog_scan_lines(S->sd, S->cat, path, sal_fold_order_cb, wm);
+}
+
+/* [R12-2] One parking fold with the pass's wallet remembered. Deciding how
+ * to park slot 9 folds the durable watermark out of up to three files, each
+ * billed at its real bytes + one window (sal_charge_journal). A fold that
+ * has already been PAID in THIS rotation answers from the checkpoint and
+ * costs NOTHING: without this, a grant that stopped in the second fold
+ * re-paid the first on every call, and with three archives of ~700 bytes on
+ * a ~2,300-unit grant the pass could never get past the folds it had bought
+ * — equal grants livelocked and (pre-[R12-2]) the completed replacement was
+ * discarded each time as well. `idx` names the file (0 = slot 9, 1 = the
+ * existing park, 2 = the backup); the pair (stage, have) distinguishes "this
+ * fold found no order" from "this fold has not run".                      */
+static int sal_fold_order_ck(sal_t *S, const char *path, sal_wm_t *wm,
+                             unsigned idx)
+{
+    vdog_salvage_t *ss = S->sal;
+
+    if (ss != NULL && (unsigned)ss->rb_fold_stage > idx) {
+        wm->have = (uint8_t)((ss->rb_fold_have >> idx) & 1u);
+        wm->max_order = ss->rb_fold_order[idx];
+        return VDOG_OK; /* already bought: zero driver calls, zero units     */
+    }
+    memset(wm, 0, sizeof(*wm));
+    {
+        const int rc = sal_fold_order(S, path, wm);
+
+        if (rc != VDOG_OK) {
+            return rc; /* a grant stop: what was paid for stays paid for     */
+        }
+    }
+    if (ss != NULL) {
+        ss->rb_fold_order[idx] = wm->max_order;
+        ss->rb_fold_have =
+            (uint8_t)((ss->rb_fold_have & ~(1u << idx)) |
+                      ((wm->have != 0u) ? (1u << idx) : 0u));
+        if ((unsigned)ss->rb_fold_stage <= idx) {
+            ss->rb_fold_stage = (uint8_t)(idx + 1u);
+        }
+    }
+    return VDOG_OK;
+}
+
+/* The checkpoint describes the files as they stood when it was taken, so it
+ * retires before anything moves them, and with a rotation that completed or
+ * was discarded.                                                          */
+static void sal_fold_ck_reset(sal_t *S)
+{
+    if (S->sal != NULL) {
+        S->sal->rb_fold_stage = 0u;
+        S->sal->rb_fold_have = 0u;
+        memset(S->sal->rb_fold_order, 0, sizeof(S->sal->rb_fold_order));
+    }
 }
 
 /* A clip's committed journal row (its whole projection) — the [R1-10]
@@ -2911,12 +2961,40 @@ static int sal_journal_append(sal_t *S, const char *line)
     const uint32_t len = (uint32_t)strlen(line);
     int rc;
 
-#if SAL_BILL_APPEND & 1u
-    rc = sal_bill_append(S); /* [R11-4] the append's dedupe walk is paid    */
-    if (rc != VDOG_OK) {
-        return rc;
+    /* [R12-3] An append is not the free step it was billed as. Before it
+     * writes a byte, vdog_catalog_append_line() opens the ledger, asks its
+     * size and probes the LAST byte; when that byte is not '\n' (a crash's
+     * torn tail) it walks BACKWARD through the whole journal in
+     * VDOG_CATALOG_CHUNK windows until it reaches the last terminator
+     * (cat_last_nl_boundary, vdog_catalog.c) and truncates back to it. That
+     * scan is the sd core's work on the pass's grant and it is invisible to
+     * the caller's arithmetic: on a torn ~8 KB ledger it is sixteen 512-byte
+     * reads, and until now it was charged at NOTHING (bit 1 of
+     * SAL_BILL_APPEND was never enabled, because the dedupe walk this
+     * comment once described does not exist in cat_append_line - the probe
+     * above it only reads one byte on a clean tail). The pass pays for the
+     * walk up front, at exactly the price every other whole-journal read in
+     * this file pays (sal_charge_journal: the real bytes plus one window),
+     * whenever it cannot PROVE the tail ends on a newline - the journal
+     * probe's own verdict (jp_torn), or the absence of any verdict. A pass
+     * that proved the tail clean pays only the one-byte probe it actually
+     * made; the walk is bought ONCE per call, because after the first
+     * append the tail is terminated.                                       */
+    if (S->dry_run == 0u && S->torn_charged == 0u &&
+        (S->sal == NULL || S->sal->journal_state == 0u ||
+         S->sal->jp_torn != 0u)) {
+        char jpath[VDOG_SD_PATH_MAX];
+
+        rc = sal_cat_path(S, VDOG_CATALOG_JOURNAL_NAME, jpath, sizeof(jpath));
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        rc = sal_charge_journal(S, jpath);
+        if (rc != VDOG_OK) {
+            return rc; /* cannot read the ledger, cannot heal it            */
+        }
+        S->torn_charged = 1u;
     }
-#endif
     rc = vdog_catalog_append_line(S->sd, S->cat, line, (size_t)len);
     if (rc == VDOG_OK) {
         /* [R9-6] the append may ALSO have healed a torn tail (truncate
@@ -3571,7 +3649,8 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
     sal_mutate_close(S);
 #if SAL_BILL_APPEND & 2u
     rc = sal_bill_append(S); /* [R11-4] publication's step-6 journal append
-                              * is a whole-journal dedupe walk: paid first. */
+                              * is a whole-journal walk: paid first, against
+                              * the size the ledger has RIGHT NOW [R12-3].  */
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -3580,23 +3659,21 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
     if (rc != VDOG_OK) {
         return rc;
     }
-    if (row == NULL || row->found == 0u) {
-#if SAL_BILL_APPEND & 2u
-        rc = sal_bill_append(S); /* [R11-4] and so is this one             */
-        if (rc != VDOG_OK) {
-            return rc;
-        }
-#endif
-        rc = vdog_catalog_append_recovered(S->sd, S->cat, &final,
-                                           p->payload_bytes + p->index_bytes);
-        if (rc != VDOG_OK) {
-            return rc;
-        }
-        S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
-        S->sal->census_n = 0u;
-        S->sal->census_overflow = 0u;
-        S->jsize_valid = 0u; /* [R9-6] the journal GREW: next scan re-stats */
-    }
+    /* [R12-3] The recovered row is ALREADY in the ledger: the finalizer's
+     * step 6 appends it itself (vdog_publish_recovered_clip -> fin_publish
+     * -> vdog_catalog_append_recovered, and that append dedupes a whole-job
+     * retry). The second append this site used to make — guarded by the
+     * pass's own census saying "no row" — re-opened and re-walked the ledger
+     * for nothing, and was charged from the journal length cached BEFORE
+     * the first append had grown it (measured: billed 10 bytes against 254
+     * on disk, then 254 against 498, 498 against 742). What the pass owes
+     * instead is the truth: the instant the ledger grows, the cached size
+     * and the row census retire, so the next scan re-stats and pays the
+     * REAL bytes [R9-6].                                                   */
+    S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
+    S->sal->census_n = 0u;
+    S->sal->census_overflow = 0u;
+    S->jsize_valid = 0u; /* [R9-6] the journal GREW: next scan re-stats */
     /* [R2-10] a MATCHING row already in the ledger (crash between an
      * earlier fixation and its cleanup) is left exactly as it is: the
      * fixation above is idempotent and the row must never be doubled.    */
@@ -5431,23 +5508,29 @@ static int sal_rotate(sal_t *S)
             if (rc != VDOG_OK) {
                 return rc;
             }
-            memset(&w9, 0, sizeof(w9));
-            rc = sal_fold_order(S, from, &w9);
+            /* [R12-2] Each fold is PAID AT MOST ONCE PER ROTATION: a grant
+             * that stops in the middle of the three resumes at the fold it
+             * did not buy instead of re-reading the ones it already paid
+             * for, which is what makes repeated equal grants converge.    */
+            rc = sal_fold_order_ck(S, from, &w9, 0u);
             if (rc != VDOG_OK) {
                 return rc;
             }
-            memset(&wo, 0, sizeof(wo));
-            rc = sal_fold_order(S, park, &wo);
+            rc = sal_fold_order_ck(S, park, &wo, 1u);
             if (rc != VDOG_OK) {
                 return rc;
             }
             memset(&wb, 0, sizeof(wb));
             if (be != 0u) {
-                rc = sal_fold_order(S, bak, &wb);
+                rc = sal_fold_order_ck(S, bak, &wb, 2u);
                 if (rc != VDOG_OK) {
                     return rc;
                 }
             }
+            /* The decision is made; the files are about to MOVE. The
+             * checkpoint describes THIS instant, so it retires before the
+             * first mutation: a stop mid-block re-derives from disk.       */
+            sal_fold_ck_reset(S);
             if (sal_wm_ge(&w9, &wo) != 0u && sal_wm_ge(&w9, &wb) != 0u) {
                 (void)sal_remove_ok(S->sd, bak); /* dominated by slot 9  */
                 sal_mutate_close(S); /* [R7-4] no live ancestor     */
@@ -5571,7 +5654,24 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
      * never shifts the archives a second time and ages an extra damaged
      * journal out.                                                        */
     rc = sal_rotate(S);
+    if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+        /* [R12-2] A GRANT STOP IS A PAUSE, NOT A VERDICT. The replacement
+         * is COMPLETE and SYNCED, the archives are exactly where the folds
+         * left them, and rb_ready/rb_active stand — so the next equal
+         * grant walks back into the same rotation and buys the fold it
+         * could not afford last time (sal_fold_order_ck). Discarding the
+         * .tmp on a budget stop, which is what this site used to do, made
+         * every retry re-write a whole ledger and then throw it away: a
+         * card whose parking folds cost more than one grant livelocked
+         * forever with the old journal still authoritative. Only a REAL
+         * fault below gives up the replacement. The mutation-close still
+         * runs: no parked ancestor may survive into the next call's
+         * renames [R7-4][R8-5].                                            */
+        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        return rc;
+    }
     if (rc != VDOG_OK) {
+        sal_fold_ck_reset(S); /* the rotation is abandoned: re-derive       */
         sal_mutate_close(S); /* [R7-4] no live ancestor     */
         (void)sal_remove_ok(S->sd, tmp);
         if (S->sal != NULL) {
@@ -5592,6 +5692,7 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
         S->sal->rb_rotated = 0u; /* [R8-8] the NEXT rebuild rotates anew    */
         S->sal->rb_chain_i = 8u;
         S->sal->rb_parked = 0u;  /* [R11-1] next rotation parks AND shifts */
+        sal_fold_ck_reset(S);    /* [R12-2] next rotation pays its folds   */
     }
     /* [R2-2] ONLY now — the replacement has COMMITTED — does the displaced
      * journal retire; [R2-14] and the row census is stale for the pass.   */
@@ -5701,6 +5802,7 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         }
         S->sal->rb_ready = 0u; /* the .tmp vanished: rebuild anew          */
         S->sal->rb_active = 0u;
+        sal_fold_ck_reset(S); /* [R12-2] a NEW rotation re-derives its folds */
     }
     if (S->sal != NULL && S->sal->rb_active != 0u) {
         uint8_t te = 0u, td = 0u;
@@ -6756,6 +6858,8 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->rb_rotated = 0u;  /* [R8-8] a fresh rebuild rotates exactly once*/
         sal->rb_chain_i = 8u;
         sal->rb_parked = 0u; /* [R11-1] a fresh session parks AND shifts   */
+        sal->rb_fold_stage = 0u; /* [R12-2] a fresh boot pays its own folds */
+        sal->rb_fold_have = 0u;
         sal->jprobe_left = SAL_JROW_PROBE_MAX; /* [R6-7] fresh probe budget  */
         sal->reconcile_left = SAL_RECONCILE_MAX;
         sal->started = 1u;
@@ -6904,12 +7008,18 @@ void vdog_salvage_init(vdog_salvage_t *sal)
              * the stamp so the next session invalidates honestly.         */
             g_sal_data = NULL;
         }
-        /* [R9-4] abandonment has an explicit cleanup path: any parked
-         * REAL dir handle — this session's or a dead owner's — closes
-         * through the registry before its flags are forgotten. A session
-         * re-initialized while paused can no longer leave a live
-         * ancestor handle blocking another session's repairs.            */
-        sal_park_release(NULL);
+        /* [R9-4]/[R12-1] abandonment has an explicit cleanup path, and it
+         * belongs to the session being abandoned and to NOBODY ELSE. A
+         * parked REAL dir handle is that session's checkpoint: closing it
+         * here also cleared its buffered page and its driver position, so
+         * initialising an unrelated session (a dry run, a second pass, a
+         * test harness) silently destroyed work a LIVE pass had paid for.
+         * Releasing EVERY owner stays where it belongs — in sal_start(),
+         * where a boot takes the shared scan buffers and may go on to
+         * MUTATE the card, and a surviving foreign ancestor handle would
+         * then refuse those repairs [R9-4]. Init writes nothing, so it
+         * closes nothing but its own.                                     */
+        sal_park_release(sal);
         memset(sal, 0, sizeof(*sal));
     }
 }

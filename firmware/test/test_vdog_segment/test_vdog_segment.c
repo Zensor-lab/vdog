@@ -741,6 +741,12 @@ void test_sal_r11_dir_bound_pauses_not_eof(void);
 void test_sal_r11_forty_clip_rebuild_keeps_every_row(void);
 void test_sal_r11_one_boot_pays_its_burst(void);
 void test_sal_r11_missing_row_append_is_paid_for(void);
+void test_sal_r12_init_of_other_keeps_live_park(void);
+void test_sal_r12_rotate_budget_stop_keeps_tmp(void);
+void test_sal_r12_recovered_row_appends_the_ledger_once(void);
+void test_sal_r12_torn_tail_heal_is_bounded(void);
+void test_sal_r12_bounded_dir_call_honours_its_pointers(void);
+void test_sal_r12_selection_second_stop_parks_the_cursor(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
 void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
 void test_sal_r6_intraframe_hop_fault_fails_closed(void);
@@ -1059,6 +1065,12 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r11_forty_clip_rebuild_keeps_every_row)                                                    \
     X(test_sal_r11_one_boot_pays_its_burst)                                                            \
     X(test_sal_r11_missing_row_append_is_paid_for)                                                       \
+    X(test_sal_r12_init_of_other_keeps_live_park)                                                          \
+    X(test_sal_r12_rotate_budget_stop_keeps_tmp)                                                          \
+    X(test_sal_r12_recovered_row_appends_the_ledger_once)                                                          \
+    X(test_sal_r12_torn_tail_heal_is_bounded)                                                          \
+    X(test_sal_r12_bounded_dir_call_honours_its_pointers)                                                          \
+    X(test_sal_r12_selection_second_stop_parks_the_cursor)                                                          \
     X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
     X(test_sal_r9_selection_reserve_boundary)                                                   \
     X(test_sal_r9_abandoned_session_releases_park)                                               \

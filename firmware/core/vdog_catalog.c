@@ -2499,13 +2499,33 @@ int vdog_catalog_reserve_order(void *ctx, uint64_t *out_order)
 
 /* [R1-4] The offset just past the LAST '\n' at or before `end`, found with
  * backward reads through ONE window (O(1) RAM, bounded work). */
+/* [R12-3] THE BACKWARD HEAL IS BOUNDED. The scan below reads the ledger
+ * backward in VDOG_CATALOG_CHUNK windows until it finds the last '\n', so a
+ * torn tail of T bytes costs T/512 driver reads — work the CALLER cannot see
+ * and (for the raw-line append the recovery pass uses) nothing else priced.
+ * The cap makes the worst case per call VDOG_CATALOG_TAIL_SCAN_MAX bytes, so
+ * the reads are bounded even if a caller's arithmetic about this file is
+ * wrong, and a tail longer than the cap is refused with VDOG_ERR_LIMIT rather
+ * than read: the journal stays exactly as it is (zero mutations happened on
+ * this path) and the writer refuses the reservation, which is the honest
+ * answer — a 700-byte ledger heals, a pathological one does not get to eat a
+ * boot.                                                                  */
+#define VDOG_CATALOG_TAIL_SCAN_MAX 65536ull /* backward heal ceiling       */
+
 static int cat_last_nl_boundary(vdog_catalog_t *cat, vdog_sd_handle_t *h,
                                 uint64_t end, uint64_t *cut)
 {
     uint8_t buf[VDOG_CATALOG_CHUNK];
     uint64_t pos = end;
+    /* The bound is on the BYTES READ, not on the file: a 1 MB ledger with a
+     * ten-byte torn tail still heals, and a tail longer than the ceiling is
+     * refused instead of eating the boot.                                  */
+    const uint64_t floor_pos =
+        (end > VDOG_CATALOG_TAIL_SCAN_MAX)
+            ? (end - VDOG_CATALOG_TAIL_SCAN_MAX)
+            : 0ull;
 
-    while (pos > 0ull) {
+    while (pos > floor_pos) {
         const uint32_t take = (pos > (uint64_t)VDOG_CATALOG_CHUNK)
                                   ? (uint32_t)VDOG_CATALOG_CHUNK
                                   : (uint32_t)pos;
@@ -2531,6 +2551,13 @@ static int cat_last_nl_boundary(vdog_catalog_t *cat, vdog_sd_handle_t *h,
                 return VDOG_OK;
             }
         }
+    }
+    if (floor_pos != 0ull) {
+        /* [R12-3] The bound ran out before a terminator did. Truncating to
+         * zero here would delete a ledger far larger than the tail we were
+         * willing to read, so the heal REFUSES: the caller leaves the journal
+         * exactly as it is and the reservation fails.                       */
+        return VDOG_ERR_CAT_SCAN_INCOMPLETE;
     }
     *cut = 0ull; /* no newline anywhere: the whole file is torn residue     */
     return VDOG_OK;

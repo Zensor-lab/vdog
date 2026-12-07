@@ -79,6 +79,14 @@ extern "C" {
 #define VDOG_SALVAGE_DIR_REL          "recovery"
 #define VDOG_SALVAGE_QUAR_REL         "quarantine"
 #define VDOG_SALVAGE_TOMB_REL         "tombstones"
+
+/* [R12-2] This build HAS the rotation's fold CHECKPOINT: a parking fold
+ * that was already PAID in this rotation answers from the checkpoint
+ * instead of re-reading the archive. The battery reads the checkpoint
+ * through this macro, so the same case still measures the OBSERVABLE
+ * behaviour (the completed replacement survives an equal grant) against a
+ * baseline that predates the fields.                                       */
+#define VDOG_SALVAGE_FOLD_CKPT 1
 #define VDOG_SALVAGE_SIDECAR_SUFFIX   ".json"
 #define VDOG_SALVAGE_TOMB_SUFFIX      ".json"
 #define VDOG_SALVAGE_TOMB_TMP_SUFFIX  ".json.tmp"
@@ -292,6 +300,19 @@ typedef struct {
                            * failure and moved the archive the loop had
                            * just shifted into slot 9 out to .old, where
                            * the post-commit sweep deletes it.            */
+    /* [R12-2] the parking FOLDS' progress, checkpointed. Deciding how to
+     * park slot 9 folds the durable watermark out of up to three files
+     * (slot 9, the existing park, the backup), each billed at its real
+     * size + one window. Without this, a grant that stops in fold 2
+     * re-paid folds 0..1 on every call and equal grants livelocked: the
+     * pass could never get past the folds it had already bought. Bit i of
+     * rb_fold_have says fold i found an order; rb_fold_stage is how many
+     * folds have been PAID in this rotation (0..3). Cleared before the
+     * first rename of the block (the files are about to move) and when the
+     * rotation completes or is discarded.                                 */
+    uint64_t rb_fold_order[3];
+    uint8_t  rb_fold_stage;
+    uint8_t  rb_fold_have;  /* bit 0 = slot 9, 1 = park, 2 = backup          */
     uint8_t  pg_past;     /* [R8-3] key already passed at the park point   */
     uint8_t  pg_mode;     /* [R8-3] which sweep owns the park (token)      */
     uint32_t sweep_ei;    /* [R7-5] entry index inside the paused sweep    */

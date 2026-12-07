@@ -86,12 +86,17 @@ extern "C" {
 #define VDOG_ERR_CAT_CRC            (-111)
 #define VDOG_ERR_CAT_CURSOR_EXPIRED (-112)
 #define VDOG_ERR_CAT_FULL           (-113)
-#define VDOG_ERR_CAT_SCAN_INCOMPLETE (-114) /* [R2-3] the active.json seed
-                                              * scan ran out of budget before
-                                              * EOF, so it proves NOTHING and
-                                              * seeding refuses rather than
-                                              * committing a cursor that could
-                                              * reissue a live order         */
+#define VDOG_ERR_CAT_SCAN_INCOMPLETE (-114) /* a bounded scan ran out before
+                                              * it could prove anything, so
+                                              * the caller REFUSES rather than
+                                              * act on a partial answer: the
+                                              * [R2-3] active.json seed walk,
+                                              * and [R12-3] the backward
+                                              * torn-tail heal when the tail
+                                              * runs past VDOG_CATALOG_TAIL_
+                                              * SCAN_MAX (an append that
+                                              * cannot find the terminator
+                                              * must not truncate the ledger) */
 
 typedef struct {
     uint64_t journal_append_fails; /* write/sync failures (truncated back) */

@@ -2560,10 +2560,6 @@ static int dir_read_run(vdog_sd_t *sd, const vdog_sd_dir_t *d,
     size_t n;
     int rc;
 
-    if (out_capped != NULL) {
-        *out_capped = 0u;
-    }
-
     if (out_entry == NULL || out_found == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
@@ -2577,6 +2573,15 @@ static int dir_read_run(vdog_sd_t *sd, const vdog_sd_dir_t *d,
     }
     if (sd->cfg.drv->dir_read == NULL) {
         return VDOG_ERR_SD_NO_ENTRY;
+    }
+    /* [R12-6] The flag belongs to an ANSWER, not to a refusal. Everything
+     * above refused without enumerating (and the wrapper refuses a bound of
+     * zero before this runs), so the caller's own value is still in place
+     * for every one of them. From here the call really does enumerate, and
+     * it clears the flag first and then reports: cleared = an EOF or a real
+     * entry, set = PAUSED at the caller's bound.                        */
+    if (out_capped != NULL) {
+        *out_capped = 0u;
     }
     /* [R4-3][R5-1] A handle that has spent its total is DEAD until it is
      * closed, and the bound is checked before EVERY driver invocation -
