@@ -230,6 +230,22 @@ typedef struct {
                             * find it again                                  */
     uint64_t rb_pend_order;
     char     rb_pend_id[VDOG_SD_NAME_MAX];
+    /* [R16-1] What the seal owes the card. A pass whose replay the torn tail
+     * interrupted has visited only SOME intents, and an intent whose clip
+     * directory is already gone is no clip scan's business at all — so the
+     * rebuild walks the tombstone tree ITSELF before it seals the watermark
+     * line, and parks that walk like every other one: an equal grant
+     * continues it instead of re-buying the listing.                      */
+    uint8_t  rb_rows_done;/* [R16-1] every row is durable in .tmp: a resume
+                           * goes straight to the fold and the seal, never
+                           * through a second whole listing pass            */
+    uint8_t  rb_tomb_state; /* [R16-1] 0 = fold not started, 1 = walking
+                             * from rb_tomb_key, 2 = THIS rebuild has seen
+                             * the whole tree                               */
+    uint8_t  rb_tomb_have;/* [R16-1] rb_tomb_order is a real order         */
+    uint64_t rb_tomb_order; /* [R16-1] max capture_order over every
+                             * outstanding tombstone walked so far         */
+    char     rb_tomb_key[VDOG_SD_NAME_MAX]; /* parked fold position        */
     uint8_t  pg_open;     /* [R6-7] open dir cursor for sweep paging      */
     vdog_sd_dir_t pg_d;
     char     pg_dir[VDOG_SD_PATH_MAX];

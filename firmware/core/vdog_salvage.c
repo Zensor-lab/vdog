@@ -154,6 +154,7 @@ static int sal_act_quarantine(sal_t *S, const char *clip_id, const char *why,
                               vdog_salvage_candidate_t *c, int err,
                               sal_wm_t *wm);
 static int sal_hold_order(sal_t *S, sal_wm_t *wm, uint64_t order);
+static void sal_rb_fold_reset(sal_t *S); /* [R16-1] defined with the rebuild */
 
 /* ---- card helpers (every one tolerates the idempotent answer) ---------- */
 
@@ -5994,6 +5995,9 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
         S->sal->rb_chain_i = 8u;
         S->sal->rb_parked = 0u;  /* [R11-1] next rotation parks AND shifts */
         sal_fold_ck_reset(S);    /* [R12-2] next rotation pays its folds   */
+        sal_rb_fold_reset(S);    /* [R16-1] the watermark is durable in the
+                                  * ledger now: the next rebuild re-derives
+                                  * its own walk from the tree              */
     }
     /* [R2-2] ONLY now — the replacement has COMMITTED — does the displaced
      * journal retire; [R2-14] and the row census is stale for the pass.   */
@@ -6048,6 +6052,23 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
     return VDOG_OK;
 }
 
+/* [R16-1] The rebuild's own watermark walk, from scratch. Called wherever a
+ * replacement .tmp is thrown away or committed: the rows it still owes and
+ * the intents it still has to read are facts about THIS .tmp, never about
+ * the session — and a claim carried over from a discarded replacement would
+ * let a later one seal a watermark it never actually walked.               */
+static void sal_rb_fold_reset(sal_t *S)
+{
+    if (S->sal == NULL) {
+        return;
+    }
+    S->sal->rb_rows_done = 0u;
+    S->sal->rb_tomb_state = 0u;
+    S->sal->rb_tomb_have = 0u;
+    S->sal->rb_tomb_order = 0ull;
+    S->sal->rb_tomb_key[0] = '\0';
+}
+
 /* [R6-2] A grant stop inside the rebuild is a PAUSE, never a failure: the
  * rows completed so far are flushed, synced and CLOSED into .tmp, the cursor
  * and the manifest watermark state are parked on the instance, and the caller
@@ -6071,6 +6092,9 @@ static int sal_rb_park(sal_t *S, sal_w_t *w, const char *tmp,
         if (S->sal != NULL) {
             S->sal->rb_active = 0u;
             S->sal->rb_pend_have = 0u;
+            sal_rb_fold_reset(S); /* [R16-1] the .tmp is GONE: the next
+                                   * replacement re-derives rows and the
+                                   * watermark walk from the card            */
         }
         return prc; /* a REAL card fault: a spent attempt                    */
     }
@@ -6091,6 +6115,208 @@ static int sal_rb_park(sal_t *S, sal_w_t *w, const char *tmp,
         }
     }
     return VDOG_ERR_SALVAGE_BUDGET;
+}
+
+/* [R16-1] One outstanding intent's claim. Reads <clip_id>.json in the
+ * tombstone tree and folds its capture_order, accepting EXACTLY what
+ * sal_tomb_owns() accepts as an intent — same grammar, same reasons, same
+ * "junk authorizes nothing" rule — so the seal and the row suppression can
+ * never disagree about which files are verdicts. A budget stop inside the
+ * read propagates: the parked cursor still names the entry BEFORE this one,
+ * so the resume re-reads it (folding is a max: harmless to repeat).       */
+static int sal_fold_tomb_claim(sal_t *S, const char *clip_id, uint64_t *io_max,
+                               uint8_t *io_have)
+{
+    char path[VDOG_SD_PATH_MAX];
+    char text[VDOG_CATALOG_LINE_MAX + 2u];
+    sal_tomb_t tb;
+    uint32_t len = 0u;
+    int rc;
+
+    rc = sal_tomb_path(S, clip_id, path, sizeof(path));
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = sal_concat(path, sizeof(path), path, VDOG_SALVAGE_TOMB_SUFFIX);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = sal_read_json(S, path, text, (uint32_t)sizeof(text), &len, NULL,
+                       NULL);
+    if (rc == VDOG_ERR_BUFFER_TOO_SMALL) {
+        return VDOG_OK; /* too big to be ONE canonical record: junk        */
+    }
+    if (rc != VDOG_OK) {
+        return rc; /* a real fault, or the grant stop the caller parks on   */
+    }
+    sal_tomb_parse(text, len, &tb);
+    if (tb.ok == 0u || tb.has_order == 0u || strcmp(tb.clip_id, clip_id) != 0 ||
+        (strcmp(tb.reason, VDOG_SALVAGE_R_PRUNED) != 0 &&
+         strcmp(tb.reason, VDOG_SALVAGE_R_QUARANTINED) != 0)) {
+        return VDOG_OK; /* junk, or an order it never carried: no claim     */
+    }
+    if (*io_have == 0u || tb.order > *io_max) {
+        *io_max = tb.order;
+        *io_have = 1u;
+    }
+    return VDOG_OK;
+}
+
+/* [R16-1] THE WATERMARK THE SEAL OWES THE CARD.
+ *
+ * Plan §5.5 step 3 makes the replacement journal reserve every order the
+ * card has burned, because the replacement is the LIVE LEDGER from the
+ * instant the swap lands and orders are never reissued. Replay folds the
+ * intents it reaches — but a pass whose replay the torn tail interrupted has
+ * reached only SOME of them, and an intent whose clip directory is already
+ * gone is invisible to the clip scan entirely: no candidate, no
+ * sal_tomb_owns(), no fold. Measured at e3abefd1 with three finalized clips
+ * and valid "pruned" intents outstanding, the swapped-in ledger carried ONE
+ * reserve line (the single intent replay had reached), both intents stayed
+ * on the card, and a fresh vdog_catalog_init() + vdog_catalog_reserve_order()
+ * handed an already-burned capture_order out again.
+ *
+ * So the rebuild asks the tree itself, once, between the last row and the
+ * reserve line. The walk is the SAME resumable machinery every other sweep
+ * uses — a durable key cursor plus a parked driver page under its own mode
+ * token, so it can never resume into another sweep's half-page — and it
+ * bills its own listing and reads: an equal grant continues this walk
+ * forward instead of re-buying the prefix — drained to EOF exactly as the
+ * replay drains its own window (stop_early 0, the shipped convention this
+ * fold mirrors: an early-stop window was tried and would not terminate, and
+ * an unexplained spin is not a saving worth taking). Nothing here deletes or
+ * changes anything: retiring intents stays replay's job, a listing that
+ * yields neither entries nor an EOF proof is refused rather than sealed
+ * over, and a refusal cannot discard the claim the walk has already earned. */
+static int sal_rb_fold_tombs(sal_t *S, sal_wm_t *wm)
+{
+    char dir[VDOG_SD_PATH_MAX];
+    sal_ent_t *const ents = g_ents; /* [R9-1] the shared window */
+    uint64_t mx = 0ull;
+    uint8_t have_order = 0u;
+    uint32_t n = 0u, total = 0u, i;
+    uint8_t missed = 0u, ended = 0u;
+    uint8_t retried_top = 0u;
+    int rc;
+
+    if (S->sal != NULL && S->sal->rb_tomb_state == 2u) {
+        /* THIS rebuild already walked the tree: the claim is durable on the
+         * session (wm lives on the pass's stack and is re-derived across a
+         * budget return), so re-apply it and get on with the seal.         */
+        if (S->sal->rb_tomb_have != 0u &&
+            (wm->have == 0u || S->sal->rb_tomb_order > wm->max_order)) {
+            wm->max_order = S->sal->rb_tomb_order;
+            wm->have = 1u;
+        }
+        return VDOG_OK;
+    }
+    if (S->sal != NULL) {
+        mx = S->sal->rb_tomb_order;
+        have_order = S->sal->rb_tomb_have;
+    }
+    rc = sal_root_rel(S, VDOG_SALVAGE_TOMB_REL, dir, sizeof(dir));
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    for (;;) {
+        const char *key = (S->sal != NULL) ? S->sal->rb_tomb_key : "";
+        uint8_t have = (S->sal != NULL && S->sal->rb_tomb_state == 1u)
+                           ? 1u : 0u;
+
+        n = 0u;
+        total = 0u;
+        missed = 0u;
+        ended = 0u;
+        rc = sal_page_at(S, dir, ents, SAL_LIST_MAX, key, have, &n, &total,
+                         &missed, &ended, 0u, 4u);
+        /* [R16-1] tombstone fold = park mode 4: it resumes ONLY its own
+         * parked listing, never replay's (mode 1) or a sweep's (2/3).     */
+        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+            return VDOG_ERR_SALVAGE_BUDGET; /* parked by sal_page_at; the
+                                             * cursor still names the entry
+                                             * BEFORE the one being read    */
+        }
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (missed != 0u) {
+            /* the parked entry was retired under us: start over from the
+             * top, exactly as the replay does. The folded max is a fact and
+             * survives.                                                    */
+            if (S->sal != NULL) {
+                S->sal->rb_tomb_state = 0u;
+                S->sal->rb_tomb_key[0] = '\0';
+            }
+            continue;
+        }
+        for (i = 0u; i < n; ++i) {
+            uint32_t nl = (uint32_t)strlen(ents[i].name);
+            uint32_t sl = (uint32_t)strlen(VDOG_SALVAGE_TOMB_SUFFIX);
+
+            if (ents[i].is_dir != 0u || nl <= sl ||
+                strcmp(ents[i].name + (nl - sl), VDOG_SALVAGE_TOMB_SUFFIX)
+                    != 0) {
+                if (S->sal != NULL) {
+                    (void)strncpy(S->sal->rb_tomb_key, ents[i].name,
+                                  sizeof(S->sal->rb_tomb_key) - 1u);
+                    S->sal->rb_tomb_key[sizeof(S->sal->rb_tomb_key) -
+                                        1u] = '\0';
+                    S->sal->rb_tomb_state = 1u;
+                }
+                continue; /* classified: the cursor may pass it             */
+            }
+            {
+                char base[VDOG_SD_NAME_MAX];
+
+                (void)memcpy(base, ents[i].name, nl - sl);
+                base[nl - sl] = '\0';
+                rc = sal_fold_tomb_claim(S, base, &mx, &have_order);
+            }
+            if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+                return VDOG_ERR_SALVAGE_BUDGET; /* cursor stays BEFORE it   */
+            }
+            if (rc != VDOG_OK) {
+                return rc;
+            }
+            if (S->sal != NULL) {
+                S->sal->rb_tomb_order = mx; /* durable AFTER each intent   */
+                S->sal->rb_tomb_have = have_order;
+                (void)strncpy(S->sal->rb_tomb_key, ents[i].name,
+                              sizeof(S->sal->rb_tomb_key) - 1u);
+                S->sal->rb_tomb_key[sizeof(S->sal->rb_tomb_key) - 1u] = '\0';
+                S->sal->rb_tomb_state = 1u;
+            }
+        }
+        if (ended != 0u) {
+            break;
+        }
+        if (n == 0u) {
+            /* Nothing past the cursor and no EOF proof: the tree went away
+             * under the walk (or the cursor's entry never came back). One
+             * top-of-dir re-walk decides it — and an EMPTY tree really does
+             * mean there is no outstanding intent to fold. Never a spin.   */
+            if (S->sal != NULL) {
+                S->sal->rb_tomb_state = 0u;
+                S->sal->rb_tomb_key[0] = '\0';
+            }
+            if (retried_top != 0u) {
+                break;
+            }
+            retried_top = 1u;
+            continue;
+        }
+    }
+    if (S->sal != NULL) {
+        S->sal->rb_tomb_order = mx;
+        S->sal->rb_tomb_have = have_order;
+        S->sal->rb_tomb_state = 2u; /* complete: a resume does not re-walk */
+        S->sal->rb_tomb_key[0] = '\0';
+    }
+    if (have_order != 0u && (wm->have == 0u || mx > wm->max_order)) {
+        wm->max_order = mx;
+        wm->have = 1u;
+    }
+    return VDOG_OK;
 }
 
 static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
@@ -6191,6 +6417,9 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
      * journal is untouched until the tmp is durable and closed.           */
     if (S->sal != NULL && resuming == 0u) {
         S->sal->sel_have = 0u; /* [R7-2] a NEW session scans from position 0 */
+        sal_rb_fold_reset(S); /* [R16-1] a NEW replacement re-derives BOTH
+                               * its rows and its watermark walk: a claim
+                               * earned by a discarded .tmp is not a fact    */
     }
     rc = (resuming != 0u) ? sw_open_append(&w, S, tmp, tsz)
                           : sw_open(&w, S, tmp);
@@ -6235,6 +6464,16 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         uint32_t k = 0u, i;
         uint8_t exhausted = 0u;
 
+        if (pend_have == 0u && S->sal != NULL && S->sal->rb_rows_done != 0u) {
+            /* [R16-1] EVERY row is durable in .tmp already: the grant that
+             * stopped last ran out INSIDE the watermark fold below, after
+             * the rows were finished. Re-entering the selection now would
+             * walk the WHOLE clips tree to discover nothing sits after the
+             * parked cursor — exactly the work a parked step exists to save
+             * [R15-2] — so leave for the fold and the seal. A candidate in
+             * flight is never skipped: it is continued above.               */
+            break;
+        }
         if (pend_have != 0u) {
             /* [R15-2] CONTINUE the candidate the grant already paid to
              * SELECT. Re-running the listing to find it again spent an
@@ -6338,6 +6577,35 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         if (exhausted != 0u) {
             break;
         }
+    }
+    if (S->sal != NULL) {
+        /* [R16-1] The rows are COMPLETE (the loop above leaves only by
+         * verified exhaustion) and durable in .tmp. Remember it: a grant
+         * stop in the fold below is then a pause in the SEAL, not a reason
+         * to re-buy the selection.                                         */
+        S->sal->rb_rows_done = 1u;
+    }
+    /* [R16-1] The watermark the seal writes must cover EVERY order the card
+     * has burned, and replay may have reached only some of the intents (or
+     * none). Ask the tombstone tree itself — bounded, billed and resumable.
+     */
+    rc = sal_rb_fold_tombs(S, wm);
+    if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+        /* [R16-1] A PAUSE, not a failure: the rows stay parked in .tmp, the
+         * fold keeps its own cursor and its folded max on the session, and
+         * the next equal grant continues the walk it was on.               */
+        return sal_rb_park(S, &w, tmp, prev_order, prev_id, have_manifest,
+                           max_manifest, 0u, 0ull, pend_id);
+    }
+    if (rc != VDOG_OK) {
+        sw_abort(&w);
+        sal_mutate_close(S); /* [R7-4] no live ancestor            */
+        (void)sal_remove_ok(S->sd, tmp); /* old journal stays       */
+        if (S->sal != NULL) {
+            S->sal->rb_active = 0u;
+            sal_rb_fold_reset(S); /* [R16-1] nothing of this one survives */
+        }
+        return rc;
     }
     /* [B2-2] the durable watermark line, LAST, whenever reservations exist
      * beyond the published clips — including the zero-clip case.           */
@@ -7322,6 +7590,12 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
                                  * owes every row, so nothing is in flight  */
         sal->rb_pend_order = 0ull;
         sal->rb_pend_id[0] = '\0';
+        sal->rb_rows_done = 0u; /* [R16-1] a fresh boot's replacement owes
+                                 * every row AND every intent it must read */
+        sal->rb_tomb_state = 0u;
+        sal->rb_tomb_have = 0u;
+        sal->rb_tomb_order = 0ull;
+        sal->rb_tomb_key[0] = '\0';
         sal_park_release(sal); /* [R9-4] close MY parked handles too: the
                                 * flags below are cleared, so nothing else
                                 * on this instance could ever reach them  */

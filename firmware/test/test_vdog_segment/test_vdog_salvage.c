@@ -14114,3 +14114,481 @@ void test_sal_r15_a_paused_pass_claims_no_elsewhere_heal(void)
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r13_count("\"op\":\"clip\""),
                                    "and the facts row it owed landed");
 }
+
+/* ======================================================================
+ * [R16-1] The replacement journal owes EVERY burned order, not only the
+ * ones this boot's replay happened to reach.
+ *
+ * Plan §5.5 step 3 makes the swapped-in ledger carry a durable reservation
+ * over the highest order the card lost, because the replacement is the LIVE
+ * LEDGER from the instant the rename lands and capture_orders are never
+ * reissued. Round 15 made that line cover a clip the rebuild refused to
+ * publish; it still covered only what the PASS had seen. Three sources of
+ * blindness were left, and the Reviewer's repro walks straight into them:
+ *   - the first intent whose reservation hits the torn-tail cap sends the
+ *     boot into reconciliation, so replay never visits the intents AFTER it;
+ *   - sal_tomb_owns() validates a later tombstone in order to suppress its
+ *     row, but suppression is not a fold — the order it names never reaches
+ *     the watermark; and
+ *   - a valid intent whose clip directory is ALREADY GONE is not a candidate
+ *     at all, so no clip scan can ever report the order it burned.
+ * Three finalized clips with valid "pruned" intents at orders 1 and 2, the
+ * replay interrupted immediately after the swap, left the replacement with
+ * one surviving row and one reserve line, BOTH intents still on the card —
+ * and a fresh vdog_catalog_init() + vdog_catalog_reserve_order() handed the
+ * second intent's order out again.
+ *
+ * The rebuild now asks the tombstone tree itself, between its last row and
+ * the seal: one bounded, billed, resumable walk that folds every outstanding
+ * intent's capture_order, directory standing or gone, under the same
+ * key-cursor plus parked-page machinery every other sweep uses.
+ *
+ * HONEST TIER — measured on a pristine e3abefd1 tree (no shim; the case
+ * names no field it does not already ship): the case is BASELINE-RED there,
+ * dying at the finding's own assertion — the swapped-in ledger carries no
+ * reservation for the order the clip-less intent burned, and the fresh
+ * cursor below it is never reached. At this HEAD all three legs hold, and
+ * the single-line mutations that redden it are MEASURED: dropping the fold,
+ * folding nothing, dropping the reason gate, and dropping the owner check
+ * each fail the reserve pin (the last two because a junk intent's order
+ * then hijacks the watermark, which the four junk pins name). The cursor
+ * mutation — restarting the walk's key on every call — fails the seek: the
+ * walk can no longer reach its seal on the grant that commits at HEAD.
+ * DISCLOSED, NOT PROVEN: the walk's "already complete" marker (a resume
+ * does not re-walk a tree this rebuild has seen) is inert on this card at
+ * these pins — re-walking costs driver calls, not correctness, and 20
+ * intents fit in a few pages — so it is a work-saver this case bounds only
+ * loosely, not a claim this test can falsify.                             */
+
+/* One tombstone written byte-for-byte as the caller composed it, with the
+ * CRC the caller asks for: the four shapes below are NOT verdicts, and the
+ * watermark must not move for any of them.                                */
+static void r16_seed_raw(const char *file_base, const char *crc_src,
+                         const char *hex)
+{
+    char path[FFS_PATH_MAX + 80u];
+    char body[320];
+    int n;
+
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, file_base);
+    n = snprintf(body, sizeof(body), "%s,\"crc32\":\"%s\"}\n", crc_src,
+                 hex);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)body,
+                                            (uint32_t)strlen(body)));
+}
+
+static void r16_seed_true(const char *file_base, const char *crc_src)
+{
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+
+    vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)crc_src,
+                                     strlen(crc_src)), hex);
+    r16_seed_raw(file_base, crc_src, hex);
+}
+
+/* JUNK AUTHORSIZES NOTHING — the fold accepts exactly what sal_tomb_owns()
+ * accepts as an intent, so none of these may move the watermark, whatever
+ * capture_order its bytes name. JUNK_ORDER comes back with the four.     */
+static void r16_seed_junk(const char *file_base, uint64_t junk_order,
+                          unsigned shape)
+{
+    char crc_src[256];
+
+    switch (shape) {
+    case 0u: /* the CRC does not cover the bytes it is claimed for        */
+        (void)snprintf(crc_src, sizeof(crc_src),
+                       "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                       "\"reason\":\"pruned\",\"detail\":null", file_base,
+                       (unsigned long long)junk_order);
+        r16_seed_raw(file_base, crc_src, "deadbeef");
+        break;
+    case 1u: /* the record names ANOTHER clip than its own file           */
+        (void)snprintf(crc_src, sizeof(crc_src),
+                       "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                       "\"reason\":\"pruned\",\"detail\":null",
+                       "0123456789abcdef0123456789abcdef-0000beef",
+                       (unsigned long long)junk_order);
+        r16_seed_true(file_base, crc_src);
+        break;
+    case 2u: /* a reason no verdict carries                               */
+        (void)snprintf(crc_src, sizeof(crc_src),
+                       "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                       "\"reason\":\"corrupt\",\"detail\":null", file_base,
+                       (unsigned long long)junk_order);
+        r16_seed_true(file_base, crc_src);
+        break;
+    default: /* no capture_order at all                                   */
+        (void)snprintf(crc_src, sizeof(crc_src),
+                       "{\"v\":1,\"clip_id\":\"%s\",\"capture_order\":null,"
+                       "\"reason\":\"pruned\",\"detail\":null", file_base);
+        r16_seed_true(file_base, crc_src);
+        break;
+    }
+}
+
+/* The card of the Reviewer's repro, with the two holes his own numbers show
+ * through: valid "pruned" intents over the two NEWER finalized clips (the
+ * replay may stop before the later one) plus NORPHANS intents whose clip
+ * directory is already gone, each above every order the journal has seen.
+ * LAST_ORPHAN / *LAST_ORDER come back naming the highest of them.          */
+/* The four junk orders the card carries, newest first, filled by r16_card. */
+static uint64_t g_r16_junk[4];
+
+static void r16_card(vdog_catalog_t *cat, char ids[8][64], uint64_t orders[8],
+                     unsigned norphans, char *last_orphan,
+                     uint64_t *last_order)
+{
+    char dir[FFS_PATH_MAX + 80u];
+    char m[160];
+    unsigned rows;
+    unsigned k;
+
+    pub_up_card(cat);
+    r8_publish_n(cat, 3u); /* three finalized clips, every row committed    */
+    rows = r14_clip_rows(ids, orders);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, rows, "the card committed three rows");
+    TEST_ASSERT_TRUE_MESSAGE(orders[0] < orders[1] && orders[1] < orders[2],
+                             "the rows ascend with the capture_order");
+    r3_tomb_dir_up();
+    /* Two VALID intents whose clip directories still stand: the rebuild may
+     * publish neither, and a replay the torn tail interrupts may stop
+     * before it ever reaches the later of the two.                        */
+    r3_seed_tomb_reason(ids[1], orders[1], "pruned");
+    r3_seed_tomb_reason(ids[2], orders[2], "pruned");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(ids[2]),
+                                    "the later intent is on the card");
+    /* And intents whose clip directory is ALREADY GONE — not a candidate,
+     * not a stat, not anything a clip scan can walk into. Their orders are
+     * burned just the same.                                               */
+    for (k = 0u; k < norphans; ++k) {
+        (void)snprintf(last_orphan, 64u,
+                       "0123456789abcdef0123456789abcdef-%08x", k);
+        (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX,
+                       last_orphan);
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(dir),
+                                 "that intent has no clip directory at all "
+                                 "[R16-1]");
+        *last_order = orders[2] + 100ull + (uint64_t)k;
+        r3_seed_tomb_reason(last_orphan, *last_order, "pruned");
+        (void)snprintf(m, sizeof(m), "clip-less intent %u is on the card", k);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(last_orphan), m);
+    }
+    /* And FOUR things that are not verdicts at all, each naming an order
+     * above every legitimate intent on the card. A watermark that moved for
+     * one of them would be a claim the card never earned.                */
+    for (k = 0u; k < 4u; ++k) {
+        (void)snprintf(last_orphan, 64u,
+                       "0123456789abcdef0123456789abcdef-%08x", 0xf000u +
+                       (unsigned)k);
+        g_r16_junk[k] = *last_order + 1000ull + (uint64_t)k;
+        r16_seed_junk(last_orphan, g_r16_junk[k], k);
+        (void)snprintf(m, sizeof(m), "junk intent %u is on the card", k);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(last_orphan), m);
+    }
+    (void)r14_tear_from_order(orders[2], 131072u);
+    TEST_ASSERT_TRUE_MESSAGE(r14_journal_bytes() > VDOG_CATALOG_TAIL_SCAN_MAX,
+                             "no bounded heal can certify this tail");
+}
+
+/* Drives the fixed doubling schedule and returns the funding whose call
+ * lands the swap (WANT_SWAP) or leaves the replacement .tmp in flight with
+ * the swap still ahead (!WANT_SWAP), each time rebuilding the card and
+ * leaving the session AT that state. The grant for the in-flight state is
+ * the TOP of the band below the swap threshold — the grant that funded every
+ * step it could and stopped just short — which is the only place where an
+ * equal grant tests whether a resume re-buys work it already paid for.    */
+static uint8_t r16_seek(vdog_catalog_t *cat, char ids[8][64],
+                        uint64_t orders[8], unsigned norphans,
+                        char *last_orphan, uint64_t *last_order,
+                        uint8_t want_swap, unsigned *pre_out,
+                        uint64_t *grant_out, unsigned *calls_out, int *rc_out)
+{
+    const uint64_t base = 1000000ull;
+    uint64_t hi_g = 0ull;
+    uint64_t lo_g = 0ull;
+    uint64_t gap;
+    uint64_t probe;
+    unsigned pre = 0u;
+    unsigned calls;
+    uint8_t hit = 0u;
+    int rc = VDOG_ERR_SALVAGE_BUDGET;
+
+    r16_card(cat, ids, orders, norphans, last_orphan, last_order);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    for (calls = 0u; calls < 24u; ++calls) {
+        rc = r6_boot_b(cat, base << calls);
+        if (sal.swap_done != 0u) {
+            hi_g = base << calls;
+            pre = calls;
+            break;
+        }
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            return 0u;
+        }
+    }
+    if (hi_g == 0ull) {
+        return 0u;
+    }
+    if (want_swap != 0u) {
+        while ((hi_g - lo_g) > 1ull) { /* the minimal COMMITTING grant     */
+            probe = lo_g + ((hi_g - lo_g) / 2ull);
+            r16_card(cat, ids, orders, norphans, last_orphan, last_order);
+            rc = r15_run_prefix(cat, pre, base, probe);
+            if (sal.swap_done != 0u) {
+                hi_g = probe;
+            } else {
+                lo_g = probe;
+            }
+        }
+    } else {
+        gap = hi_g / 40ull;
+        if (gap == 0ull) {
+            gap = 1ull;
+        }
+        hit = 0u;
+        for (probe = hi_g - gap; probe >= gap; probe -= gap) {
+            r16_card(cat, ids, orders, norphans, last_orphan, last_order);
+            rc = r15_run_prefix(cat, pre, base, probe);
+            if (sal.swap_done == 0u && sal.rb_active != 0u) {
+                hi_g = probe;
+                hit = 1u;
+                break;
+            }
+        }
+        if (hit == 0u) {
+            return 0u;
+        }
+        gap = gap / 10ull;
+        if (gap == 0ull) {
+            gap = 1ull;
+        }
+        for (; gap >= 1ull; gap /= 10ull) {
+            for (;;) {
+                probe = hi_g + gap;
+                r16_card(cat, ids, orders, norphans, last_orphan, last_order);
+                rc = r15_run_prefix(cat, pre, base, probe);
+                if (!(sal.swap_done == 0u && sal.rb_active != 0u)) {
+                    break;
+                }
+                hi_g = probe;
+            }
+        }
+    }
+    r16_card(cat, ids, orders, norphans, last_orphan, last_order);
+    rc = r15_run_prefix(cat, pre, base, hi_g);
+    *pre_out = pre;
+    *grant_out = hi_g;
+    *calls_out = calls;
+    *rc_out = rc;
+    if (want_swap != 0u) {
+        return (uint8_t)((sal.swap_done != 0u && sal.rb_active == 0u) ? 1u
+                                                                     : 0u);
+    }
+    return (uint8_t)((sal.swap_done == 0u && sal.rb_active != 0u) ? 1u : 0u);
+}
+
+void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
+{
+    vdog_catalog_t cat;
+    char ids[8][64];
+    uint64_t orders[8];
+    char orphan[64];
+    char needle[FFS_PATH_MAX]; /* [R15] xtensa gcc treats a 64-char id in a
+                                * "clip_id":"%s" needle as a truncation     */
+    char m[320];
+    uint64_t top = 0ull;
+    uint64_t g = 0ull;
+    unsigned pre = 0u;
+    unsigned calls = 0u;
+    unsigned k;
+    uint8_t got;
+    int rc = VDOG_OK;
+
+    /* ---- legs 1 + 2: the ledger the boot is RUNNING on, judged BEFORE the
+     * replay has retired anything.                                        */
+    got = r16_seek(&cat, ids, orders, 1u, orphan, &top, 1u, &pre, &g, &calls,
+                   &rc);
+    (void)snprintf(m, sizeof(m),
+                   "[R16-1] paused after %u prefix calls at grant %llu: rc=%d "
+                   "swapped=%u tmp=%u phase=%u clipless-intent=%u "
+                   "later-intent=%u ledger=%llu B",
+                   pre, (unsigned long long)g, rc, (unsigned)sal.swap_done,
+                   (unsigned)sal.rb_active, (unsigned)sal.phase,
+                   (unsigned)r15_tomb_alive(orphan),
+                   (unsigned)r15_tomb_alive(ids[2]),
+                   (unsigned long long)r14_journal_bytes());
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, got, m);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, (uint32_t)sal.phase,
+                                     "the replay is what the grant "
+                                     "interrupted [R16-1]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(ids[2]),
+                                    "the LATER intent never got its turn "
+                                    "[R16-1]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(orphan),
+                                    "and neither did the clip-less one "
+                                    "[R16-1]");
+
+    /* THE PIN, the finding's assertion 1: the replacement the card is now
+     * running on already carries a DURABLE reservation over the highest
+     * outstanding intent — the one replay never reached AND the one no clip
+     * scan can see.                                                      */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r13_count("\"op\":\"clip\""),
+                                   "the surviving clip kept its row");
+    (void)snprintf(needle, sizeof(needle), "\"clip_id\":\"%s\"", ids[1]);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r13_count(needle),
+                                   "an intent's clip gets no row");
+    TEST_ASSERT_TRUE_MESSAGE(r13_count("\"op\":\"reserve\"") >= 1u,
+                             "the swapped-in ledger carries a reservation");
+    (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                   (unsigned long long)top);
+    TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
+                             "and it reserves the CLIP-LESS intent's order, "
+                             "which no clip scan could have reported "
+                             "[R16-1]");
+    TEST_ASSERT_TRUE_MESSAGE(r13_count("\"capture_order\":") >= 2u,
+                             "the surviving row cannot stand in for the "
+                             "reservation [R16-1]");
+    /* JUNK AUTHORSIZES NOTHING: the fold accepts exactly what
+     * sal_tomb_owns() accepts, so none of the four non-verdicts the card
+     * carries — bad CRC, a record naming another clip, a reason no verdict
+     * carries, no capture_order — may have moved the watermark.          */
+    for (k = 0u; k < 4u; ++k) {
+        (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                       (unsigned long long)g_r16_junk[k]);
+        (void)snprintf(m, sizeof(m),
+                       "[R16-1] junk shape %u at order %llu authorizes no "
+                       "reservation", k,
+                       (unsigned long long)g_r16_junk[k]);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r13_count(needle), m);
+    }
+
+    /* The finding's assertion 2: the order the card lost is BURNED. A fresh
+     * cursor over the ledger this boot swapped in hands something strictly
+     * higher — never the unvisited intent's order, never the clip-less one.
+     */
+    {
+        vdog_catalog_t fresh;
+        uint64_t handed = 0ull;
+
+        memset(&fresh, 0, sizeof(fresh));
+        rc = vdog_catalog_init(&fresh, seg_sd(), PUB_ROOT_PREFIX);
+        (void)snprintf(m, sizeof(m), "[R16-1] fresh init rc=%d", rc);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        rc = vdog_catalog_reserve_order(&fresh, &handed);
+        (void)snprintf(m, sizeof(m),
+                       "[R16-1] clip-less intent at %llu, later intent at "
+                       "%llu, survivor at %llu: a fresh cursor handed %llu "
+                       "(rc=%d)",
+                       (unsigned long long)top,
+                       (unsigned long long)orders[2],
+                       (unsigned long long)orders[0],
+                       (unsigned long long)handed, rc);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        TEST_ASSERT_TRUE_MESSAGE(handed > top, m);
+    }
+
+    /* ---- leg 3: the walk under a grant it cannot finish with. Twenty
+     * clip-less intents is more than one page of the listing, so a grant
+     * that is a fraction of the one which committed the replacement on this
+     * very card has to STOP inside the tree and come back for more. The
+     * starvation is measured, not guessed — the pass has real minimum
+     * reservations (a window plus its guard) and a grant below those is a
+     * refusal, not a pause — so the case takes the most starved grant that
+     * still converges and pins what it cost. A fold that restarted its
+     * cursor would spend grant after grant re-walking what it had already
+     * read and never seal: that is exactly what the pins below refuse to
+     * accept, and it is the teeth of the cursor mutation.                 */
+    {
+        char ids2[8][64];
+        uint64_t ord2[8];
+        char orph2[64];
+        uint64_t top2 = 0ull;
+        uint64_t g2 = 0ull;
+        uint64_t total = 0ull;
+        unsigned n;
+        unsigned calls = 0u;
+        unsigned factor;
+
+        got = r16_seek(&cat, ids2, ord2, 20u, orph2, &top2, 1u, &pre, &g,
+                       &calls, &rc);
+        (void)snprintf(m, sizeof(m),
+                       "[R16-1] 20 clip-less intents: the replacement "
+                       "committed after %u calls at grant %llu (rc=%d "
+                       "clipless=%u at %llu)",
+                       pre, (unsigned long long)g, rc,
+                       (unsigned)r15_tomb_alive(orph2),
+                       (unsigned long long)top2);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, got, m);
+
+        /* Starve hardest first; keep the most starved grant that still
+         * walks the tree to the end and seals.                            */
+        for (factor = 8u; factor >= 2u; factor /= 2u) {
+            r16_card(&cat, ids2, ord2, 20u, orph2, &top2);
+            vdog_salvage_init(&sal);
+            memset(&R, 0, sizeof(R));
+            for (n = 0u; n < pre; ++n) {
+                rc = r6_boot_b(&cat, 1000000ull << n);
+                if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+                    break;
+                }
+            }
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.swap_done,
+                                            "the prefix stops short of the "
+                                            "seal, as the seek measured");
+            g2 = g / (uint64_t)factor;
+            total = (uint64_t)r15_total_calls();
+            for (calls = 0u; calls < 60u; ++calls) {
+                rc = r6_boot_b(&cat, g2);
+                if (rc != VDOG_ERR_SALVAGE_BUDGET || sal.swap_done != 0u) {
+                    break; /* the walk and its seal are what this leg buys */
+                }
+            }
+            total = (uint64_t)r15_total_calls() - total;
+            if (sal.swap_done != 0u && calls > 1u) {
+                break;
+            }
+        }
+        (void)snprintf(m, sizeof(m),
+                       "[R16-1] equal %llu-unit grants (grant/%u of the "
+                       "committing %llu) over 20 clip-less intents: rc=%d "
+                       "after %u calls swapped=%u tmp=%u phase=%u "
+                       "driver_calls=%llu ledger=%llu B",
+                       (unsigned long long)g2, factor, (unsigned long long)g,
+                       rc, calls, (unsigned)sal.swap_done,
+                       (unsigned)sal.rb_active, (unsigned)sal.phase,
+                       (unsigned long long)total,
+                       (unsigned long long)r14_journal_bytes());
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.swap_done, m);
+        /* MEASURED at this HEAD: the swap lands after 9 equal grants at
+         * 473 driver calls, on a 308-byte ledger. The ceiling is the
+         * mutation's price, not a round number: a fold that restarted its
+         * cursor re-buys the listing every call, so it either never seals
+         * (the assert above) or pays far more than this to get there.    */
+        TEST_ASSERT_TRUE_MESSAGE(calls > 1u,
+                                 "the walk really came back for more [R16-1]");
+        TEST_ASSERT_TRUE_MESSAGE(calls <= 15u, m);
+        TEST_ASSERT_TRUE_MESSAGE(total <= 700ull, m);
+
+        /* And the pass still OWNS its own conclusion: nothing the fold
+         * parked leaves the boot wedged behind the swap.                  */
+        for (n = 0u; n < 40u; ++n) {
+            rc = r6_boot_b(&cat, 1000000ull);
+            if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+                break;
+            }
+        }
+        (void)snprintf(m, sizeof(m),
+                       "[R16-1] after the swap, 40 generous grants: rc=%d "
+                       "phase=%u tmp=%u", rc, (unsigned)sal.phase,
+                       (unsigned)sal.rb_active);
+        TEST_ASSERT_TRUE_MESSAGE(rc != VDOG_ERR_SALVAGE_BUDGET, m);
+        (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                       (unsigned long long)top2);
+        TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
+                                 "and the ledger it sealed reserves the "
+                                 "HIGHEST clip-less order [R16-1]");
+    }
+}
