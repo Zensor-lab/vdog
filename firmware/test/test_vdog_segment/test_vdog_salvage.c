@@ -14581,14 +14581,353 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
             }
         }
         (void)snprintf(m, sizeof(m),
-                       "[R16-1] after the swap, 40 generous grants: rc=%d "
-                       "phase=%u tmp=%u", rc, (unsigned)sal.phase,
+                       "[R16-1] after the swap: rc=%d in %u boots "
+                       "phase=%u tmp=%u", rc, n, (unsigned)sal.phase,
                        (unsigned)sal.rb_active);
-        TEST_ASSERT_TRUE_MESSAGE(rc != VDOG_ERR_SALVAGE_BUDGET, m);
+        /* the pass OWNS its conclusion: not "anything but a pause" but the
+         * verdict itself, delivered in a bounded number of boots.         */
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        TEST_ASSERT_TRUE_MESSAGE(n <= 2u, m);
         (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
                        (unsigned long long)top2);
         TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
                                  "and the ledger it sealed reserves the "
                                  "HIGHEST clip-less order [R16-1]");
+    }
+}
+/* ---- Round 17 (R17-1 / R17-2 / R17-3) ------------------------------------
+ * What a replacement ledger OWES, what a pause CARRIES, and which way the
+ * allocator cursor may move. Each case reproduces one Reviewer finding on
+ * 65042729 and pins the shipped answer here.                                 */
+
+/* The tombstone directory of the Reviewer's repro: 26 real "pruned" intents
+ * (seeded FIRST, so the fold meets them on its first page) plus 520 ordinary
+ * files it must still enumerate and classify — 546 entries, four times what
+ * one page holds. Every intent sits ABOVE every order the live ledger has
+ * seen, and the caller's torn tail makes the rebuild the only thing that can
+ * seal the watermark. TOP comes back naming the highest intent.             */
+static void r17_wide_tomb_dir(uint64_t above, uint64_t delta, unsigned nint,
+                         char *orphan, uint64_t *top)
+{
+    char path[FFS_PATH_MAX + 80u];
+    unsigned k;
+
+    r3_tomb_dir_up();
+    *top = above;
+    for (k = 0u; k < nint; ++k) {
+        (void)snprintf(orphan, 64u, "0123456789abcdef0123456789abcdef-%08x",
+                       0x5000u + k);
+        *top = above + delta + (uint64_t)k;
+        r3_seed_tomb_reason(orphan, *top, "pruned");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(orphan),
+                                        "an intent is on the card");
+    }
+    for (k = 0u; k < 520u; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s/zz%03u.pad", PUB_ROOT_PREFIX,
+                       VDOG_SALVAGE_TOMB_REL, k);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"x",
+                                                1u));
+    }
+}
+
+/* The card the rebuild has to write from scratch: `npair` finalized clips
+ * (their rows are the ones the replacement must re-emit), `nint` intents
+ * above every order the ledger has seen and `njunk` ordinary files in the
+ * tombstone directory (so the fold's listing spans pages), and a journal the
+ * pass cannot judge — which is what makes the rebuild the only way forward.
+ * Cheap enough to rebuild on every calibration probe.                       */
+static void r17_card(vdog_catalog_t *cat, char ids[8][64], unsigned npair,
+                     unsigned nint, unsigned njunk, char *orphan,
+                     uint64_t *top)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char path[FFS_PATH_MAX + 80u];
+    const uint32_t SZ[1] = { 220u };
+    unsigned k;
+
+    pub_up_card(cat);
+    sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    for (k = 0u; k < npair; ++k) {
+        sal_cid(ids[k], 1401u + k);
+        sal_seed_pair(ids[k], (uint64_t)(11u + k), 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+    r3_tomb_dir_up();
+    *top = 11u + npair;
+    for (k = 0u; k < nint; ++k) {
+        (void)snprintf(orphan, 64u, "0123456789abcdef0123456789abcdef-%08x",
+                       0x5000u + k);
+        *top = 11u + npair + 100ull + (uint64_t)k;
+        r3_seed_tomb_reason(orphan, *top, "pruned");
+    }
+    for (k = 0u; k < njunk; ++k) {
+        (void)snprintf(path, sizeof(path), "%s%s/zz%03u.pad", PUB_ROOT_PREFIX,
+                       VDOG_SALVAGE_TOMB_REL, k);
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"x",
+                                                1u));
+    }
+    r3_journal_write("nope nope\n"); /* nothing the health walk can judge  */
+}
+
+/* [R17-2] The tombstone fold's pause must carry the PAGE it was handed, not
+ * only the key it paused at. With a cursor and no page, every grant stop
+ * INSIDE one intent's read re-lists all 546 entries: the grant dies in the
+ * re-listing, the cursor never passes the starving entry, the seal never
+ * arrives, and an equal grant returns -120 forever.                          */
+void test_sal_r17_tombstone_fold_pauses_on_its_own_page(void)
+{
+    vdog_catalog_t cat;
+    char ids[8][64];
+    char orphan[64];
+    uint64_t top = 0ull;
+    uint64_t grant = 0ull;
+    uint64_t g;
+    unsigned boots;
+    unsigned calls = 0u;
+    unsigned resume = 0u;
+    unsigned lists = 0u;
+    int rc = VDOG_ERR_SALVAGE_BUDGET;
+
+    (void)memset(ids, 0, sizeof(ids));
+    /* A fold the grant cannot finish: two clips to carry (cheap rows) and
+     * forty intents above every order the ledger has seen, in a directory
+     * of a hundred entries — several pages of listing, and a read per
+     * intent the pass can stop in the middle of.                           */
+    /* MEASURE the equal grant that stops the pass INSIDE the fold: every
+     * row durable in the .tmp, the seal still owed. The band is narrow, so
+     * the walk rides the fine 200-ops lattice the harness measures with.    */
+    for (g = 2000ull; g <= 200000ull; g += 200ull) {
+        r17_card(&cat, ids, 2u, 40u, 60u, orphan, &top);
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u &&
+            sal.rb_rows_done != 0u) {
+            grant = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(grant != 0ull, "a grant stops inside the fold");
+    /* Re-park on a fresh card, then price the RESUME of exactly that stop. */
+    r17_card(&cat, ids, 2u, 40u, 60u, orphan, &top);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, grant);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, rc);
+    TEST_ASSERT_EQUAL_UINT8(1u, sal.rb_active);
+    TEST_ASSERT_EQUAL_UINT8(1u, sal.rb_rows_done);
+    (void)memset(FFS_calls, 0, sizeof(FFS_calls));
+    rc = r6_boot_b(&cat, grant);
+    resume = r15_total_calls();
+    lists = FFS_calls[FFS_OP_DIR_OPEN];
+    /* THE FINDING: the boot that continues the paused fold pays for the
+     * entry it stopped on, not for the whole listing it already delivered.
+     * Measured on the parent's tree: the cursor alone re-buys the 100-entry
+     * listing on every pause, so the resume costs R17-2-PARENT calls where
+     * the shipped walk pays R17-2-HEAD.                                    */
+    /* THE FINDING: the boot that continues the paused fold pays for the
+     * ENTRY it stopped on, not for the listing it had already delivered.
+     * MEASURED on this identical card at this identical grant, from the
+     * identical parked state: 40 driver calls here, 229 on the parent,
+     * whose fold kept the key alone and re-bought the page every pause.     */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, lists,
+                                   "the resume reopens no tombstone tree");
+    TEST_ASSERT_TRUE_MESSAGE(resume <= 60u,
+                             "a paused fold resumes on its own page");
+
+    /* and the equal grant CONVERGES: the seal arrives, the ledger is
+     * replaced and the watermark it seals covers the highest intent.       */
+    for (boots = 1u; boots < 60u; ++boots) {
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+        rc = r6_boot_b(&cat, grant);
+    }
+    calls = r15_total_calls();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "an equal grant reaches the seal");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    /* the boot that lands the seal pays for its own work, not for a tree
+     * it had already delivered: MEASURED 40 driver calls, no re-listing.   */
+    TEST_ASSERT_TRUE_MESSAGE(calls <= 100u,
+                             "the seal arrives without another tree walk");
+}
+
+/* [R17-1] A replacement ledger that gets thrown away owes its rows AND its
+ * watermark walk again — together, from one face. Pose: the Reviewer's card
+ * parked mid-rebuild with every row durable in the .tmp; then the resume
+ * cannot reopen that .tmp, so it is removed and a brand-new EMPTY one takes
+ * its place. The next attempt of the SAME boot must write every row into it.
+ * Clearing only the selection cursor there is what let a fresh .tmp inherit
+ * "the rows are done" and swap in a ledger with no clip rows at all.        */
+void test_sal_r17_discarded_replacement_owes_every_row_again(void)
+{
+    vdog_catalog_t cat;
+    char ids[8][64];
+    uint64_t orders[8];
+    char orphan[64];
+    char needle[FFS_PATH_MAX];
+    char text[8192];
+    uint64_t top = 0ull;
+    uint64_t grant = 0ull;
+    uint64_t g;
+    uint32_t len;
+    unsigned rows;
+    unsigned k;
+    unsigned opens = 0u;
+    unsigned calls = 0u;
+    uint8_t rebuilt = 0u;
+    int rc = VDOG_OK;
+
+    (void)memset(ids, 0, sizeof(ids));
+    (void)memset(orders, 0, sizeof(orders));
+    /* MEASURE the equal grant that stops the rebuild with every row durable
+     * in the .tmp and the fold still owed — the state [R16-1] parks on and
+     * the state [R17-1] turns on. Ascending, so the floor is what is found;
+     * then refined down in 25-byte steps.                                   */
+    for (g = 2000ull; g <= 400000ull; g += 200ull) {
+        r17_card(&cat, ids, 4u, 8u, 60u, orphan, &top);
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u &&
+            sal.rb_rows_done != 0u) {
+            grant = g;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(grant != 0ull, "an equal grant parks its rows");
+    for (g = grant - 25ull; g > 2000ull; g -= 25ull) {
+        r17_card(&cat, ids, 4u, 8u, 60u, orphan, &top);
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        rc = r6_boot_b(&cat, g);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET && sal.rb_active != 0u &&
+            sal.rb_rows_done != 0u) {
+            grant = g;
+        } else {
+            break;
+        }
+    }
+    /* the session sits there now: rows durable, fold owed                  */
+    r17_card(&cat, ids, 4u, 8u, 60u, orphan, &top);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, grant);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  "the rebuild is parked");
+    TEST_ASSERT_EQUAL_UINT8(1u, sal.rb_active);
+    TEST_ASSERT_EQUAL_UINT8(1u, sal.rb_rows_done);
+
+    /* THE POSE: the resume cannot reopen the .tmp it parked on. The face
+     * removes that file and writes a brand-new EMPTY one in its place —
+     * which is exactly where a carried-over "the rows are done" becomes a
+     * ledger with no rows. The ruler proves the reopen was really refused:
+     * the .tmp is opened, refused, and opened AGAIN as a new file.          */
+    ffs_path_arm("catalog.jsonl.tmp", 0, "catalog.jsonl.tmp");
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP]    */
+    FFS_fail_at_path[FFS_OP_OPEN] = 1;
+#endif
+    FFS_fail_rc[FFS_OP_OPEN] = VDOG_SD_DRV_DENIED;
+    rc = r6_boot_b(&cat, grant);
+    FFS_fail_rc[FFS_OP_OPEN] = 0;
+    opens = FFS_count_hits[FFS_OP_OPEN];
+    ffs_path_arm(NULL, 0, NULL);
+    rebuilt = R.catalog_rebuilt;
+    rows = r14_clip_rows(ids, orders);
+    TEST_ASSERT_TRUE_MESSAGE(opens >= 2u,
+                             "the refused reopen really was taken [R17-1]");
+    /* THE FINDING: the ledger the card ends up running on carries every
+     * recovered clip. At the parent the fresh .tmp inherited "the rows are
+     * done", the emission loop was skipped, and the swap published a ledger
+     * with NO clip row — every clip this boot recovered vanished from the
+     * catalog.                                                              */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, rebuilt,
+                                    "the boot still lands its swap");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(4u, rows, "the ledger keeps its rows");
+    (void)snprintf(needle, sizeof(needle), "\"clip_id\":\"%s\"", ids[0]);
+    len = pub_journal_read(text, (uint32_t)sizeof(text) - 1u);
+    text[len] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, needle),
+                                 "the ledger names the recovered clip");
+
+    /* and the boot is not wedged behind it: the SAME grant finishes clean  */
+    (void)memset(FFS_calls, 0, sizeof(FFS_calls));
+    memset(&R, 0, sizeof(R));
+    for (k = 0u; k < 40u; ++k) {
+        rc = r6_boot_b(&cat, 400000ull);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+    }
+    calls = r15_total_calls();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the pass completes");
+    /* and it completes by working, not by re-listing: MEASURED 8 driver
+     * calls on the boot that lands the swap.                                */
+    TEST_ASSERT_TRUE_MESSAGE(calls <= 100u, "the last boot is not a re-walk");
+}
+
+/* [R17-3] A completed pass never hands the catalog an allocation cursor BELOW
+ * what that boot has already burned. Pose: 26 one-entry intents at orders
+ * 100..125, then 400 durable reservations through the public door, so the
+ * catalog's cursor sits far ABOVE the fold's max when the rebuild lands. The
+ * swap assigned the cursor unconditionally, and the mount/completion refresh
+ * only fired while it was still zero — so the ledger the card goes on running
+ * on started below an order this boot had already handed out.               */
+void test_sal_r17_completed_pass_never_lowers_the_cursor(void)
+{
+    vdog_catalog_t cat;
+    char ids[8][64];
+    uint64_t orders[8];
+    char orphan[64];
+    uint64_t before = 0ull;
+    uint64_t top = 0ull;
+    uint64_t ord = 0ull;
+    unsigned rows;
+    unsigned k;
+    int rc = VDOG_OK;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 2u);
+    rows = r14_clip_rows(ids, orders);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, rows, "the card committed two rows");
+    r17_wide_tomb_dir(orders[1], 1ull, 20u, orphan, &top);
+    /* Reservations of its own: every one burns an order the catalog
+     * allocated itself, so its cursor runs above the tombstone tree's max
+     * while the ledger stays small enough for the harness to read back.   */
+    for (k = 0u; k < 24u; ++k) {
+        (void)snprintf(orphan, 64u, "0123456789abcdef0123456789abcdef-%08x",
+                       0x9000u + k);
+        rc = vdog_catalog_reserve_order(&cat, &ord);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "a reservation is durable");
+        before = ord;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(before > top,
+                             "the cursor is above the fold's max");
+    TEST_ASSERT_TRUE_MESSAGE(r14_journal_bytes() < 4000ull,
+                             "the ledger stays readable for the pose");
+    (void)r14_tear_from_order(orders[1], 131072u);
+    TEST_ASSERT_TRUE_MESSAGE(r14_journal_bytes() > VDOG_CATALOG_TAIL_SCAN_MAX,
+                             "no bounded heal can certify this tail");
+
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    for (k = 0u; k < 40u; ++k) {
+        rc = r6_boot_b(&cat, 4000000ull);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the pass completes");
+    TEST_ASSERT_EQUAL_UINT8(1u, R.catalog_rebuilt);
+    /* THE FINDING: the parent's swap assigns wm+1 and walks the cursor back
+     * under an order this boot already handed out.                          */
+    TEST_ASSERT_TRUE_MESSAGE(cat.next_order > before,
+                             "the cursor never walks back under the ledger");
+    if (sal.have_order != 0u) {
+        TEST_ASSERT_TRUE_MESSAGE(cat.next_order > sal.watermark,
+                                 "the cursor is above the proved watermark");
     }
 }

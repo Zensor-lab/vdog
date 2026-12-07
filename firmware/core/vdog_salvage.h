@@ -246,6 +246,22 @@ typedef struct {
     uint64_t rb_tomb_order; /* [R16-1] max capture_order over every
                              * outstanding tombstone walked so far         */
     char     rb_tomb_key[VDOG_SD_NAME_MAX]; /* parked fold position        */
+    /* [R17-2] the page that walk was handed, and the entry in it it could
+     * not finish. A grant that stops inside ONE intent's read must come back
+     * to that entry: without this the retry re-lists the whole tree (a
+     * 546-name tombstone directory made every equal grant spend itself on the
+     * listing and the seal never arrived). The identity is the parked cursor
+     * — the SAME convention the sweep's cached page uses (sweep_rk) — so a
+     * page the walk cannot prove is its own is listed again, never trusted.
+     * Cleared with the .tmp, with the cursor, and when a foreign session
+     * takes the shared scan buffers.                                       */
+    uint8_t  rb_tomb_pg_ok; /* 1 = g_ents[0..rb_tomb_pg_n) is THIS page      */
+    uint32_t rb_tomb_pg_n;  /* entries that page delivered                   */
+    uint32_t rb_tomb_pg_total; /* window total its listing reported          */
+    uint32_t rb_tomb_pg_i;  /* the entry the paused grant could NOT finish   */
+    uint8_t  rb_tomb_pg_rk_ok; /* 1 = rb_tomb_pg_rk is the cursor that page
+                                * was delivered against                     */
+    char     rb_tomb_pg_rk[VDOG_SD_NAME_MAX]; /* parked delivery cursor      */
     uint8_t  pg_open;     /* [R6-7] open dir cursor for sweep paging      */
     vdog_sd_dir_t pg_d;
     char     pg_dir[VDOG_SD_PATH_MAX];
