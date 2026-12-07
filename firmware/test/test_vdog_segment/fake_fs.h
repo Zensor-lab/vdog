@@ -201,6 +201,17 @@ int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
                     uint8_t fill, uint32_t fill_len, const uint8_t *tail,
                     uint32_t tail_len);
 int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 */
+/* [R11-M] Read a file the way PRODUCTION reads it: through the fake
+ * driver's own file_open/file_read/file_close, so the bytes come from
+ * wherever the fake actually keeps them (the inline node below
+ * FFS_FILE_CAP, the promoted arena above it) and the reads count in
+ * ffs_call_count just as a boot's do. Counting rows by hand off
+ * node->data was the Round-10 mistake — past FFS_FILE_CAP the content
+ * lives in the promoted arena and the inline array keeps STALE bytes
+ * from whatever this node held before, so a 40-clip journal (9.8 KB)
+ * was mis-counted and the bytes read ran past the inline array.
+ * Returns the bytes read (0 for an absent file), -1 if it exceeds cap. */
+int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap);
 unsigned ffs_node_count(void);              /* every surviving node     */
 unsigned ffs_call_count(ffs_op_t op);
 /* Pin an EXISTING node against [M6] recycling (the soak's static tree:

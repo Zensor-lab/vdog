@@ -693,6 +693,33 @@ int vdog_sd_ensure_prefix(vdog_sd_t *sd);
 int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out);
 int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
                      vdog_sd_dirent_t *out_entry, uint8_t *out_found);
+
+/* [R11-3] THE SAME STEP, WITH THIS CALL'S RAW DRIVER WORK BOUNDED BY THE
+ * CALLER. `max_raw_reads` is how many RAW driver entries this one call may
+ * examine, filtered ones included; 0 means "no caller cap" and leaves the
+ * core's own per-call scan guard (VDOG_SD_DIR_SCAN_GUARD) as the only bound,
+ * which is exactly what vdog_sd_dir_read() asks for — that entry is this one
+ * with max_raw_reads == 0, so every existing caller is unaffected.
+ *
+ * WHY A CALLER NEEDS IT. The core's guard bounds a call at 4092 raw entries.
+ * A caller that budgets its own allowance in units of ONE CALL — which is
+ * what a bounded, resumable pass must do — can still be outrun by a hostile
+ * card: one call whose leading 300 entries are refused names performs 300
+ * driver reads while the caller prepaid for a handful, and no accounting
+ * done AFTER the call can take that work back. Bounding the raw work INSIDE
+ * the wrapper is what makes "one call, prepaid allowance" mean what it says.
+ *
+ * ANSWERS. Cap reached without an entry: VDOG_OK, *out_found == 0 and
+ * *out_capped == 1 — the enumeration is PAUSED, not finished; calling again
+ * continues at the driver position and pays again. A real, repeatable EOF
+ * answers the same way with *out_capped == 0, so a caller can never mistake
+ * a bound for the end of a directory (the false-EOF class [R3-3]). Both out
+ * pointers may be NULL. Any other verdict is the same bounded/fatal mapping
+ * vdog_sd_dir_read() uses, and the forged-handle, pre-QUALIFIED and
+ * missing-entry refusals are identical and take ZERO driver calls.        */
+int vdog_sd_dir_read_bounded(vdog_sd_t *sd, const vdog_sd_dir_t *d,
+                             vdog_sd_dirent_t *out_entry, uint8_t *out_found,
+                             uint32_t max_raw_reads, uint8_t *out_capped);
 int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d);
 int vdog_sd_stat(vdog_sd_t *sd, const char *path, vdog_sd_stat_t *out);
 /* Live open-dir count (a value query; never touches the driver). */

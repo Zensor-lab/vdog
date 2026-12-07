@@ -284,7 +284,15 @@ typedef struct {
     uint8_t  rb_chain_i;  /* [R8-8] sal_rotate shift-loop resume: the slot
                            * whose rename last failed (8..0), 255 = the
                            * chain completed and only the idempotent
-                           * journal move stands                          */    uint8_t  pg_past;     /* [R8-3] key already passed at the park point   */
+                           * journal move stands                          */
+    uint8_t  rb_parked;   /* [R11-1] the slot-9 PARKING step of THIS
+                           * rotation has run: a resume continues the
+                           * SHIFT LOOP ONLY. Resuming on rb_chain_i
+                           * alone re-entered the park after a mid-shift
+                           * failure and moved the archive the loop had
+                           * just shifted into slot 9 out to .old, where
+                           * the post-commit sweep deletes it.            */
+    uint8_t  pg_past;     /* [R8-3] key already passed at the park point   */
     uint8_t  pg_mode;     /* [R8-3] which sweep owns the park (token)      */
     uint32_t sweep_ei;    /* [R7-5] entry index inside the paused sweep    */
     char     sweep_rk[VDOG_SD_NAME_MAX]; /* the page key sweep_ei belongs to */

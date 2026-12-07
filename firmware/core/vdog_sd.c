@@ -2542,14 +2542,27 @@ int vdog_sd_dir_open(vdog_sd_t *sd, const char *path, vdog_sd_dir_t *out)
     return VDOG_OK;
 }
 
-int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
-                     vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+/* [R11-3] Shared body of the two enumeration entry points. `max_raw_reads`
+ * bounds how many RAW driver entries THIS call may examine (filtered ones
+ * included); 0 = no caller cap. `out_capped`, when non-NULL, distinguishes
+ * the two answers that both leave *out_found == 0: 1 = the caller's bound
+ * was reached and the enumeration is PAUSED at the driver position, 0 = the
+ * directory really is exhausted (the repeatable EOF). A bound can therefore
+ * never be mistaken for the end of a directory [R3-3].                    */
+static int dir_read_run(vdog_sd_t *sd, const vdog_sd_dir_t *d,
+                        vdog_sd_dirent_t *out_entry, uint8_t *out_found,
+                        uint32_t max_raw_reads, uint8_t *out_capped)
 {
     vdog_sd_dirent_t e;
     uint8_t found = 0u;
+    uint32_t used = 0u; /* raw driver entries examined by THIS call [R11-3] */
     unsigned guard;
     size_t n;
     int rc;
+
+    if (out_capped != NULL) {
+        *out_capped = 0u;
+    }
 
     if (out_entry == NULL || out_found == NULL) {
         return VDOG_ERR_INVALID_ARG;
@@ -2575,9 +2588,20 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
      * be lost; dir_open arms a fresh handle, dir_close retires the slot.  */
     *out_found = 0u;
     for (guard = 0u; guard < VDOG_SD_DIR_SCAN_GUARD; ++guard) {
+        if (max_raw_reads != 0u && used >= max_raw_reads) {
+            /* [R11-3] The caller's prepaid allowance is spent: STOP before
+             * touching the driver and say PAUSED. The handle keeps its
+             * driver position, so the next call continues the same scan and
+             * pays again — raw work can never outrun what was prepaid.   */
+            if (out_capped != NULL) {
+                *out_capped = 1u;
+            }
+            return VDOG_OK;
+        }
         if (sd->dirs[d->slot].raw >= VDOG_SD_DIR_SCAN_TOTAL) {
             return VDOG_ERR_DRIVER; /* latched: the driver is not called    */
         }
+        ++used; /* this driver call is charged to THIS call's bound        */
         memset(&e, 0, sizeof(e));
         rc = sd->cfg.drv->dir_read(sd->cfg.drv->ctx, sd->dirs[d->slot].did,
                                    &e, &found);
@@ -2638,6 +2662,24 @@ int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
         return VDOG_OK;
     }
     return VDOG_ERR_DRIVER; /* never yields EOF: contract corruption        */
+}
+
+int vdog_sd_dir_read(vdog_sd_t *sd, const vdog_sd_dir_t *d,
+                     vdog_sd_dirent_t *out_entry, uint8_t *out_found)
+{
+    /* Unchanged behaviour: no caller cap, core guard only, EOF answer.    */
+    return dir_read_run(sd, d, out_entry, out_found, 0u, NULL);
+}
+
+int vdog_sd_dir_read_bounded(vdog_sd_t *sd, const vdog_sd_dir_t *d,
+                             vdog_sd_dirent_t *out_entry, uint8_t *out_found,
+                             uint32_t max_raw_reads, uint8_t *out_capped)
+{
+    if (max_raw_reads == 0u) {
+        return VDOG_ERR_INVALID_ARG; /* a bound of zero asks for no progress */
+    }
+    return dir_read_run(sd, d, out_entry, out_found, max_raw_reads,
+                        out_capped);
 }
 
 int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)

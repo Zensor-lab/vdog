@@ -732,6 +732,15 @@ void test_sal_r9_post_swap_drain_is_charged(void);
 void test_sal_r9_archive_charge_bounded(void);
 void test_sal_r9_partial_page_no_prefix_rewalk(void);
 void test_sal_r9_selection_second_stop_no_dupes(void);
+void test_sal_r11_midshift_fault_keeps_slot9(void);
+void test_sal_r11_fresh_rotation_shifts_whole_chain(void);
+void test_sal_r11_foreign_init_keeps_resume(void);
+void test_sal_r11_park_cells_are_allocated(void);
+void test_sal_r11_grant_pays_every_dir_read(void);
+void test_sal_r11_dir_bound_pauses_not_eof(void);
+void test_sal_r11_forty_clip_rebuild_keeps_every_row(void);
+void test_sal_r11_one_boot_pays_its_burst(void);
+void test_sal_r11_missing_row_append_is_paid_for(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
 void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
 void test_sal_r6_intraframe_hop_fault_fails_closed(void);
@@ -1041,6 +1050,15 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r9_archive_charge_bounded)                                                             \
     X(test_sal_r9_rotate_retry_keeps_slot9)                                                      \
     X(test_sal_r9_selection_second_stop_no_dupes)                                                \
+    X(test_sal_r11_midshift_fault_keeps_slot9)                                                   \
+    X(test_sal_r11_fresh_rotation_shifts_whole_chain)                                            \
+    X(test_sal_r11_foreign_init_keeps_resume)                                                    \
+    X(test_sal_r11_park_cells_are_allocated)                                                     \
+    X(test_sal_r11_grant_pays_every_dir_read)                                                    \
+    X(test_sal_r11_dir_bound_pauses_not_eof)                                                    \
+    X(test_sal_r11_forty_clip_rebuild_keeps_every_row)                                                    \
+    X(test_sal_r11_one_boot_pays_its_burst)                                                            \
+    X(test_sal_r11_missing_row_append_is_paid_for)                                                       \
     X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
     X(test_sal_r9_selection_reserve_boundary)                                                   \
     X(test_sal_r9_abandoned_session_releases_park)                                               \

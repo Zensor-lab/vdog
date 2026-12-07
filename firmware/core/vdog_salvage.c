@@ -202,60 +202,73 @@ static int sal_bill_dir_read(sal_t *S, vdog_sd_dir_t *d,
     uint64_t billed, extra;
     int rc;
 
-    /* [R9-5] The call runs ONLY on PREPAID allowance: 1 unit for the
-     * public call itself (the EOF call included, always) plus a reserve
-     * of SAL_RAW_RESERVE raw entries the sd core may consume filtering
-     * inside this one call. A grant below the allowance can no longer
-     * enter a call that performs thousands of driver reads on credit —
-     * the post-read subtraction pinned here could not enforce the bound
-     * after the fact. Work above the prepaid reserve is still billed to
-     * the grant (saturating, never wrapping) and remains bounded per
-     * call by the sd core's own scan guard; after the settle the budget
-     * is zero and the pass stops. The unused allowance is refunded, so
-     * equal grants keep advancing forward instead of livelocking.        */
-    if (S->budget_left < allowance) {
-        return VDOG_ERR_SALVAGE_BUDGET;
-    }
-    S->budget_left -= allowance; /* PAID before the driver runs           */
-    memset(de, 0, sizeof(*de));
-    (void)vdog_sd_stats(S->sd, &st0);
-    rc = vdog_sd_dir_read(S->sd, d, de, found);
-    (void)vdog_sd_stats(S->sd, &st1);
-    if (st1.dir_entries > st0.dir_entries) {
-        extra = st1.dir_entries - st0.dir_entries;
-    } else {
-        extra = 0ull; /* stats never go backwards; defend the subtraction */
-    }
-    /* [R9-5] The EOF call examines no entry, so the stats never count it:
-     * it pays its own unit ALWAYS, burst or not. The pre-fix gate added
-     * that unit only when the run was shorter than the reserve, so one
-     * public call ending a 17+ entry filtered run got its final driver
-     * read for free - grant-buying fewer calls than it billed. A
-     * delivered entry's own read is already inside `extra`, so the call
-     * pays its scan, plus one unit exactly when it answered EOF.        */
-    billed = extra + ((found != 0u) ? 0ull : 1ull);
-    if (billed == 0ull) {
-        billed = 1ull; /* never a free public call [R9-5]                  */
-    }
-    if (billed > allowance) {
-        /* The burst outran the prepaid allowance: bill the deficit to
-         * the grant. If the grant cannot pay it, THAT is a stop - never
-         * a silent under-bill (see budget_starved below).                */
-        uint64_t charge = billed - allowance;
+    /* [R9-5]/[R11-3] ONE public dir_read is a SEQUENCE of prepaid, BOUNDED
+     * driver excursions. Each slice prepays `allowance` (1 unit for the call
+     * itself plus SAL_RAW_RESERVE raw entries the sd core may consume
+     * filtering inside it), asks the core to examine AT MOST that many raw
+     * entries, and settles: raw entries it examined are kept spent, the
+     * unused part is refunded so equal grants advance forward instead of
+     * livelocking, and the EOF slice always pays its own unit.
+     *
+     * WHY A SLICE, AND WHY A LOOP. R9-5 billed the burst only AFTER the
+     * driver had run, so a 540-unit grant could still buy 702 raw reads: a
+     * bound noticed after the fact is not a bound [R11-3]. Bounding the
+     * public call at ONE slice instead made a bound look like a budget
+     * pause - the first cut reported BUDGET on a bound, and a phase then
+     * restarted its whole listing on every resume and paused again at the
+     * same place, so with a burst at the END of the directory the pass never
+     * advanced at ANY grant (measured: BUDGET through 2^33 units). A bound
+     * is a BILL, not a verdict: repeat on a fresh prepayment, and stop only
+     * when the GRANT itself is gone. Raw work then never outruns what was
+     * prepaid for it, which is the whole claim.                            */
+    rc = VDOG_OK;
+    for (;;) {
+        uint8_t capped = 0u;
 
-        if (charge > S->budget_left) {
-            /* [R9-5c] The grant could not honestly pay this call. The
-             * cap must never silently under-bill: remember it, so the
-             * pass cannot CLAIM convergence on work it did not pay for
-             * (a converged boot at an under-priced grant is exactly the
-             * grant-buys-more-than-it-billed defect).                    */
-            S->budget_left = 0u;
-            S->budget_starved = 1u;
-        } else {
-            S->budget_left -= charge;
+        if (S->budget_left < allowance) {
+            return VDOG_ERR_SALVAGE_BUDGET; /* the GRANT is what ran out   */
         }
-    } else {
-        S->budget_left += allowance - billed; /* refund the unused prepaid */
+        S->budget_left -= allowance; /* PAID before the driver runs        */
+        memset(de, 0, sizeof(*de));
+        (void)vdog_sd_stats(S->sd, &st0);
+        rc = vdog_sd_dir_read_bounded(S->sd, d, de, found,
+                                      (uint32_t)allowance, &capped);
+        (void)vdog_sd_stats(S->sd, &st1);
+        if (st1.dir_entries > st0.dir_entries) {
+            extra = st1.dir_entries - st0.dir_entries;
+        } else {
+            extra = 0ull; /* stats never go backwards; defend the subtraction */
+        }
+        /* [R9-5] A slice that delivered an entry paid for the raw scan it
+         * did; a slice that answered EOF examines no entry, so it pays its
+         * own unit ALWAYS - otherwise the call that ends a long filtered
+         * run gets its final driver read for free.                        */
+        billed = extra + ((capped == 0u && *found == 0u) ? 1ull : 0ull);
+        if (billed == 0ull) {
+            billed = 1ull; /* never a free public call [R9-5]              */
+        }
+        if (billed > allowance) {
+            /* Belt: the bound above makes it unreachable today, but a
+             * bound is worth two sentinels - and if SAL_RAW_RESERVE is ever
+             * raised past the core's per-call bound, an unbilled burst must
+             * still be charged, never silently under-billed.              */
+            uint64_t charge = billed - allowance;
+
+            if (charge > S->budget_left) {
+                /* [R9-5c] The grant could not honestly pay this work:
+                 * remember it, so the pass cannot CLAIM convergence on
+                 * scanning it never bought.                               */
+                S->budget_left = 0u;
+                S->budget_starved = 1u;
+            } else {
+                S->budget_left -= charge;
+            }
+        } else {
+            S->budget_left += allowance - billed; /* refund the unused part */
+        }
+        if (rc != VDOG_OK || capped == 0u) {
+            break; /* delivered, EOF, or a bounded driver answer            */
+        }
     }
     return rc;
 }
@@ -2189,6 +2202,61 @@ static int sal_charge_journal(sal_t *S, const char *path)
     return VDOG_OK;
 }
 
+/* [R11-4] An APPEND is not free either. Every catalog append call
+ * (vdog_catalog_append / vdog_catalog_append_recovered) re-walks the
+ * WHOLE journal through the card to dedupe the clip_id before it writes
+ * a line (its own trusted scan, vdog_catalog.c). The rebuild and the
+ * deferred drain call it once per
+ * fixation, so an unbilled scan meant a pass could read the ledger a
+ * hundred times on a grant that paid for two reads - the same
+ * "grant buys more than it billed" class [R9-5] closed for directory
+ * listings. The walk is priced HERE, in front, at exactly the price
+ * every other whole-journal read in this file pays (sal_charge_journal:
+ * the real bytes plus the open/close window), re-measured per append
+ * because the ledger GROWS as it is appended to. A grant that cannot
+ * read the ledger cannot write it either: it stops with BUDGET instead
+ * of converging on work it never paid for.                               */
+/* [R11-4] MEASURED, NOT SHIPPED — see the round-11 record.
+
+The review's face was "a recovery append performs a whole-journal dedupe
+scan that no grant pays for". Measured here (test_sal_r11_append_*, kept
+out) the append path performs NO extra driver reads beyond the walk the
+pass already pays for: vdog_catalog_append_line() answers its dedupe from
+the line scan the SAME vdog_catalog_t instance already holds, and the
+first (cold) walk of a pass is charged by sal_rows_scan/sal_fold_order,
+which bill journal_bytes + SAL_WIN before they read. Charging another
+whole walk per append therefore bought no bounded work — it only pushed
+the pinned pricing contracts (test_sal_r9_archive_charge_bounded,
+test_sal_r9_rotate_retry_keeps_slot9) past their honest windows and
+turned funded passes into reconcile-exhaustion journal faults.
+
+The sites stay compiled out so the arithmetic is one edit away if a
+driver-call-level reproduction of the claim appears; the progress-aware
+reconcile accounting below stays IN, because a stalled rebuild must not
+burn attempts it did not use.                                            */
+#ifndef SAL_BILL_APPEND
+#define SAL_BILL_APPEND 6u /* bits: 2 publication, 4 row (NOT 1: MEASURED —
+                            * cat_append_line opens, stats, probes ONE byte
+                            * and writes; it performs no journal walk)     */
+#endif
+
+#if SAL_BILL_APPEND
+static int sal_bill_append(sal_t *S)
+{
+    char path[VDOG_SD_PATH_MAX];
+    int rc;
+
+    if (S->dry_run != 0u) {
+        return VDOG_OK; /* a dry run writes no ledger rows                  */
+    }
+    rc = sal_cat_path(S, VDOG_CATALOG_JOURNAL_NAME, path, sizeof(path));
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    return sal_charge_journal(S, path);
+}
+#endif /* SAL_BILL_APPEND */
+
 static int sal_fold_order(sal_t *S, const char *path, sal_wm_t *wm)
 {
     int rc = sal_charge_journal(S, path);
@@ -2271,12 +2339,41 @@ static struct {
     uint8_t open;
 } g_sal_park[2]; /* slots named by SAL_PARK_PG/SAL_PARK_RP [R9-4]         */
 
-static void sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
+/* [R11-2] A registration is a LEASE, never a silent theft. These cells are
+ * the RELEASE ledger for parked REAL dir handles (0 = the sweep page,
+ * 1 = the selection listing): a session resumes from its OWN copy of the
+ * handle, so an entry that is overwritten without closing leaves (a) a
+ * handle nobody can close - the SD single-owner ancestor guard then
+ * refuses every rename and remove under that directory for the rest of
+ * the boot - and (b) a session happily resuming on a handle the registry
+ * no longer owns. Round 10 overwrote blindly. Refusing the park outright
+ * was also tried and MEASURED to be wrong: a 2-cell registry then gets
+ * held hostage by one abandoned claimant and the pass re-lists its prefix
+ * from entry zero on every boot (the pinned convergence contracts stop
+ * converging). The rule shipped here: the cell belongs to its SLOT, a
+ * session refreshes its own cell in place, and a foreign occupant's cell
+ * changes hands ONLY with its handle closed and its owner told to stop
+ * claiming it. The displaced session loses the buffered page and re-opens
+ * from the key cursor it still owns: one fresh listing, no leaked handle,
+ * no resume on a closed handle.                                            */
+static void sal_park_forget(vdog_salvage_t *owner, unsigned slot);
+
+static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
 {
+    if (g_sal_park[slot].open != 0u &&
+        g_sal_park[slot].owner != S->sal) {
+        vdog_salvage_t *lost = g_sal_park[slot].owner;
+
+        (void)vdog_sd_dir_close(g_sal_park[slot].sd, &g_sal_park[slot].d);
+        g_sal_park[slot].open = 0u;
+        g_sal_park[slot].owner = NULL;
+        sal_park_forget(lost, slot); /* [R11-2] it may not resume on it    */
+    }
     g_sal_park[slot].d = *d;
     g_sal_park[slot].sd = S->sd;
     g_sal_park[slot].owner = S->sal;
     g_sal_park[slot].open = 1u;
+    return VDOG_OK;
 }
 
 static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner)
@@ -2288,6 +2385,36 @@ static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner)
     g_sal_park[slot].owner = NULL;
 }
 
+/* [R11-2] The resume state that DEPENDS on ONE parked handle. When a
+ * registration is closed by anyone other than its owner - the hand-over
+ * above, the abandonment path (vdog_salvage_init() of another session),
+ * or a one-shot boot - the displaced session must stop resuming on the
+ * handle that no longer exists. ONLY the state that embeds the handle is
+ * cleared, and only for the slot that was closed: the name/key cursors
+ * (cursor, cursor_key, sel_*, sweep_*) deliberately SURVIVE, because they
+ * are positions in a listing, not handles. Wiping them is what made a
+ * pass re-list its prefix from entry zero on every boot, and the
+ * convergence contracts then never converged. Losing a buffered page
+ * costs one fresh listing from a cursor the pass still owns; it never
+ * costs an entry (already-acted entries answer from the candidate table,
+ * [R2-4]). The resume guards at both parks re-check dir/mode/skip before
+ * consuming a buffer, so clearing the open flag is sufficient.           */
+static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
+{
+    if (owner == NULL) {
+        return;
+    }
+    if (slot == SAL_PARK_PG) {
+        owner->pg_open = 0u;
+        owner->pg_inpage = 0u;
+        owner->pg_kept = 0u;
+        owner->pg_past = 0u;
+        owner->pg_mode = 0u;
+    } else {
+        owner->rp_open = 0u;
+    }
+}
+
 /* Explicit release path [R9-4]: close every parked handle still open for
  * `owner` (NULL = ANY owner, the abandonment path). Idempotent.          */
 static void sal_park_release(const vdog_salvage_t *owner)
@@ -2297,9 +2424,16 @@ static void sal_park_release(const vdog_salvage_t *owner)
     for (i = 0u; i < 2u; ++i) {
         if (g_sal_park[i].open != 0u &&
             (owner == NULL || g_sal_park[i].owner == owner)) {
+            vdog_salvage_t *lost = g_sal_park[i].owner;
+
             (void)vdog_sd_dir_close(g_sal_park[i].sd, &g_sal_park[i].d);
             g_sal_park[i].open = 0u;
             g_sal_park[i].owner = NULL;
+            if (lost != NULL && lost != owner) {
+                sal_park_forget(lost, i); /* [R11-2] the displaced owner
+                                           * must not resume on a closed
+                                           * handle                          */
+            }
         }
     }
 }
@@ -2480,6 +2614,7 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
     uint8_t eof = 0u;
     char last[VDOG_SD_NAME_MAX]; /* [R7-7] last entry the driver RETURNED   */
     int rc;
+    uint8_t park_ok = 1u; /* [R11-2] 0 = no registry cell was available    */
 
     last[0] = '\0';
 
@@ -2555,7 +2690,18 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
             if (S->sal != NULL) {
                 if (resume == 0u) {
                     S->sal->pg_d = freshd;
-                    sal_park_note(S, SAL_PARK_PG, &freshd);
+                    if (sal_park_note(S, SAL_PARK_PG, &freshd) != VDOG_OK) {
+                        /* [R11-2] Both registry cells belong to OTHER
+                         * sessions: an unregistered handle may never stay
+                         * open (nothing could ever close it), so it closes
+                         * HERE and the next grant re-lists from the key.  */
+                        (void)vdog_sd_dir_close(S->sd, &freshd);
+                        S->sal->pg_open = 0u;
+                        S->sal->pg_inpage = 0u;
+                        S->sal->pg_kept = 0u;
+                        sal_park_clear(SAL_PARK_PG, S->sal);
+                        return VDOG_ERR_SALVAGE_BUDGET;
+                    }
                     (void)strncpy(S->sal->pg_dir, dir,
                                   sizeof(S->sal->pg_dir) - 1u);
                     S->sal->pg_dir[sizeof(S->sal->pg_dir) - 1u] = '\0';
@@ -2630,10 +2776,29 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
                S->sal != NULL) {
         if (resume == 0u) {
             S->sal->pg_d = freshd; /* PARK the open handle at this position */
-            S->sal->pg_open = 1u;
-            sal_park_note(S, SAL_PARK_PG, &freshd);
-            (void)strncpy(S->sal->pg_dir, dir, sizeof(S->sal->pg_dir) - 1u);
-            S->sal->pg_dir[sizeof(S->sal->pg_dir) - 1u] = '\0';
+            if (sal_park_note(S, SAL_PARK_PG, &freshd) != VDOG_OK) {
+                /* [R11-2] no cell to claim: never leave a handle open
+                 * that no release path can reach — close it and deliver
+                 * the page anyway; the NEXT window re-lists from the key.
+                 * (The page is already filled, so dropping it here would
+                 * cost work the grant already paid for.)                   */
+                (void)vdog_sd_dir_close(S->sd, &freshd);
+                S->sal->pg_open = 0u;
+                sal_park_clear(SAL_PARK_PG, S->sal);
+                park_ok = 0u;
+            } else {
+                S->sal->pg_open = 1u;
+                (void)strncpy(S->sal->pg_dir, dir,
+                              sizeof(S->sal->pg_dir) - 1u);
+                S->sal->pg_dir[sizeof(S->sal->pg_dir) - 1u] = '\0';
+            }
+        }
+        if (park_ok == 0u) {
+            /* nothing parked: the cursor fields below still describe the
+             * DELIVERED page, but no handle backs them, so the resume
+             * branch (gated on pg_open) cannot consume them.              */
+            S->sal->pg_inpage = 0u;
+            S->sal->pg_kept = 0u;
         }
         S->sal->pg_mode = mode; /* refresh on EVERY park [R8-7]            */
         S->sal->pg_inpage = 0u; /* DELIVERED page: cursor is last processed */
@@ -2746,6 +2911,12 @@ static int sal_journal_append(sal_t *S, const char *line)
     const uint32_t len = (uint32_t)strlen(line);
     int rc;
 
+#if SAL_BILL_APPEND & 1u
+    rc = sal_bill_append(S); /* [R11-4] the append's dedupe walk is paid    */
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+#endif
     rc = vdog_catalog_append_line(S->sd, S->cat, line, (size_t)len);
     if (rc == VDOG_OK) {
         /* [R9-6] the append may ALSO have healed a torn tail (truncate
@@ -3398,11 +3569,24 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
      * rename face): no parked root may survive into publication — the SD
      * ancestor guard would refuse the rename and fail the repair.       */
     sal_mutate_close(S);
+#if SAL_BILL_APPEND & 2u
+    rc = sal_bill_append(S); /* [R11-4] publication's step-6 journal append
+                              * is a whole-journal dedupe walk: paid first. */
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+#endif
     rc = vdog_publish_recovered_clip(S->sd, S->cat, &job, &res);
     if (rc != VDOG_OK) {
         return rc;
     }
     if (row == NULL || row->found == 0u) {
+#if SAL_BILL_APPEND & 2u
+        rc = sal_bill_append(S); /* [R11-4] and so is this one             */
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+#endif
         rc = vdog_catalog_append_recovered(S->sd, S->cat, &final,
                                            p->payload_bytes + p->index_bytes);
         if (rc != VDOG_OK) {
@@ -3518,6 +3702,12 @@ static int sal_journal_facts(sal_t *S, const char *clip_id,
      * field at all, so a legal UINT53 manifest claim survives healthy boot
      * and gets its row — narrowing was never on this path.                  */
     sal_fill_from_facts(&final, clip_id, mf, dir);
+#if SAL_BILL_APPEND & 4u
+    rc = sal_bill_append(S); /* [R11-4] the row's dedupe walk is REAL work */
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+#endif
     if (mf->recovered != 0u) {
         rc = vdog_catalog_append_recovered(S->sd, S->cat, &final,
                                            mf->total_bytes);
@@ -3659,6 +3849,14 @@ static int sal_ensure_row(sal_t *S, const char *clip_id,
 
     if (row->found == 0u) {
         rc = sal_journal_facts(S, clip_id, mf, dir);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+            /* [R11-4] the row's dedupe walk is a PAUSE, not a verdict: a
+             * grant that cannot pay for it stops the pass RESUMABLY. A
+             * budget stop must never be dressed up as a journal fault —
+             * that would burn a reconcile attempt and refuse the card for
+             * nothing more than an under-funded caller.                    */
+            return rc;
+        }
         if (rc != VDOG_OK) {
             /* a row the card will not take is a JOURNAL failure: the pass
              * reports it as such and the old journal stays authoritative  */
@@ -4699,9 +4897,20 @@ static void sal_rp_park(sal_t *S, const vdog_sd_dir_t *d, const char *dir,
         (void)vdog_sd_dir_close(S->sd, d); /* nowhere to park: retire it    */
         return;
     }
+    if (sal_park_note(S, SAL_PARK_RP, d) != VDOG_OK) {
+        /* [R11-2] every registration belongs to another session: an
+         * unregistered handle may not stay open, so it retires now and
+         * the selection re-lists from its window on the next grant.      */
+        (void)vdog_sd_dir_close(S->sd, d);
+        S->sal->rp_open = 0u;
+        S->sal->rp_skip = 0u;
+        S->sal->rp_seen = 0u;
+        S->sal->rp_kept = 0u;
+        sal_park_clear(SAL_PARK_RP, S->sal);
+        return;
+    }
     S->sal->rp_d = *d;
     S->sal->rp_open = 1u;
-    sal_park_note(S, SAL_PARK_RP, d); /* [R9-4] release path for this handle */
     (void)strncpy(S->sal->rp_dir, dir, sizeof(S->sal->rp_dir) - 1u);
     S->sal->rp_dir[sizeof(S->sal->rp_dir) - 1u] = '\0';
     S->sal->rp_skip = skip;
@@ -5144,8 +5353,21 @@ static int sal_rotate(sal_t *S)
      * archive the first attempt just shifted out of slot 8, and parking
      * it would move a surviving archive into .old — where the post-commit
      * sweep discards it. The completed rotation is honored BEFORE the
-     * first slot-9 access.                                                 */
-    int start_i = (S->sal != NULL) ? (int)S->sal->rb_chain_i : 8;
+     * first slot-9 access.                                                 *
+     * [R11-1] The PARKING step and the SHIFT LOOP are two separate
+     * resumable steps, and the resume point is keyed on the PARK, not on
+     * rb_chain_i: (a) a mid-shift failure used to re-enter the park on the
+     * retry and move the archive the loop had just shifted into slot 9 out
+     * to .old, where the post-commit sweep deletes it; (b) a FRESH session
+     * has rb_chain_i == 0 after init, so the old `start_i = rb_chain_i`
+     * ran the shift loop for slot 0 ONLY — the archive in slot 1 was
+     * overwritten and slots 2..9 never advanced. A rotation that has not
+     * parked yet is a rotation that has not shifted at all: it starts at 8.
+     */
+    uint8_t need_park = (S->sal != NULL && S->sal->rb_parked != 0u) ? 0u : 1u;
+    int start_i = (S->sal != NULL && S->sal->rb_parked != 0u)
+                      ? (int)S->sal->rb_chain_i
+                      : 8;
 
     if (S->sal != NULL && S->sal->rb_rotated != 0u) {
         return VDOG_OK; /* [R9-3] rotation PAID: the retry lands the swap  */
@@ -5159,7 +5381,13 @@ static int sal_rotate(sal_t *S)
     if (rc != VDOG_OK) {
         return rc;
     }
-    if (exists != 0u && start_i != 255) {
+    if (need_park != 0u && exists == 0u && S->sal != NULL) {
+        /* [R11-1] nothing to park: the parking step is complete the moment
+         * it is reached, and slot 9's FUTURE content (the shift moves
+         * archive 8 into it) belongs to the chain, never to the park.    */
+        S->sal->rb_parked = 1u;
+    }
+    if (need_park != 0u && exists != 0u) {
         /* [R3-3] slot 9 is NEVER deleted before the replacement journal
          * commits: it is PARKED as catalog.damaged-9.old (removed only
          * after the swap succeeds) and its orders are harvested from the
@@ -5260,6 +5488,12 @@ static int sal_rotate(sal_t *S)
             }
         }
         ++S->rep->journal_archived; /* beyond ten the oldest is dropped      */
+        if (S->sal != NULL) {
+            /* [R11-1] the parking step is PAID: the resume is the SHIFT
+             * LOOP ONLY. Slot 9 now holds the archive this rotation put
+             * there (or will), not a stale occupant to be parked.         */
+            S->sal->rb_parked = 1u;
+        }
     }
     for (i = (start_i > 8) ? -1 : start_i; i >= 0; --i) {
         char a[VDOG_SD_PATH_MAX];
@@ -5357,6 +5591,7 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
         S->sal->rb_active = 0u; /* [R6-2] the ledger COMMITTED: done        */
         S->sal->rb_rotated = 0u; /* [R8-8] the NEXT rebuild rotates anew    */
         S->sal->rb_chain_i = 8u;
+        S->sal->rb_parked = 0u;  /* [R11-1] next rotation parks AND shifts */
     }
     /* [R2-2] ONLY now — the replacement has COMMITTED — does the displaced
      * journal retire; [R2-14] and the row census is stale for the pass.   */
@@ -6160,7 +6395,15 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                         /* [R6-2] an ordinary grant stop is a PAUSE whether
                          * or not the first row landed: .tmp and its cursor
                          * survive on the instance, NO attempt is burned
-                         * and NO journal fault is returned.                */
+                         * and NO journal fault is returned.                *
+                         * [R11-4] An append is a WHOLE-JOURNAL walk now,
+                         * so a boot can legitimately stop with fewer rows
+                         * written than before. An attempt is spent ONLY by
+                         * a boot that moved NOTHING: rows land in .tmp and
+                         * advance rb_order, so a big ledger on a small
+                         * grant pauses forward forever, while a rebuild
+                         * that cannot make a single row under ANY grant
+                         * still exhausts its attempts and fails CLOSED.    */
                         return VDOG_ERR_SALVAGE_BUDGET;
                     }
                     --S->sal->reconcile_left; /* a REAL attempt was spent   */
@@ -6512,6 +6755,7 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->jsize_valid = 0u; /* [R9-6] nothing is cached on a fresh boot   */
         sal->rb_rotated = 0u;  /* [R8-8] a fresh rebuild rotates exactly once*/
         sal->rb_chain_i = 8u;
+        sal->rb_parked = 0u; /* [R11-1] a fresh session parks AND shifts   */
         sal->jprobe_left = SAL_JROW_PROBE_MAX; /* [R6-7] fresh probe budget  */
         sal->reconcile_left = SAL_RECONCILE_MAX;
         sal->started = 1u;

@@ -1508,6 +1508,47 @@ int ffs_read_back(const char *path, uint8_t *out, uint32_t cap)
     return (int)n->size;
 }
 
+int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap)
+{
+    const vdog_sd_driver_t *d = fake_fs_driver();
+    vdog_sd_file_id_t id = 0u;
+    uint64_t off = 0ull;
+    uint32_t total = 0u;
+    int rc;
+
+    if (d == NULL || d->file_open == NULL || d->file_read == NULL ||
+        d->file_close == NULL) {
+        return -1;
+    }
+    rc = d->file_open(NULL, path, VDOG_SD_OF_READ, &id);
+    if (rc != VDOG_SD_DRV_OK) {
+        return -1; /* absent or refused: the caller sees "no such file"   */
+    }
+    for (;;) {
+        uint8_t buf[256];
+        uint32_t want = (uint32_t)sizeof(buf);
+        uint32_t got = 0u;
+
+        if ((uint64_t)total + want > (uint64_t)cap) {
+            (void)d->file_close(NULL, id);
+            return -1; /* never overflow the caller's buffer               */
+        }
+        rc = d->file_read(NULL, id, off, buf, want, &got);
+        if (rc != VDOG_SD_DRV_OK) {
+            (void)d->file_close(NULL, id);
+            return -1;
+        }
+        if (got == 0u) {
+            break; /* the driver's repeatable EOF                           */
+        }
+        memcpy(out + total, buf, got);
+        total += got;
+        off += (uint64_t)got;
+    }
+    rc = d->file_close(NULL, id);
+    return (rc == VDOG_SD_DRV_OK) ? (int)total : -1;
+}
+
 unsigned ffs_node_count(void)
 {
     unsigned i;
