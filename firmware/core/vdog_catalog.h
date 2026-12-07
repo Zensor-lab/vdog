@@ -132,6 +132,13 @@ typedef struct {
     char     drain_id[VDOG_SEG_ID_CHARS + 1u];
     uint64_t drain_drops;
     uint8_t  have_drops;
+    /* [R13-1] Set ONCE when a bounded torn-tail heal actually COMMITTED a
+     * truncation (cat_append_line, or vdog_catalog_journal_heal). It is a
+     * record of work done, never a prediction: the recovery pass reports
+     * "the torn tail was healed" from this bit, so a pass whose heal was
+     * refused by the bound (VDOG_ERR_CAT_SCAN_INCOMPLETE) cannot claim a
+     * repair it did not perform. Zero-initialised; the owner may clear it.  */
+    uint8_t  tail_healed;
     vdog_catalog_metrics_t metrics;
 } vdog_catalog_t;
 
@@ -354,6 +361,38 @@ int vdog_catalog_append(vdog_sd_t *sd, vdog_catalog_t *cat,
 int vdog_catalog_append_recovered(vdog_sd_t *sd, vdog_catalog_t *cat,
                                   const vdog_segment_final_t *final,
                                   uint64_t total_bytes);
+
+/* [R13-1] The ceiling on the backward torn-tail heal: cat_last_nl_boundary
+ * reads the ledger backward in VDOG_CATALOG_CHUNK windows until it meets a
+ * terminator and REFUSES (VDOG_ERR_CAT_SCAN_INCOMPLETE, zero mutations)
+ * rather than read further than this. It is public because the recovery pass
+ * prices the walk and decides between healing and reconciling with it.     */
+#define VDOG_CATALOG_TAIL_SCAN_MAX 65536ull
+
+/* [R13-2] The cheap answer to "does the ledger end on a terminator?" — one
+ * open, one size, one one-byte read, one close, no walk and no mutation. A
+ * caller bills its FOUR driver calls (the salvage pass bills them at
+ * SAL_TAIL_PROBE_COST) BEFORE asking, and bills the whole-ledger backward
+ * walk — the ledger's real bytes plus one window — only when the answer is
+ * 0. An absent or empty ledger answers terminated: there is no tail to heal.
+ * An inconclusive probe (a short read) is VDOG_ERR_DRIVER, never "terminated".
+ */
+int vdog_catalog_journal_tail_ok(vdog_sd_t *sd, vdog_catalog_t *cat,
+                                 uint8_t *out_terminated);
+
+/* [R13-1] Heal an unterminated journal tail NOW, under the same bounded
+ * backward walk (VDOG_CATALOG_TAIL_SCAN_MAX) and the same fail-closed rules an
+ * append applies to itself. out_healed is 1 ONLY when a truncation committed,
+ * and that fact is recorded on the instance (vdog_catalog_t.tail_healed), so
+ * a later report can state a repair that happened. An absent ledger or an
+ * already-terminated tail answers 0 with zero mutations, and a tail the bound
+ * will not certify answers VDOG_ERR_CAT_SCAN_INCOMPLETE with the ledger
+ * untouched — which is the recovery pass's cue to reconcile the journal from
+ * ground truth instead of publishing a clip whose row it then cannot write.
+ * A caller must pay for the walk (the whole ledger read) before calling: it
+ * is bounded, not free.                                                     */
+int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
+                              uint8_t *out_healed);
 
 /* [R2-3] The raw-line counterpart of the two appends above, for a line the
  * caller already built and SEALED (canonical text ending in '\n', no NUL

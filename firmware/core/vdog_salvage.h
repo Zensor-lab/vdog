@@ -366,6 +366,14 @@ typedef struct {
     uint8_t  enumerated;             /* the clips/ pass saw EVERY entry      */
     uint8_t  have_order;             /* the watermark has a real claim       */
     uint8_t  need_reconcile;         /* a rebuild is required before mount   */
+    /* [R13-1] Set when the LEDGER ITSELF refused the bounded torn-tail heal
+     * (its unterminated tail is past VDOG_CATALOG_TAIL_SCAN_MAX, so no
+     * append could certify a boundary). The pass then replaces the ledger
+     * through the ordinary reconcile path and — because a candidate can be
+     * stopped BEFORE its publication by that refusal — re-sweeps the action
+     * phase ONCE so a paused candidate still publishes on the truthful
+     * ledger instead of stranding. Cleared by that re-sweep.               */
+    uint8_t  tail_reconcile;
     uint8_t  busy;                   /* one pass at a time (re-entrance)     */
     uint8_t  dry_run;                /* the cfg->dry_run this session runs   */
 } vdog_salvage_t;

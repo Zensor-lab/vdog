@@ -606,10 +606,30 @@ void test_sal_rebuild_absent_journal_zero_media(void)
     TEST_ASSERT_EQUAL_UINT64(cat.next_order - 1ull, o);
 }
 
-void test_sal_torn_tail_is_self_heal_not_damage(void)
+/* A torn tail is NOT damage — and a heal is a FACT, not a hope.
+ *
+ * The card: two published clips (their rows committed), then four bytes
+ * appended WITHOUT the final newline, the shape a crash leaves mid-append.
+ * vdog_catalog_scan_lines gives an unterminated line NO claim at all, so the
+ * last row is invisible while the tail stands; the plan's ruling [Q6] is that
+ * such a tail is not damage and the NEXT ledger write heals it — deliberately
+ * not a reason for a healthy boot to mutate the card.
+ *
+ * [R13-1] Round 12 reported torn_tail_healed the moment the tail was
+ * CLASSIFIED, on the theory that "the append self-heals it". On THIS card no
+ * append ever runs (nothing is owed a row: the pass has no candidate to fix),
+ * so the pass used to claim a truncation it had not performed while the tail
+ * stood untouched. The report now says so only when a truncation COMMITTED
+ * (vdog_catalog_t.tail_healed, recorded by the catalog itself). Both halves
+ * stay pinned: not damage, and not claimed. The shape where the pass DOES
+ * write — and so does heal, and says so — is
+ * test_sal_r13_torn_walk_is_charged_before_the_row.                        */
+void test_sal_torn_tail_is_not_damage_and_never_claimed(void)
 {
     vdog_catalog_t cat;
     char path[FFS_PATH_MAX + 48u];
+    char before[4096];
+    uint32_t blen;
     ffs_node_t *node;
 
     pub_up_card(&cat);
@@ -622,10 +642,27 @@ void test_sal_torn_tail_is_self_heal_not_damage(void)
     memcpy(node->data + node->size, "junk", 4u);
     node->size += 4u;
     node->synced = node->size;
+    blen = pub_journal_read(before, sizeof(before));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(node->size, blen,
+                                     "the torn card is what the pass sees  ");
     TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
     TEST_ASSERT_EQUAL_UINT8(0u, R.catalog_rebuilt);
-    TEST_ASSERT_EQUAL_UINT8(1u, R.torn_tail_healed);
+    /* [R13-1] NOTHING truncated this ledger, so NOTHING may be reported as
+     * healed: neither the pass's report nor the catalog's own record.      */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+        0u, R.torn_tail_healed,
+        "an unperformed truncation is not claimed [R13-1]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "the catalog recorded no committed heal");
     TEST_ASSERT_EQUAL_UINT8(0u, R.journal_damaged);
+    /* and the tail really is still there: a healthy pass mutates NOTHING,
+     * which is the other half of what [Q6] rules.                          */
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        blen, pub_journal_read(before, sizeof(before)),
+        "the torn tail was left exactly as it was");
+    TEST_ASSERT_EQUAL_INT(0, memcmp(before + (blen - 4u), "junk", 4u));
 }
 
 void test_sal_rebuild_fail_closed_on_write_fault(void)
@@ -12465,7 +12502,12 @@ void test_sal_r12_selection_second_stop_parks_the_cursor(void)
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
                                   "the pass completes after the stops");
     (void)snprintf(path, sizeof(path), "%scatalog.jsonl", PUB_ROOT_PREFIX);
-    for (k = 0u; k < FFS_MAX_NODES && seen < 8u; ++k) {
+    /* [R13-3] EVERY clip the card published, not a sample of eight: a
+     * resumed selection that restarted a window, or dropped one, shows up
+     * only when each id's row count is checked. MEASURED on this card: the
+     * selection page the cursor parks inside holds 24 entries, so the walk
+     * below covers 24 published clips.                                     */
+    for (k = 0u; k < FFS_MAX_NODES; ++k) {
         char man[FFS_PATH_MAX + 80u];
         const char *id;
         unsigned n;
@@ -12489,5 +12531,457 @@ void test_sal_r12_selection_second_stop_parks_the_cursor(void)
                        "selection stopped mid-page", id, n);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, n, m);
     }
-    TEST_ASSERT_TRUE_MESSAGE(seen >= 8u, "the card carried its clips");
+    (void)snprintf(m, sizeof(m),
+                   "[R13-3] only %u of the card's published clips were "
+                   "journaled-checked after the resumed selection (24-entry "
+                   "page: all of them must hold exactly one row)", seen);
+    TEST_ASSERT_TRUE_MESSAGE(seen >= 24u, m);
+}
+
+/* ======================= Round 13 (R13-1..R13-3) ========================= */
+
+/* Counts occurrences of `needle` in the ledger (the host-side truth reader:
+ * it goes through the fake driver, not through any catalog API).           */
+static unsigned r13_count(const char *needle)
+{
+    char text[4096];
+    uint32_t len = pub_journal_read(text, (uint32_t)sizeof(text) - 1u);
+    size_t nl = strlen(needle);
+    unsigned n = 0u;
+    uint32_t i;
+
+    for (i = 0u; (uint64_t)i + nl <= (uint64_t)len; ++i) {
+        if (memcmp(&text[i], needle, nl) == 0) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+/* A card with `published` clips that hold their ledger rows, plus `pending`
+ * interrupted pairs SEADED BUT NEVER DRAINED, which is what leaves a pair for
+ * the recovery pass to verify, publish and journal (the two clip append paths
+ * this round is about). Same seeding the round-12 fixation card uses.      */
+static void r13_card(vdog_catalog_t *cat, unsigned published, unsigned pending)
+{
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    const uint32_t SZ[1] = { 220u };
+    unsigned k;
+
+    pub_up_card(cat);
+    r8_publish_n(cat, published);
+    for (k = 0u; k < pending; ++k) {
+        sal_frame_make(pay, SZ[0], 3u, 64u, 64u, 0u);
+        (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+        sal_cid(cid, (unsigned)(9400u + k));
+        sal_seed_pair(cid, (uint64_t)(900100u + k), 64u, 64u, pay, SZ[0], idx,
+                      (uint32_t)strlen(idx), 0u);
+    }
+}
+
+/* Removes ONE clip row from the ledger (the first line that carries
+ * "op":"clip"), leaving every other line and the terminating newline exact:
+ * that clip is published on the card and unjournaled, which is the state the
+ * facts-row append (sal_journal_facts) exists for.                        */
+static void r13_drop_clip_row(void)
+{
+    char text[4096];
+    char path[FFS_PATH_MAX + 40u];
+    char *hit;
+    char *eol;
+    uint32_t len;
+
+    len = pub_journal_read(text, (uint32_t)sizeof(text) - 1u);
+    TEST_ASSERT_TRUE_MESSAGE(len > 8u, "the card journalled its clips");
+    text[len] = '\0';
+    hit = strstr(text, "\"op\":\"clip\"");
+    TEST_ASSERT_NOT_NULL_MESSAGE(hit, "the ledger carries clip rows");
+    while (hit > text && hit[-1] != '\n') {
+        --hit; /* back to the start of that line                            */
+    }
+    eol = strchr(hit, '\n');
+    TEST_ASSERT_NOT_NULL_MESSAGE(eol, "the row is terminated");
+    memmove(hit, eol + 1, strlen(eol + 1) + 1u);
+    pub_journal(path, sizeof(path));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)text,
+                                            (uint32_t)strlen(text)));
+}
+
+/* Appends `tail_bytes` unterminated junk to the ledger the card already has
+ * (the shape a crash mid-append leaves) and returns the bytes the ledger had
+ * BEFORE the suffix. The buffer is r12_big, whose host side holds the whole
+ * 128 KiB fixture; the target side is compile-only [M6], and every loop here
+ * is bounded by sizeof, so neither side can overrun it.                    */
+static uint64_t r13_torn_extend(unsigned tail_bytes)
+{
+    char path[FFS_PATH_MAX + 40u];
+    size_t at;
+    unsigned k;
+
+    pub_journal(path, sizeof(path));
+    at = pub_journal_read(
+        r12_big, (uint32_t)(sizeof(r12_big) - (size_t)tail_bytes - 2u));
+    for (k = 0u; k < tail_bytes && at + 1u < sizeof(r12_big) - 1u; ++k) {
+        r12_big[at++] = 'z'; /* no terminator anywhere in the suffix        */
+    }
+    r12_big[at] = '\0';
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)r12_big,
+                                            (uint32_t)at));
+    return (uint64_t)at - (uint64_t)tail_bytes;
+}
+
+/* [R13-1] Reviewer's fixture: a committed reservation, ONE verified
+ * recoverable clip, and a 128 KiB unterminated suffix on an otherwise
+ * healthy ledger — a tail past VDOG_CATALOG_TAIL_SCAN_MAX, which no bounded
+ * heal can certify.
+ *
+ * At c251da98 this boot published the clip's manifest, CLAIMED the tail was
+ * healed (the field was set at classification time), and then died in
+ * VDOG_ERR_CAT_SCAN_INCOMPLETE with the row unwritten; two equally funded
+ * resumes answered -128 with the mount refused and no rebuild. The pass now
+ * prepays and performs the heal BEFORE it publishes (sal_journal_torn_prepay),
+ * learns the tail is uncertifiable, and routes the ledger through the same
+ * bounded reconciliation every other lying journal gets, then re-sweeps the
+ * action phase ONCE so the paused clip still publishes on the truthful
+ * ledger.
+ *
+ * HONEST TIER - BASELINE DISCRIMINATOR: RED at c251da98 on rc, mount_allowed
+ * and the row count (its pass ends in -114 with nothing journaled), and the
+ * torn_tail_healed pin is what refuses the false claim.                    */
+void test_sal_r13_oversized_torn_tail_reconciles(void)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 40u];
+    char tmp[FFS_PATH_MAX + 64u];
+    char m[400];
+    char text[4096];
+    ffs_node_t *nd;
+    uint32_t tlen;
+    uint64_t before;
+    uint64_t grant_used = 0ull;
+    uint64_t jsize = 0ull;
+    unsigned calls = 0u;
+    unsigned cliprows;
+    int rc;
+
+    r13_card(&cat, 3u, 1u); /* three journalled clips + one pair to recover  */
+    before = r13_torn_extend(131072u) + 131072ull; /* the card the pass sees */
+    TEST_ASSERT_TRUE_MESSAGE(before > VDOG_CATALOG_TAIL_SCAN_MAX,
+                             "the suffix really is past the heal ceiling");
+
+    (void)snprintf(tmp, sizeof(tmp), "%scatalog.jsonl.tmp", PUB_ROOT_PREFIX);
+    /* RESUMABLE by contract: a budget stop is answered by calling AGAIN
+     * with the SAME session and report, so the ladder keeps one session
+     * alive and only raises the grant. (Re-initialising between calls is
+     * not a resume: it discards the reconcile obligation the pause parked
+     * on the instance, and is exactly what round 12 could not see.)
+     *
+     * The pass is expected to PAUSE at least once: the torn refusal routes
+     * the ledger to reconciliation, which is a phase change, not a verdict.
+     * A card that pauses and never finishes on any grant is the failure
+     * this case exists to catch.                                            */
+    {
+        uint64_t grant = 1000000ull; /* the Reviewer's funding for call 1   */
+        unsigned tries;
+
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        for (tries = 0u; tries < 24u; ++tries) {
+            vdog_salvage_cfg_t cfg;
+
+            sal_cfg(&cfg);
+            cfg.budget_bytes = grant;
+            rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+            calls++;
+            if (rc == VDOG_OK) {
+                grant_used = grant;
+                break;
+            }
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                          "only the grant holds the pass back");
+            grant *= 2ull;
+        }
+    }
+    pub_journal(path, sizeof(path));
+    nd = ffs_find(path);
+    tlen = pub_journal_read(text, (uint32_t)sizeof(text) - 1u);
+    text[tlen] = '\0'; /* a ledger still bigger than the reader reads as ""
+                        * empty, which the row and size pins below refuse    */
+    cliprows = r13_count("\"op\":\"clip\"");
+    jsize = (nd != NULL) ? (uint64_t)nd->size : 0ull;
+    (void)snprintf(m, sizeof(m),
+                   "[R13-1] grant=%llu rc=%d first_error=%d mount=%u "
+                   "verdict=%u rebuilt=%u damaged=%u healed=%u recovered=%u "
+                   "calls=%u ledger=%llu B (card was %llu) lines=%u "
+                   "cliprows=%u tmp=%d",
+                   (unsigned long long)grant_used, rc, R.first_error,
+                   (unsigned)R.mount_allowed,
+                   (unsigned)R.verdict, (unsigned)R.catalog_rebuilt,
+                   (unsigned)R.journal_damaged, (unsigned)R.torn_tail_healed,
+                   (unsigned)R.clips_recovered,
+                   calls, (unsigned long long)jsize, (unsigned long long)before,
+                   (unsigned)sal_journal_lines(),
+                   cliprows, (ffs_find(tmp) != NULL) ? 1 : 0);
+    /* the boot the Reviewer could not get through                            */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, R.first_error, m);
+    /* the card is RECONCILED, not healed: the ledger is replaced from ground
+     * truth, the uncertifiable suffix is gone with it, and the verified clip
+     * is published AND journalled.                                           */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt, m);
+    TEST_ASSERT_TRUE_MESSAGE(R.clips_recovered >= 1u, m);
+    TEST_ASSERT_NOT_NULL_MESSAGE(nd, m);
+    TEST_ASSERT_TRUE_MESSAGE(jsize < before, m);
+    /* the rebuilt ledger carries exactly one row per clip the card holds:
+     * three published clips + the one this pass recovered, and nothing
+     * duplicated by the fold of the displaced ledger.                      */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(4u, cliprows, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(5u, sal_journal_lines(),
+                                   "four clip rows plus the reservation");
+    TEST_ASSERT_NULL_MESSAGE(strchr(text, 'z'),
+                             "the uncertifiable suffix is off the card");
+    TEST_ASSERT_TRUE_MESSAGE(tlen > 0u && text[tlen - 1u] == '\n',
+                             "the reconciled ledger ends on a terminator");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(tmp),
+                             "no replacement ledger was stranded");
+    /* AND the false claim: a truncation never committed on this ledger (the
+     * bounded heal REFUSED it), so the pass may not say it healed anything. */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.torn_tail_healed, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "the catalog recorded no committed heal");
+}
+
+/* [R13-2] The backward torn-tail walk is charged BEFORE either clip append
+ * path can start it - on BOTH of them.
+ *
+ * vdog_catalog_append_line() heals an unterminated tail by reading the ledger
+ * BACKWARD in VDOG_CATALOG_CHUNK windows before it writes a byte. Round 12
+ * prepaid that walk for the reservation append only, and gated the payment on
+ * the probe's torn CLASSIFICATION; the two CLIP appends (the recovered
+ * publication's step-6 append, and the facts row a proven-but-unjournaled
+ * clip needs) charged one dedupe walk and then let the heal read as much as
+ * the tail asked for at NOTHING. Reviewer measured 11,299 budget units left,
+ * 32,833 bytes read backward, VDOG_OK and mount_allowed = 1.
+ *
+ * THE FIX IS A LOOK, NOT A GUESS: before any of the three ledger writes, the
+ * pass pays one window for vdog_catalog_journal_tail_ok() (open + size + the
+ * last byte). A terminated tail owes no walk and pays nothing more; an
+ * unterminated one owes sal_charge_journal() (its real bytes + one window)
+ * BEFORE cat_last_nl_boundary runs, and the pass performs the heal itself
+ * under that payment.
+ *
+ * THE FIXTURE: the torn tail is 500 bytes - under VDOG_CATALOG_LINE_MAX, so
+ * the stream scan calls it a torn tail and NOT an over-long damaged line.
+ * (A longer unterminated run is `over`, which is DAMAGE, and a damaged ledger
+ * is reconciled from ground truth before anything appends to it - that shape
+ * is pinned by the case above, not here.)
+ *
+ * THE MEASUREMENT, per mode, same seed:
+ *   C = driver ops the CLEAN-tail card needs to finish,
+ *   T = driver ops the SAME card with the torn tail needs (pin: >= C + 4 -
+ *       the backward read really happens),
+ *   THE DISCRIMINATOR: the torn card funded with exactly C units - what the
+ *   clean card finished on - PAUSES with VDOG_ERR_SALVAGE_BUDGET at HEAD
+ *   because the walk is charged up front, while at c251da98 that same boot
+ *   returned VDOG_OK (the walk was free). While it is paused the ledger is
+ *   BYTE-FOR-BYTE unchanged and the catalog records no committed heal: an
+ *   unpaid walk never started.
+ *   With funding it finishes, the row lands, the truncation left the card,
+ *   and the heal is recorded AND reported.
+ *
+ * mode 0 is the recovered publication (an interrupted pair); mode 1 is the
+ * facts row (a published clip whose ledger line is missing).
+ *
+ * HONEST TIER - BASELINE DISCRIMINATORS on both modes: RED at c251da98 on
+ * the grant-C face (it completes there). The ops floor is a guard, not the
+ * discriminator.                                                   */
+static uint64_t r13_torn_run(unsigned mode, unsigned tail_bytes,
+                             uint64_t grant, int *rc_out, uint8_t *healed_out,
+                             uint64_t *jsize_out, uint64_t *jsize_pre_out,
+                             unsigned *cliprows_out)
+{
+    vdog_catalog_t cat;
+    char path[FFS_PATH_MAX + 40u];
+    unsigned snap[FFS_OP_COUNT];
+    uint64_t ops = 0ull;
+    unsigned i;
+    int rc;
+
+    if (mode == 0u) {
+        r13_card(&cat, 5u, 1u); /* the recovered publication's step-6 append */
+    } else {
+        r13_card(&cat, 6u, 0u);
+        r13_drop_clip_row();   /* the facts-row append owes this clip its row */
+    }
+    if (tail_bytes != 0u) {
+        (void)r13_torn_extend(tail_bytes);
+    }
+    pub_journal(path, sizeof(path));
+    {
+        ffs_node_t *nd = ffs_find(path);
+        const uint64_t pre = (nd != NULL) ? (uint64_t)nd->size : 0ull;
+
+        if (jsize_pre_out != NULL) {
+            *jsize_pre_out = pre;
+        }
+        *jsize_out = pre;
+    }
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    cat.tail_healed = 0u;
+    ffs_counters_snapshot(snap);
+    rc = r6_boot_b(&cat, grant);
+    {
+        ffs_node_t *nd = ffs_find(path);
+
+        *jsize_out = (nd != NULL) ? (uint64_t)nd->size : 0ull;
+    }
+    *rc_out = rc;
+    *healed_out = cat.tail_healed;
+    *cliprows_out = r13_count("\"op\":\"clip\"");
+    for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+        ops += (uint64_t)(FFS_calls[i] - snap[i]);
+    }
+    return ops;
+}
+
+/* The SMALLEST grant (cfg.budget_bytes, the unit the pass bills in) at which
+ * the card of `mode`/`tail_bytes` finishes. Geometric search then a bisection
+ * down to one unit, so "the clean card's grant" means its MINIMUM, not a
+ * generous number with slack the torn card could spend for free.            */
+static uint64_t r13_min_grant(unsigned mode, unsigned tail_bytes)
+{
+    uint64_t lo = 0ull;
+    uint64_t hi = 2000ull;
+    uint8_t healed = 0u;
+    uint64_t a = 0ull;
+    uint64_t b = 0ull;
+    unsigned rows = 0u;
+    int rc = VDOG_ERR_SALVAGE_BUDGET;
+    unsigned t;
+
+    for (t = 0u; t < 24u; ++t) {
+        (void)r13_torn_run(mode, tail_bytes, hi, &rc, &healed, &a, &b, &rows);
+        if (rc == VDOG_OK) {
+            break;
+        }
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                      "[diag] only the grant holds it back");
+        lo = hi;
+        hi *= 2ull;
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "[diag] the card never converged");
+    while (hi - lo > 1ull) {
+        const uint64_t mid = lo + (hi - lo) / 2ull;
+
+        (void)r13_torn_run(mode, tail_bytes, mid, &rc, &healed, &a, &b, &rows);
+        if (rc == VDOG_OK) {
+            hi = mid;
+        } else {
+            TEST_ASSERT_EQUAL_INT_MESSAGE(
+                VDOG_ERR_SALVAGE_BUDGET, rc,
+                "[diag] mid grant answered something else");
+            lo = mid;
+        }
+    }
+    return hi;
+}
+
+/* THE PIN AND ITS FLOOR. MEASURED, SAME TEST, SAME CARD, BOTH SIDES:
+ *   at c251da98 (the walk billed at NOTHING)  gt - gc = 3742 units
+ *   at HEAD (the walk bought before it runs)  gt - gc = 5984 units
+ * for BOTH append modes. 3742 is what a ledger that is merely 500 bytes
+ * BIGGER already costs the pass, because every whole-journal scan is charged
+ * its real bytes; it is NOT the backward scan, which the parent read for
+ * free (Reviewer: 32,833 bytes read, 11,299 units left, VDOG_OK). The floor
+ * 4600 sits above the parent's free-walk answer and below HEAD's 5984.     *
+ * HONEST TIER - BASELINE DISCRIMINATOR: RED at c251da98 on this floor. The
+ * "no heal is recorded while paused" and "the committed heal is reported"
+ * pins are HEAD-only contracts (the parent has no such record at all), and
+ * the "torn card pauses on the clean card's minimum grant" leg is a
+ * REGRESSION LOCK that both sides satisfy.                                   */
+void test_sal_r13_torn_walk_is_charged_before_the_row(void)
+{
+    char m[360];
+    uint64_t clean_grant = 0ull;
+    uint64_t torn_grant = 0ull;
+    uint64_t clean_ops = 0ull;
+    uint64_t torn_ops = 0ull;
+    uint64_t jsize = 0ull;
+    uint64_t torn_pre = 0ull;
+    uint8_t healed = 9u;
+    unsigned rows = 0u;
+    int rc = VDOG_OK;
+    unsigned mode;
+
+    for (mode = 0u; mode < 2u; ++mode) {
+        /* [R13-2] THE FINDING, AS AN ARITHMETIC FACT: what does a torn tail
+         * cost the pass, over and above a ledger that is the same 500 bytes
+         * bigger and nothing else? The backward scan in 512-byte windows.   */
+        clean_grant = r13_min_grant(mode, 0u);
+        torn_grant = r13_min_grant(mode, 500u);
+        (void)snprintf(m, sizeof(m), "[R13-2] mode %u: clean needs %llu, the "
+                       "same card with a 500 B torn tail needs %llu (delta "
+                       "%llu; MEASURED 3742 at c251da98 where the walk was "
+                       "free, 5984 at HEAD)", mode,
+                       (unsigned long long)clean_grant,
+                       (unsigned long long)torn_grant,
+                       (unsigned long long)(torn_grant - clean_grant));
+        TEST_ASSERT_TRUE_MESSAGE(clean_grant > 1000ull, m);
+        TEST_ASSERT_TRUE_MESSAGE((torn_grant - clean_grant) >= 4600ull, m);
+
+        clean_ops = r13_torn_run(mode, 0u, clean_grant * 8ull, &rc, &healed,
+                                 &jsize, NULL, &rows);
+        (void)snprintf(m, sizeof(m), "[R13-2] mode %u clean funded: rc=%d "
+                       "ops=%llu ledger=%llu B rows=%u heal=%u", mode, rc,
+                       (unsigned long long)clean_ops,
+                       (unsigned long long)jsize, rows, (unsigned)healed);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, healed,
+                                        "a clean tail heals nothing");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(6u, rows, m);
+
+        torn_ops = r13_torn_run(mode, 500u, torn_grant * 8ull, &rc, &healed,
+                                &jsize, &torn_pre, &rows);
+        (void)snprintf(m, sizeof(m), "[R13-2] mode %u torn funded: clean=%llu "
+                       "ops vs torn=%llu ops; rc=%d ledger %llu B -> %llu B "
+                       "heal=%u reported=%u rows=%u", mode,
+                       (unsigned long long)clean_ops,
+                       (unsigned long long)torn_ops, rc,
+                       (unsigned long long)torn_pre,
+                       (unsigned long long)jsize, (unsigned)healed,
+                       (unsigned)R.torn_tail_healed, rows);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        /* the read really happened, and it is the pass's own work            */
+        TEST_ASSERT_TRUE_MESSAGE(torn_ops >= clean_ops + 4ull, m);
+        /* it committed, so it may be recorded AND reported                   */
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, healed, m);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.torn_tail_healed, m);
+        TEST_ASSERT_TRUE_MESSAGE(jsize < torn_pre, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(6u, rows, m);
+
+        /* The paused half: a grant that cannot buy the walk stops the pass,
+         * and an unpaid walk never starts — the ledger is byte-for-byte as
+         * it was and NO truncation is claimed. (Both sides satisfy this leg:
+         * REGRESSION LOCK.)                                                  */
+        torn_ops = r13_torn_run(mode, 500u, clean_grant, &rc, &healed, &jsize,
+                                &torn_pre, &rows);
+        (void)snprintf(m, sizeof(m), "[R13-2] mode %u torn card at the clean "
+                       "card's MINIMUM grant (%llu units): rc=%d ops=%llu "
+                       "ledger %llu B (must stay %llu) heal=%u rows=%u", mode,
+                       (unsigned long long)clean_grant, rc,
+                       (unsigned long long)torn_ops,
+                       (unsigned long long)jsize, (unsigned long long)torn_pre,
+                       (unsigned)healed, rows);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, healed,
+                                        "no heal commits on an unfunded grant");
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(torn_pre, jsize,
+                                         "the paused pass left the ledger "
+                                         "byte-for-byte as it was");
+    }
 }

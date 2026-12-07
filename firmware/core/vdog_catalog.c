@@ -2505,13 +2505,12 @@ int vdog_catalog_reserve_order(void *ctx, uint64_t *out_order)
  * and (for the raw-line append the recovery pass uses) nothing else priced.
  * The cap makes the worst case per call VDOG_CATALOG_TAIL_SCAN_MAX bytes, so
  * the reads are bounded even if a caller's arithmetic about this file is
- * wrong, and a tail longer than the cap is refused with VDOG_ERR_LIMIT rather
- * than read: the journal stays exactly as it is (zero mutations happened on
- * this path) and the writer refuses the reservation, which is the honest
- * answer — a 700-byte ledger heals, a pathological one does not get to eat a
- * boot.                                                                  */
-#define VDOG_CATALOG_TAIL_SCAN_MAX 65536ull /* backward heal ceiling       */
-
+ * wrong, and a tail longer than the cap (VDOG_CATALOG_TAIL_SCAN_MAX, declared
+ * in the header because the recovery prices the walk with it) is REFUSED
+ * rather than read: the journal stays exactly as it is (zero mutations
+ * happened on this path) and the caller leaves it to the bounded journal
+ * reconciliation, which is the honest answer — a 700-byte ledger heals, a
+ * pathological one does not get to eat a boot.                            */
 static int cat_last_nl_boundary(vdog_catalog_t *cat, vdog_sd_handle_t *h,
                                 uint64_t end, uint64_t *cut)
 {
@@ -2645,6 +2644,12 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
                 cat->metrics.journal_append_fails++;
                 return rc;
             }
+            /* [R13-1] THE HEAL IS NOW A COMMITTED FACT. The truncate to a
+             * certified boundary went through, so this instance records it:
+             * the recovery pass reports torn_tail_healed from THIS bit and
+             * never from the classification that only predicted an append
+             * would fix the tail.                                            */
+            cat->tail_healed = 1u;
             cat->metrics.torn_lines++;
             base = cut;
         }
@@ -2695,6 +2700,129 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
     }
     return VDOG_OK;
 }
+/* [R13-2] The cheap half of the heal: does the ledger end on a terminator?
+ * ONE open, ONE size, ONE byte - no backward walk, no mutation. A caller that
+ * is about to append uses this to decide whether it owes the walk at all,
+ * which is how the recovery pass keeps from billing a clean append a scan it
+ * will not take (and from letting a torn one start a scan it has not paid
+ * for). An absent ledger counts as terminated: there is no tail to heal.   */
+int vdog_catalog_journal_tail_ok(vdog_sd_t *sd, vdog_catalog_t *cat,
+                                 uint8_t *out_terminated)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    vdog_sd_handle_t h;
+    uint64_t size = 0ull;
+    uint8_t last = (uint8_t)'\n';
+    uint32_t got = 0u;
+    int rc;
+    int crc;
+
+    if (sd == NULL || cat == NULL || cat->sd != sd || out_terminated == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    *out_terminated = 1u;
+    if (vdog_catalog_journal_path(cat, path, sizeof(path)) != 0) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = vdog_sd_open_recording(sd, path, 0u, 0u, &h);
+    if (rc == VDOG_ERR_SD_NOT_FOUND) {
+        return VDOG_OK;
+    }
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = vdog_sd_size(sd, &h, &size);
+    if (rc == VDOG_OK && size > 0ull) {
+        rc = vdog_sd_seek(sd, &h, size - 1ull);
+        if (rc == VDOG_OK) {
+            rc = vdog_sd_read(sd, &h, &last, 1u, &got);
+        }
+        if (rc == VDOG_OK && got != 1u) {
+            /* [R2-5] An inconclusive probe is never "terminated": the
+             * caller owes the walk and finds out the hard way.             */
+            rc = VDOG_ERR_DRIVER;
+        }
+    }
+    crc = vdog_sd_close(sd, &h);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (crc != VDOG_OK) {
+        return crc;
+    }
+    *out_terminated = (last == (uint8_t)'\n') ? 1u : 0u;
+    return VDOG_OK;
+}
+
+/* [R13-1] Heal an unterminated ledger tail ON DEMAND, under the same bounded
+ * backward walk and the same fail-closed rules as an append's own heal.
+ *
+ * The recovery pass needs the tail's verdict BEFORE it mutates anything: an
+ * append that walks past VDOG_CATALOG_TAIL_SCAN_MAX is REFUSED (the ledger is
+ * left byte-for-byte as it is), and a pass that discovered that only after
+ * publishing media would have a verified clip with no row and a boot that ends
+ * in VDOG_ERR_CAT_SCAN_INCOMPLETE. Calling this first lets the pass route an
+ * unhealable ledger through bounded journal reconciliation instead.
+ *
+ * out_healed is 1 only when a truncation COMMITTED. Nothing is mutated when
+ * the tail already ends on a newline, when the file is absent, or when the
+ * bounded walk refuses; a refusal returns VDOG_ERR_CAT_SCAN_INCOMPLETE.     */
+int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
+                              uint8_t *out_healed)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    vdog_sd_handle_t h;
+    uint64_t pre = 0ull;
+    uint8_t last = 0u;
+    uint32_t got = 0u;
+    int rc;
+    int crc;
+
+    if (sd == NULL || cat == NULL || cat->sd != sd || out_healed == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    *out_healed = 0u;
+    if (vdog_catalog_journal_path(cat, path, sizeof(path)) != 0) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = vdog_sd_open_recording(sd, path, 0u, 1u, &h);
+    if (rc == VDOG_ERR_SD_NOT_FOUND) {
+        return VDOG_OK; /* no ledger, nothing to heal                        */
+    }
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = vdog_sd_size(sd, &h, &pre);
+    if (rc == VDOG_OK && pre > 0ull) {
+        rc = vdog_sd_seek(sd, &h, pre - 1ull);
+        if (rc == VDOG_OK) {
+            rc = vdog_sd_read(sd, &h, &last, 1u, &got);
+        }
+        if (rc == VDOG_OK && got != 1u) {
+            rc = VDOG_ERR_DRIVER; /* inconclusive probe: never "clean"       */
+        }
+        if (rc == VDOG_OK && last != (uint8_t)'\n') {
+            uint64_t cut = 0ull;
+
+            rc = cat_last_nl_boundary(cat, &h, pre, &cut);
+            if (rc == VDOG_OK) {
+                rc = vdog_sd_truncate(sd, &h, cut);
+            }
+            if (rc == VDOG_OK) {
+                cat->tail_healed = 1u; /* [R13-1] committed: it may now be
+                                        * REPORTED as healed                  */
+                cat->metrics.torn_lines++;
+                *out_healed = 1u;
+            }
+        }
+    }
+    crc = vdog_sd_close(sd, &h);
+    if (rc != VDOG_OK) {
+        return rc; /* the heal's own verdict wins over teardown noise         */
+    }
+    return crc;
+}
+
 int vdog_catalog_append_line(vdog_sd_t *sd, vdog_catalog_t *cat,
                              const char *line, size_t len)
 {

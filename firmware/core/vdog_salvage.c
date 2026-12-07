@@ -44,6 +44,24 @@
 #define SAL_TOMB_ROUNDS_MAX 16u
 #define SAL_BUILD_PER_PASS 16u /* selection width per rebuild pass [B2]    */
 #define SAL_RECONCILE_MAX 3u /* rebuild attempts per pass (crash-retry)    */
+
+/* [R13-2] The torn-tail VERDICT (vdog_catalog_journal_tail_ok) is one open,
+ * one size, one one-byte read and one close: four metadata calls, billed at
+ * one unit each like every other metadata call in this file (1172, 3448,
+ * 6269). It is deliberately NOT the walk. An unterminated answer adds
+ * sal_charge_journal's price - the ledger's REAL bytes plus one 512-byte
+ * window - on top of this, and THAT is the charge a backward scan used to
+ * escape: the Reviewer read 32,833 bytes with 11,299 units left and the
+ * boot still said VDOG_OK. Billing the VERDICT at a whole window as well was
+ * tried first and is wrong: it made a four-call probe cost more than the row
+ * it protects. MEASURED, that billing reddened four shipped convergence pins
+ * at once - test_sal_r3_equal_grants_finish,
+ * test_sal_r4_resumed_hop_reads_nothing,
+ * test_sal_r5_frame_larger_than_grant_advances (the [R5-3] 700-byte ladder)
+ * and test_sal_r7_selection_pause_advances_and_tmp_is_durable (the [R7-2]
+ * equal-grant sweep). Four units is what the probe is, and all four stay
+ * green.                                                                    */
+#define SAL_TAIL_PROBE_COST 4ull
 #define SAL_DEFAULT_CANDIDATES 16u
 
 /* The resumable phases [R1-5] (private numbering, mirrored in the session). */
@@ -2254,6 +2272,135 @@ static int sal_bill_append(sal_t *S)
 }
 #endif /* SAL_BILL_APPEND */
 
+/* [R13-1] A ledger the bounded heal will not certify is not a hard failure:
+ * it is a journal that must be REBUILT from ground truth. All three ledger
+ * writes funnel such a refusal (and any other torn-tail
+ * VDOG_ERR_CAT_SCAN_INCOMPLETE that still reaches them) through these two
+ * lines: keep what has already been verified, record the obligation and
+ * PAUSE, so the next call reconciles the ledger before anything else is
+ * published. A boot must never end in -114 with a verified clip unjournaled.
+ */
+static uint8_t sal_tail_refused(int rc)
+{
+    return (rc == VDOG_ERR_CAT_SCAN_INCOMPLETE) ? 1u : 0u;
+}
+
+static int sal_tail_pause(sal_t *S)
+{
+    if (S->sal != NULL) {
+        if (S->sal->tail_reconcile == 0u && S->sal->reconcile_left == 0u) {
+            /* The probe hands out the rebuild's attempt budget when IT finds
+             * a lying ledger; this obligation arises later (at a ledger
+             * write), so the refusal has to fund its own rebuild ONCE. A
+             * second refusal without an intervening re-sweep does not, so a
+             * rebuild that keeps failing still exhausts and fails CLOSED.  */
+            S->sal->reconcile_left = SAL_RECONCILE_MAX;
+        }
+        S->sal->need_reconcile = 1u;
+        S->sal->tail_reconcile = 1u;
+        /* The ledger has to be replaced BEFORE anything else is written to
+         * it: go back to the reconcile phase rather than resuming the phase
+         * that just refused, which would pause on the same tail forever. A
+         * candidate stopped here has published NOTHING (every caller prepays
+         * before its first rename), so rewinding the sweep costs no work.  */
+        S->sal->phase = SAL_PH_RECONCILE;
+        S->sal->cursor = 0u;
+        S->sal->have_key = 0u;
+    }
+    return VDOG_ERR_SALVAGE_BUDGET;
+}
+
+/* [R12-3][R13-2] The torn-tail heal, PAID FOR AND PERFORMED before the pass
+ * lets an append near the ledger.
+ *
+ * What an append owes beyond its own bytes: cat_append_line() stats the
+ * ledger, probes the LAST byte, and when that byte is not '\n' (a crash's
+ * torn tail) it walks BACKWARD through the whole journal in
+ * VDOG_CATALOG_CHUNK windows until it reaches the last terminator
+ * (cat_last_nl_boundary, vdog_catalog.c) and truncates back to it. That scan
+ * is the sd core's work on the pass's grant and it is invisible to the
+ * caller's arithmetic: on a torn 32 KiB ledger it is sixty-four 512-byte
+ * reads, and it used to be charged at NOTHING on the two clip append paths
+ * [R13-2] — only the raw reservation append prepaid it [R12-3]. The pass now
+ * pays for the walk up front at exactly the price every other whole-journal
+ * read in this file pays (sal_charge_journal: the real bytes plus one
+ * window), and then runs the heal ITSELF (vdog_catalog_journal_heal) under
+ * that payment, for two reasons:
+ *   - the walk happens inside the charged step, so no append can start it
+ *     unpaid, whichever of the three ledger writes comes first; and
+ *   - the pass learns BEFORE it publishes anything whether the tail can be
+ *     certified at all. A tail past the bound is REFUSED by the heal with
+ *     VDOG_ERR_CAT_SCAN_INCOMPLETE and the ledger untouched; *out_reconcile
+ *     then tells the caller to send the ledger through bounded journal
+ *     reconciliation instead of walking into a refusal after the media has
+ *     already been renamed [R13-1].
+ * WHAT THE CLEAN CASE PAYS: the four calls of the verdict, and nothing else.
+ * Billing a clean append a whole-ledger walk is what pushed
+ * test_sal_r9_archive_charge_bounded and test_sal_r9_rotate_retry_keeps_slot9
+ * past their honest windows in round 11, so the bytes-plus-window charge
+ * fires ONLY when the tail is actually unterminated. The walk is bought ONCE
+ * per call: after the first heal the tail is terminated.                    */
+static int sal_journal_torn_prepay(sal_t *S, uint8_t *out_reconcile)
+{
+    char jpath[VDOG_SD_PATH_MAX];
+    uint8_t healed = 0u;
+    uint8_t terminated = 0u;
+    int rc;
+
+    if (out_reconcile != NULL) {
+        *out_reconcile = 0u;
+    }
+    if (S->dry_run != 0u || S->torn_charged != 0u) {
+        return VDOG_OK;
+    }
+    rc = sal_cat_path(S, VDOG_CATALOG_JOURNAL_NAME, jpath, sizeof(jpath));
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    /* THE CHEAP VERDICT, PAID FIRST: four metadata calls, billed before they
+     * run (vdog_catalog_journal_tail_ok). This is what makes the
+     * accounting PRECISE instead of hopeful: the pass does not ask whether
+     * some earlier scan happened to CLASSIFY the tail (the round-12 gate
+     * trusted the probe's jp_torn, and a torn tail the stream scan never
+     * reported left the walk to run unpaid [R13-2] - the Reviewer measured
+     * 32,833 bytes read with 11,299 budget units left and the boot still
+     * reporting VDOG_OK). It looks at the ledger.                          */
+    if (S->budget_left < SAL_TAIL_PROBE_COST) {
+        return VDOG_ERR_SALVAGE_BUDGET;
+    }
+    S->budget_left -= SAL_TAIL_PROBE_COST;
+    rc = vdog_catalog_journal_tail_ok(S->sd, S->cat, &terminated);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (terminated != 0u) {
+        S->torn_charged = 1u; /* a clean tail: the walk is NOT owed          */
+        return VDOG_OK;
+    }
+    if (S->sal != NULL) {
+        S->sal->jp_torn = 1u; /* now KNOWN, not inferred [R12-4a]            */
+    }
+    rc = sal_charge_journal(S, jpath);
+    if (rc != VDOG_OK) {
+        return rc; /* cannot read the ledger, cannot heal it                  */
+    }
+    S->torn_charged = 1u;
+    rc = vdog_catalog_journal_heal(S->sd, S->cat, &healed);
+    if (rc == VDOG_ERR_CAT_SCAN_INCOMPLETE) {
+        if (out_reconcile != NULL) {
+            *out_reconcile = 1u;
+        }
+        return VDOG_OK;
+    }
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (healed != 0u) {
+        S->jsize_valid = 0u; /* [R9-6] the ledger SHRANK: re-stat next scan   */
+    }
+    return VDOG_OK;
+}
+
 static int sal_fold_order(sal_t *S, const char *path, sal_wm_t *wm)
 {
     int rc = sal_charge_journal(S, path);
@@ -2961,41 +3108,28 @@ static int sal_journal_append(sal_t *S, const char *line)
     const uint32_t len = (uint32_t)strlen(line);
     int rc;
 
-    /* [R12-3] An append is not the free step it was billed as. Before it
-     * writes a byte, vdog_catalog_append_line() opens the ledger, asks its
-     * size and probes the LAST byte; when that byte is not '\n' (a crash's
-     * torn tail) it walks BACKWARD through the whole journal in
-     * VDOG_CATALOG_CHUNK windows until it reaches the last terminator
-     * (cat_last_nl_boundary, vdog_catalog.c) and truncates back to it. That
-     * scan is the sd core's work on the pass's grant and it is invisible to
-     * the caller's arithmetic: on a torn ~8 KB ledger it is sixteen 512-byte
-     * reads, and until now it was charged at NOTHING (bit 1 of
-     * SAL_BILL_APPEND was never enabled, because the dedupe walk this
-     * comment once described does not exist in cat_append_line - the probe
-     * above it only reads one byte on a clean tail). The pass pays for the
-     * walk up front, at exactly the price every other whole-journal read in
-     * this file pays (sal_charge_journal: the real bytes plus one window),
-     * whenever it cannot PROVE the tail ends on a newline - the journal
-     * probe's own verdict (jp_torn), or the absence of any verdict. A pass
-     * that proved the tail clean pays only the one-byte probe it actually
-     * made; the walk is bought ONCE per call, because after the first
-     * append the tail is terminated.                                       */
-    if (S->dry_run == 0u && S->torn_charged == 0u &&
-        (S->sal == NULL || S->sal->journal_state == 0u ||
-         S->sal->jp_torn != 0u)) {
-        char jpath[VDOG_SD_PATH_MAX];
+    /* [R12-3][R13-2] An append is not the free step it was billed as: it
+     * heals a torn tail with a backward walk through the whole ledger, on the
+     * pass's grant, invisible to the caller's arithmetic. The walk is paid
+     * and performed up front in sal_journal_torn_prepay (its comment is the
+     * account), and a tail the bound will not certify sends the pass to
+     * reconciliation instead of into a refusal after the row was owed
+     * [R13-1].                                                             */
+    {
+        uint8_t reconcile = 0u;
 
-        rc = sal_cat_path(S, VDOG_CATALOG_JOURNAL_NAME, jpath, sizeof(jpath));
+        rc = sal_journal_torn_prepay(S, &reconcile);
         if (rc != VDOG_OK) {
             return rc;
         }
-        rc = sal_charge_journal(S, jpath);
-        if (rc != VDOG_OK) {
-            return rc; /* cannot read the ledger, cannot heal it            */
+        if (reconcile != 0u) {
+            return sal_tail_pause(S); /* [R13-1] replace, then resume       */
         }
-        S->torn_charged = 1u;
     }
     rc = vdog_catalog_append_line(S->sd, S->cat, line, (size_t)len);
+    if (sal_tail_refused(rc) != 0u) {
+        return sal_tail_pause(S); /* [R13-1] reconcile, never a hard -114    */
+    }
     if (rc == VDOG_OK) {
         /* [R9-6] the append may ALSO have healed a torn tail (truncate
          * then write), so no arithmetic on the old size is trusted: the
@@ -3655,7 +3789,26 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
         return rc;
     }
 #endif
+    {
+        /* [R13-2] that step-6 append ALSO heals a torn tail, and until now
+         * only the reservation append prepaid the backward walk. Pay it and
+         * run the heal HERE, before a single media file is renamed, so an
+         * unhealable ledger sends the pass to reconciliation instead of
+         * leaving a published clip without its row [R13-1].                */
+        uint8_t reconcile = 0u;
+
+        rc = sal_journal_torn_prepay(S, &reconcile);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (reconcile != 0u) {
+            return sal_tail_pause(S); /* [R13-1] replace, then resume       */
+        }
+    }
     rc = vdog_publish_recovered_clip(S->sd, S->cat, &job, &res);
+    if (sal_tail_refused(rc) != 0u) {
+        return sal_tail_pause(S); /* [R13-1] */
+    }
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -3785,11 +3938,28 @@ static int sal_journal_facts(sal_t *S, const char *clip_id,
         return rc;
     }
 #endif
+    {
+        /* [R13-2] the third and last ledger write: same owed backward walk,
+         * paid and performed here rather than started unpaid inside
+         * cat_append_line.                                                  */
+        uint8_t reconcile = 0u;
+
+        rc = sal_journal_torn_prepay(S, &reconcile);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (reconcile != 0u) {
+            return sal_tail_pause(S); /* [R13-1] replace, then resume       */
+        }
+    }
     if (mf->recovered != 0u) {
         rc = vdog_catalog_append_recovered(S->sd, S->cat, &final,
                                            mf->total_bytes);
     } else {
         rc = vdog_catalog_append(S->sd, S->cat, &final, mf->total_bytes);
+    }
+    if (sal_tail_refused(rc) != 0u) {
+        return sal_tail_pause(S); /* [R13-1] */
     }
     if (rc == VDOG_OK) {
         S->sal->census_valid = 0u; /* the census went stale [R2-14]          */
@@ -6338,9 +6508,33 @@ static int sal_journal_probe(sal_t *S, sal_wm_t *wm, uint8_t *need)
         *need = 1u; /* (a) damaged lines */
         S->rep->journal_damaged = 1u;
     }
-    if (health.torn_tail != 0u) {
-        S->rep->torn_tail_healed = 1u; /* [Q6] append self-heals it     */
-    }
+    /* [R13-1] A torn tail used to earn two claims here that it had not paid
+     * for.
+     *
+     * The first was torn_tail_healed, set the moment the tail was CLASSIFIED
+     * on the theory that "the append self-heals it" [Q6]. A heal is a
+     * truncation that COMMITTED. The catalog records that fact on its own
+     * instance (vdog_catalog_t.tail_healed) at the moment the truncate goes
+     * through, and the report says so only at FINISH, from that bit. A pass
+     * whose heal was refused no longer claims a repair it did not perform.
+     *
+     * The second was the assumption that the heal is always available. It is
+     * BOUNDED: cat_last_nl_boundary reads backward at most
+     * VDOG_CATALOG_TAIL_SCAN_MAX bytes and then REFUSES with
+     * VDOG_ERR_CAT_SCAN_INCOMPLETE, leaving the ledger byte-for-byte as it
+     * was. An unterminated tail past that ceiling is not a heal at all - it
+     * is a ledger whose history cannot be certified, and the honest answer is
+     * the same bounded reconciliation every other lying journal gets (plan
+     * §5.5): the displaced ledger is folded into the archive, the reservation
+     * claims survive the fold, and rows come back from ground truth. The
+     * routing itself lives at the three ledger writes
+     * (sal_journal_torn_prepay -> sal_tail_pause), BEFORE any of them
+     * publishes, so a verified clip is never left without its row.
+     *
+     * The probe deliberately does NOT guess healability from the ledger's
+     * SIZE: a 700 KB ledger whose tail lost four bytes heals in ONE backward
+     * read, and a 2 KB ledger with a 70 KB tail heals in none. Only the
+     * bounded walk itself knows, so only its refusal reconciles a card.  */
     /* (c) a leftover tmp is untrusted and discarded; a leftover .old is
      * harvested into the watermark and then removed — either is a rebuild
      * trigger, because the journal's history is no longer trustworthy.    */
@@ -6593,7 +6787,31 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                     S->sal->n_defer = 0u;
                     S->sal->defer_cursor = 0u;
                 }
-                S->sal->need_reconcile = 0u; /* [R4-3] owed-until-drained    */
+                /* [R4-3] owed-until-drained. Both ways OUT of a reconcile
+                 * discharge the obligation: the drain of deferred fixations
+                 * (below) and the round-13 re-sweep, whose ledger is already
+                 * committed and whose owed work is an ACTION the rewound
+                 * sweep still has to do. Leaving need_reconcile set there
+                 * made the very next check fail the pass CLOSED on a rebuild
+                 * that had just succeeded.                                  */
+                S->sal->need_reconcile = 0u;
+                if (S->sal->tail_reconcile != 0u) {
+                    /* [R13-1] The refusal stopped a candidate BEFORE it
+                     * published, and the sweep was rewound to reconcile.
+                     * The truthful ledger is in place now: sweep the action
+                     * phase ONCE more so the paused candidate publishes and
+                     * journals on it. Published candidates answer from the
+                     * candidate table (no re-action, no re-charge); the
+                     * ledger is brand new and terminated, so its torn claim
+                     * retires with it.                                      */
+                    S->sal->tail_reconcile = 0u;
+                    S->sal->jp_torn = 0u;
+                    S->jsize_valid = 0u;
+                    S->sal->phase = SAL_PH_ACT;
+                    S->sal->cursor = 0u;
+                    S->sal->have_key = 0u;
+                    break;
+                }
             }
             if (S->sal->need_reconcile != 0u) {
                 /* [R2-4] a rebuild the pass still OWES cannot be waived:
@@ -6614,6 +6832,7 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                  * re-charge), the missed ones queue and drain now. The
                  * ledger resets so a SECOND overflow still fails closed.  */
                 S->sal->defer_failed = 0u;
+                S->sal->tail_reconcile = 0u; /* this sweep is owed anyway   */
                 S->sal->phase = SAL_PH_ACT;
                 S->sal->cursor = 0u;
                 S->sal->have_key = 0u;
@@ -6676,6 +6895,23 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
             rep->first_error = rc;
         }
         return;
+    }
+    /* [R13-1] "The torn tail was healed" is a fact about a truncation that
+     * committed, recorded by the catalog when the truncate went through —
+     * never a prediction made at classification time.                       */
+    if (S->cat != NULL && S->cat->tail_healed != 0u) {
+        rep->torn_tail_healed = 1u;
+    }
+    /* [R13-1] A PASS THAT FINISHED OWES NO ERROR. An earlier call in this
+     * same session stopped on the grant and sal_finish_report recorded that
+     * pause as first_error (that is what a paused report says). The caller
+     * resumed with the same session and the pass COMPLETED, so the pause is
+     * answered history, not a fault: reporting VDOG_ERR_SALVAGE_BUDGET as
+     * the first error of a pass that returns VDOG_OK and allows the mount
+     * contradicts both. Only that marker is cleared — a real fault recorded
+     * by any earlier phase stays on the report.                            */
+    if (rep->first_error == VDOG_ERR_SALVAGE_BUDGET) {
+        rep->first_error = VDOG_OK;
     }
     rep->resumed = 0u;
     rep->budget_hit = 0u;

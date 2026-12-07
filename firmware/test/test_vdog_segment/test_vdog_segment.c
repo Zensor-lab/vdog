@@ -655,7 +655,7 @@ void test_sal_quarantines_untrusted_active(void);
 void test_sal_quarantine_is_tombstone_first_and_idempotent(void);
 void test_sal_rebuild_damaged_journal(void);
 void test_sal_rebuild_absent_journal_zero_media(void);
-void test_sal_torn_tail_is_self_heal_not_damage(void);
+void test_sal_torn_tail_is_not_damage_and_never_claimed(void);
 void test_sal_rebuild_fail_closed_on_write_fault(void);
 void test_sal_dry_run_zero_mutations(void);
 void test_sal_budget_stops_the_pass(void);
@@ -747,6 +747,8 @@ void test_sal_r12_recovered_row_appends_the_ledger_once(void);
 void test_sal_r12_torn_tail_heal_is_bounded(void);
 void test_sal_r12_bounded_dir_call_honours_its_pointers(void);
 void test_sal_r12_selection_second_stop_parks_the_cursor(void);
+void test_sal_r13_oversized_torn_tail_reconciles(void);
+void test_sal_r13_torn_walk_is_charged_before_the_row(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
 void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
 void test_sal_r6_intraframe_hop_fault_fails_closed(void);
@@ -972,7 +974,7 @@ void test_sal_cpp_smoke(void);
     X(test_sal_quarantine_is_tombstone_first_and_idempotent)                                    \
     X(test_sal_rebuild_damaged_journal)                                                         \
     X(test_sal_rebuild_absent_journal_zero_media)                                               \
-    X(test_sal_torn_tail_is_self_heal_not_damage)                                               \
+    X(test_sal_torn_tail_is_not_damage_and_never_claimed)                                               \
     X(test_sal_rebuild_fail_closed_on_write_fault)                                              \
     X(test_sal_dry_run_zero_mutations)                                                          \
     X(test_sal_budget_stops_the_pass)                                                           \
@@ -1071,6 +1073,8 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r12_torn_tail_heal_is_bounded)                                                          \
     X(test_sal_r12_bounded_dir_call_honours_its_pointers)                                                          \
     X(test_sal_r12_selection_second_stop_parks_the_cursor)                                                          \
+    X(test_sal_r13_oversized_torn_tail_reconciles)                                                                  \
+    X(test_sal_r13_torn_walk_is_charged_before_the_row)                                                             \
     X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
     X(test_sal_r9_selection_reserve_boundary)                                                   \
     X(test_sal_r9_abandoned_session_releases_park)                                               \
