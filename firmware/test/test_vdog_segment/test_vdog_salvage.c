@@ -12619,6 +12619,7 @@ static uint64_t r13_torn_extend(unsigned tail_bytes)
     char path[FFS_PATH_MAX + 40u];
     size_t at;
     unsigned k;
+    int rc;
 
     pub_journal(path, sizeof(path));
     at = pub_journal_read(
@@ -12627,8 +12628,10 @@ static uint64_t r13_torn_extend(unsigned tail_bytes)
         r12_big[at++] = 'z'; /* no terminator anywhere in the suffix        */
     }
     r12_big[at] = '\0';
-    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)r12_big,
-                                            (uint32_t)at));
+    rc = pub_write_file(path, (const uint8_t *)r12_big, (uint32_t)at);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, rc,
+                                  "the torn tail is writable (an OPEN node "
+                                  "is a refused rewrite)");
     return (uint64_t)at - (uint64_t)tail_bytes;
 }
 
@@ -12983,5 +12986,462 @@ void test_sal_r13_torn_walk_is_charged_before_the_row(void)
         TEST_ASSERT_EQUAL_UINT64_MESSAGE(torn_pre, jsize,
                                          "the paused pass left the ledger "
                                          "byte-for-byte as it was");
+    }
+}
+
+/* ======================= Round 14 (R14-1..R14-3) ========================= */
+
+/* The ledger, read through the fake driver (the card's own durable word, not
+ * a catalog API): every committed clip row's identity, in the order the rows
+ * were appended — which for this card is increasing capture_order, because
+ * the writer publishes in that order. The recovery fixture states its
+ * expectation in exactly the terms the Reviewer's repro did.               */
+static unsigned r14_clip_rows(char ids[8][64], uint64_t orders[8])
+{
+    char text[8192];
+    uint32_t len = pub_journal_read(text, (uint32_t)sizeof(text) - 1u);
+    char *nl = text;
+    unsigned got = 0u;
+
+    text[len] = '\0';
+    while (nl != NULL && *nl != '\0' && got < 8u) {
+        char *eol = strchr(nl, '\n');
+        char *p;
+        char *q;
+        const char *o;
+        uint64_t v = 0ull;
+        unsigned k;
+
+        if (eol != NULL) {
+            *eol = '\0';
+        }
+        if (strstr(nl, "\"op\":\"clip\"") != NULL) {
+            p = strstr(nl, "\"clip_id\":\"");
+            o = strstr(nl, "\"capture_order\":");
+            TEST_ASSERT_NOT_NULL_MESSAGE(p, "a clip row names its clip");
+            TEST_ASSERT_NOT_NULL_MESSAGE(o, "a clip row names its order");
+            p += strlen("\"clip_id\":\"");
+            q = strchr(p, '"');
+            TEST_ASSERT_NOT_NULL_MESSAGE(q, "the id is quoted");
+            TEST_ASSERT_TRUE_MESSAGE((size_t)(q - p) < 64u,
+                                     "the id fits the fixture");
+            (void)memcpy(ids[got], p, (size_t)(q - p));
+            ids[got][q - p] = '\0';
+            o += strlen("\"capture_order\":");
+            for (k = 0u; o[k] >= '0' && o[k] <= '9'; ++k) {
+                v = (v * 10ull) + (uint64_t)(o[k] - '0');
+            }
+            TEST_ASSERT_TRUE_MESSAGE(k > 0u, "the order is a number");
+            orders[got] = v;
+            ++got;
+        }
+        nl = (eol != NULL) ? (eol + 1) : NULL;
+    }
+    return got;
+}
+
+/* Bytes the ledger holds on the card right now (through the fake's node
+ * table, which is what the driver would answer for).                       */
+static uint64_t r14_journal_bytes(void)
+{
+    char path[FFS_PATH_MAX + 40u];
+    ffs_node_t *nd;
+
+    pub_journal(path, sizeof(path));
+    nd = ffs_find(path);
+    return (nd != NULL) ? (uint64_t)nd->size : 0ull;
+}
+
+/* A refused close (the fake's scripted answer) leaves the node OPEN — that is
+ * the whole point of injecting one. A case that goes on to rewrite the same
+ * file has to hand the node back to the card first; nothing in the code under
+ * test is still holding it, because the close it asked for was refused.      */
+static void r14_hand_back_journal(void)
+{
+    char path[FFS_PATH_MAX + 40u];
+    ffs_node_t *nd;
+
+    pub_journal(path, sizeof(path));
+    nd = ffs_find(path);
+    TEST_ASSERT_NOT_NULL_MESSAGE(nd, "the ledger is on the card");
+    nd->open_count = 0u;
+}
+
+/* Tears the ledger the way a crash does, in the ONE shape that makes this
+ * round's refusal reachable: every line naming `order` is swallowed into an
+ * UNTERMINATED suffix `tail_bytes` long — past the ceiling a bounded heal
+ * obeys — and the first swallowed row survives only as a half-written
+ * fragment.
+ *
+ * Why the shape matters: while a committed line already names that
+ * capture_order, replaying the pruned intent owes NO append (the journal
+ * outranks the intent), so the torn tail is never met and the pass converges
+ * without the refusal this round is about. Swallow the claim and the
+ * reservation the tombstone still needs becomes an append, the append needs
+ * a heal, and the heal is the call the ceiling refuses — inside the tombstone
+ * replay, which is where R14-1 lives.                                       */
+static uint64_t r14_tear_from_order(uint64_t order, unsigned tail_bytes)
+{
+    char text[4096];
+    char needle[48];
+    char path[FFS_PATH_MAX + 40u];
+    char *hit;
+    char *bol;
+    size_t at;
+    size_t keep;
+    size_t half;
+    unsigned k;
+    int rc;
+
+    (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                   (unsigned long long)order);
+    pub_journal(path, sizeof(path));
+    at = pub_journal_read(text, (uint32_t)sizeof(text) - 1u);
+    text[at] = '\0';
+    TEST_ASSERT_TRUE_MESSAGE(at > 0u, "the card has a ledger");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)'\n', text[at - 1u],
+                                    "the ledger starts terminated");
+    hit = strstr(text, needle);
+    TEST_ASSERT_NOT_NULL_MESSAGE(hit, "the ledger names that order");
+    for (bol = hit; bol > text && *(bol - 1) != '\n'; --bol) {
+        /* walk back to the start of the first swallowed row                 */
+    }
+    keep = (size_t)(bol - text);
+    half = (size_t)(hit - bol) + 8u; /* a fragment of the torn row survives  */
+    TEST_ASSERT_TRUE_MESSAGE(half > 0u, "the torn row keeps a fragment");
+    TEST_ASSERT_TRUE_MESSAGE(keep + half + 1u <= sizeof(r12_big),
+                             "the kept ledger fits the harness buffer");
+    (void)memcpy(r12_big, text, keep + half);
+    for (k = 0u; k < tail_bytes && (keep + half + 1u) < sizeof(r12_big); ++k) {
+        r12_big[keep + half++] = 'z'; /* no terminator anywhere in the suffix */
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(tail_bytes, k,
+                                   "the whole torn suffix is on the card");
+    rc = pub_write_file(path, (const uint8_t *)r12_big,
+                        (uint32_t)(keep + half));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, rc, "the torn ledger is writable");
+    return (uint64_t)(keep + half);
+}
+
+/* [R14-1] Reviewer's fixture, kept exactly as reported: TWO finalized clips
+ * with their rows committed, a VALID "pruned" tombstone at the NEWER clip's
+ * actual capture_order, and a 128 KiB unterminated tail on the ledger — the
+ * shape whose heal the 64 KiB bound refuses.
+ *
+ * What the card then did at 161c1a29: the reservation append inside the
+ * TOMBSTONE REPLAY hit the refusal, the pass rewound to reconcile, the
+ * rebuild (which builds rows from the DISK) emitted a row for the pruned
+ * clip as well, and the reconcile branch resumed the ACTION sweep instead of
+ * the replay it had interrupted. The second 1,000,000-unit call returned
+ * VDOG_OK with mount_allowed and catalog_rebuilt while the pruned directory
+ * AND its tombstone still stood, and vdog_catalog_page() served BOTH clips —
+ * a clip the card had decided to destroy, back in the catalog.
+ *
+ * The fix has both halves: the reconcile branch hands back the phase the
+ * refusal INTERRUPTED (so replay retires the directory and lands the order
+ * reservation before the mount is allowed), and sal_tomb_owns keeps a clip a
+ * valid tombstone owns out of the rebuilt rows while its capture_order stays
+ * claimed by the watermark.
+ *
+ * HONEST TIER - BASELINE DISCRIMINATOR: RED at 161c1a29 on the pruned
+ * directory, its tombstone and the page's row count (the Reviewer's own
+ * observations); GREEN here.                                                */
+void test_sal_r14_pruned_tombstone_never_returns_in_a_rebuild(void)
+{
+    vdog_catalog_t cat;
+    char ids[8][64];
+    uint64_t orders[8];
+    char path[FFS_PATH_MAX + 80u];
+    char needle[64];
+    char m[360];
+    unsigned rows;
+    unsigned calls = 0u;
+    uint64_t before;
+    uint64_t pruned_order;
+    int rc;
+    int tries;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 2u); /* two finalized clips, both journalled         */
+    rows = r14_clip_rows(ids, orders);
+    (void)snprintf(m, sizeof(m), "the card committed two clip rows (got %u)",
+                   rows);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, rows, m);
+    TEST_ASSERT_TRUE_MESSAGE(orders[1] > orders[0],
+                             "the last row is the NEWER clip");
+    pruned_order = orders[1];
+    r3_tomb_dir_up(); /* the card has the intent directory to hold it      */
+    r3_seed_tomb_reason(ids[1], pruned_order, "pruned");
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, ids[1]);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "the pruned intent is on the card");
+
+    before = r14_tear_from_order(pruned_order, 131072u);
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(before, r14_journal_bytes(),
+                                     "the card holds the torn ledger");
+    TEST_ASSERT_TRUE_MESSAGE(before > VDOG_CATALOG_TAIL_SCAN_MAX,
+                             "no bounded heal can certify this tail");
+
+    /* RESUMABLE by contract: the SAME session, doubling grants, and the pass
+     * is expected to pause at least once (the refusal is a phase change).  */
+    {
+        uint64_t grant = 1000000ull; /* the Reviewer's funding for call 1   */
+
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        for (tries = 0; tries < 24; ++tries) {
+            vdog_salvage_cfg_t cfg;
+
+            sal_cfg(&cfg);
+            cfg.budget_bytes = grant;
+            rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+            ++calls;
+            if (rc == VDOG_OK) {
+                break;
+            }
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                          "only the grant holds the pass back");
+            grant *= 2ull;
+        }
+    }
+    (void)snprintf(m, sizeof(m),
+                   "[R14-1] rc=%d calls=%u mount=%u rebuilt=%u replayed=%u "
+                   "healed=%u ledger=%llu B (was %llu)",
+                   rc, calls, (unsigned)R.mount_allowed,
+                   (unsigned)R.catalog_rebuilt,
+                   (unsigned)R.tombstones_replayed,
+                   (unsigned)R.torn_tail_healed,
+                   (unsigned long long)r14_journal_bytes(),
+                   (unsigned long long)before);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt, m);
+    /* the tail was never certified, so nothing may claim it was healed     */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.torn_tail_healed, m);
+    /* THE INTENT IS CONVERGED: replay finished, so both of its halves are */
+    /* gone — the directory it owned and the tombstone that owned it.       */
+    sal_clip_file(path, sizeof(path), ids[1], VDOG_PUB_MANIFEST_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the pruned directory is retired [R14-1]");
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, ids[1]);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "the tombstone retired with it [R14-1]");
+    /* THE CATALOG: only the surviving clip is served, ever, and the pruned */
+    /* one is not in it at all.                                             */
+    {
+        vdog_catalog_entry_t e[8];
+        vdog_catalog_page_info_t pi;
+        unsigned i;
+
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                      vdog_catalog_page(seg_sd(), &cat, NULL,
+                                                        8u, e, 8u, &pi),
+                                      "the rebuilt catalog is readable");
+        for (i = 0u; i < pi.n; ++i) {
+            (void)snprintf(m, sizeof(m),
+                           "[R14-1] row %u is %s, pruned was %s", i,
+                           e[i].clip_id, ids[1]);
+            TEST_ASSERT_TRUE_MESSAGE(strcmp(e[i].clip_id, ids[1]) != 0,
+                                     "a tombstoned clip never returns in a "
+                                     "rebuild [R14-1]");
+        }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, pi.n, m);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, strcmp(e[0].clip_id, ids[0]), m);
+    }
+    /* and the ledger agrees: one clip row, the survivor's, plus the */
+    /* reservation that still names the pruned clip's order.          */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r13_count("\"op\":\"clip\""),
+                                   "the rebuilt ledger holds one clip row");
+    (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                   (unsigned long long)pruned_order);
+    TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
+                             "the pruned clip's order stays claimed [R14-1]");
+    /* the writer must never hand that order out again                   */
+    {
+        vdog_catalog_t fresh;
+        uint64_t handed = 0ull;
+
+        memset(&fresh, 0, sizeof(fresh));
+        rc = vdog_catalog_init(&fresh, seg_sd(), PUB_ROOT_PREFIX);
+        (void)snprintf(m, sizeof(m), "[R14-1] fresh init rc=%d", rc);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        rc = vdog_catalog_reserve_order(&fresh, &handed);
+        (void)snprintf(m, sizeof(m), "[R14-1] fresh reserve rc=%d", rc);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        (void)snprintf(m, sizeof(m),
+                       "[R14-1] pruned order %llu, a fresh cursor handed %llu",
+                       (unsigned long long)pruned_order,
+                       (unsigned long long)handed);
+        TEST_ASSERT_TRUE_MESSAGE(handed > pruned_order, m);
+    }
+}
+
+/* [R14-2] A heal is a durability verdict, not a driver's promise.
+ *
+ * vdog_catalog_journal_heal() truncated the tail, recorded the fact and set
+ * its out_healed, and THEN closed the handle — where the production adapter
+ * syncs a writing handle and can fail. With the close refused (the fake's
+ * scripted answer, exactly as the catalog's own page-fault cases inject it)
+ * the call returned VDOG_SD_DRV_DENIED's mapping with out_healed == 1 and
+ * vdog_catalog_t.tail_healed == 1: a repair reported for bytes the card had
+ * not accepted. The append path set the same bit before its write, flush and
+ * close had finished. Both now claim only after a clean close, and the same
+ * operation asked again succeeds and claims — so what reddens them at the
+ * parent is the claim, not the fixture.
+ *
+ * HONEST TIER - BASELINE DISCRIMINATOR (mutation-class, one-line): with the
+ * parent's placement of the two flag writes this case is RED; the second
+ * (clean) leg is GREEN at both, which is what keeps the first honest.      */
+void test_sal_r14_close_verdict_decides_the_heal_claim(void)
+{
+    vdog_catalog_t cat;
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    uint8_t healed = 9u;
+    unsigned closes;
+    int rc;
+
+    pub_up_card(&cat);
+    (void)r13_torn_extend(300u); /* a tail a bounded heal CAN certify      */
+
+    /* (a) the direct door, with its close refused                          */
+    closes = ffs_call_count(FFS_OP_CLOSE);
+    FFS_fail_at[FFS_OP_CLOSE] = (int)(closes + 1u);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_journal_heal(seg_sd(), &cat, &healed);
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    TEST_ASSERT_TRUE_MESSAGE(ffs_call_count(FFS_OP_CLOSE) > closes,
+                             "the injection landed in a real close");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the refused close IS the answer [R14-2]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, healed,
+                                    "an unaccepted truncation is no heal");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "and it is not recorded either [R14-2]");
+
+    /* (b) the SAME door again over a torn tail, now that close works: the   */
+    /* truncate itself was always possible, so (a) can only have been about  */
+    /* the CLAIM.                                                             */
+    r14_hand_back_journal(); /* the refused close left the node open        */
+    (void)r13_torn_extend(300u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_journal_heal(seg_sd(), &cat,
+                                                             &healed));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, healed, "a durable heal is reported");
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.tail_healed);
+
+    /* (c) the append path: same injection, same refusal to claim. (b)
+     * legitimately recorded a heal, and that record is STICKY by design, so
+     * the leg starts from a clean instance: what is under test is whether
+     * THIS append earns the claim.                                          */
+    r14_hand_back_journal(); /* (a)'s refused close left the node open      */
+    memset(&cat.tail_healed, 0, sizeof(cat.tail_healed));
+    (void)r13_torn_extend(300u); /* torn again, the way a crash leaves it   */
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(777ull, line,
+                                                             sizeof(line)));
+    closes = ffs_call_count(FFS_OP_CLOSE);
+    FFS_fail_at[FFS_OP_CLOSE] = (int)(closes + 1u);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_append_line(seg_sd(), &cat, line, strlen(line));
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    TEST_ASSERT_TRUE_MESSAGE(ffs_call_count(FFS_OP_CLOSE) > closes,
+                             "the injection landed in the append's close");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the append reports the refused close");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "an append that never closed claims no "
+                                    "heal [R14-2]");
+    /* and when it is asked again on a torn tail it heals AND says so        */
+    r14_hand_back_journal(); /* the refused close left the node open        */
+    (void)r13_torn_extend(300u);
+    memset(&cat.tail_healed, 0, sizeof(cat.tail_healed));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(778ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_append_line(seg_sd(), &cat,
+                                                            line,
+                                                            strlen(line)));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.tail_healed,
+                                    "a committed, closed heal IS claimed");
+}
+
+/* [R14-3] The report signs for THIS pass's work, not for the catalog's
+ * memory.
+ *
+ * vdog_catalog_t.tail_healed is a durable record: once a truncation commits,
+ * the instance says so forever (its header says the OWNER may clear it).
+ * sal_finish_report copied that bit into every later successful report, so a
+ * direct vdog_catalog_journal_heal() — or one healed boot — made the NEXT,
+ * perfectly clean boot claim torn_tail_healed == 1 for a repair it had not
+ * performed. The pass now keeps its own fact (pass_healed, set when a heal it
+ * performed commits, kept across that pass's own budget resumes) and only
+ * signs for an instance bit that was CLEAR when the pass began.
+ *
+ * HONEST TIER - BASELINE DISCRIMINATOR: the first leg is RED at 161c1a29
+ * (the sticky copy reports 1); the second leg — a heal that happens DURING a
+ * budget-paused pass still reported when that pass completes — is GREEN at
+ * both, and pins the half of the fix that must not be lost.                 */
+void test_sal_r14_a_boot_reports_only_its_own_heal(void)
+{
+    vdog_catalog_t cat;
+    uint8_t healed = 9u;
+    char m[200];
+    unsigned calls = 0u;
+    int rc;
+    int tries;
+
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 1u); /* one published clip: nothing left to recover  */
+    (void)r13_torn_extend(300u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_journal_heal(seg_sd(), &cat,
+                                                             &healed));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, healed, "the direct heal committed");
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.tail_healed); /* the instance remembers */
+
+    /* A FRESH BOOT on the SAME catalog instance, with nothing to do: it may
+     * not sign for the repair above, which it did not perform.             */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_CLEAN, (int)R.verdict);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.torn_tail_healed,
+                                    "an earlier caller's heal is not this "
+                                    "boot's work [R14-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.tail_healed,
+                                    "the catalog's own record stays put — "
+                                    "the report is what must not leak");
+
+    /* The other half: a heal this pass PERFORMS, across its own pauses, is
+     * still its to report when it completes.                               */
+    {
+        vdog_catalog_t live;
+        uint64_t grant = 1000ull; /* far under the card's floor: pause first */
+
+        r13_card(&live, 2u, 1u);
+        (void)r13_torn_extend(300u);
+        vdog_salvage_init(&sal);
+        memset(&R, 0, sizeof(R));
+        for (tries = 0; tries < 24; ++tries) {
+            vdog_salvage_cfg_t cfg;
+
+            sal_cfg(&cfg);
+            cfg.budget_bytes = grant;
+            rc = vdog_salvage_boot(&sal, seg_sd(), &live, &cfg, &R);
+            ++calls;
+            if (rc == VDOG_OK) {
+                break;
+            }
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                          "only the grant holds it back");
+            grant *= 2ull;
+        }
+        (void)snprintf(m, sizeof(m),
+                       "[R14-3] rc=%d calls=%u healed=%u record=%u", rc,
+                       calls, (unsigned)R.torn_tail_healed,
+                       (unsigned)live.tail_healed);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        TEST_ASSERT_TRUE_MESSAGE(calls >= 2u,
+                                 "the pass really paused and resumed");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, live.tail_healed, m);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.torn_tail_healed,
+                                        "a heal the pass performed survives "
+                                        "its own resumes [R14-3]");
     }
 }

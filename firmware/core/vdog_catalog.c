@@ -2570,6 +2570,8 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
     uint64_t base = 0ull;
     uint8_t have_pre = 0u; /* vdog_sd_size answered truthfully              */
     uint8_t mutated = 0u;  /* bytes were written past `base`                */
+    uint8_t healed_now = 0u; /* [R14-2] a torn tail was truncated back; the
+                              * instance bit waits for a clean flush+close   */
     uint8_t last = 0u;
     uint32_t wrote = 0u;
     uint32_t got = 0u;
@@ -2644,13 +2646,16 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
                 cat->metrics.journal_append_fails++;
                 return rc;
             }
-            /* [R13-1] THE HEAL IS NOW A COMMITTED FACT. The truncate to a
-             * certified boundary went through, so this instance records it:
-             * the recovery pass reports torn_tail_healed from THIS bit and
-             * never from the classification that only predicted an append
-             * would fix the tail.                                            */
-            cat->tail_healed = 1u;
+            /* [R13-1] The truncate to a certified boundary went through, so
+             * the fragment is gone from this handle's view of the file, and
+             * the torn line is counted. [R14-2] The REPORTING bit is NOT set
+             * here: the append still has to write, flush and CLOSE, and the
+             * production adapter syncs a writing handle during close — so the
+             * durability verdict does not exist yet. healed_now carries the
+             * fact to the end of the function, where a clean close is what
+             * earns torn_tail_healed (and a failed one earns nothing).      */
             cat->metrics.torn_lines++;
+            healed_now = 1u;
             base = cut;
         }
     }
@@ -2696,7 +2701,10 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
     crc = vdog_sd_close(cat->sd, &h);
     if (crc != VDOG_OK) {
         cat->metrics.journal_append_fails++;
-        return crc;
+        return crc; /* [R14-2] close failed: the heal is NOT claimed          */
+    }
+    if (healed_now != 0u) {
+        cat->tail_healed = 1u; /* durable: written, flushed AND closed       */
     }
     return VDOG_OK;
 }
@@ -2773,6 +2781,7 @@ int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
     char path[VDOG_SD_PATH_MAX + 1u];
     vdog_sd_handle_t h;
     uint64_t pre = 0ull;
+    uint8_t did = 0u; /* [R14-2] truncate answered; durable only after close */
     uint8_t last = 0u;
     uint32_t got = 0u;
     int rc;
@@ -2809,10 +2818,9 @@ int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
                 rc = vdog_sd_truncate(sd, &h, cut);
             }
             if (rc == VDOG_OK) {
-                cat->tail_healed = 1u; /* [R13-1] committed: it may now be
-                                        * REPORTED as healed                  */
-                cat->metrics.torn_lines++;
-                *out_healed = 1u;
+                did = 1u; /* the truncate the driver ANSWERED for — but see
+                           * [R14-2] below: the answer is not durable until
+                           * the handle is CLOSED, so nothing is claimed yet */
             }
         }
     }
@@ -2820,7 +2828,21 @@ int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
     if (rc != VDOG_OK) {
         return rc; /* the heal's own verdict wins over teardown noise         */
     }
-    return crc;
+    /* [R14-2] The claim waits for the durability verdict. A truncate lives
+     * in the handle until close lands it (the production adapter syncs a
+     * writing handle there and can fail), and a heal the caller is told
+     * about has to be a heal the CARD has. So a failing close returns its
+     * error with NOTHING recorded: no instance bit, no out_healed.          */
+    if (crc != VDOG_OK) {
+        return crc;
+    }
+    if (did != 0u) {
+        cat->tail_healed = 1u; /* [R13-1] committed AND durable: it may now
+                                * be REPORTED as healed                      */
+        cat->metrics.torn_lines++;
+        *out_healed = 1u;
+    }
+    return VDOG_OK;
 }
 
 int vdog_catalog_append_line(vdog_sd_t *sd, vdog_catalog_t *cat,

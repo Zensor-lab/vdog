@@ -374,6 +374,27 @@ typedef struct {
      * phase ONCE so a paused candidate still publishes on the truthful
      * ledger instead of stranding. Cleared by that re-sweep.               */
     uint8_t  tail_reconcile;
+    /* [R14-1] The phase the ledger refusal INTERRUPTED (recorded by
+     * sal_tail_pause before it rewinds to RECONCILE). A refusal during the
+     * TOMBSTONE REPLAY owns unfinished intents — a pruned directory still
+     * standing, a quarantine move still owed, a capture_order whose
+     * reservation never committed — so the reconcile branch resumes THIS
+     * phase and lets replay finish BEFORE the mount is allowed. Re-sweeping
+     * ACT alone there let a clip the card had pruned come back in the
+     * rebuilt catalog. Fresh passes start it at the tombstone replay.      */
+    uint8_t  resume_phase;
+    /* [R14-3] "This PASS healed a torn tail." Set when a heal this pass
+     * performed COMMITTED, and kept across that pass's own budget resumes;
+     * cleared when a fresh pass starts. report.torn_tail_healed comes from
+     * THIS and never from the catalog's sticky record alone: vdog_catalog_t
+     * remembers every heal it ever committed, so a direct
+     * vdog_catalog_journal_heal() by an earlier caller used to make every
+     * later boot report a repair it had not performed.                     */
+    uint8_t  pass_healed;
+    /* [R14-3] The catalog's heal record as it stood when THIS pass began. A
+     * bit already set at pass start belongs to somebody else's call, so the
+     * pass may not sign for it; a bit that appears during the pass may.    */
+    uint8_t  heal_base;
     uint8_t  busy;                   /* one pass at a time (re-entrance)     */
     uint8_t  dry_run;                /* the cfg->dry_run this session runs   */
 } vdog_salvage_t;

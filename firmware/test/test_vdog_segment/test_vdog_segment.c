@@ -749,6 +749,9 @@ void test_sal_r12_bounded_dir_call_honours_its_pointers(void);
 void test_sal_r12_selection_second_stop_parks_the_cursor(void);
 void test_sal_r13_oversized_torn_tail_reconciles(void);
 void test_sal_r13_torn_walk_is_charged_before_the_row(void);
+void test_sal_r14_pruned_tombstone_never_returns_in_a_rebuild(void);
+void test_sal_r14_close_verdict_decides_the_heal_claim(void);
+void test_sal_r14_a_boot_reports_only_its_own_heal(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
 void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
 void test_sal_r6_intraframe_hop_fault_fails_closed(void);
@@ -1075,6 +1078,9 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r12_selection_second_stop_parks_the_cursor)                                                          \
     X(test_sal_r13_oversized_torn_tail_reconciles)                                                                  \
     X(test_sal_r13_torn_walk_is_charged_before_the_row)                                                             \
+    X(test_sal_r14_a_boot_reports_only_its_own_heal)                                                                \
+    X(test_sal_r14_close_verdict_decides_the_heal_claim)                                                            \
+    X(test_sal_r14_pruned_tombstone_never_returns_in_a_rebuild)                                                     \
     X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
     X(test_sal_r9_selection_reserve_boundary)                                                   \
     X(test_sal_r9_abandoned_session_releases_park)                                               \

@@ -2288,6 +2288,14 @@ static uint8_t sal_tail_refused(int rc)
 static int sal_tail_pause(sal_t *S)
 {
     if (S->sal != NULL) {
+        /* [R14-1] Remember WHAT is being interrupted before the rewind
+         * erases it. The reconcile branch has to give that phase back: a
+         * refusal inside the tombstone replay stops an intent the card
+         * already committed to (a pruned directory still standing, a
+         * quarantine move still owed, an order whose reservation never
+         * landed), and re-sweeping ACT instead leaves it unfinished while
+         * the rebuild puts the pruned clip back in the catalog.           */
+        S->sal->resume_phase = S->sal->phase;
         if (S->sal->tail_reconcile == 0u && S->sal->reconcile_left == 0u) {
             /* The probe hands out the rebuild's attempt budget when IT finds
              * a lying ledger; this obligation arises later (at a ledger
@@ -2397,6 +2405,11 @@ static int sal_journal_torn_prepay(sal_t *S, uint8_t *out_reconcile)
     }
     if (healed != 0u) {
         S->jsize_valid = 0u; /* [R9-6] the ledger SHRANK: re-stat next scan   */
+        if (S->sal != NULL) {
+            S->sal->pass_healed = 1u; /* [R14-3] THIS pass did the truncation,
+                                       * and the fact survives its own budget
+                                       * resumes (it lives on the session)    */
+        }
     }
     return VDOG_OK;
 }
@@ -5316,7 +5329,61 @@ static int sal_manifest_survives(sal_t *S, const char *clip_id,
     return VDOG_OK;
 }
 
-/* Emits one surviving clip's row, deep-verified against its own manifest. */
+/* [R14-1] Does a tombstone OWN this clip RIGHT NOW? Replay owns tombstoned
+ * clips, so a rebuild that builds rows from the DISK resurrects what the card
+ * decided to destroy — and this one did: with a valid "pruned" tombstone
+ * whose replay the torn-tail refusal had interrupted, the pruned clip stood
+ * on disk AND landed in the freshly swapped catalog.
+ * Only a VALID intent suppresses a row: a junk tombstone authorizes
+ * nothing (replay deletes it, and one that cannot be deleted fails the pass
+ * CLOSED), so it must not cost a live clip its row. The clip's capture_order
+ * is not lost either way — replay folds it into the watermark before the
+ * tombstone goes away, and the rebuild's last word is the reservation line.
+ *
+ * This is real driver work and is billed as such: one stat, plus a bounded
+ * read when the file is there, charged by the reader itself. A grant stop
+ * returns VDOG_ERR_SALVAGE_BUDGET and the rebuild parks its .tmp exactly as it
+ * does for a half-emitted batch.                                            */
+static int sal_tomb_owns(sal_t *S, const char *clip_id, uint8_t *yes)
+{
+    char path[VDOG_SD_PATH_MAX];
+    char text[VDOG_CATALOG_LINE_MAX + 2u];
+    sal_tomb_t tb;
+    uint32_t len = 0u;
+    uint8_t exists = 0u, is_dir = 0u;
+    int rc;
+
+    *yes = 0u;
+    rc = sal_tomb_path(S, clip_id, path, sizeof(path));
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = sal_concat(path, sizeof(path), path, VDOG_SALVAGE_TOMB_SUFFIX);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = sal_stat(S->sd, path, &exists, &is_dir, NULL);
+    if (rc != VDOG_OK || exists == 0u || is_dir != 0u) {
+        return rc; /* no tombstone: nothing owns this clip                  */
+    }
+    rc = sal_read_json(S, path, text, (uint32_t)sizeof(text), &len, NULL,
+                       NULL);
+    if (rc == VDOG_ERR_BUFFER_TOO_SMALL) {
+        return VDOG_OK; /* too big to be ONE canonical record: junk         */
+    }
+    if (rc != VDOG_OK) {
+        return rc; /* a real fault, or the grant stop the caller parks on   */
+    }
+    sal_tomb_parse(text, len, &tb);
+    if (tb.ok == 0u || strcmp(tb.clip_id, clip_id) != 0 ||
+        (strcmp(tb.reason, VDOG_SALVAGE_R_PRUNED) != 0 &&
+         strcmp(tb.reason, VDOG_SALVAGE_R_QUARANTINED) != 0)) {
+        return VDOG_OK; /* it is junk, not an intent: replay will remove it  */
+    }
+    *yes = 1u;
+    return VDOG_OK;
+}
+
 static int sal_emit_row(sal_t *S, sal_w_t *w, const char *clip_id)
 {
     char dir[VDOG_SD_PATH_MAX];
@@ -5328,6 +5395,21 @@ static int sal_emit_row(sal_t *S, sal_w_t *w, const char *clip_id)
     uint8_t ok = 0u;
     int rc;
 
+    /* [R14-1] A clip a tombstone owns gets NO row: replay is the only phase
+     * that may retire it, and it has not finished. Its capture_order stays
+     * claimed by the watermark (folded before the tombstone goes away) and
+     * the reservation line below carries it onward.                        */
+    {
+        uint8_t owned = 0u;
+
+        rc = sal_tomb_owns(S, clip_id, &owned);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (owned != 0u) {
+            return VDOG_OK;
+        }
+    }
     rc = sal_clip_dir(S, clip_id, dir, sizeof(dir));
     if (rc == VDOG_OK) {
         rc = sal_join(pay, sizeof(pay), dir, SAL_PAY_NAME);
@@ -6796,18 +6878,35 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                  * that had just succeeded.                                  */
                 S->sal->need_reconcile = 0u;
                 if (S->sal->tail_reconcile != 0u) {
-                    /* [R13-1] The refusal stopped a candidate BEFORE it
-                     * published, and the sweep was rewound to reconcile.
-                     * The truthful ledger is in place now: sweep the action
-                     * phase ONCE more so the paused candidate publishes and
-                     * journals on it. Published candidates answer from the
-                     * candidate table (no re-action, no re-charge); the
-                     * ledger is brand new and terminated, so its torn claim
-                     * retires with it.                                      */
+                    /* [R13-1] The refusal stopped work BEFORE it published,
+                     * and the phase was rewound to reconcile. The truthful
+                     * ledger is in place now, so hand the interrupted phase
+                     * BACK. [R14-1] Which phase that was matters:
+                     *   - an ACTION candidate stopped before its rename has
+                     *     to be swept again, and published candidates answer
+                     *     from the candidate table (no re-action, no
+                     *     re-charge);
+                     *   - the TOMBSTONE REPLAY owns intents the card already
+                     *     committed to. Replaying it is the ONLY thing that
+                     *     retires a pruned directory and lands its order
+                     *     reservation; resuming ACT instead left the
+                     *     directory standing, and the rebuild — which builds
+                     *     the catalog from the DISK — served the pruned clip
+                     *     back. The replay's own cursor still points at the
+                     *     tombstone that was refused (it advances only after
+                     *     a completed replay), so this is a continuation,
+                     *     not a restart; the harvest and action sweeps that
+                     *     follow re-derive everything else on the truthful
+                     *     ledger.
+                     * The ledger is brand new and terminated either way, so
+                     * its torn claim retires with it.                       */
                     S->sal->tail_reconcile = 0u;
                     S->sal->jp_torn = 0u;
                     S->jsize_valid = 0u;
-                    S->sal->phase = SAL_PH_ACT;
+                    S->sal->phase =
+                        (S->sal->resume_phase == SAL_PH_TOMBSTONES)
+                            ? SAL_PH_TOMBSTONES
+                            : SAL_PH_ACT;
                     S->sal->cursor = 0u;
                     S->sal->have_key = 0u;
                     break;
@@ -6897,9 +6996,18 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
         return;
     }
     /* [R13-1] "The torn tail was healed" is a fact about a truncation that
-     * committed, recorded by the catalog when the truncate went through —
-     * never a prediction made at classification time.                       */
-    if (S->cat != NULL && S->cat->tail_healed != 0u) {
+     * COMMITTED — never a prediction made at classification time.
+     * [R14-3] It must also be a fact about THIS pass. vdog_catalog_t keeps a
+     * sticky record of every heal it has ever performed, so copying that bit
+     * alone made a clean boot report a repair an earlier, unrelated
+     * vdog_catalog_journal_heal() (or an earlier pass) had done. The pass
+     * therefore signs for a heal it performed itself (pass_healed, which
+     * survives its own budget resumes) or one the catalog recorded DURING
+     * this pass (the instance bit was clean when the pass began).           */
+    if (S->sal != NULL && S->sal->pass_healed != 0u) {
+        rep->torn_tail_healed = 1u;
+    } else if (S->cat != NULL && S->cat->tail_healed != 0u &&
+               (S->sal == NULL || S->sal->heal_base == 0u)) {
         rep->torn_tail_healed = 1u;
     }
     /* [R13-1] A PASS THAT FINISHED OWES NO ERROR. An earlier call in this
@@ -7050,6 +7158,12 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->defer_failed = 0u; /* [R4-4] fresh queue, fresh ledger     */
         sal->swap_done = 0u;    /* [R5-2] no committed swap yet            */
         sal->journal_state = 0u; /* [R5-2] unknown until THIS pass probes   */
+        sal->resume_phase = SAL_PH_TOMBSTONES; /* [R14-1] nothing is
+                                                * interrupted yet           */
+        sal->pass_healed = 0u;   /* [R14-3] this pass has healed nothing    */
+        sal->heal_base = (cat != NULL) ? cat->tail_healed : 0u; /* [R14-3] a
+                                        * heal an earlier caller recorded is
+                                        * NOT this pass's work to report     */
         sal->rebuilt_ever = 0u;  /* [R5-2] fresh pass, fresh ledger         */
         sal->defer_cursor = 0u; /* [R5-2] the drain starts at the head     */
         sal->vf_active = 0u; /* [R3-2] no verifier progress to resume        */
