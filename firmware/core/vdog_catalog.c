@@ -2647,14 +2647,14 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
                 return rc;
             }
             /* [R13-1] The truncate to a certified boundary went through, so
-             * the fragment is gone from this handle's view of the file, and
-             * the torn line is counted. [R14-2] The REPORTING bit is NOT set
-             * here: the append still has to write, flush and CLOSE, and the
-             * production adapter syncs a writing handle during close — so the
-             * durability verdict does not exist yet. healed_now carries the
-             * fact to the end of the function, where a clean close is what
-             * earns torn_tail_healed (and a failed one earns nothing).      */
-            cat->metrics.torn_lines++;
+             * the fragment is gone from this handle's view of the file.
+             * [R14-2]/[R15-3] NOTHING about the heal is published here — not
+             * the instance bit, not metrics.torn_lines: the append still has
+             * to write, FLUSH and CLOSE, the production adapter syncs a
+             * writing handle during close and can fail at either step, and a
+             * counter the caller reports is a claim about the CARD.
+             * healed_now carries the fact to the end of the function, where
+             * flush AND close answering cleanly are what earn it.           */
             healed_now = 1u;
             base = cut;
         }
@@ -2704,7 +2704,12 @@ static int cat_append_line(vdog_catalog_t *cat, const char *line, size_t len)
         return crc; /* [R14-2] close failed: the heal is NOT claimed          */
     }
     if (healed_now != 0u) {
-        cat->tail_healed = 1u; /* durable: written, flushed AND closed       */
+        /* [R15-3] EVERY committed-heal result appears together, and only
+         * here: the line was written, vdog_sd_flush() answered for it and
+         * vdog_sd_close() answered for it. A refusal at either step returns
+         * above with tail_healed clear and torn_lines untouched.            */
+        cat->tail_healed = 1u;
+        cat->metrics.torn_lines++;
     }
     return VDOG_OK;
 }
@@ -2786,6 +2791,7 @@ int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
     uint32_t got = 0u;
     int rc;
     int crc;
+    int frc = VDOG_OK; /* [R15-3] the flush verdict of a mutated handle     */
 
     if (sd == NULL || cat == NULL || cat->sd != sd || out_healed == NULL) {
         return VDOG_ERR_INVALID_ARG;
@@ -2819,10 +2825,21 @@ int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
             }
             if (rc == VDOG_OK) {
                 did = 1u; /* the truncate the driver ANSWERED for — but see
-                           * [R14-2] below: the answer is not durable until
-                           * the handle is CLOSED, so nothing is claimed yet */
+                           * [R14-2]/[R15-3] below: the answer is not durable
+                           * until the handle is FLUSHED and CLOSED, so
+                           * nothing is claimed yet                          */
             }
         }
+    }
+    if (rc == VDOG_OK && did != 0u) {
+        /* [R15-3] plan §5.5 requires the flush AND the close to answer for a
+         * committed truncation, and the production adapter treats them as
+         * two separate driver steps that can each fail. A truncate lives in
+         * the handle until a sync lands it, so asking only the close let a
+         * scripted flush refusal walk out as VDOG_OK with a heal reported.
+         * Only a handle this call MUTATED owes the flush: a clean or absent
+         * tail is left exactly as it was, with no extra driver step.       */
+        frc = vdog_sd_flush(sd, &h);
     }
     crc = vdog_sd_close(sd, &h);
     if (rc != VDOG_OK) {
@@ -2833,12 +2850,15 @@ int vdog_catalog_journal_heal(vdog_sd_t *sd, vdog_catalog_t *cat,
      * writing handle there and can fail), and a heal the caller is told
      * about has to be a heal the CARD has. So a failing close returns its
      * error with NOTHING recorded: no instance bit, no out_healed.          */
+    if (frc != VDOG_OK) {
+        return frc; /* [R15-3] the flush refused: nothing is claimed        */
+    }
     if (crc != VDOG_OK) {
         return crc;
     }
     if (did != 0u) {
-        cat->tail_healed = 1u; /* [R13-1] committed AND durable: it may now
-                                * be REPORTED as healed                      */
+        cat->tail_healed = 1u; /* [R13-1] committed, FLUSHED and CLOSED: it
+                                * may now be REPORTED as healed              */
         cat->metrics.torn_lines++;
         *out_healed = 1u;
     }

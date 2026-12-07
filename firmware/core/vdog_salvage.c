@@ -3111,6 +3111,27 @@ static int sal_tomb_path(sal_t *S, const char *clip_id, char *out, size_t n)
 /* One durable append to the journal, creating it when the card has none.
  * The line arrives already sealed (CRC + '\n'), exactly as the live append
  * hands it over; nothing is trusted from a previous attempt.               */
+/* [R15-4] "Did THIS pass heal the tail?" is a question about the calls the
+ * pass made ITSELF. vdog_catalog_t's heal bit is sticky and shared by every
+ * caller of the instance, so inferring a heal from "the bit is set, and it
+ * was clear when the pass started" let a pass that PAUSED, while an unrelated
+ * catalog call healed the ledger, resume and sign for a repair it never
+ * performed. Each of the pass's own journal writes is bracketed with these
+ * two: a bit that flips across one of OUR calls is OUR fact, and it lands on
+ * the session, where it survives the pass's own budget resumes.            */
+static uint8_t sal_heal_before(const sal_t *S)
+{
+    return (S->sal != NULL && S->cat != NULL) ? S->cat->tail_healed : 0u;
+}
+
+static void sal_heal_note(sal_t *S, uint8_t before)
+{
+    if (S->sal != NULL && S->cat != NULL && before == 0u &&
+        S->cat->tail_healed != 0u) {
+        S->sal->pass_healed = 1u;
+    }
+}
+
 static int sal_journal_append(sal_t *S, const char *line)
 {
     /* [R2-3] the SAME checked append the live catalog uses: a previous
@@ -3139,7 +3160,12 @@ static int sal_journal_append(sal_t *S, const char *line)
             return sal_tail_pause(S); /* [R13-1] replace, then resume       */
         }
     }
-    rc = vdog_catalog_append_line(S->sd, S->cat, line, (size_t)len);
+    {
+        uint8_t hb = sal_heal_before(S); /* [R15-4] ours, or somebody else's */
+
+        rc = vdog_catalog_append_line(S->sd, S->cat, line, (size_t)len);
+        sal_heal_note(S, hb);
+    }
     if (sal_tail_refused(rc) != 0u) {
         return sal_tail_pause(S); /* [R13-1] reconcile, never a hard -114    */
     }
@@ -3818,7 +3844,13 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
             return sal_tail_pause(S); /* [R13-1] replace, then resume       */
         }
     }
-    rc = vdog_publish_recovered_clip(S->sd, S->cat, &job, &res);
+    {
+        uint8_t hb = sal_heal_before(S); /* [R15-4] the publish appends the
+                                          * row itself, so its heal is OURS */
+
+        rc = vdog_publish_recovered_clip(S->sd, S->cat, &job, &res);
+        sal_heal_note(S, hb);
+    }
     if (sal_tail_refused(rc) != 0u) {
         return sal_tail_pause(S); /* [R13-1] */
     }
@@ -3965,11 +3997,18 @@ static int sal_journal_facts(sal_t *S, const char *clip_id,
             return sal_tail_pause(S); /* [R13-1] replace, then resume       */
         }
     }
-    if (mf->recovered != 0u) {
-        rc = vdog_catalog_append_recovered(S->sd, S->cat, &final,
-                                           mf->total_bytes);
-    } else {
-        rc = vdog_catalog_append(S->sd, S->cat, &final, mf->total_bytes);
+    {
+        uint8_t hb = sal_heal_before(S); /* [R15-4] the facts row is written
+                                          * by THIS pass, so is any heal it
+                                          * performs on the way in          */
+
+        if (mf->recovered != 0u) {
+            rc = vdog_catalog_append_recovered(S->sd, S->cat, &final,
+                                               mf->total_bytes);
+        } else {
+            rc = vdog_catalog_append(S->sd, S->cat, &final, mf->total_bytes);
+        }
+        sal_heal_note(S, hb);
     }
     if (sal_tail_refused(rc) != 0u) {
         return sal_tail_pause(S); /* [R13-1] */
@@ -5384,7 +5423,8 @@ static int sal_tomb_owns(sal_t *S, const char *clip_id, uint8_t *yes)
     return VDOG_OK;
 }
 
-static int sal_emit_row(sal_t *S, sal_w_t *w, const char *clip_id)
+static int sal_emit_row(sal_t *S, sal_w_t *w, const char *clip_id,
+                        uint8_t *emitted)
 {
     char dir[VDOG_SD_PATH_MAX];
     char pay[VDOG_SD_PATH_MAX];
@@ -5395,6 +5435,10 @@ static int sal_emit_row(sal_t *S, sal_w_t *w, const char *clip_id)
     uint8_t ok = 0u;
     int rc;
 
+    *emitted = 0u; /* [R15-1] NOTHING below claims a row until sw_str seals
+                    * one. A skipped clip is not a published clip: counting
+                    * it as one is what let the replacement journal omit the
+                    * reservation for the very order that was skipped.      */
     /* [R14-1] A clip a tombstone owns gets NO row: replay is the only phase
      * that may retire it, and it has not finished. Its capture_order stays
      * claimed by the watermark (folded before the tombstone goes away) and
@@ -5460,7 +5504,12 @@ static int sal_emit_row(sal_t *S, sal_w_t *w, const char *clip_id)
         return VDOG_ERR_CAT_LINE_TOO_LONG;
     }
     sw_str(w, line); /* the builder seals the line WITH its terminator      */
-    return (w->err != VDOG_OK) ? w->err : VDOG_OK;
+    if (w->err != VDOG_OK) {
+        return w->err;
+    }
+    *emitted = 1u; /* [R15-1] a row really went into .tmp: only now is this
+                    * clip one of the published ones                         */
+    return VDOG_OK;
 }
 
 static int sal_sel_better(uint64_t o1, const char *n1, uint64_t o2,
@@ -5999,6 +6048,51 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
     return VDOG_OK;
 }
 
+/* [R6-2] A grant stop inside the rebuild is a PAUSE, never a failure: the
+ * rows completed so far are flushed, synced and CLOSED into .tmp, the cursor
+ * and the manifest watermark state are parked on the instance, and the caller
+ * gets VDOG_ERR_SALVAGE_BUDGET. The OLD journal stays authoritative until the
+ * swap. [R15-2] The candidate that was IN FLIGHT is parked with it: the grant
+ * already paid to SELECT it (a full listing pass plus its SAL_WIN), so a
+ * resume that paid to find it again could spend every equal grant on the same
+ * work and never finish — the selection checkpoint cannot tell "selected"
+ * apart from "emitted" unless the emission cursor says so.                 */
+static int sal_rb_park(sal_t *S, sal_w_t *w, const char *tmp,
+                       uint64_t prev_order, const char *prev_id,
+                       uint8_t have_manifest, uint64_t max_manifest,
+                       uint8_t pend_have, uint64_t pend_order,
+                       const char *pend_id)
+{
+    int prc = sw_finish(w); /* flush + sync + CLOSE the rows so far         */
+
+    if (prc != VDOG_OK) {
+        sal_mutate_close(S); /* [R7-4] no live ancestor                     */
+        (void)sal_remove_ok(S->sd, tmp);
+        if (S->sal != NULL) {
+            S->sal->rb_active = 0u;
+            S->sal->rb_pend_have = 0u;
+        }
+        return prc; /* a REAL card fault: a spent attempt                    */
+    }
+    if (S->sal != NULL) {
+        S->sal->rb_active = 1u;
+        S->sal->rb_order = prev_order;
+        (void)strncpy(S->sal->rb_id, prev_id, VDOG_SEG_ID_CHARS);
+        S->sal->rb_id[VDOG_SEG_ID_CHARS] = '\0';
+        S->sal->rb_haveman = have_manifest;
+        S->sal->rb_maxman = max_manifest;
+        S->sal->rb_pend_have = pend_have;
+        S->sal->rb_pend_order = pend_order;
+        if (pend_have != 0u) {
+            (void)strncpy(S->sal->rb_pend_id, pend_id, VDOG_SEG_ID_CHARS);
+            S->sal->rb_pend_id[VDOG_SEG_ID_CHARS] = '\0';
+        } else {
+            S->sal->rb_pend_id[0] = '\0';
+        }
+    }
+    return VDOG_ERR_SALVAGE_BUDGET;
+}
+
 static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
 {
     char clips[VDOG_SD_PATH_MAX];
@@ -6009,6 +6103,10 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
     char prev_id[VDOG_SEG_ID_CHARS + 1u];
     uint64_t max_manifest = 0ull;
     uint8_t have_manifest = 0u;
+    uint8_t pend_have = 0u; /* [R15-2] candidate in flight at the last pause */
+    uint64_t pend_order = 0ull;
+    char pend_id[VDOG_SEG_ID_CHARS + 1u];
+    uint8_t emitted = 0u;
     sal_w_t w;
     int rc;
 
@@ -6020,6 +6118,7 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         return VDOG_OK;
     }
     prev_id[0] = '\0';
+    pend_id[0] = '\0';
     rc = sal_root_rel(S, "clips", clips, sizeof(clips));
     if (rc != VDOG_OK) {
         return rc;
@@ -6070,8 +6169,22 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
             prev_id[sizeof(prev_id) - 1u] = '\0';
             max_manifest = S->sal->rb_maxman;
             have_manifest = S->sal->rb_haveman;
+            pend_have = S->sal->rb_pend_have;
+            pend_order = S->sal->rb_pend_order;
+            (void)strncpy(pend_id, S->sal->rb_pend_id, sizeof(pend_id) - 1u);
+            pend_id[sizeof(pend_id) - 1u] = '\0';
+            if (pend_have != 0u &&
+                !sal_after_prev(pend_order, pend_id, prev_order, prev_id)) {
+                /* [R15-2] a pending candidate that no longer sits AFTER the
+                 * parked cursor belongs to a different sweep: drop it and
+                 * let selection re-derive the truth rather than emit a row
+                 * the cursor has already passed.                            */
+                pend_have = 0u;
+                S->sal->rb_pend_have = 0u;
+            }
         } else {
             S->sal->rb_active = 0u; /* the .tmp vanished: rebuild anew     */
+            S->sal->rb_pend_have = 0u;
         }
     }
     /* [B2-3] build-and-sync the WHOLE replacement FIRST; the damaged
@@ -6103,6 +6216,12 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         prev_id[0] = '\0';
         max_manifest = 0ull;
         have_manifest = 0u;
+        pend_have = 0u; /* [R15-2] a NEW .tmp owes every row, in order     */
+        pend_order = 0ull;
+        pend_id[0] = '\0';
+        if (S->sal != NULL) {
+            S->sal->rb_pend_have = 0u;
+        }
         rc = sw_open(&w, S, tmp);
     }
     if (rc != VDOG_OK) {
@@ -6116,30 +6235,54 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         uint32_t k = 0u, i;
         uint8_t exhausted = 0u;
 
-        rc = sal_select_next(S, clips, prev_order, prev_id, &k, &exhausted);
-        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
-            /* [R6-2] a grant stop is a PAUSE: PARK the completed rows
-             * durably in .tmp, remember the cursor, return BUDGET.        */
-            int prc = sw_finish(&w); /* flush + sync + CLOSE               */
-
-            if (prc != VDOG_OK) {
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        if (pend_have != 0u) {
+            /* [R15-2] CONTINUE the candidate the grant already paid to
+             * SELECT. Re-running the listing to find it again spent an
+             * equal grant entirely on work already done, so the same clip
+             * was re-selected and its tombstone re-read forever and the
+             * .tmp never grew past its first rows. The guard above proved
+             * this candidate still sits AFTER the parked cursor, so it is
+             * emitted (or skipped) exactly once.                           */
+            emitted = 0u;
+            rc = sal_emit_row(S, &w, pend_id, &emitted);
+            if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+                return sal_rb_park(S, &w, tmp, prev_order, prev_id,
+                                   have_manifest, max_manifest, 1u,
+                                   pend_order, pend_id);
+            }
+            if (rc != VDOG_OK) {
+                sw_abort(&w);
+                sal_mutate_close(S); /* [R7-4] no live ancestor            */
                 (void)sal_remove_ok(S->sd, tmp);
                 if (S->sal != NULL) {
                     S->sal->rb_active = 0u;
+                    S->sal->rb_pend_have = 0u;
                 }
-                return prc; /* a REAL card fault: a spent attempt          */
+                return rc;
             }
+            pend_have = 0u;
             if (S->sal != NULL) {
-                S->sal->rb_active = 1u;
-                S->sal->rb_order = prev_order;
-                (void)strncpy(S->sal->rb_id, prev_id,
-                              sizeof(S->sal->rb_id) - 1u);
-                S->sal->rb_id[sizeof(S->sal->rb_id) - 1u] = '\0';
-                S->sal->rb_haveman = have_manifest;
-                S->sal->rb_maxman = max_manifest;
+                S->sal->rb_pend_have = 0u;
             }
-            return VDOG_ERR_SALVAGE_BUDGET;
+            (void)memcpy(prev_id, pend_id, sizeof(prev_id));
+            prev_order = pend_order;
+            if (emitted != 0u) {
+                ++S->rebuilt_rows; /* [R5-2] REAL progress this call        */
+                if (have_manifest == 0u || pend_order > max_manifest) {
+                    max_manifest = pend_order;
+                    have_manifest = 1u;
+                }
+            }
+            continue;
+        }
+        rc = sal_select_next(S, clips, prev_order, prev_id, &k, &exhausted);
+        if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+            /* [R6-2] a grant stop is a PAUSE: PARK the completed rows
+             * durably in .tmp, remember the cursor, return BUDGET. No
+             * candidate is in flight here, so none is parked as pending.   */
+            return sal_rb_park(S, &w, tmp, prev_order, prev_id,
+                               have_manifest, max_manifest, 0u, 0ull,
+                               pend_id);
         }
         if (rc != VDOG_OK) {
             sw_abort(&w);
@@ -6153,30 +6296,17 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
             break;
         }
         for (i = 0u; i < k; ++i) {
-            rc = sal_emit_row(S, &w, g_sel[i].name);
+            emitted = 0u;
+            rc = sal_emit_row(S, &w, g_sel[i].name, &emitted);
             if (rc == VDOG_ERR_SALVAGE_BUDGET) {
                 /* [R6-2] the row NOT yet in .tmp: the cursor stays at the
-                 * last COMPLETED row, so the resume re-emits exactly one. */
-                int prc = sw_finish(&w); /* PARK the emitted rows durably  */
-
-                if (prc != VDOG_OK) {
-                    sal_mutate_close(S); /* [R7-4] no live ancestor     */
-                    (void)sal_remove_ok(S->sd, tmp);
-                    if (S->sal != NULL) {
-                        S->sal->rb_active = 0u;
-                    }
-                    return prc; /* a REAL card fault: a spent attempt      */
-                }
-                if (S->sal != NULL) {
-                    S->sal->rb_active = 1u;
-                    S->sal->rb_order = prev_order;
-                    (void)strncpy(S->sal->rb_id, prev_id,
-                                  sizeof(S->sal->rb_id) - 1u);
-                    S->sal->rb_id[sizeof(S->sal->rb_id) - 1u] = '\0';
-                    S->sal->rb_haveman = have_manifest;
-                    S->sal->rb_maxman = max_manifest;
-                }
-                return VDOG_ERR_SALVAGE_BUDGET;
+                 * last COMPLETED row, so the resume re-emits exactly one.
+                 * [R15-2] THIS candidate is parked as pending with it, so
+                 * the resume CONTINUES it instead of paying a whole listing
+                 * pass to find it again.                                   */
+                return sal_rb_park(S, &w, tmp, prev_order, prev_id,
+                                   have_manifest, max_manifest, 1u,
+                                   g_sel[i].order, g_sel[i].name);
             }
             if (rc != VDOG_OK) {
                 sw_abort(&w);
@@ -6187,12 +6317,22 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
                 }
                 return rc;
             }
-            ++S->rebuilt_rows; /* [R5-2] REAL progress this call           */
             (void)memcpy(prev_id, g_sel[i].name, sizeof(prev_id));
             prev_order = g_sel[i].order;
-            if (have_manifest == 0u || g_sel[i].order > max_manifest) {
-                max_manifest = g_sel[i].order;
-                have_manifest = 1u;
+            if (emitted != 0u) {
+                /* [R15-1] ONLY a row that actually went into .tmp counts as
+                 * a published clip. A clip skipped here — tombstone-owned,
+                 * gone, or a manifest the card does not back — is NOT
+                 * published, and counting its capture_order here is what
+                 * let the replacement journal omit the durable reservation
+                 * for exactly that order. The cursor above DOES advance
+                 * past a processed candidate: selection owes it no second
+                 * visit, and re-selecting it would never emit it either.  */
+                ++S->rebuilt_rows; /* [R5-2] REAL progress this call       */
+                if (have_manifest == 0u || g_sel[i].order > max_manifest) {
+                    max_manifest = g_sel[i].order;
+                    have_manifest = 1u;
+                }
             }
         }
         if (exhausted != 0u) {
@@ -6997,17 +7137,14 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
     }
     /* [R13-1] "The torn tail was healed" is a fact about a truncation that
      * COMMITTED — never a prediction made at classification time.
-     * [R14-3] It must also be a fact about THIS pass. vdog_catalog_t keeps a
-     * sticky record of every heal it has ever performed, so copying that bit
-     * alone made a clean boot report a repair an earlier, unrelated
-     * vdog_catalog_journal_heal() (or an earlier pass) had done. The pass
-     * therefore signs for a heal it performed itself (pass_healed, which
-     * survives its own budget resumes) or one the catalog recorded DURING
-     * this pass (the instance bit was clean when the pass began).           */
+     * [R14-3]/[R15-4] It is ALSO a fact about THIS PASS and nothing else.
+     * pass_healed is set only across the catalog calls THIS pass made (the
+     * heal sal_journal_torn_prepay performs, and the bracketed journal
+     * writes), and it lives on the session, so it survives the pass's own
+     * budget resumes. The catalog instance's bit is sticky and SHARED: a
+     * pass that paused while an unrelated caller healed the ledger gets a
+     * better card and still reports 0, because it did not repair anything.  */
     if (S->sal != NULL && S->sal->pass_healed != 0u) {
-        rep->torn_tail_healed = 1u;
-    } else if (S->cat != NULL && S->cat->tail_healed != 0u &&
-               (S->sal == NULL || S->sal->heal_base == 0u)) {
         rep->torn_tail_healed = 1u;
     }
     /* [R13-1] A PASS THAT FINISHED OWES NO ERROR. An earlier call in this
@@ -7160,10 +7297,9 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->journal_state = 0u; /* [R5-2] unknown until THIS pass probes   */
         sal->resume_phase = SAL_PH_TOMBSTONES; /* [R14-1] nothing is
                                                 * interrupted yet           */
-        sal->pass_healed = 0u;   /* [R14-3] this pass has healed nothing    */
-        sal->heal_base = (cat != NULL) ? cat->tail_healed : 0u; /* [R14-3] a
-                                        * heal an earlier caller recorded is
-                                        * NOT this pass's work to report     */
+        sal->pass_healed = 0u;   /* [R14-3]/[R15-4] this pass has healed
+                                  * nothing, and only its own calls may say
+                                  * otherwise                                */
         sal->rebuilt_ever = 0u;  /* [R5-2] fresh pass, fresh ledger         */
         sal->defer_cursor = 0u; /* [R5-2] the drain starts at the head     */
         sal->vf_active = 0u; /* [R3-2] no verifier progress to resume        */
@@ -7182,6 +7318,10 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->rb_id[0] = '\0';
         sal->rb_haveman = 0u;
         sal->rb_maxman = 0ull;
+        sal->rb_pend_have = 0u; /* [R15-2] a fresh boot selects from 0 and
+                                 * owes every row, so nothing is in flight  */
+        sal->rb_pend_order = 0ull;
+        sal->rb_pend_id[0] = '\0';
         sal_park_release(sal); /* [R9-4] close MY parked handles too: the
                                 * flags below are cleared, so nothing else
                                 * on this instance could ever reach them  */

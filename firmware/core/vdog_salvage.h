@@ -223,6 +223,13 @@ typedef struct {
     char     rb_id[VDOG_SD_NAME_MAX];
     uint8_t  rb_haveman;  /* [R6-2] manifest watermark state of .tmp      */
     uint64_t rb_maxman;
+    uint8_t  rb_pend_have; /* [R15-2] a selected candidate is IN FLIGHT: its
+                            * row is neither in .tmp nor skipped, and the
+                            * grant already PAID to select it, so a resume
+                            * continues THAT candidate instead of paying to
+                            * find it again                                  */
+    uint64_t rb_pend_order;
+    char     rb_pend_id[VDOG_SD_NAME_MAX];
     uint8_t  pg_open;     /* [R6-7] open dir cursor for sweep paging      */
     vdog_sd_dir_t pg_d;
     char     pg_dir[VDOG_SD_PATH_MAX];
@@ -389,12 +396,13 @@ typedef struct {
      * THIS and never from the catalog's sticky record alone: vdog_catalog_t
      * remembers every heal it ever committed, so a direct
      * vdog_catalog_journal_heal() by an earlier caller used to make every
-     * later boot report a repair it had not performed.                     */
+     * later boot report a repair it had not performed. [R15-4] It is set ONLY
+     * across a catalog call THIS pass made (sal_heal_before/sal_heal_note
+     * bracket every journal write of the pass, and the heal
+     * sal_journal_torn_prepay performs sets it directly), so a pass that
+     * paused while an unrelated caller healed the ledger still reports 0: the
+     * card got better, the pass did not do it.                             */
     uint8_t  pass_healed;
-    /* [R14-3] The catalog's heal record as it stood when THIS pass began. A
-     * bit already set at pass start belongs to somebody else's call, so the
-     * pass may not sign for it; a bit that appears during the pass may.    */
-    uint8_t  heal_base;
     uint8_t  busy;                   /* one pass at a time (re-entrance)     */
     uint8_t  dry_run;                /* the cfg->dry_run this session runs   */
 } vdog_salvage_t;

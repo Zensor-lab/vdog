@@ -40,6 +40,24 @@ static vdog_salvage_report_t R;
 static vdog_salvage_t s_sal_shared;
 #define sal s_sal_shared /* 8 KB+ out record: file scope, never stack */
 
+/* A second, FOREIGN pass instance: vdog_salvage_t holds no media buffer
+ * (all scan tables are file-statics - the very corruption vector [R8-4]
+ * is about), so a second instance is small and legal. Declared up here
+ * because the ESP build folds every SPARE instance onto it: the target app
+ * is COMPILE-AND-LINK ONLY [M6] and dram0_0_seg cannot hold the copies.  */
+static vdog_salvage_t s_sal_foreign;
+
+/* [R11-2b] The same rule for the two cases that drive a session of their
+ * own: on the host they must be DISTINCT instances, but the target app is
+ * COMPILE-AND-LINK ONLY [M6] and dram0_0_seg has no room for the copies,
+ * so there they alias the foreign instance. Nothing runs on target, both
+ * are reached only through &-of, so the alias is exactly the type-and-link
+ * check the target build is.                                             */
+#ifdef ESP_PLATFORM
+#define SAL s_sal_foreign
+#define salB s_sal_foreign
+#endif
+
 static void sal_cfg(vdog_salvage_cfg_t *cfg)
 {
     vdog_salvage_cfg_default(cfg);
@@ -4660,7 +4678,9 @@ void test_sal_r2_archive_only_card_rebuilds_reserve(void)
  * mount — no phase sequence may reach FINISH on a lying ledger.          */
 void test_sal_r2_failed_rebuild_never_mounts(void)
 {
+#ifndef ESP_PLATFORM /* [R11-2b] the target folds it onto s_sal_foreign */
     static vdog_salvage_t SAL;
+#endif
     vdog_salvage_cfg_t cfg;
     vdog_salvage_report_t REP;
     vdog_catalog_t cat;
@@ -8717,11 +8737,6 @@ void test_sal_r8_starved_listing_advances_forward(void)
     }
 }
 
-/* A second, FOREIGN pass instance: vdog_salvage_t holds no media buffer
- * (all scan tables are file-statics - the very corruption vector [R8-4]
- * is about), so a second instance is small and legal.                    */
-static vdog_salvage_t s_sal_foreign;
-
 /* [R11-2b] Spare pass instances for the multi-session R11 cases. A pass is
  * 1.7 KB (every scan table is a file-static), yet the embedded test app is
  * COMPILE-AND-LINK ONLY [M6] and dram0_0_seg cannot hold two more, so the
@@ -9355,7 +9370,9 @@ void test_sal_r9_selection_reserve_boundary(void)
  * repair, and the fake's ancestor-rule counter must stay at zero.      */
 void test_sal_r9_abandoned_session_releases_park(void)
 {
-    static vdog_salvage_t salB; /* own instance: a DISTINCT session       */
+#ifndef ESP_PLATFORM /* [R11-2b] the target folds it onto s_sal_foreign */
+    static vdog_salvage_t salB; /* own instance: a DISTINCT session     */
+#endif
     vdog_salvage_cfg_t cfgA, cfgB;
     vdog_catalog_t cat;
     vdog_catalog_t catB;
@@ -13444,4 +13461,656 @@ void test_sal_r14_a_boot_reports_only_its_own_heal(void)
                                         "a heal the pass performed survives "
                                         "its own resumes [R14-3]");
     }
+}
+
+/* ======================================================================
+ * [R15-1] + [R15-2] The replacement journal owes the order of EVERY clip it
+ * did not publish, and a starved grant may not re-pay for a candidate it
+ * already selected.
+ *
+ * Round 14 taught the rebuild to skip a clip a valid tombstone owns
+ * (sal_tomb_owns), because replay — not the rebuild — retires an intent.
+ * The rebuild counted that SKIPPED clip as a published row anyway: its
+ * capture_order folded into the watermark state and the finalizer decided
+ * "a row already carries this order", so it wrote no `op:"reserve"` line.
+ * The only record of the burned order was the tombstone that had just owned
+ * the clip, and the replacement journal is the ledger the boot runs on from
+ * the instant the swap lands. Interrupt the pass there — the swap committed,
+ * the tombstone replay has not started — and the live catalog.jsonl holds
+ * the surviving clip's row and NO reservation: a pass that died at that
+ * point, or an intent lost with the card, hands a burned capture_order out
+ * twice. The order now reaches the replacement only through rows that
+ * actually went into .tmp, so the finalizer's reserve covers it.
+ *
+ * The same pause exposed a second interrupted-path flaw. When the grant ran
+ * out INSIDE the tombstone verification of a selected candidate, the cursor
+ * parked at the last row that reached .tmp — but the grant had already paid
+ * a full listing pass to SELECT that candidate, so every equal grant paid
+ * the listing again to find the same clip and re-read its tombstone: the
+ * pass could spend grant after grant without the rebuild advancing (the
+ * Reviewer measured 14 consecutive 580-unit calls on one 246-byte .tmp).
+ * The in-flight candidate is parked with the cursor now, so a resume
+ * CONTINUES it instead of re-buying its selection.
+ *
+ * HONEST TIER - measured on a pristine f86fb1f4 tree (no shim, no new field
+ * named): leg 1 — the swapped-in ledger reserving the SKIPPED order before
+ * the replay has touched anything — is the baseline discriminator; leg 2 —
+ * equal grants over a rebuild paused inside a candidate's verification
+ * converge instead of re-paying the selection — is the Reviewer's shape;
+ * leg 3, a fresh cursor cannot hand the burned order out, is the
+ * consequence both protect.                                           */
+/* Every driver call the fake has answered, all classes: the honest price
+ * of one resume, which is what a parked candidate is meant to save.      */
+static unsigned r15_total_calls(void)
+{
+    unsigned i;
+    unsigned n = 0u;
+
+    for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+        n += FFS_calls[i];
+    }
+    return n;
+}
+
+static uint8_t r15_tomb_alive(const char *clip_id)
+{
+    char path[FFS_PATH_MAX + 80u];
+
+    (void)snprintf(path, sizeof(path), "%s%s/%s.json", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_TOMB_REL, clip_id);
+    return (ffs_find(path) != NULL) ? 1u : 0u;
+}
+
+/* The card of the Reviewer's repro: TWO finalized clips whose rows are
+ * committed, a VALID "pruned" intent over the NEWER one at its actual
+ * capture_order, and an unterminated tail too big for any bounded heal to
+ * certify — the shape whose reconcile replaces the ledger.              */
+static void r15_pruned_card_n(vdog_catalog_t *cat, char ids[8][64],
+                              uint64_t orders[8], unsigned nclip)
+{
+    char jd[FFS_PATH_MAX + 40u];
+    char needle[64];
+    unsigned rows;
+    unsigned k;
+
+    pub_up_card(cat);
+    r8_publish_n(cat, nclip); /* finalized clips, all journalled           */
+    rows = r14_clip_rows(ids, orders);
+    (void)snprintf(needle, sizeof(needle), "the card committed %u rows",
+                   nclip);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(nclip, rows, needle);
+    TEST_ASSERT_TRUE_MESSAGE(orders[nclip - 1u] > orders[0],
+                             "the last row is the NEWER clip");
+    r3_tomb_dir_up(); /* the intent directory the replay must retire       */
+    r3_seed_tomb_reason(ids[nclip - 1u], orders[nclip - 1u], "pruned");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(ids[nclip - 1u]),
+                                    "the pruned intent is on the card");
+    (void)r14_tear_from_order(orders[nclip - 1u], 131072u);
+    TEST_ASSERT_TRUE_MESSAGE(r14_journal_bytes() > VDOG_CATALOG_TAIL_SCAN_MAX,
+                             "no bounded heal can certify this tail");
+    if (nclip >= 7u) {
+        /* [R15-2] the two costs the Reviewer's stall was made of:
+         *  - junk siblings: no row, no watermark, but every SELECTION pass
+         *    has to walk them, so a resume that re-runs the listing pays
+         *    for the whole directory again;
+         *  - a VALID intent over each middle clip: the rebuild may not skip
+         *    or publish a candidate until that tombstone has been listed,
+         *    read and hashed, so the verification is the expensive step a
+         *    grant dies inside.                                            */
+        for (k = 0u; k < 20u; ++k) {
+            (void)snprintf(jd, sizeof(jd), "%s%sjunk-%02u", PUB_ROOT_PREFIX,
+                           PUB_CLIPS_PREFIX, k);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, ffs_seed_dir(jd),
+                                          "a junk sibling is on the card");
+        }
+        for (k = 1u; k + 1u < nclip; ++k) {
+            r3_seed_tomb_reason(ids[k], orders[k], "pruned");
+            (void)snprintf(needle, sizeof(needle), "intent %u is on the card",
+                           k);
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r15_tomb_alive(ids[k]),
+                                            needle);
+        }
+    }
+}
+
+static void r15_pruned_card(vdog_catalog_t *cat, char ids[8][64],
+                            uint64_t orders[8])
+{
+    r15_pruned_card_n(cat, ids, orders, 2u);
+}
+
+/* The doubling schedule the pinned convergence case uses, with the LAST
+ * call's grant chosen by the caller: the same session, the same prefix,
+ * one interrupted call.                                                   */
+static int r15_run_prefix(vdog_catalog_t *cat, unsigned pre, uint64_t base,
+                          uint64_t final_g)
+{
+    unsigned i;
+    int rc = VDOG_ERR_SALVAGE_BUDGET;
+
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    for (i = 0u; i < pre; ++i) {
+        rc = r6_boot_b(cat, base << i);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            return rc;
+        }
+    }
+    return r6_boot_b(cat, final_g);
+}
+
+/* Finds the funding that leaves the pass PAUSED in one particular place,
+ * the way the Reviewer reached theirs: fix the doubling schedule, find the
+ * call whose grant first produces the state, then bisect THAT call's grant
+ * down to the minimum that still produces it. `want_swap` picks the state:
+ * the replacement committed with the replay still owed, or a rebuild .tmp
+ * in flight with the swap still ahead. Leaves the session AT that state.  */
+static uint8_t r15_find_state(vdog_catalog_t *cat, char ids[8][64],
+                              uint64_t orders[8], unsigned *pre_out,
+                              uint64_t *grant_out, uint8_t want_swap,
+                              unsigned nclip, unsigned *calls_out, int *rc_out)
+{
+    const uint64_t base = 1000000ull;
+    uint64_t hi_g = 0ull;
+    uint64_t lo_g = 0ull;
+    unsigned pre = 0u;
+    unsigned calls;
+    uint8_t hit = 0u;
+    int rc = VDOG_ERR_SALVAGE_BUDGET;
+
+    r15_pruned_card_n(cat, ids, orders, nclip);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    for (calls = 0u; calls < 24u; ++calls) {
+        rc = r6_boot_b(cat, base << calls);
+        if (sal.swap_done != 0u) {
+            hi_g = base << calls;
+            pre = calls;
+            break;
+        }
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            return 0u;
+        }
+    }
+    if (hi_g == 0ull) {
+        return 0u;
+    }
+    /* The minimal grant whose call COMMITS the replacement: the true
+     * threshold, found by bisection on a fixed prefix schedule.           */
+    while ((hi_g - lo_g) > 1ull) {
+        uint64_t probe = lo_g + ((hi_g - lo_g) / 2ull);
+
+        r15_pruned_card_n(cat, ids, orders, nclip);
+        rc = r15_run_prefix(cat, pre, base, probe);
+        hit = sal.swap_done;
+        if (hit != 0u) {
+            hi_g = probe;
+        } else {
+            lo_g = probe;
+        }
+    }
+    if (want_swap == 0u) {
+        uint64_t gap;
+        uint64_t step;
+        uint64_t probe;
+
+        /* The .tmp-in-flight state sits just BELOW that threshold: a grant
+         * that reaches the rebuild but not its last row. Take the top of
+         * that band — the grant that funded every step it could and still
+         * stopped before the swap — because the claim under test is about
+         * equal grants that CAN fund the pending step.                    */
+        gap = hi_g / 40ull;
+        if (gap == 0ull) {
+            gap = 1ull;
+        }
+        hit = 0u;
+        for (probe = hi_g - gap; probe >= gap; probe -= gap) {
+            r15_pruned_card_n(cat, ids, orders, nclip);
+            rc = r15_run_prefix(cat, pre, base, probe);
+            if (sal.swap_done == 0u && sal.rb_active != 0u) {
+                hi_g = probe;
+                hit = 1u;
+                break;
+            }
+        }
+        if (hit == 0u) {
+            return 0u;
+        }
+        step = gap / 10ull;
+        if (step == 0ull) {
+            step = 1ull;
+        }
+        for (; step >= 1ull; step /= 10ull) {
+            for (;;) {
+                probe = hi_g + step;
+                r15_pruned_card_n(cat, ids, orders, nclip);
+                rc = r15_run_prefix(cat, pre, base, probe);
+                if (!(sal.swap_done == 0u && sal.rb_active != 0u)) {
+                    break;
+                }
+                hi_g = probe;
+            }
+        }
+    }
+    r15_pruned_card_n(cat, ids, orders, nclip);
+    rc = r15_run_prefix(cat, pre, base, hi_g);
+    *pre_out = pre;
+    *grant_out = hi_g;
+    *calls_out = calls;
+    *rc_out = rc;
+    if (want_swap != 0u) {
+        return (uint8_t)((sal.swap_done != 0u &&
+                          r15_tomb_alive(ids[nclip - 1u]) != 0u) ? 1u
+                                                      : 0u);
+    }
+    return (uint8_t)((sal.swap_done == 0u && sal.rb_active != 0u) ? 1u : 0u);
+}
+
+void test_sal_r15_replacement_journal_owes_the_skipped_orders_reservation(void)
+{
+    vdog_catalog_t cat;
+    char ids[8][64];
+    uint64_t orders[8];
+    char needle[FFS_PATH_MAX]; /* "clip_id":"<64>" must fit without a
+                                * -Werror=format-truncation at the xtensa
+                                * gate, which is stricter than the host     */
+    char m[320];
+    uint64_t hi;
+    uint64_t g = 0ull;
+    unsigned pre = 0u;
+    unsigned calls = 0u;
+    uint8_t got;
+    int rc = VDOG_OK;
+
+    /* ---- leg 1: the replacement is LIVE and the replay is owed.        */
+    r15_pruned_card(&cat, ids, orders);
+    hi = orders[1];
+    got = r15_find_state(&cat, ids, orders, &pre, &g, 1u, 2u, &calls, &rc);
+    (void)snprintf(m, sizeof(m),
+                   "[R15-1] paused after %u prefix calls at grant %llu: rc=%d "
+                   "swapped=%u phase=%u tombstone=%u ledger=%llu B",
+                   pre, (unsigned long long)g, rc, (unsigned)sal.swap_done,
+                   (unsigned)sal.phase, (unsigned)r15_tomb_alive(ids[1]),
+                   (unsigned long long)r14_journal_bytes());
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, got, m);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, (uint32_t)sal.phase,
+                                     "the replay is what the grant "
+                                     "interrupted [R15-1]");
+
+    /* THE PIN: the ledger the boot now runs on holds the surviving clip's
+     * row, no row for the clip the intent owns, and the DURABLE
+     * reservation for the order that was skipped — before replay has done
+     * anything at all.                                                   */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r13_count("\"op\":\"clip\""),
+                                   "the replacement holds the surviving row");
+    (void)snprintf(needle, sizeof(needle), "\"clip_id\":\"%s\"", ids[1]);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r13_count(needle),
+                                   "a clip the intent owns gets no row");
+    TEST_ASSERT_TRUE_MESSAGE(r13_count("\"op\":\"reserve\"") >= 1u,
+                             "the swapped-in journal reserves the order the "
+                             "rebuild refused to publish [R15-1]");
+    (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                   (unsigned long long)hi);
+    TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
+                             "and it reserves the SKIPPED order, not the "
+                             "surviving one [R15-1]");
+    TEST_ASSERT_TRUE_MESSAGE(r13_count("\"capture_order\":") >= 2u,
+                             "the surviving row cannot stand in for the "
+                             "reservation [R15-1]");
+
+    /* ---- leg 2: a rebuild paused INSIDE a candidate's tombstone
+     * verification, hammered with the equal grant that stopped it. The
+     * Reviewer's stall re-paid the selection every call, so the .tmp never
+     * advanced; equal grants must carry the rebuild home. The card here
+     * carries enough rows that a grant really does run out mid-emission.  */
+    {
+        char ids2[8][64];
+        uint64_t ord2[8];
+        unsigned total = 0u;
+        uint64_t g2 = 0ull;
+        unsigned t = 6u; /* the tombstone owns the NEWEST of the seven     */
+
+        got = r15_find_state(&cat, ids2, ord2, &pre, &g, 0u, 7u, &calls, &rc);
+        (void)snprintf(m, sizeof(m),
+                       "[R15-2] rebuild in flight after %u prefix calls at "
+                       "grant %llu: rc=%d tmp=%u swapped=%u ledger=%llu B",
+                       pre, (unsigned long long)g, rc, (unsigned)sal.rb_active,
+                       (unsigned)sal.swap_done,
+                       (unsigned long long)r14_journal_bytes());
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, got, m);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                      "the equal grant is what stopped it");
+
+        /* THE HAMMERING: the Reviewer's shape — the equal grant is NOT the
+         * one that stopped it but a smaller one, a grant that cannot fund a
+         * listing pass AND the pending step together. A resume that
+         * re-pays the selection spends every grant on work it already
+         * bought; a resume that CONTINUES the candidate it already selected
+         * gets the replacement committed. MEASURED on this card: 40 calls
+         * here land the swap for 646 driver calls at HEAD; on a pristine
+         * f86fb1f tree the same 40 calls burn 3040 driver calls (~76 per
+         * grant, the whole clips listing each time) and the swap never
+         * lands. Both halves are pinned: the progress and the price.     */
+        g2 = g / 8ull;
+        TEST_ASSERT_TRUE_MESSAGE(g2 >= 400ull, "the hammering grant is the "
+                                 "starved one, not a generous one");
+        total = r15_total_calls();
+        for (calls = 0u; calls < 40u; ++calls) {
+            rc = r6_boot_b(&cat, g2);
+            if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+                break;
+            }
+        }
+        total = r15_total_calls() - total;
+        (void)snprintf(m, sizeof(m),
+                       "[R15-2] 40 equal %llu-unit grants (from a grant-"
+                       "%llu pause): rc=%d calls=%u swapped=%u tmp=%u "
+                       "driver_calls=%u ledger=%llu B",
+                       (unsigned long long)g2, (unsigned long long)g, rc,
+                       calls, (unsigned)sal.swap_done,
+                       (unsigned)sal.rb_active, total,
+                       (unsigned long long)r14_journal_bytes());
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.swap_done,
+                                        "equal grants get the replacement "
+                                        "COMMITTED: the resume continues the "
+                                        "candidate it already selected "
+                                        "[R15-2]");
+        TEST_ASSERT_TRUE_MESSAGE(total <= 1500u,
+                                 "and the 40 grants do not re-pay a whole "
+                                 "clips listing each time [R15-2]");
+
+        /* An honest grant finishes what the starved ones advanced; the pass
+         * still owns its own convergence, and the ledger says so.         */
+        for (calls = 0u; calls < 24u; ++calls) {
+            rc = r6_boot_b(&cat, 1000000ull);
+            if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+                break;
+            }
+        }
+        (void)snprintf(m, sizeof(m),
+                       "[R15-2] honest grant: rc=%d calls=%u mount=%u "
+                       "rebuilt=%u rows=%u newest=%u ledger=%llu B",
+                       rc, calls, (unsigned)R.mount_allowed,
+                       (unsigned)R.catalog_rebuilt,
+                       r13_count("\"op\":\"clip\""),
+                       (unsigned)r15_tomb_alive(ids2[t]),
+                       (unsigned long long)r14_journal_bytes());
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.catalog_rebuilt, m);
+        /* The card the sweep was built on carries a VALID intent over every
+         * clip but the oldest, so the rebuild owed exactly ONE row — and a
+         * durable claim on the orders it refused to publish. A reservation
+         * is a WATERMARK, not a per-order ticket: the ledger owes the
+         * highest order the card lost, and leg 3 pins what that buys.     */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r13_count("\"op\":\"clip\""), m);
+        TEST_ASSERT_TRUE_MESSAGE(r13_count("\"op\":\"reserve\"") >= 1u,
+                                 "the refused orders are reserved [R15-1]");
+        TEST_ASSERT_TRUE_MESSAGE(r13_count("\"capture_order\":") >= 2u,
+                                 "the survivor's row is not the only order "
+                                 "the ledger knows [R15-1]");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, r15_tomb_alive(ids2[t]),
+                                        "the replay retired the intent");
+
+        /* ---- leg 3: the consequence both halves protect — the order the
+         * card lost is BURNED, so a fresh cursor hands something strictly
+         * higher.                                                        */
+        {
+            vdog_catalog_t fresh;
+            uint64_t handed = 0ull;
+
+            memset(&fresh, 0, sizeof(fresh));
+            rc = vdog_catalog_init(&fresh, seg_sd(), PUB_ROOT_PREFIX);
+            (void)snprintf(m, sizeof(m), "[R15-1] fresh init rc=%d", rc);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+            rc = vdog_catalog_reserve_order(&fresh, &handed);
+            (void)snprintf(m, sizeof(m),
+                           "[R15-1] burned order %llu (survivor %llu): a "
+                           "fresh cursor handed %llu (rc=%d)",
+                           (unsigned long long)ord2[t],
+                           (unsigned long long)ord2[0],
+                           (unsigned long long)handed, rc);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+            TEST_ASSERT_TRUE_MESSAGE(handed > ord2[t], m);
+        }
+    }
+}
+
+/* ======================================================================
+ * [R15-3] A heal is a durability verdict, and the two journal doors must
+ * ask the same question of it.
+ *
+ * Round 14 moved vdog_catalog_journal_heal()'s claim behind the close, and
+ * cat_append_line()'s instance bit behind its own clean close. Two halves
+ * of plan §5.5's "flush AND close answer for it" were still missing:
+ *   - the direct door never called vdog_sd_flush() at all. A truncate lives
+ *     in the handle until a sync lands it, so a card that refuses the flush
+ *     answered nothing about the truncation — and the call came back
+ *     VDOG_OK with out_healed == 1 and the instance bit set;
+ *   - the append door incremented metrics.torn_lines at the truncate, before
+ *     its flush and close had answered, so a refused close left the caller
+ *     with tail_healed clear and a torn line ALREADY counted.
+ * Both doors now publish every committed-heal result — the instance bit,
+ * metrics.torn_lines and *out_healed — together, and only after both the
+ * flush and the close have answered.
+ *
+ * HONEST TIER - BASELINE DISCRIMINATOR (measured on a pristine f86fb1f4
+ * tree): leg (a) is RED there because the flush the parent never asks for is
+ * what the refusal targets (the call returns VDOG_OK claiming a heal); legs
+ * (c)/(d) are RED there because torn_lines was already incremented when the
+ * close refused. The clean-answer legs are GREEN at both: they keep the
+ * refusals honest about the CLAIM, not about the truncate.                */
+void test_sal_r15_both_journal_doors_need_flush_and_close(void)
+{
+    vdog_catalog_t cat;
+    char line[VDOG_CATALOG_LINE_MAX + 2u];
+    uint8_t healed = 9u;
+    unsigned syncs;
+    unsigned closes;
+    unsigned tl;
+    int rc;
+
+    pub_up_card(&cat);
+
+    /* ---- (a) the DIRECT door with its flush refused.                    */
+    (void)r13_torn_extend(300u); /* a tail a bounded heal CAN certify      */
+    tl = cat.metrics.torn_lines;
+    syncs = ffs_call_count(FFS_OP_SYNC);
+    FFS_fail_at[FFS_OP_SYNC] = (int)(syncs + 1u);
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_journal_heal(seg_sd(), &cat, &healed);
+    FFS_fail_at[FFS_OP_SYNC] = 0;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a heal whose flush was refused is NOT a "
+                                  "success [R15-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, healed,
+                                    "and it hands back no heal flag [R15-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "nor records one on the instance "
+                                    "[R15-3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(tl, cat.metrics.torn_lines,
+                                   "the counter the caller reports is "
+                                   "untouched [R15-3]");
+    TEST_ASSERT_TRUE_MESSAGE(ffs_call_count(FFS_OP_SYNC) > syncs,
+                             "the refusal was aimed at a real flush");
+
+    /* ---- (b) the SAME door again over a torn tail, now that the flush
+     * answers: the truncate was always possible, so (a) can only have
+     * been about the claim.                                               */
+    r14_hand_back_journal(); /* a refused step may leave the node held      */
+    (void)r13_torn_extend(300u);
+    tl = cat.metrics.torn_lines;
+    healed = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_journal_heal(seg_sd(), &cat,
+                                                             &healed));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, healed, "a durable heal is reported");
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.tail_healed);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(tl + 1u, cat.metrics.torn_lines,
+                                   "the committed heal is counted ONCE");
+
+    /* ---- (c) the APPEND door with its close refused: the instance bit
+     * AND the torn-line counter stay where they were.                     */
+    r14_hand_back_journal();
+    memset(&cat.tail_healed, 0, sizeof(cat.tail_healed));
+    (void)r13_torn_extend(300u);
+    tl = cat.metrics.torn_lines;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(811ull, line,
+                                                             sizeof(line)));
+    closes = ffs_call_count(FFS_OP_CLOSE);
+    FFS_fail_at[FFS_OP_CLOSE] = (int)(closes + 1u);
+    FFS_fail_rc[FFS_OP_CLOSE] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_append_line(seg_sd(), &cat, line, strlen(line));
+    FFS_fail_at[FFS_OP_CLOSE] = 0;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the append reports the refused close");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "an append that never closed claims no "
+                                    "heal [R14-2]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(tl, cat.metrics.torn_lines,
+                                   "and counts no torn line [R15-3]");
+    TEST_ASSERT_TRUE_MESSAGE(ffs_call_count(FFS_OP_CLOSE) > closes,
+                             "the refusal landed in the append's close");
+
+    /* ---- (d) the APPEND door with its FLUSH refused: same answer, one
+     * step earlier.                                                       */
+    r14_hand_back_journal();
+    memset(&cat.tail_healed, 0, sizeof(cat.tail_healed));
+    (void)r13_torn_extend(300u);
+    tl = cat.metrics.torn_lines;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(812ull, line,
+                                                             sizeof(line)));
+    syncs = ffs_call_count(FFS_OP_SYNC);
+    FFS_fail_at[FFS_OP_SYNC] = (int)(syncs + 1u);
+    FFS_fail_rc[FFS_OP_SYNC] = VDOG_SD_DRV_DENIED;
+    rc = vdog_catalog_append_line(seg_sd(), &cat, line, strlen(line));
+    FFS_fail_at[FFS_OP_SYNC] = 0;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "the append reports the refused flush "
+                                  "[R15-3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "no heal claimed for bytes the card "
+                                    "refused [R15-3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(tl, cat.metrics.torn_lines,
+                                   "and no torn line counted [R15-3]");
+    TEST_ASSERT_TRUE_MESSAGE(ffs_call_count(FFS_OP_SYNC) > syncs,
+                             "the refusal landed in the append's flush");
+
+    /* ---- (e) asked again over a torn tail with both steps answering, the
+     * append heals AND says so: what reddened (a)/(c)/(d) was the claim.  */
+    r14_hand_back_journal();
+    memset(&cat.tail_healed, 0, sizeof(cat.tail_healed));
+    (void)r13_torn_extend(300u);
+    tl = cat.metrics.torn_lines;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_reserve_line(813ull, line,
+                                                             sizeof(line)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_append_line(seg_sd(), &cat,
+                                                            line,
+                                                            strlen(line)));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, cat.tail_healed,
+                                    "a committed, flushed, closed heal IS "
+                                    "claimed");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(tl + 1u, cat.metrics.torn_lines,
+                                   "and is counted once, when it is real");
+}
+
+/* ======================================================================
+ * [R15-4] "This boot healed the torn tail" is a fact about THIS pass.
+ *
+ * Round 14 stopped a fresh boot from reporting a repair an earlier caller
+ * had made, by comparing the catalog instance's sticky heal bit against the
+ * value it held when the pass began. The inference was still wrong for one
+ * shape: a pass PAUSES on its grant, an unrelated vdog_catalog_journal_heal()
+ * (or any append that heals) runs while it is paused, and the pass resumes
+ * and completes. The bit had appeared DURING the pass, so the report said
+ * torn_tail_healed == 1 for a truncation the pass had never asked for.
+ *
+ * The pass now signs only for a heal that appeared across a catalog call IT
+ * made — the prepay in front of its own journal writes, and the bracketed
+ * append/publish steps — recorded on the session so it survives that pass's
+ * own budget resumes, and cleared on a fresh boot.
+ *
+ * HONEST TIER - BASELINE DISCRIMINATOR: leg (a) is RED at f86fb1f4 (that
+ * boot reports 1 for the repair it never performed) and GREEN here. Leg (b)
+ * — a pass that DOES heal the tail itself, across its own pause, still
+ * reports 1 — is GREEN at both, and pins the half of the rule that must not
+ * be lost.                                                                */
+void test_sal_r15_a_paused_pass_claims_no_elsewhere_heal(void)
+{
+    vdog_catalog_t cat;
+    uint8_t healed = 9u;
+    char m[220];
+    unsigned calls;
+    uint64_t grant;
+    int rc;
+
+    /* ---- (a) the pass is paused; somebody ELSE heals the ledger; the
+     * pass resumes and completes. It mounted a better card — it did not
+     * make it better.                                                     */
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 1u); /* one published clip: nothing left to recover */
+    (void)r13_torn_extend(300u);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, 40ull);
+    (void)snprintf(m, sizeof(m), "[R15-4] a starved call pauses the pass "
+                                 "(rc=%d)", rc);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, cat.tail_healed,
+                                    "the paused pass has healed nothing yet");
+    healed = 9u;
+    rc = vdog_catalog_journal_heal(seg_sd(), &cat, &healed);
+    (void)snprintf(m, sizeof(m), "[R15-4] the unrelated direct heal ran "
+                                 "(rc=%d healed=%u)", rc, (unsigned)healed);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, healed,
+                                    "the OTHER caller performed the heal");
+    TEST_ASSERT_EQUAL_UINT8(1u, cat.tail_healed);
+    for (calls = 0u, grant = 1000000ull; calls < 24u; ++calls) {
+        rc = r6_boot_b(&cat, grant);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+        grant *= 2ull;
+    }
+    (void)snprintf(m, sizeof(m),
+                   "[R15-4] resumed boot: rc=%d calls=%u mount=%u healed=%u",
+                   rc, calls, (unsigned)R.mount_allowed,
+                   (unsigned)R.torn_tail_healed);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.torn_tail_healed,
+                                    "a paused pass may not sign for a heal it "
+                                    "did not perform [R15-4]");
+
+    /* ---- (b) the same shape with the heal being THIS pass's own work:
+     * an unjournaled clip on the card forces the pass to append its facts
+     * row, and the heal in front of that write belongs to it — across the
+     * pause it must survive.                                              */
+    pub_up_card(&cat);
+    r8_publish_n(&cat, 1u);
+    r13_drop_clip_row(); /* the clip stands on the card with no row        */
+    (void)r13_torn_extend(300u);
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, 40ull);
+    (void)snprintf(m, sizeof(m), "[R15-4] (b) a starved call pauses the pass "
+                                 "(rc=%d)", rc);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+    for (calls = 0u, grant = 1000000ull; calls < 24u; ++calls) {
+        rc = r6_boot_b(&cat, grant);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+        grant *= 2ull;
+    }
+    (void)snprintf(m, sizeof(m),
+                   "[R15-4] (b) resumed boot: rc=%d calls=%u mount=%u "
+                   "healed=%u rows=%u", rc, calls, (unsigned)R.mount_allowed,
+                   (unsigned)R.torn_tail_healed,
+                   r13_count("\"op\":\"clip\""));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.torn_tail_healed,
+                                    "a pass that healed the tail ITSELF "
+                                    "still reports it across its own pause "
+                                    "[R15-4]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r13_count("\"op\":\"clip\""),
+                                   "and the facts row it owed landed");
 }
