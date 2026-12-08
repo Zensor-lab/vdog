@@ -6506,6 +6506,25 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
     if (S->dry_run != 0u) {
         return VDOG_OK;
     }
+    /* [R18-1] The bound allocator is part of the watermark. What the disk
+     * proves (the judged journal, the archive, the tombstone fold) can sit
+     * BELOW what this boot has already handed out: an order whose line was
+     * appended after the torn tail is durable in the file yet invisible to
+     * the walk that rebuilds from it. Sealing on the disk alone wrote a
+     * reserve line under the live cursor, and a catalog initialized over
+     * that ledger reissued an order this boot had already given away. A
+     * last assigned order is never un-assigned, so the replacement must
+     * cover it too — folded HERE, so every face below (the rows' cursor
+     * claim, the seal, the swap's advance) carries the same number.      */
+    if (S->cat != NULL && S->cat->have_order != 0u &&
+        S->cat->next_order > 0ull) {
+        const uint64_t live = S->cat->next_order - 1ull;
+
+        if (wm->have == 0u || live > wm->max_order) {
+            wm->max_order = live;
+            wm->have = 1u;
+        }
+    }
     prev_id[0] = '\0';
     pend_id[0] = '\0';
     rc = sal_root_rel(S, "clips", clips, sizeof(clips));

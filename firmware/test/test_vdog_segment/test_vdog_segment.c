@@ -757,6 +757,7 @@ void test_sal_r15_a_paused_pass_claims_no_elsewhere_heal(void);
 void test_sal_r17_tombstone_fold_pauses_on_its_own_page(void);
 void test_sal_r17_discarded_replacement_owes_every_row_again(void);
 void test_sal_r17_completed_pass_never_lowers_the_cursor(void);
+void test_sal_r18_rebuilt_seal_covers_the_live_allocator(void);
 void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void);
 void test_sal_r14_a_boot_reports_only_its_own_heal(void);
 void test_sal_r6_frame0_and_second_clip_digests_true(void);
@@ -1094,6 +1095,7 @@ void test_sal_cpp_smoke(void);
     X(test_sal_r17_tombstone_fold_pauses_on_its_own_page) \
     X(test_sal_r17_discarded_replacement_owes_every_row_again) \
     X(test_sal_r17_completed_pass_never_lowers_the_cursor) \
+    X(test_sal_r18_rebuilt_seal_covers_the_live_allocator) \
     X(test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent) \
     X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
     X(test_sal_r9_selection_reserve_boundary)                                                   \
