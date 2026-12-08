@@ -14390,6 +14390,167 @@ static uint8_t r16_seek(vdog_catalog_t *cat, char ids[8][64],
     return (uint8_t)((sal.swap_done == 0u && sal.rb_active != 0u) ? 1u : 0u);
 }
 
+/* [R19-1] What the ledger-class paths cost the calls that buy the fold, the
+ * seal and the swap on THIS card, measured at HEAD. An append opens the
+ * file it writes, so this is the ceiling on what the pass may do to the
+ * ledger once the replacement is in place: anything above it is a write
+ * after the swap, and this case's claim is that there is none.            */
+#define R19_LEDGER_OPENS 10u
+
+/* [R19-1] What a ledger RESERVES, judged ONE COMPLETE RECORD AT A TIME out
+ * of the driver's own bytes. Two independent substring counts are not a
+ * reservation: they answer YES to a ledger that puts "op":"reserve" on one
+ * line and "capture_order":<order> on another, and to one whose number only
+ * STARTS with the order — the bytes of "capture_order":230 satisfy a search
+ * for "capture_order":23. A watermark is a whole JSONL record, so that is
+ * the unit this judges. `exact` counts the lines that ARE a complete {...}
+ * record, carry "op":"reserve", and carry exactly ONE "capture_order" whose
+ * digits are canonical, stop at the record's own delimiter and spell
+ * precisely `order`. `missing` and `filled` say the read cannot answer for
+ * the file at all (absent, or bigger than the reader), and `unterminated`
+ * that the tail had no newline: an incomplete tail is not a record and is
+ * never counted, and a reader that cannot see the file never claims it is
+ * not there.                                                             */
+typedef struct {
+    unsigned lines;        /* complete {...} records the file holds        */
+    unsigned reserves;     /* of those, the ones that say "op":"reserve"   */
+    unsigned cliprows;     /* of those, the ones that say "op":"clip"      */
+    unsigned orders;       /* "capture_order" fields anywhere in the file  */
+    unsigned exact;        /* records that reserve EXACTLY this order      */
+    unsigned unterminated; /* trailing bytes with no newline               */
+    unsigned filled;       /* bigger than the reader can hold: no verdict  */
+    unsigned missing;      /* the file is not on the card at all           */
+} r19_ledger_t;
+
+static const char R19_RESERVE[] = "\"op\":\"reserve\"";
+static const char R19_CLIP[] = "\"op\":\"clip\"";
+static const char R19_ORDER[] = "\"capture_order\":";
+
+/* how many times `needle` occurs in text[a,b); *first gets the first one */
+static unsigned r19_find(const char *text, uint32_t a, uint32_t b,
+                         const char *needle, uint32_t *first)
+{
+    const size_t nl = strlen(needle);
+    unsigned n = 0u;
+    uint32_t i;
+
+    if ((uint64_t)b < (uint64_t)a + nl) {
+        return 0u;
+    }
+    for (i = a; (uint64_t)i + nl <= (uint64_t)b; ++i) {
+        if (memcmp(&text[i], needle, nl) == 0) {
+            if (n == 0u) {
+                *first = i;
+            }
+            ++n;
+        }
+    }
+    return n;
+}
+
+static void r19_line_judge(const char *text, uint32_t a, uint32_t b,
+                           uint64_t order, r19_ledger_t *out)
+{
+    uint32_t co_at = 0u;
+    uint32_t op_at = 0u;
+    uint32_t p;
+    uint32_t digits = 0u;
+    uint64_t val = 0ull;
+    unsigned co_n;
+
+    while (a < b && (text[a] == ' ' || text[a] == '\t')) {
+        ++a;
+    }
+    while (b > a && (text[b - 1u] == ' ' || text[b - 1u] == '\t' ||
+                     text[b - 1u] == '\r')) {
+        --b;
+    }
+    if (b == a || text[a] != '{' || text[b - 1u] != '}') {
+        return; /* not a whole record: it answers for nothing */
+    }
+    ++out->lines;
+    if (r19_find(text, a, b, R19_CLIP, &op_at) != 0u) {
+        ++out->cliprows;
+    }
+    co_n = r19_find(text, a, b, R19_ORDER, &co_at);
+    out->orders += co_n;
+    if (r19_find(text, a, b, R19_RESERVE, &op_at) == 0u) {
+        return;
+    }
+    ++out->reserves;
+    if (co_n != 1u) {
+        return; /* a reservation names its order, exactly once */
+    }
+    p = co_at + ((uint32_t)sizeof(R19_ORDER) - 1u);
+    if (p >= b || text[p] == '0') {
+        return; /* canonical decimal: no leading zero, digits present */
+    }
+    while (p < b && text[p] >= '0' && text[p] <= '9') {
+        if (digits >= 20u) {
+            return; /* no uint64 answer for a number that long */
+        }
+        val = (val * 10ull) + (uint64_t)(text[p] - '0');
+        ++p;
+        ++digits;
+    }
+    if (digits == 0u || p >= b) {
+        return;
+    }
+    if (text[p] != ',' && text[p] != '}') {
+        return; /* the run of digits did not END at a delimiter: 23 inside
+                 * 23x is a different figure, not this one */
+    }
+    if (val == order) {
+        ++out->exact;
+    }
+}
+
+/* The live ledger, read the way the card hands bytes out. The caller owns
+ * the verdict; this only answers what it can see.                        */
+static void r19_ledger_judge(uint64_t order, r19_ledger_t *out)
+{
+    char path[FFS_PATH_MAX + 8u];
+    char text[4096];
+    const ffs_node_t *nd;
+    uint32_t len;
+    uint32_t i = 0u;
+    int n;
+
+    memset(out, 0, sizeof(*out));
+    pub_journal(path, sizeof(path));
+    nd = ffs_find(path);
+    if (nd != NULL && (uint64_t)nd->size >= (uint64_t)sizeof(text) - 1u) {
+        out->filled = 1u; /* the reader would stop short: it may not answer
+                           * for what it did not see, in either direction */
+        return;
+    }
+    n = ffs_read_via_driver(path, (uint8_t *)text,
+                            (uint32_t)sizeof(text) - 1u);
+    if (n < 0) {
+        out->missing = 1u;
+        return;
+    }
+    len = (uint32_t)n;
+    if (len >= (uint32_t)sizeof(text) - 1u) {
+        out->filled = 1u;
+        return;
+    }
+    text[len] = '\0';
+    while (i < len) {
+        uint32_t a = i;
+
+        while (i < len && text[i] != '\n') {
+            ++i;
+        }
+        if (i < len) {
+            r19_line_judge(text, a, i, order, out);
+            ++i;
+        } else {
+            out->unterminated = 1u;
+        }
+    }
+}
+
 void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
 {
     vdog_catalog_t cat;
@@ -14398,11 +14559,15 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
     char orphan[64];
     char needle[FFS_PATH_MAX]; /* [R15] xtensa gcc treats a 64-char id in a
                                 * "clip_id":"%s" needle as a truncation     */
-    char m[320];
+    char m[512]; /* [R19-1] widened for the ledger verdict's own counters   */
+    r19_ledger_t L;
+    r19_ledger_t L2;
     uint64_t top = 0ull;
     uint64_t g = 0ull;
     unsigned pre = 0u;
     unsigned calls = 0u;
+    unsigned jopens = 0u;
+    unsigned replayed = 0u; /* the most any boot of this session reported */
     unsigned k;
     uint8_t got;
     int rc = VDOG_OK;
@@ -14440,15 +14605,25 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
     (void)snprintf(needle, sizeof(needle), "\"clip_id\":\"%s\"", ids[1]);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r13_count(needle),
                                    "an intent's clip gets no row");
-    TEST_ASSERT_TRUE_MESSAGE(r13_count("\"op\":\"reserve\"") >= 1u,
+    /* [R19-1] ONE reservation, ONE line, digits terminating. The two
+     * independent substring counts this leg used before are satisfied by a
+     * ledger that split the two facts across lines, and by a longer number
+     * that merely starts with this one — neither reserves anything.       */
+    r19_ledger_judge(top, &L);
+    (void)snprintf(m, sizeof(m),
+                   "[R19-1] ledger for the clip-less order %llu: lines=%u"
+                   " reserves=%u clips=%u orders=%u exact=%u tail=%u"
+                   " filled=%u missing=%u",
+                   (unsigned long long)top, L.lines, L.reserves, L.cliprows,
+                   L.orders, L.exact, L.unterminated, L.filled, L.missing);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.unterminated,
+                                   "every line is a complete record [R19-1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.exact, m);
+    TEST_ASSERT_TRUE_MESSAGE(L.reserves >= 1u,
                              "the swapped-in ledger carries a reservation");
-    (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
-                   (unsigned long long)top);
-    TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
-                             "and it reserves the CLIP-LESS intent's order, "
-                             "which no clip scan could have reported "
-                             "[R16-1]");
-    TEST_ASSERT_TRUE_MESSAGE(r13_count("\"capture_order\":") >= 2u,
+    TEST_ASSERT_TRUE_MESSAGE(L.orders >= 2u,
                              "the surviving row cannot stand in for the "
                              "reservation [R16-1]");
     /* JUNK AUTHORSIZES NOTHING: the fold accepts exactly what
@@ -14531,6 +14706,9 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
             memset(&R, 0, sizeof(R));
             for (n = 0u; n < pre; ++n) {
                 rc = r6_boot_b(&cat, 1000000ull << n);
+                if (R.tombstones_replayed > replayed) {
+                    replayed = (unsigned)R.tombstones_replayed;
+                }
                 if (rc != VDOG_ERR_SALVAGE_BUDGET) {
                     break;
                 }
@@ -14540,12 +14718,24 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
                                             "seal, as the seek measured");
             g2 = g / (uint64_t)factor;
             total = (uint64_t)r15_total_calls();
+            /* [R19-1] Watch the ledger-class paths for exactly the calls
+             * that buy the walk and its seal. An append to a file is an
+             * open of it, so what the counter holds is the answer to "did
+             * anything write the ledger after the swap moved the
+             * replacement in".                                          */
+            ffs_path_arm(NULL, 0, "catalog.jsonl");
             for (calls = 0u; calls < 60u; ++calls) {
                 rc = r6_boot_b(&cat, g2);
+                if (R.tombstones_replayed > replayed) {
+                    replayed = (unsigned)R.tombstones_replayed;
+                }
                 if (rc != VDOG_ERR_SALVAGE_BUDGET || sal.swap_done != 0u) {
                     break; /* the walk and its seal are what this leg buys */
                 }
             }
+            jopens = FFS_count_hits[FFS_OP_OPEN];
+            ffs_path_arm(NULL, 0, NULL); /* this case's own reads answer for
+                                          * nothing on that counter        */
             total = (uint64_t)r15_total_calls() - total;
             if (sal.swap_done != 0u && calls > 1u) {
                 break;
@@ -14572,22 +14762,59 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
         TEST_ASSERT_TRUE_MESSAGE(calls <= 15u, m);
         TEST_ASSERT_TRUE_MESSAGE(total <= 700ull, m);
 
-        /* [R18-3] THE SEAL, AS THE SWAP LEFT IT. The price pins above are
-         * what this boot paid; this is what it WROTE, read at the instant
-         * the replacement went live and BEFORE any later boot can append a
-         * line of its own. Checked after a few honest boots, a missing fold
-         * seal is invisible: the next boot's own reservation covers for it
-         * and the ledger looks complete. A watermark the fold owed is owed
-         * by the fold, in the ledger the swap installed.                    */
-        (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
-                       (unsigned long long)top2);
+        /* [R19-1] THE SEAL, AS THE SWAP LEFT IT — and the reason those
+         * words mean something. Two things had to be pinned, and neither
+         * one is the number itself:
+         *   (a) THIS IS THE FILE THE SWAP INSTALLED. The counter above
+         *       covers only the calls that bought the walk and the seal,
+         *       and an append is an open, so a ledger the pass wrote after
+         *       the rename would raise it; the report pins that the boot
+         *       the window ends on is the boot that swapped. The two ways
+         *       that boot could still have written a line of its own — a
+         *       tombstone the replay backed out, a deferred fixation
+         *       discharging its row — are pinned at zero with it (the
+         *       swapping boot's own figures; the session's replay total is
+         *       printed beside them), so "as the swap left it" is an answer
+         *       the card gives and not an assumption made here.
+         *   (b) THE LINE IS A RECORD, NOT A COINCIDENCE. Judged one
+         *       complete line at a time by r19_ledger_judge(), so a
+         *       "op":"reserve" that lives on another line from the number,
+         *       and a number that merely STARTS with this order, both
+         *       answer for nothing.
+         * Checked after a few honest boots, a missing fold seal is
+         * invisible: the next boot's own reservation covers for it and the
+         * ledger looks complete. A watermark the fold owed is owed by the
+         * fold, in the ledger the swap installed.                          */
+        r19_ledger_judge(top2, &L2);
         (void)snprintf(m, sizeof(m),
-                       "[R18-3] the ledger the swap just installed reserves "
-                       "the HIGHEST clip-less order (%llu): count=%u",
-                       (unsigned long long)top2, r13_count(needle));
-        TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u, m);
-        TEST_ASSERT_TRUE_MESSAGE(r13_count("\"op\":\"reserve\"") >= 1u,
-                                 "[R18-3] and that line is a reservation");
+                       "[R19-1] the ledger the swap just installed reserves"
+                       " the HIGHEST clip-less order %llu: lines=%u"
+                       " reserves=%u clips=%u orders=%u exact=%u tail=%u"
+                       " filled=%u missing=%u jopens=%u sess_replayed=%u"
+                       " boot_replayed=%u defer=%u rebuilt=%u",
+                       (unsigned long long)top2, L2.lines, L2.reserves,
+                       L2.cliprows, L2.orders, L2.exact, L2.unterminated,
+                       L2.filled, L2.missing, jopens, replayed,
+                       (unsigned)R.tombstones_replayed, (unsigned)sal.n_defer,
+                       (unsigned)R.catalog_rebuilt);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L2.missing, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L2.filled, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L2.unterminated,
+                                       "the seal is a complete record"
+                                       " [R19-1]");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L2.exact, m);
+        TEST_ASSERT_TRUE_MESSAGE(L2.reserves >= 1u, m);
+        /* the boot the counter window ends on IS the boot that swapped */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.catalog_rebuilt, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(R19_LEDGER_OPENS, jopens, m);
+        /* the swapping boot replayed NO tombstone, so it wrote no ledger
+         * line of its own behind the rename. A replay in an EARLIER boot
+         * of this session (the figure printed above) is legitimate: it
+         * touched the journal the rotation then archived and the fold then
+         * judged, and it is the swapping boot's own writes this claim is
+         * about.                                                          */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.tombstones_replayed, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)sal.n_defer, m);
 
         /* And the pass still OWNS its own conclusion: nothing the fold
          * parked leaves the boot wedged behind the swap.                  */
@@ -14605,8 +14832,85 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
          * verdict itself, delivered in a bounded number of boots.         */
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
         TEST_ASSERT_TRUE_MESSAGE(n <= 2u, m);
-        /* [R18-3] the reservation itself is pinned ABOVE, at the swap; a
+        /* [R19-1] the reservation itself is pinned ABOVE, at the swap; a
          * boot that only ADDS lines proves nothing about the seal.        */
+
+        /* [R19-1] THE READER HAS EYES. The ledger written by hand below
+         * satisfies BOTH substring counts this check replaced: an
+         * "op":"reserve" appears, and the bytes "capture_order":<top2>
+         * appear — while no line reserves that order. Its number lives on
+         * a CLIP record, and the reservation's own number is this one with
+         * a digit ADDED. The reader has to answer "nothing is reserved";
+         * then the same ledger, with the record put back the way a seal
+         * writes it, has to answer one. A reader that judged nothing would
+         * pass the first half — the second half is what stops it.
+         * (Disclosed CONTROL: it judges the reader, not the product, so it
+         * is green at the parent as well; the case's product claims ride on
+         * the pins above, whose teeth are the seal and order mutations.)  */
+        {
+            char crafted[768];
+            char again[768];
+            int made;
+
+            made = snprintf(crafted, sizeof(crafted),
+                            "{\"v\":1,\"op\":\"reserve\",\"capture_order\":"
+                            "4294967295,\"crc32\":1}\n"
+                            "{\"v\":1,\"op\":\"clip\",\"clip_id\":\"aa\","
+                            "\"capture_order\":%llu,\"crc32\":2}\n"
+                            "{\"v\":1,\"op\":\"reserve\",\"capture_order\":"
+                            "%llu" "0,\"crc32\":3}\n",
+                            (unsigned long long)top2,
+                            (unsigned long long)top2);
+            TEST_ASSERT_TRUE_MESSAGE(made > 0 &&
+                                     (size_t)made < sizeof(crafted),
+                                     "the crafted ledger is written whole");
+            pub_seed_journal(crafted);
+            (void)snprintf(needle, sizeof(needle), "\"capture_order\":%llu",
+                           (unsigned long long)top2);
+            TEST_ASSERT_TRUE_MESSAGE(r13_count("\"op\":\"reserve\"") >= 1u,
+                                     "the substring counts are not the check");
+            TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
+                                     "the substring counts are not the check");
+            r19_ledger_judge(top2, &L);
+            (void)snprintf(m, sizeof(m),
+                           "[R19-1] crafted split/padded ledger for %llu:"
+                           " lines=%u reserves=%u clips=%u orders=%u exact=%u"
+                           " tail=%u filled=%u missing=%u",
+                           (unsigned long long)top2, L.lines, L.reserves,
+                           L.cliprows, L.orders, L.exact, L.unterminated,
+                           L.filled, L.missing);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.lines, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, L.reserves, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.cliprows, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.exact,
+                                           "a reservation split across lines"
+                                           " or padded with a digit reserves"
+                                           " nothing [R19-1]");
+            made = snprintf(again, sizeof(again),
+                            "%s{\"v\":1,\"op\":\"reserve\","
+                            "\"capture_order\":%llu,\"crc32\":4}\n",
+                            crafted, (unsigned long long)top2);
+            TEST_ASSERT_TRUE_MESSAGE(made > 0 &&
+                                     (size_t)made < sizeof(again),
+                                     "the sealed ledger is written whole");
+            pub_seed_journal(again);
+            r19_ledger_judge(top2, &L);
+            (void)snprintf(m, sizeof(m),
+                           "[R19-1] the same ledger WITH the record: lines=%u"
+                           " reserves=%u clips=%u orders=%u exact=%u tail=%u"
+                           " filled=%u missing=%u",
+                           L.lines, L.reserves, L.cliprows, L.orders, L.exact,
+                           L.unterminated, L.filled, L.missing);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(4u, L.lines, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.reserves, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.exact,
+                                           "one complete record reserving the"
+                                           " order is a seal [R19-1]");
+        }
     }
 }
 /* ---- Round 17 (R17-1 / R17-2 / R17-3) ------------------------------------
