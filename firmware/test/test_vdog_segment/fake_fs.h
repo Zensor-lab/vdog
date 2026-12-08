@@ -174,6 +174,29 @@ extern unsigned FFS_dir_tail_bad;
  * (NULL = the first listing to finish).                                  */
 extern const char *FFS_dir_tail_bad_dir;
 
+/* [S1.7 R20-2] THE EXACT-PATH POST-SWAP WATCH.
+ *
+ * A path CONTAINING "catalog.jsonl" is not the live ledger: the rebuild's
+ * "catalog.jsonl.tmp", the rotation's "catalog.damaged-3.jsonl" and every
+ * READ of the live file all answer to that substring, and a total of opens
+ * cannot separate "the pass never touched the ledger after the swap" from
+ * "it saved one open before the rename and appended once after it". So
+ * this watches ONE path EXACTLY (strcmp, not strstr): every file_write and
+ * file_truncate the driver ACCEPTS on it, counted from the instant the
+ * LAST successful rename INTO that exact path returned (the swap) — or
+ * from the arming call, if no such rename happens. The bytes the rename
+ * installed are snapshotted at that same instant, so "the file I am
+ * judging is the file the swap installed" is an answer the card gives.
+ * `ffs_post_watch(NULL)` disarms and clears. Host face; the build-only
+ * xtensa test-app keeps the entries present and inert (their state is
+ * DRAM that link does not have), as for the path ruler above.           */
+void ffs_post_watch(const char *exact_path);
+unsigned ffs_post_writes(void);
+unsigned ffs_post_truncates(void);
+unsigned ffs_post_renames(void);
+uint32_t ffs_post_bytes_at_swap(void);
+uint32_t ffs_post_bytes_now(void);
+
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);
 /* Writer-side clock (SCFG.now_us): its OWN counter so suites can script

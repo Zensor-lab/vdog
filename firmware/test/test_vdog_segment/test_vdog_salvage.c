@@ -14397,33 +14397,43 @@ static uint8_t r16_seek(vdog_catalog_t *cat, char ids[8][64],
  * after the swap, and this case's claim is that there is none.            */
 #define R19_LEDGER_OPENS 10u
 
-/* [R19-1] What a ledger RESERVES, judged ONE COMPLETE RECORD AT A TIME out
- * of the driver's own bytes. Two independent substring counts are not a
- * reservation: they answer YES to a ledger that puts "op":"reserve" on one
- * line and "capture_order":<order> on another, and to one whose number only
- * STARTS with the order — the bytes of "capture_order":230 satisfy a search
- * for "capture_order":23. A watermark is a whole JSONL record, so that is
- * the unit this judges. `exact` counts the lines that ARE a complete {...}
- * record, carry "op":"reserve", and carry exactly ONE "capture_order" whose
- * digits are canonical, stop at the record's own delimiter and spell
- * precisely `order`. `missing` and `filled` say the read cannot answer for
- * the file at all (absent, or bigger than the reader), and `unterminated`
- * that the tail had no newline: an incomplete tail is not a record and is
- * never counted, and a reader that cannot see the file never claims it is
- * not there.                                                             */
+/* [R20-1] A SUBSTRING IS NOT A RECORD, AND A uint64 IS NOT A DECIMAL.
+ * Everything below belongs to the reader, not the product: the ledger is
+ * JSONL, so the unit that reserves is ONE top-level object on ONE line.
+ * `lines` counts only lines that ARE such an object, validated member by
+ * member (keys are strings, values are string / number / true / false /
+ * null / object / array, no trailing comma, nothing after the final
+ * brace, escapes well-formed); a line that fails is `malformed` and
+ * answers for NOTHING, which is the only honest verdict for bytes the
+ * catalog itself would refuse. The two facts that make a reservation are
+ * taken ONLY from members at depth one, so a nested `{"op":"reserve",
+ * "capture_order":N}` tucked inside a CLIP row claims nothing; and the
+ * figure is compared as the RAW DIGIT TEXT against the canonical decimal
+ * of the order it must name, so no accumulation, no width and no
+ * wraparound can ever answer for it — 2^64 + order is 20 digits, and a
+ * uint64 that adds them up lands back on `order`, which is precisely the
+ * lie this closes. `orders` counts top-level numeric members; `orders_raw`
+ * keeps the old substring count beside it so a red shows the difference
+ * between "the bytes are there" and "the record says so". `missing` and
+ * `filled` say the read cannot answer for the file at all (absent, or
+ * bigger than the reader), and `unterminated` that the tail had no
+ * newline: a reader that cannot see the file never claims it is not
+ * there, and never signs for a record it could not walk.                 */
 typedef struct {
-    unsigned lines;        /* complete {...} records the file holds        */
-    unsigned reserves;     /* of those, the ones that say "op":"reserve"   */
-    unsigned cliprows;     /* of those, the ones that say "op":"clip"      */
-    unsigned orders;       /* "capture_order" fields anywhere in the file  */
+    unsigned lines;        /* complete, valid top-level JSON records       */
+    unsigned reserves;     /* of those, the ones whose top-level op is
+                            * "reserve"                                    */
+    unsigned cliprows;     /* of those, the ones whose top-level op is
+                            * "clip"                                       */
+    unsigned orders;       /* top-level numeric "capture_order" members    */
+    unsigned orders_raw;   /* the substring "capture_order": anywhere      */
     unsigned exact;        /* records that reserve EXACTLY this order      */
+    unsigned malformed;    /* [R20-1] shaped like a record, is not one     */
     unsigned unterminated; /* trailing bytes with no newline               */
     unsigned filled;       /* bigger than the reader can hold: no verdict  */
     unsigned missing;      /* the file is not on the card at all           */
 } r19_ledger_t;
 
-static const char R19_RESERVE[] = "\"op\":\"reserve\"";
-static const char R19_CLIP[] = "\"op\":\"clip\"";
 static const char R19_ORDER[] = "\"capture_order\":";
 
 /* how many times `needle` occurs in text[a,b); *first gets the first one */
@@ -14448,15 +14458,370 @@ static unsigned r19_find(const char *text, uint32_t a, uint32_t b,
     return n;
 }
 
+/* ---- [R20-1] a strict top-level JSON object walk, test-side only ------ */
+typedef struct {
+    const char *t;
+    uint32_t i; /* the read position                                   */
+    uint32_t n; /* one past the last byte the line owns                */
+} r20_cur;
+
+typedef struct {
+    unsigned reserve_at_top; /* a TOP-LEVEL "op" whose value is "reserve" */
+    unsigned clip_at_top;    /* a TOP-LEVEL "op" whose value is "clip"    */
+    unsigned op_keys;        /* how many TOP-LEVEL "op" members           */
+    unsigned order_vals;     /* how many TOP-LEVEL "capture_order" ones   */
+    uint32_t oa;             /* the raw digit token of the first such     */
+    uint32_t ob;
+} r20_fact;
+
+#define R20_DEPTH_MAX 8u
+#define R20_V_OTHER 0u
+#define R20_V_STR 1u
+#define R20_V_NUM 2u
+
+static void r20_ws(r20_cur *c)
+{
+    while (c->i < c->n &&
+           (c->t[c->i] == ' ' || c->t[c->i] == '\t' || c->t[c->i] == '\r')) {
+        ++c->i;
+    }
+}
+
+static int r20_hexv(char ch)
+{
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return ch - 'a' + 10;
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return ch - 'A' + 10;
+    }
+    return -1;
+}
+
+static int r20_digits(r20_cur *c)
+{
+    uint32_t s = c->i;
+
+    while (c->i < c->n && c->t[c->i] >= '0' && c->t[c->i] <= '9') {
+        ++c->i;
+    }
+    return c->i != s;
+}
+
+/* a JSON string, quotes included: escapes must be well-formed and no raw
+ * control byte may sit inside (the catalog writes none, so anything else
+ * is a card handing me bytes it did not mean)                            */
+static int r20_string(r20_cur *c)
+{
+    if (c->i >= c->n || c->t[c->i] != '"') {
+        return 0;
+    }
+    ++c->i;
+    for (;;) {
+        char ch;
+
+        if (c->i >= c->n) {
+            return 0; /* the string never closed                          */
+        }
+        ch = c->t[c->i++];
+        if (ch == '"') {
+            return 1;
+        }
+        if (ch == '\\') {
+            char e;
+
+            if (c->i >= c->n) {
+                return 0;
+            }
+            e = c->t[c->i++];
+            if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' ||
+                e == 'n' || e == 'r' || e == 't') {
+                continue;
+            }
+            if (e == 'u') {
+                int k;
+
+                for (k = 0; k < 4; ++k) {
+                    if (c->i >= c->n || r20_hexv(c->t[c->i]) < 0) {
+                        return 0;
+                    }
+                    ++c->i;
+                }
+                continue;
+            }
+            return 0;
+        }
+        if ((unsigned char)ch < 0x20u) {
+            return 0;
+        }
+    }
+}
+
+/* a JSON number; *a..*b is the RAW TOKEN, which is the only form this
+ * judgment is allowed to compare                                        */
+static int r20_number(r20_cur *c, uint32_t *a, uint32_t *b)
+{
+    uint32_t s = c->i;
+
+    if (c->i < c->n && c->t[c->i] == '-') {
+        ++c->i;
+    }
+    if (c->i >= c->n) {
+        return 0;
+    }
+    if (c->t[c->i] == '0') {
+        ++c->i; /* canonical: a leading zero is only ever the single 0    */
+    } else if (c->t[c->i] >= '1' && c->t[c->i] <= '9') {
+        if (!r20_digits(c)) {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    if (c->i < c->n && c->t[c->i] == '.') {
+        ++c->i;
+        if (!r20_digits(c)) {
+            return 0;
+        }
+    }
+    if (c->i < c->n && (c->t[c->i] == 'e' || c->t[c->i] == 'E')) {
+        ++c->i;
+        if (c->i < c->n && (c->t[c->i] == '+' || c->t[c->i] == '-')) {
+            ++c->i;
+        }
+        if (!r20_digits(c)) {
+            return 0;
+        }
+    }
+    *a = s;
+    *b = c->i;
+    return 1;
+}
+
+static int r20_lit(r20_cur *c, const char *lit)
+{
+    const size_t l = strlen(lit);
+    uint32_t k;
+
+    if ((uint64_t)c->i + l > (uint64_t)c->n) {
+        return 0;
+    }
+    for (k = 0u; k < (uint32_t)l; ++k) {
+        if (c->t[c->i + k] != lit[k]) {
+            return 0;
+        }
+    }
+    c->i += (uint32_t)l;
+    return 1;
+}
+
+static int r20_object(r20_cur *c, unsigned depth, r20_fact *f);
+static int r20_value(r20_cur *c, unsigned depth);
+
+static int r20_value_kind(r20_cur *c)
+{
+    char ch;
+
+    if (c->i >= c->n) {
+        return R20_V_OTHER;
+    }
+    ch = c->t[c->i];
+    if (ch == '"') {
+        return R20_V_STR;
+    }
+    if ((ch >= '0' && ch <= '9') || ch == '-') {
+        return R20_V_NUM;
+    }
+    return R20_V_OTHER;
+}
+
+static int r20_array(r20_cur *c, unsigned depth)
+{
+    if (depth > R20_DEPTH_MAX || c->i >= c->n || c->t[c->i] != '[') {
+        return 0;
+    }
+    ++c->i;
+    r20_ws(c);
+    if (c->i < c->n && c->t[c->i] == ']') {
+        ++c->i;
+        return 1;
+    }
+    for (;;) {
+        if (!r20_value(c, depth + 1u)) {
+            return 0;
+        }
+        r20_ws(c);
+        if (c->i < c->n && c->t[c->i] == ',') {
+            ++c->i;
+            r20_ws(c);
+            if (c->i < c->n && c->t[c->i] == ']') {
+                return 0; /* a trailing comma is not a value */
+            }
+            continue;
+        }
+        if (c->i < c->n && c->t[c->i] == ']') {
+            ++c->i;
+            return 1;
+        }
+        return 0; /* neither a separator nor the close */
+    }
+}
+
+static int r20_value(r20_cur *c, unsigned depth)
+{
+    char ch;
+    uint32_t a;
+    uint32_t b;
+
+    if (c->i >= c->n) {
+        return 0;
+    }
+    ch = c->t[c->i];
+    if (ch == '"') {
+        return r20_string(c);
+    }
+    if (ch == '{') {
+        return r20_object(c, depth + 1u, NULL);
+    }
+    if (ch == '[') {
+        return r20_array(c, depth + 1u);
+    }
+    if (r20_lit(c, "true") || r20_lit(c, "false") || r20_lit(c, "null")) {
+        return 1;
+    }
+    return r20_number(c, &a, &b);
+}
+
+/* One top-level object, walked member by member. `f` is honoured ONLY at
+ * depth one — a fact tucked inside a nested object or array is the card
+ * saying something about something else, and it reserves nothing. Every
+ * member is still VALIDATED wherever it sits: a line that is not well
+ * formed answers for nothing, whoever wrote it.                          */
+static int r20_object(r20_cur *c, unsigned depth, r20_fact *f)
+{
+    if (depth > R20_DEPTH_MAX || c->i >= c->n || c->t[c->i] != '{') {
+        return 0;
+    }
+    ++c->i;
+    r20_ws(c);
+    if (c->i < c->n && c->t[c->i] == '}') {
+        ++c->i;
+        return 1;
+    }
+    for (;;) {
+        uint32_t ka;
+        uint32_t kb;
+        uint32_t va;
+        uint32_t vb;
+        int kind;
+
+        r20_ws(c);
+        ka = c->i;
+        if (!r20_string(c)) {
+            return 0; /* keys are strings */
+        }
+        kb = c->i;
+        r20_ws(c);
+        if (c->i >= c->n || c->t[c->i] != ':') {
+            return 0;
+        }
+        ++c->i;
+        r20_ws(c);
+        kind = r20_value_kind(c);
+        va = c->i;
+        if (!r20_value(c, depth)) {
+            return 0;
+        }
+        vb = c->i;
+        if (f != NULL && depth == 0u) {
+            if (kb - ka == 4u && memcmp(&c->t[ka], "\"op\"", 4u) == 0) {
+                f->op_keys++;
+                if (kind == R20_V_STR) {
+                    if (vb - va == 9u &&
+                        memcmp(&c->t[va], "\"reserve\"", 9u) == 0) {
+                        f->reserve_at_top = 1u;
+                    } else if (vb - va == 6u &&
+                               memcmp(&c->t[va], "\"clip\"", 6u) == 0) {
+                        f->clip_at_top = 1u;
+                    }
+                }
+            } else if (kb - ka == 15u &&
+                       memcmp(&c->t[ka], "\"capture_order\"", 15u) == 0) {
+                f->order_vals++;
+                if (kind == R20_V_NUM && f->order_vals == 1u) {
+                    f->oa = va;
+                    f->ob = vb;
+                }
+            }
+        }
+        r20_ws(c);
+        if (c->i < c->n && c->t[c->i] == ',') {
+            ++c->i;
+            r20_ws(c);
+            if (c->i < c->n && c->t[c->i] == '}') {
+                return 0; /* a trailing comma names no member */
+            }
+            continue;
+        }
+        if (c->i < c->n && c->t[c->i] == '}') {
+            ++c->i;
+            return 1;
+        }
+        return 0; /* neither a separator nor the close */
+    }
+}
+
+/* [R20-1] the decimal spelling of 2^64 + order, built as TEXT: the figure
+ * does not fit in a uint64, and that is exactly the point — a reader that
+ * turns a line's digits into a uint64 lands back on `order` and signs for
+ * a reservation naming a number no uint64 can hold.                     */
+static void r20_wrap_text(uint64_t order, char *out, size_t cap)
+{
+    static const char p[] = "18446744073709551616"; /* 2^64, as text      */
+    char o[24];
+    char rev[24];
+    int pi = (int)(sizeof(p) - 1u) - 1;
+    int oi;
+    int ri = 0;
+    int carry = 0;
+
+    (void)snprintf(o, sizeof(o), "%llu", (unsigned long long)order);
+    oi = (int)strlen(o) - 1;
+    while (pi >= 0 || oi >= 0 || carry != 0) {
+        int acc = carry;
+
+        if (pi >= 0) {
+            acc += (int)(p[pi] - '0');
+            --pi;
+        }
+        if (oi >= 0) {
+            acc += (int)(o[oi] - '0');
+            --oi;
+        }
+        rev[ri++] = (char)('0' + (acc % 10));
+        carry = acc / 10;
+    }
+    if ((size_t)ri + 1u > cap) {
+        out[0] = '\0'; /* caller pins the spelling it asked for           */
+        return;
+    }
+    for (oi = 0; oi < ri; ++oi) {
+        out[oi] = rev[ri - 1 - oi];
+    }
+    out[ri] = '\0';
+}
+
 static void r19_line_judge(const char *text, uint32_t a, uint32_t b,
                            uint64_t order, r19_ledger_t *out)
 {
-    uint32_t co_at = 0u;
-    uint32_t op_at = 0u;
-    uint32_t p;
-    uint32_t digits = 0u;
-    uint64_t val = 0ull;
-    unsigned co_n;
+    r20_cur c;
+    r20_fact f;
+    char want[24];
+    uint32_t d = 0u;
+    int wl;
 
     while (a < b && (text[a] == ' ' || text[a] == '\t')) {
         ++a;
@@ -14466,43 +14831,46 @@ static void r19_line_judge(const char *text, uint32_t a, uint32_t b,
         --b;
     }
     if (b == a || text[a] != '{' || text[b - 1u] != '}') {
-        return; /* not a whole record: it answers for nothing */
+        return; /* not even the shape of a record: it answers for nothing */
+    }
+    c.t = text;
+    c.i = a;
+    c.n = b;
+    memset(&f, 0, sizeof(f));
+    if (!r20_object(&c, 0u, &f)) {
+        ++out->malformed;
+        return; /* shaped like a record, is not one: no verdict from it   */
+    }
+    r20_ws(&c);
+    if (c.i != b) {
+        ++out->malformed;
+        return; /* bytes after the final brace: the line is not one record */
     }
     ++out->lines;
-    if (r19_find(text, a, b, R19_CLIP, &op_at) != 0u) {
+    out->orders += f.order_vals;
+    out->orders_raw += r19_find(text, a, b, R19_ORDER, &d);
+    if (f.op_keys != 1u) {
+        return; /* an ambiguous "op" answers for neither side */
+    }
+    if (f.clip_at_top != 0u) {
         ++out->cliprows;
     }
-    co_n = r19_find(text, a, b, R19_ORDER, &co_at);
-    out->orders += co_n;
-    if (r19_find(text, a, b, R19_RESERVE, &op_at) == 0u) {
+    if (f.reserve_at_top == 0u) {
         return;
     }
     ++out->reserves;
-    if (co_n != 1u) {
+    if (f.order_vals != 1u) {
         return; /* a reservation names its order, exactly once */
     }
-    p = co_at + ((uint32_t)sizeof(R19_ORDER) - 1u);
-    if (p >= b || text[p] == '0') {
-        return; /* canonical decimal: no leading zero, digits present */
+    (void)snprintf(want, sizeof(want), "%llu", (unsigned long long)order);
+    wl = (int)strlen(want);
+    if ((uint32_t)wl != f.ob - f.oa) {
+        return; /* a different NUMBER of digits: no arithmetic, no wrap  */
     }
-    while (p < b && text[p] >= '0' && text[p] <= '9') {
-        if (digits >= 20u) {
-            return; /* no uint64 answer for a number that long */
-        }
-        val = (val * 10ull) + (uint64_t)(text[p] - '0');
-        ++p;
-        ++digits;
+    if (memcmp(text + f.oa, want, (size_t)wl) != 0) {
+        return; /* the same number of digits spelling a different figure */
     }
-    if (digits == 0u || p >= b) {
-        return;
-    }
-    if (text[p] != ',' && text[p] != '}') {
-        return; /* the run of digits did not END at a delimiter: 23 inside
-                 * 23x is a different figure, not this one */
-    }
-    if (val == order) {
-        ++out->exact;
-    }
+    ++out->exact;
 }
 
 /* The live ledger, read the way the card hands bytes out. The caller owns
@@ -14559,6 +14927,8 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
     char orphan[64];
     char needle[FFS_PATH_MAX]; /* [R15] xtensa gcc treats a 64-char id in a
                                 * "clip_id":"%s" needle as a truncation     */
+    char jpath[VDOG_SD_PATH_MAX + 8u]; /* [R20-2] the ONE live ledger path
+                                        * this case watches, by strcmp     */
     char m[512]; /* [R19-1] widened for the ledger verdict's own counters   */
     r19_ledger_t L;
     r19_ledger_t L2;
@@ -14567,6 +14937,14 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
     unsigned pre = 0u;
     unsigned calls = 0u;
     unsigned jopens = 0u;
+    unsigned w2 = 0u; /* [R20-2] exact-path counters: the inherited        */
+    unsigned t2 = 0u; /* ledger judged in legs 1+2 (writes / truncates /   */
+    unsigned r2 = 0u; /* renames into it)                                  */
+    unsigned pw = 0u; /* [R20-2] and the same three over the swap window   */
+    unsigned pt = 0u;
+    unsigned pr = 0u;
+    uint32_t bs = 0u; /* bytes the swap installed / bytes the file holds   */
+    uint32_t bn = 0u;
     unsigned replayed = 0u; /* the most any boot of this session reported */
     unsigned k;
     uint8_t got;
@@ -14596,6 +14974,21 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
                                     "and neither did the clip-less one "
                                     "[R16-1]");
 
+    /* [R20-2] From here to the judgment below, watch the EXACT live
+     * ledger path. The fixture's own seeding is invisible to this watch
+     * (it seeds nodes directly, it does not drive the driver), so what
+     * the counters answer is narrow and answerable: did ANYTHING mutate
+     * this one file — and only this one, by strcmp, not every path
+     * CONTAINING "catalog.jsonl" — while the paused pass was inspected
+     * and its ledger judged? The seek's own boots (in which the swap, if
+     * it happened, happened BEFORE this window opened) are outside it by
+     * design: this window pins that the act of INSPECTING and JUDGING
+     * the card never mutates it, and that no further swap installed a
+     * different file under it meanwhile. The swapping swap window itself
+     * is watched in leg 3, where the rename counter must read ONE.    */
+    pub_journal(jpath, sizeof(jpath));
+    ffs_post_watch(jpath);
+
     /* THE PIN, the finding's assertion 1: the replacement the card is now
      * running on already carries a DURABLE reservation over the highest
      * outstanding intent — the one replay never reached AND the one no clip
@@ -14611,21 +15004,44 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
      * that merely starts with this one — neither reserves anything.       */
     r19_ledger_judge(top, &L);
     (void)snprintf(m, sizeof(m),
-                   "[R19-1] ledger for the clip-less order %llu: lines=%u"
-                   " reserves=%u clips=%u orders=%u exact=%u tail=%u"
-                   " filled=%u missing=%u",
+                   "[R20-1] ledger for the clip-less order %llu: lines=%u"
+                   " reserves=%u clips=%u orders=%u raw=%u exact=%u mal=%u"
+                   " tail=%u filled=%u missing=%u",
                    (unsigned long long)top, L.lines, L.reserves, L.cliprows,
-                   L.orders, L.exact, L.unterminated, L.filled, L.missing);
+                   L.orders, L.orders_raw, L.exact, L.malformed,
+                   L.unterminated, L.filled, L.missing);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.unterminated,
                                    "every line is a complete record [R19-1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.malformed,
+                                   "every line is well-formed JSON, not"
+                                   " merely brace-shaped [R20-1]");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.exact, m);
     TEST_ASSERT_TRUE_MESSAGE(L.reserves >= 1u,
                              "the swapped-in ledger carries a reservation");
     TEST_ASSERT_TRUE_MESSAGE(L.orders >= 2u,
                              "the surviving row cannot stand in for the "
                              "reservation [R16-1]");
+    /* [R20-2] the answer of the exact-path watch over the window above.
+     * Zero writes and zero truncates says the ledger I just judged is
+     * the ledger the seek settled on, not something the pass (or my own
+     * inspection) rewrote under me; zero renames says no further swap
+     * installed a different file beneath that path in the window either.
+     * Leg 3 opens its own window across the swap and demands the rename
+     * counter read exactly ONE there.                                   */
+    w2 = ffs_post_writes();
+    t2 = ffs_post_truncates();
+    r2 = ffs_post_renames();
+    (void)snprintf(m, sizeof(m),
+                   "[R20-2] exact-path watch on %s over the paused prefix:"
+                   " writes=%u truncates=%u renames=%u",
+                   jpath, w2, t2, r2);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, w2, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, t2, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r2,
+                                   "no swap has installed anything yet"
+                                   " [R20-2]");
     /* JUNK AUTHORSIZES NOTHING: the fold accepts exactly what
      * sal_tomb_owns() accepts, so none of the four non-verdicts the card
      * carries — bad CRC, a record naming another clip, a reason no verdict
@@ -14724,6 +15140,15 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
              * anything write the ledger after the swap moved the
              * replacement in".                                          */
             ffs_path_arm(NULL, 0, "catalog.jsonl");
+            /* [R20-2] the exact-path watch, over the very same calls. The
+             * ruler above counts opens of every path CONTAINING
+             * "catalog.jsonl" — the rebuild's .tmp, the rotation's archive
+             * and every read included — so it prices the walk, it does not
+             * answer the question. This one watches the ONE live path by
+             * strcmp, and the counters RESET the instant a rename INTO it
+             * succeeds: what they hold afterwards is strictly "what was
+             * done to the live ledger after the swap installed it".     */
+            ffs_post_watch(jpath);
             for (calls = 0u; calls < 60u; ++calls) {
                 rc = r6_boot_b(&cat, g2);
                 if (R.tombstones_replayed > replayed) {
@@ -14736,6 +15161,14 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
             jopens = FFS_count_hits[FFS_OP_OPEN];
             ffs_path_arm(NULL, 0, NULL); /* this case's own reads answer for
                                           * nothing on that counter        */
+            pw = ffs_post_writes();
+            pt = ffs_post_truncates();
+            pr = ffs_post_renames();
+            bs = ffs_post_bytes_at_swap();
+            bn = ffs_post_bytes_now();
+            ffs_post_watch(NULL); /* the control at the end of this case
+                                   * SEEDS the file itself; that is not the
+                                   * pass's work and must not be counted  */
             total = (uint64_t)r15_total_calls() - total;
             if (sal.swap_done != 0u && calls > 1u) {
                 break;
@@ -14762,39 +15195,55 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
         TEST_ASSERT_TRUE_MESSAGE(calls <= 15u, m);
         TEST_ASSERT_TRUE_MESSAGE(total <= 700ull, m);
 
-        /* [R19-1] THE SEAL, AS THE SWAP LEFT IT — and the reason those
-         * words mean something. Two things had to be pinned, and neither
-         * one is the number itself:
-         *   (a) THIS IS THE FILE THE SWAP INSTALLED. The counter above
-         *       covers only the calls that bought the walk and the seal,
-         *       and an append is an open, so a ledger the pass wrote after
-         *       the rename would raise it; the report pins that the boot
-         *       the window ends on is the boot that swapped. The two ways
-         *       that boot could still have written a line of its own — a
-         *       tombstone the replay backed out, a deferred fixation
-         *       discharging its row — are pinned at zero with it (the
-         *       swapping boot's own figures; the session's replay total is
-         *       printed beside them), so "as the swap left it" is an answer
-         *       the card gives and not an assumption made here.
-         *   (b) THE LINE IS A RECORD, NOT A COINCIDENCE. Judged one
-         *       complete line at a time by r19_ledger_judge(), so a
-         *       "op":"reserve" that lives on another line from the number,
-         *       and a number that merely STARTS with this order, both
-         *       answer for nothing.
+        /* [R19-1]/[R20-2] THE SEAL, AS THE SWAP LEFT IT — and the reason
+         * those words mean something. Two things had to be pinned, and
+         * neither one is the number itself:
+         *   (a) THIS IS THE FILE THE SWAP INSTALLED, and nothing wrote it
+         *       afterwards. That is carried by the EXACT-PATH watch, not
+         *       by the ruler: the counters below are the mutations the
+         *       driver ACCEPTED on this one path (strcmp), and they were
+         *       zeroed by the fake at the instant the rename into it
+         *       succeeded. So `writes == 0` and `truncates == 0` from that
+         *       instant to the moment I read the file is the card's own
+         *       answer to "the ledger is as the swap left it", and the
+         *       rename counter being one is what proves the window really
+         *       watched this swap rather than nothing at all. The bytes
+         *       the rename installed are pinned equal to the bytes the
+         *       file holds now, so the text judged below is byte-count
+         *       identical to what the rename put in place. The open ruler
+         *       above stays as the PRICE of the walk (an append is an open
+         *       too), but a substring count of opens across boots cannot
+         *       separate a saved pre-swap open from a post-swap append —
+         *       which is why it is no longer the claim. The swapping
+         *       boot's own report is pinned with it: `catalog_rebuilt`,
+         *       no tombstone replayed, no deferred fixation owed — the
+         *       two routes by which this boot could have written a line of
+         *       its own, from the report the pass itself filed.
+         *   (b) THE LINE IS A RECORD, NOT A COINCIDENCE. Judged by
+         *       r19_ledger_judge() walking the top-level members of a
+         *       well-formed JSON object, so a "op":"reserve" that lives on
+         *       another line from the number, one that lives in a NESTED
+         *       object, a number that merely STARTS with this order, and
+         *       a number that only wraps to it once a uint64 adds its
+         *       digits, all answer for nothing.
          * Checked after a few honest boots, a missing fold seal is
          * invisible: the next boot's own reservation covers for it and the
          * ledger looks complete. A watermark the fold owed is owed by the
          * fold, in the ledger the swap installed.                          */
         r19_ledger_judge(top2, &L2);
         (void)snprintf(m, sizeof(m),
-                       "[R19-1] the ledger the swap just installed reserves"
+                       "[R20-2] the ledger the swap just installed reserves"
                        " the HIGHEST clip-less order %llu: lines=%u"
-                       " reserves=%u clips=%u orders=%u exact=%u tail=%u"
-                       " filled=%u missing=%u jopens=%u sess_replayed=%u"
-                       " boot_replayed=%u defer=%u rebuilt=%u",
+                       " reserves=%u clips=%u orders=%u raw=%u exact=%u"
+                       " mal=%u tail=%u filled=%u missing=%u jopens=%u"
+                       " writes=%u trunc=%u renames=%u bytes=%u/%u"
+                       " sess_replayed=%u boot_replayed=%u defer=%u"
+                       " rebuilt=%u",
                        (unsigned long long)top2, L2.lines, L2.reserves,
-                       L2.cliprows, L2.orders, L2.exact, L2.unterminated,
-                       L2.filled, L2.missing, jopens, replayed,
+                       L2.cliprows, L2.orders, L2.orders_raw, L2.exact,
+                       L2.malformed, L2.unterminated, L2.filled, L2.missing,
+                       jopens, pw, pt, pr, (unsigned)bs, (unsigned)bn,
+                       replayed,
                        (unsigned)R.tombstones_replayed, (unsigned)sal.n_defer,
                        (unsigned)R.catalog_rebuilt);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L2.missing, m);
@@ -14802,11 +15251,26 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L2.unterminated,
                                        "the seal is a complete record"
                                        " [R19-1]");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L2.malformed,
+                                       "the seal is well-formed JSON, not"
+                                       " merely brace-shaped [R20-1]");
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L2.exact, m);
         TEST_ASSERT_TRUE_MESSAGE(L2.reserves >= 1u, m);
         /* the boot the counter window ends on IS the boot that swapped */
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.catalog_rebuilt, m);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(R19_LEDGER_OPENS, jopens, m);
+        /* [R20-2] THE ORDERING, from the card: the swap's rename into the
+         * exact live path is what armed the window (one rename — if the
+         * strcmp had not matched, this would be zero and the zeros below
+         * would be vacuous, which is why it is pinned FIRST), and the
+         * driver accepted no write and no truncate on that one path from
+         * the rename through the boot's return. A line appended after the
+         * rename cannot pass this unnoticed, and neither can a truncate
+         * that quietly shortened the ledger.                            */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, pr, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pw, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pt, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)bs, (unsigned)bn, m);
         /* the swapping boot replayed NO tombstone, so it wrote no ledger
          * line of its own behind the rename. A replay in an EARLIER boot
          * of this session (the figure printed above) is legitimate: it
@@ -14910,6 +15374,81 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
             TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.exact,
                                            "one complete record reserving the"
                                            " order is a seal [R19-1]");
+
+            /* [R20-1] Three shapes a SUBSTRING reader signs for and a
+             * RECORD reader cannot, in ONE ledger the reader must walk:
+             *   (i)   a row whose ONLY capture_order lives INSIDE a nested
+             *         object while its top-level op is "clip". The bytes
+             *         "op":"reserve" and "capture_order":<top2> both sit
+             *         on the line — a line-scoped substring reader calls
+             *         that a reservation. Depth says otherwise: a fact
+             *         about a member of a member is not a fact about this
+             *         record, and this row reserves nothing.
+             *  (ii)   a reserve row whose member list ends in a TRAILING
+             *         COMMA. It names the order; it is not well-formed
+             *         JSON, and the catalog's own builders could not have
+             *         written it. Not a record: no verdict from it.
+             * (iii)   a reserve row naming the 20-digit figure
+             *         2^64 + top2. A reader that ACCUMULATES digits into
+             *         a uint64 adds those twenty back to top2 and signs
+             *         for a reservation of a number no uint64 can hold.
+             *         This reader compares the raw digit text and cannot.
+             * (Disclosed CONTROL: it judges the reader. Unlike rounds
+             * that only re-pin the product, THIS control is red at the
+             * commit under review — the reader there is the finding —
+             * while every product pin in this case stays green there.)  */
+            {
+                char wrap[24];
+
+                r20_wrap_text(top2, wrap, sizeof(wrap));
+                made = snprintf(crafted, sizeof(crafted),
+                                "{\"v\":1,\"op\":\"clip\",\"clip_id\":\"ab\","
+                                "\"meta\":{\"op\":\"reserve\","
+                                "\"capture_order\":%llu},\"crc32\":5}\n"
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%llu,}\n"
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%s}\n",
+                                (unsigned long long)top2,
+                                (unsigned long long)top2, wrap);
+                TEST_ASSERT_TRUE_MESSAGE(made > 0 &&
+                                         (size_t)made < sizeof(crafted),
+                                         "the three-pose ledger is whole");
+                pub_seed_journal(crafted);
+                (void)snprintf(needle, sizeof(needle),
+                               "\"capture_order\":%llu",
+                               (unsigned long long)top2);
+                TEST_ASSERT_TRUE_MESSAGE(r13_count(needle) >= 1u,
+                                         "the bytes ARE on the card");
+                r19_ledger_judge(top2, &L);
+                (void)snprintf(m, sizeof(m),
+                               "[R20-1] three-pose ledger for %llu: lines=%u"
+                               " reserves=%u clips=%u orders=%u raw=%u"
+                               " exact=%u mal=%u tail=%u filled=%u missing=%u",
+                               (unsigned long long)top2, L.lines, L.reserves,
+                               L.cliprows, L.orders, L.orders_raw, L.exact,
+                               L.malformed, L.unterminated, L.filled,
+                               L.missing);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, L.lines,
+                                               "two well-formed records; the"
+                                               " trailing comma is not one"
+                                               " [R20-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.malformed, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.cliprows,
+                                               "the nested-op row is a CLIP"
+                                               " row, not a reservation"
+                                               " [R20-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.reserves,
+                                               "only the 20-digit row is a"
+                                               " well-formed reservation"
+                                               " [R20-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.exact,
+                                               "nested depth, a malformed"
+                                               " tail and 2^64+order all"
+                                               " reserve NOTHING [R20-1]");
+            }
         }
     }
 }

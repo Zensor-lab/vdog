@@ -376,6 +376,154 @@ static ffs_node_t *live_node(vdog_sd_file_id_t id)
     return &FFS_nodes[s];
 }
 
+/* [S1.7 R20-2] The exact-path post-swap watch (see fake_fs.h). Host-only
+ * state: the xtensa test-app is a build-only qualification [M6] and every
+ * static here is DRAM that link does not have, so the entries stay present
+ * and inert there exactly as FFS_fail_at_path/FFS_count_hits do.         */
+#ifndef ESP_PLATFORM
+static char s_post_path[FFS_PATH_MAX]; /* "" = disarmed                    */
+static unsigned s_post_writes;
+static unsigned s_post_truncates;
+static unsigned s_post_renames;
+static uint32_t s_post_bytes_at_swap;
+static uint32_t s_post_bytes_now;
+#endif
+
+static void ffs_post_clear(void)
+{
+#ifndef ESP_PLATFORM
+    unsigned i;
+
+    for (i = 0u; i < (unsigned)FFS_PATH_MAX; ++i) {
+        s_post_path[i] = '\0';
+    }
+    s_post_writes = 0u;
+    s_post_truncates = 0u;
+    s_post_renames = 0u;
+    s_post_bytes_at_swap = 0u;
+    s_post_bytes_now = 0u;
+#endif
+}
+
+void ffs_post_watch(const char *exact_path)
+{
+#ifndef ESP_PLATFORM
+    const ffs_node_t *n;
+
+    ffs_post_clear();
+    if (exact_path == NULL) {
+        return;
+    }
+    if (strlen(exact_path) >= (size_t)FFS_PATH_MAX) {
+        return; /* refuse to watch a path the model cannot hold: the
+                 * caller's "renames >= 1" pin then says so loudly        */
+    }
+    memcpy(s_post_path, exact_path, strlen(exact_path) + 1u);
+    n = node_at(exact_path);
+    s_post_bytes_now = (n != NULL) ? n->size : 0u;
+    s_post_bytes_at_swap = s_post_bytes_now;
+#else
+    (void)exact_path;
+#endif
+}
+
+static void ffs_post_note_write(const char *path)
+{
+#ifndef ESP_PLATFORM
+    const ffs_node_t *n;
+
+    if (s_post_path[0] == '\0' || strcmp(path, s_post_path) != 0) {
+        return;
+    }
+    s_post_writes++;
+    n = node_at(path);
+    s_post_bytes_now = (n != NULL) ? n->size : 0u;
+#else
+    (void)path;
+#endif
+}
+
+static void ffs_post_note_truncate(const char *path)
+{
+#ifndef ESP_PLATFORM
+    const ffs_node_t *n;
+
+    if (s_post_path[0] == '\0' || strcmp(path, s_post_path) != 0) {
+        return;
+    }
+    s_post_truncates++;
+    n = node_at(path);
+    s_post_bytes_now = (n != NULL) ? n->size : 0u;
+#else
+    (void)path;
+#endif
+}
+
+/* The swap itself: a rename INTO the watched exact path. The window the
+ * claim is about STARTS here — everything before it is the pass earning
+ * the replacement, not writing behind it.                                */
+static void ffs_post_note_rename(const char *path_new, uint32_t bytes)
+{
+#ifndef ESP_PLATFORM
+    if (s_post_path[0] == '\0' || strcmp(path_new, s_post_path) != 0) {
+        return;
+    }
+    s_post_renames++;
+    s_post_writes = 0u;
+    s_post_truncates = 0u;
+    s_post_bytes_at_swap = bytes;
+    s_post_bytes_now = bytes;
+#else
+    (void)path_new;
+    (void)bytes;
+#endif
+}
+
+unsigned ffs_post_writes(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_writes;
+#else
+    return 0u;
+#endif
+}
+
+unsigned ffs_post_truncates(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_truncates;
+#else
+    return 0u;
+#endif
+}
+
+unsigned ffs_post_renames(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_renames;
+#else
+    return 0u;
+#endif
+}
+
+uint32_t ffs_post_bytes_at_swap(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_bytes_at_swap;
+#else
+    return 0u;
+#endif
+}
+
+uint32_t ffs_post_bytes_now(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_bytes_now;
+#else
+    return 0u;
+#endif
+}
+
 static int f_probe(void *ctx, vdog_sd_card_info_t *out)
 {
     (void)ctx;
@@ -670,6 +818,11 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     if (offset + commit > n->size) {
         n->size = (uint32_t)(offset + commit);
     }
+    if (commit != 0u) {
+        ffs_post_note_write(n->path); /* [R20-2] the watched file was written
+                                       * — counted whether or not the whole
+                                       * request landed                      */
+    }
     if (commit != len) {
         if (committed_out != NULL) {
             *committed_out = commit; /* TRUTHFUL short count (incl. 0)    */
@@ -767,6 +920,8 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         memset(node_buf(n) + n->size, 0, (size_t)(size - n->size));
     }
     n->size = (uint32_t)size;
+    ffs_post_note_truncate(n->path); /* [R20-2] a truncate of the watched
+                                      * file is a mutation of it           */
     /* [R1-L6] A truncate is NOT a durability event: real FatFs answers
      * f_truncate without landing anything. The shrink only becomes
      * visible-durable at the next f_sync/f_close — never claim it here. */
@@ -956,6 +1111,9 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     }
     memcpy(o->path, path_new, strlen(path_new) + 1u);
     o->plen = (uint16_t)strlen(path_new);
+    ffs_post_note_rename(path_new, o->size); /* [R20-2] a rename INTO the
+                                              * watched path IS the swap:
+                                              * the window starts here     */
     return VDOG_SD_DRV_OK;
 }
 
@@ -1289,6 +1447,7 @@ void ffs_scenario_fat32(uint32_t total_sectors)
 void ffs_reset(void)
 {
     unsigned i;
+    ffs_post_clear(); /* [R20-2] the watch never leaks into the next case  */
     memset(FFS_nodes, 0, sizeof(FFS_nodes));
     memset(FFS_calls, 0, sizeof(FFS_calls));
     memset(FFS_fail_at, 0, sizeof(FFS_fail_at));
