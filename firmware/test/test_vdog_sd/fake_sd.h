@@ -102,6 +102,13 @@ typedef struct {
     int fs_mount_rc;
     vdog_sd_fs_kind_t fs_hint;
     uint64_t fs_total, fs_free;
+    /* Stage 1.8 [H5] (plan 1.8 §6.1): the OPTIONAL volume re-read.
+     * fs_cap_rc != 0 answers THAT vdog_sd_drv_t face instead of the
+     * figures; fs_cap_calls counts every entry into the entry point, so
+     * "refused without asking the card" is a measured 0, never an
+     * assumption.  A driver that lies is posed with fs_total/fs_free.   */
+    int fs_cap_rc;
+    unsigned fs_cap_calls;
     int file_open_rc, file_write_rc, file_read_rc, file_sync_rc,
         file_truncate_rc, file_close_rc, file_remove_rc;
     int dir_make_rc, file_rename_rc; /* scripted 1.5 faces (0 = OK)         */
@@ -165,6 +172,7 @@ typedef struct {
     int sdk_dev_init_calls, sdk_dev_remove_calls;
     int sdk_card_init_calls, sdk_read_sectors_calls;
     int sdk_vfs_mount_calls, sdk_vfs_unmount_calls, sdk_fat_info_calls;
+    char sdk_fat_info_base[40]; /* base_path the adapter actually asked for */
     int sdk_card_init_rc;      /* inject raw-init failure (esp_err_t)       */
     int sdk_bus_init_rc;       /* spi_bus_initialize outcome (esp_err_t)    */
     int sdk_host_init_rc;      /* sdspi_host_init outcome                   */
@@ -218,6 +226,10 @@ const vdog_sd_driver_t *fake_sd_driver(void);
 /* Same driver minus the session_quiesce hook (review 1.4 R4-3): exercises
  * the core's plain-release fallback and proves the hook is load-bearing. */
 const vdog_sd_driver_t *fake_sd_driver_no_quiesce(void);
+/* Stage 1.8 [H5]: the SAME driver WITHOUT the optional fs_capacity entry
+ * (the pre-1.8 shape).  The core must answer VDOG_ERR_SD_NO_ENTRY with
+ * zero driver calls and invent no volume figure of its own.             */
+const vdog_sd_driver_t *fake_sd_driver_no_capacity(void);
 /* Bind the handle whose pad token the hook releases (mirrors the real
  * adapter's ownership of its core handle). */
 void fake_sd_bind_core(vdog_sd_t *sd);

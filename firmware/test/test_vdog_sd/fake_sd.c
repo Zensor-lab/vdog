@@ -989,6 +989,7 @@ void fake_sd_reset(void)
     FAKE_SD.fs_hint = VDOG_SD_FS_FAT32;
     FAKE_SD.fs_total = FSD_DEFAULT_SECTORS * 512ull; /* 32 GB decimal       */
     FAKE_SD.fs_free = FAKE_SD.fs_total - 1048576ull;
+    FAKE_SD.fs_cap_rc = 0; /* the re-read is honest unless a case arms it   */
     FAKE_SD.sdk_fs_type = 3;                  /* FS_FAT32                    */
 }
 
@@ -1554,6 +1555,26 @@ static int fv_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
     return VDOG_SD_DRV_OK;
 }
 
+/* Stage 1.8 [H5] (plan 1.8 §6.1): the OPTIONAL volume re-read the pruner
+ * asks before it prices a single byte.  Honest by default (the very two
+ * figures fv_fs_mount reported); fs_cap_rc arms a driver refusal instead.
+ * The counter is the evidence that a refusal ASKED the card rather than
+ * guessing, and that a pre-QUALIFIED handle paid NOTHING for the ask.   */
+static int fv_fs_capacity(void *ctx, vdog_sd_fs_info_t *out)
+{
+    (void)ctx;
+    FAKE_SD.fs_cap_calls++;
+    if (out == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    if (FAKE_SD.fs_cap_rc != 0) {
+        return FAKE_SD.fs_cap_rc;
+    }
+    out->total_bytes = FAKE_SD.fs_total;
+    out->free_bytes = FAKE_SD.fs_free;
+    return VDOG_SD_DRV_OK;
+}
+
 /* Contract mirror of the adapter's hook (review 1.4 R4-3): called LAST,
  * after every close/unmount/card_deinit, it brings the pad token down
  * (unless the keep-reservation face is armed). Observability for the
@@ -1586,6 +1607,8 @@ static const vdog_sd_driver_t s_fake_driver = {
     /* stage 1.6 (this plan D2): enumeration/probe entries */
     .dir_open = fv_dir_open, .dir_read = fv_dir_read,
     .dir_close = fv_dir_close, .file_stat = fv_file_stat,
+    /* stage 1.8 (plan 1.8 §6.1 [H5]): optional volume re-read */
+    .fs_capacity = fv_fs_capacity,
 };
 
 static const vdog_sd_driver_t s_fake_driver_nq = {
@@ -1602,6 +1625,26 @@ static const vdog_sd_driver_t s_fake_driver_nq = {
 const vdog_sd_driver_t *fake_sd_driver_no_quiesce(void)
 {
     return &s_fake_driver_nq;
+}
+
+/* Stage 1.8 [H5]: a pre-1.8 driver — the optional entry is simply ABSENT.
+ * Identical in every other respect, so the only difference a case can see
+ * is the one the core must handle: no figure it was never given.        */
+static const vdog_sd_driver_t s_fake_driver_nocap = {
+    NULL,        fv_probe,        fv_read_blocks,   fv_fs_mount,
+    fv_fs_unmount, fv_card_deinit, fv_file_open,    fv_file_read,
+    fv_file_write, fv_file_size,   fv_file_sync,    fv_file_truncate,
+    fv_file_close, fv_file_remove,
+    fv_session_quiesce,
+    .dir_make = fv_dir_make, .file_rename = fv_file_rename,
+    .dir_open = fv_dir_open, .dir_read = fv_dir_read,
+    .dir_close = fv_dir_close, .file_stat = fv_file_stat,
+    /* .fs_capacity deliberately absent                                   */
+};
+
+const vdog_sd_driver_t *fake_sd_driver_no_capacity(void)
+{
+    return &s_fake_driver_nocap;
 }
 
 const vdog_sd_driver_t *fake_sd_driver(void)

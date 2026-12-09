@@ -816,6 +816,53 @@ void test_sal_zero_frame_final_is_archived_not_journalled(void);
 void test_sal_journal_census_is_not_per_clip(void);
 void test_sal_cpp_smoke(void);
 
+/* Stage 1.8A WP-1 (test_vdog_pruner.c): the storage-policy accounting. */
+void test_pru_pool_is_the_frozen_85_percent_floor(void);
+void test_pru_need_is_two_full_bundles_at_the_cards_own_unit(void);
+void test_pru_admission_is_headroom_against_the_two_bundles(void);
+void test_pru_the_margin_above_the_pool_is_never_usable(void);
+void test_pru_the_volume_is_always_reread_and_the_walk_only_when_owed(void);
+void test_pru_a_capacity_lie_is_refused_and_never_believed(void);
+void test_pru_a_driver_refusal_faults_the_pass_and_stays_faulted(void);
+void test_pru_only_a_row_the_card_agrees_to_prices_anything(void);
+void test_pru_a_stray_active_record_is_priced_too(void);
+void test_pru_a_rollback_is_priced_against_free_not_total(void);
+void test_pru_an_over_committed_book_is_named_not_clamped(void);
+void test_pru_a_grant_parks_and_the_resumed_pass_prices_once(void);
+void test_pru_the_register_is_the_oldest_k_and_the_active_never(void);
+void test_pru_no_protection_walk_has_run_so_nothing_is_evictable(void);
+void test_pru_short_without_a_walk_never_claims_full(void);
+void test_pru_init_refuses_what_it_cannot_honour(void);
+void test_pru_a_record_copied_under_another_name_binds_nothing(void);
+void test_pru_a_refused_record_write_leaves_nothing_behind(void);
+void test_pru_a_claim_before_the_card_is_measured_is_refused(void);
+void test_pru_a_stale_lease_handle_answers_for_nothing(void);
+void test_pru_a_record_that_is_not_the_canonical_rendering_is_refused(void);
+void test_pru_a_claim_the_card_does_not_agree_to_is_refused(void);
+void test_pru_nothing_is_deleted_before_the_journal_has_been_fully_seen(void);
+void test_pru_the_oldest_clip_goes_first_and_a_tie_breaks_on_the_id(void);
+void test_pru_a_refused_intent_deletes_nothing(void);
+void test_pru_a_removal_that_did_not_finish_keeps_its_intent(void);
+void test_pru_full_asks_for_the_safe_close_and_refuses_new_claims(void);
+void test_pru_the_intent_the_pruner_writes_is_the_grammars_own_bytes(void);
+void test_pru_a_run_that_could_not_finish_keeps_its_place(void);
+void test_pru_no_deletion_past_any_intent_boundary(void);
+void test_pru_a_pruned_card_boots_clean(void);
+void test_pru_an_interrupted_prune_converges_on_boot(void);
+void test_pru_the_grant_not_the_card_sets_the_price(void);
+void test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing(void);
+void test_pru_after_a_deletion_the_pass_asks_the_journal_again(void);
+void test_pru_two_events_naming_one_clip_protect_it_once(void);
+void test_pru_a_record_that_is_not_a_record_protects_nothing(void);
+void test_pru_the_walk_parks_its_listing_and_keeps_its_place(void);
+void test_pru_a_claim_past_the_ceiling_leaves_no_record_behind(void);
+void test_pru_the_same_set_is_a_noop_and_another_set_conflicts(void);
+void test_pru_a_lease_is_refused_when_nothing_else_is_freeable(void);
+void test_pru_a_lease_protects_only_while_it_is_live(void);
+void test_pru_page_marks_answer_all_three_sources(void);
+void test_pru_a_removed_card_takes_every_lease_and_claim_with_it(void);
+void test_pru_cpp_smoke(void);
+
 /* ---- runner ---------------------------------------------------------------- */
 
 
@@ -1146,7 +1193,52 @@ void test_sal_cpp_smoke(void);
     X(test_sal_journal_census_is_not_per_clip)                                                         \
     X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \
-    X(test_catalog_cpp_smoke)
+    X(test_catalog_cpp_smoke) \
+    X(test_pru_pool_is_the_frozen_85_percent_floor) \
+    X(test_pru_need_is_two_full_bundles_at_the_cards_own_unit) \
+    X(test_pru_admission_is_headroom_against_the_two_bundles) \
+    X(test_pru_the_margin_above_the_pool_is_never_usable) \
+    X(test_pru_the_volume_is_always_reread_and_the_walk_only_when_owed) \
+    X(test_pru_a_capacity_lie_is_refused_and_never_believed) \
+    X(test_pru_a_driver_refusal_faults_the_pass_and_stays_faulted) \
+    X(test_pru_only_a_row_the_card_agrees_to_prices_anything) \
+    X(test_pru_a_stray_active_record_is_priced_too) \
+    X(test_pru_a_rollback_is_priced_against_free_not_total) \
+    X(test_pru_an_over_committed_book_is_named_not_clamped) \
+    X(test_pru_a_grant_parks_and_the_resumed_pass_prices_once) \
+    X(test_pru_the_register_is_the_oldest_k_and_the_active_never) \
+    X(test_pru_no_protection_walk_has_run_so_nothing_is_evictable) \
+    X(test_pru_short_without_a_walk_never_claims_full) \
+    X(test_pru_init_refuses_what_it_cannot_honour) \
+    X(test_pru_a_record_copied_under_another_name_binds_nothing) \
+    X(test_pru_a_refused_record_write_leaves_nothing_behind) \
+    X(test_pru_a_claim_before_the_card_is_measured_is_refused) \
+    X(test_pru_a_stale_lease_handle_answers_for_nothing) \
+    X(test_pru_a_record_that_is_not_the_canonical_rendering_is_refused) \
+    X(test_pru_a_claim_the_card_does_not_agree_to_is_refused) \
+    X(test_pru_nothing_is_deleted_before_the_journal_has_been_fully_seen) \
+    X(test_pru_the_oldest_clip_goes_first_and_a_tie_breaks_on_the_id) \
+    X(test_pru_a_refused_intent_deletes_nothing) \
+    X(test_pru_a_removal_that_did_not_finish_keeps_its_intent) \
+    X(test_pru_full_asks_for_the_safe_close_and_refuses_new_claims) \
+    X(test_pru_the_intent_the_pruner_writes_is_the_grammars_own_bytes) \
+    X(test_pru_a_run_that_could_not_finish_keeps_its_place) \
+    X(test_pru_no_deletion_past_any_intent_boundary) \
+    X(test_pru_a_pruned_card_boots_clean) \
+    X(test_pru_an_interrupted_prune_converges_on_boot) \
+    X(test_pru_the_grant_not_the_card_sets_the_price) \
+    X(test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing) \
+    X(test_pru_after_a_deletion_the_pass_asks_the_journal_again) \
+    X(test_pru_two_events_naming_one_clip_protect_it_once) \
+    X(test_pru_a_record_that_is_not_a_record_protects_nothing) \
+    X(test_pru_the_walk_parks_its_listing_and_keeps_its_place) \
+    X(test_pru_a_claim_past_the_ceiling_leaves_no_record_behind) \
+    X(test_pru_the_same_set_is_a_noop_and_another_set_conflicts) \
+    X(test_pru_a_lease_is_refused_when_nothing_else_is_freeable) \
+    X(test_pru_a_lease_protects_only_while_it_is_live) \
+    X(test_pru_page_marks_answer_all_three_sources) \
+    X(test_pru_a_removed_card_takes_every_lease_and_claim_with_it) \
+    X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in
  * this stage: no card, no pins, no storage I/O). */

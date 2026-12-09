@@ -54,6 +54,10 @@ extern void test_adapter_no_card_rollback(void);
 extern void test_adapter_exfat_zero_mount_calls(void);
 extern void test_adapter_unformatted_zero_mount_calls(void);
 extern void test_adapter_capacity_sanity(void);
+extern void test_adapter_capacity_refresh_asks_the_volume_once(void);
+extern void test_adapter_capacity_refresh_dead_card_is_no_card(void);
+extern void test_adapter_capacity_refresh_refuses_a_lie_untouched(void);
+extern void test_adapter_capacity_refresh_alive_card_fault_stays_io(void);
 extern void test_adapter_recording_io(void);
 extern void test_adapter_truncate_semantics(void);
 extern void test_adapter_unmount_releases_bus(void);
@@ -632,6 +636,173 @@ void test_mount_capacity_32gb_geometry(void)
     TEST_ASSERT_EQUAL_UINT64(1940151552ull, cap.allocated_bytes);
     TEST_ASSERT_EQUAL_UINT64(27149128819ull, cap.usable_bytes);
 }
+
+/* ============ [S1.8A] the volume re-read (plan 1.8 §6.1, row by row) =====
+ * vdog_sd_capacity_refresh() is the ONE question a pruner asks before it
+ * prices anything, so every row of its contract is pinned with the driver
+ * CALL COUNTER — including the two rows that must make no call at all.
+ * The geometry half matters as much as the volume half: every price the
+ * pruner derives is a multiple of the cluster unit the boot record stated,
+ * so a re-read that disturbed it would silently re-price the whole card. */
+
+/* ---- 64-bit equality that means the same thing in BOTH builds -----------
+ * The native env links Unity 2.6.1 (64-bit asserts live). The embedded env's
+ * IDF unity config has UNITY_SUPPORT_64 off, where TEST_ASSERT_EQUAL_UINT64
+ * expands to a UnityStrErr64 failure that never READS its operands, so a
+ * figure this suite exists to pin would go unread in that build (and the
+ * xtensa gcc says "set but not used"). This is the convention stage 1.3's
+ * capture suite carries (test/test_vdog_capture/fake_capture.h:ASSERT_U64):
+ * full width, both operands genuinely read, names them on failure.        */
+#ifndef ASSERT_U64
+#define ASSERT_U64_M(expected, actual, msg)                                \
+    TEST_ASSERT_TRUE_MESSAGE((uint64_t)(expected) == (uint64_t)(actual),   \
+                             (msg))
+#define ASSERT_U64(expected, actual)                                       \
+    ASSERT_U64_M(expected, actual, #expected " == " #actual)
+#endif
+void test_cap_refresh_tracks_the_card(void)
+{
+    vdog_sd_capacity_t cap;
+
+    sd_mount_ok();
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(4096u, cap.bytes_per_cluster,
+                                   "the fake's BPB states 8 sectors/cluster");
+    FAKE_SD.fs_total = 2000000000ull;   /* the card has shrunk since boot  */
+    FAKE_SD.fs_free = 1500000000ull;
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_cap_calls); /* qualification did
+                                                       * NOT ask through the
+                                                       * re-read entry      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_cap_calls); /* exactly one ask   */
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    ASSERT_U64(2000000000ull, cap.total_bytes);
+    ASSERT_U64(1500000000ull, cap.free_bytes);
+    ASSERT_U64(500000000ull, cap.allocated_bytes);
+    ASSERT_U64(vdog_sd_usable_pool_bytes(2000000000ull),
+               cap.usable_bytes);
+    /* GEOMETRY survives a volume re-read: a free-space change is not a
+     * format change, and the pruner prices in this unit [Q4].            */
+    TEST_ASSERT_EQUAL_UINT(4096u, cap.bytes_per_cluster);
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_QUALIFIED,
+                           (unsigned)vdog_sd_state(&SD));
+}
+
+void test_cap_refresh_refuses_a_lie_and_updates_nothing(void)
+{
+    vdog_sd_capacity_t cap;
+    uint64_t good_total, good_free, good_alloc;
+    int err_before;
+
+    sd_mount_ok();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    good_total = cap.total_bytes;
+    good_free = cap.free_bytes;
+    good_alloc = cap.allocated_bytes;
+    err_before = vdog_sd_last_error(&SD);
+
+    FAKE_SD.fs_total = 1000000ull;
+    FAKE_SD.fs_free = 1000001ull;  /* impossible: free above total         */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CAPACITY,
+                          vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(2u, FAKE_SD.fs_cap_calls); /* asked, then refused*/
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    ASSERT_U64_M(good_total, cap.total_bytes,
+                 "a capacity lie updated the snapshot");
+    ASSERT_U64(good_free, cap.free_bytes);
+    ASSERT_U64(good_alloc, cap.allocated_bytes);
+    TEST_ASSERT_EQUAL_UINT(1u, cap.valid);
+    /* A LIE IS NOT A DRIVER FAULT: the session stays up (the operator can
+     * still read the card) and last_error keeps its previous meaning,
+     * because a core-computed refusal reports no driver verdict.         */
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_QUALIFIED,
+                           (unsigned)vdog_sd_state(&SD));
+    TEST_ASSERT_EQUAL_INT(err_before, vdog_sd_last_error(&SD));
+}
+
+void test_cap_refresh_refused_before_qualification(void)
+{
+    sd_up(); /* READY: configured, nothing mounted, nothing qualified      */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NOT_QUALIFIED,
+                          vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_cap_calls); /* ZERO driver asks   */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_sd_capacity_refresh(NULL));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_cap_calls);
+}
+
+void test_cap_refresh_absent_entry_invents_nothing(void)
+{
+    vdog_sd_config_t cfg;
+    vdog_sd_capacity_t cap;
+    uint64_t stale_total;
+
+    cfg_fill(&cfg, 1024u);
+    cfg.drv = fake_sd_driver_no_capacity(); /* a pre-1.8 driver            */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &cfg));
+    fake_sd_bind_core(&SD);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    stale_total = cap.total_bytes;
+    FAKE_SD.fs_total = 123456789ull; /* the card now says something else   */
+    FAKE_SD.fs_free = 1ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_ENTRY,
+                          vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_cap_calls); /* entry never reached*/
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    ASSERT_U64_M(stale_total, cap.total_bytes,
+                 "the core invented a volume figure");
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_QUALIFIED,
+                           (unsigned)vdog_sd_state(&SD));
+}
+
+void test_cap_refresh_bounded_refusal_preserves_the_card(void)
+{
+    vdog_sd_capacity_t cap;
+    uint64_t kept_total;
+
+    sd_mount_ok();
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    kept_total = cap.total_bytes;
+    FAKE_SD.fs_cap_rc = VDOG_SD_DRV_DENIED; /* filesystem says no: bounded  */
+    FAKE_SD.fs_total = 7ull;                /* would be a lie if believed  */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED, vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_cap_calls);
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_QUALIFIED,
+                           (unsigned)vdog_sd_state(&SD)); /* session lives  */
+    ASSERT_U64(kept_total, cap.total_bytes);
+    TEST_ASSERT_EQUAL_UINT(0u, FAKE_SD.fs_unmount_calls);
+    /* and it is retryable: disarm and the very next ask succeeds          */
+    FAKE_SD.fs_cap_rc = 0;
+    FAKE_SD.fs_total = 900000000ull;
+    FAKE_SD.fs_free = 800000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(2u, FAKE_SD.fs_cap_calls);
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&SD, &cap));
+    ASSERT_U64(900000000ull, cap.total_bytes);
+}
+
+void test_cap_refresh_driver_refusal_fails_the_session(void)
+{
+    sd_mount_ok();
+    FAKE_SD.fs_cap_rc = VDOG_SD_DRV_IO; /* a fatal driver face (plan §4.6) */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_cap_calls);
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_IO_FAULT,
+                           (unsigned)vdog_sd_state(&SD));
+    /* the SAME teardown every other fatal driver answer pays — a capacity
+     * probe that faults cannot leave a half-mounted card behind.          */
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_unmount_calls);
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.card_deinit_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, vdog_sd_led_owner(&SD.led));
+    /* and the next ask is refused WITHOUT a driver call: the handle is no
+     * longer QUALIFIED, so a stale snapshot can never be re-blessed.     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NOT_QUALIFIED,
+                          vdog_sd_capacity_refresh(&SD));
+    TEST_ASSERT_EQUAL_UINT(1u, FAKE_SD.fs_cap_calls);
+}
+
 
 /* ================= qualification of the scratch file ==================== */
 
@@ -2465,6 +2636,12 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_mount_capacity_zero_total);                                   \
     RUN_TEST(test_mount_capacity_free_exceeds_total);                           \
     RUN_TEST(test_mount_capacity_32gb_geometry);                                \
+    RUN_TEST(test_cap_refresh_tracks_the_card);                           \
+    RUN_TEST(test_cap_refresh_refuses_a_lie_and_updates_nothing);          \
+    RUN_TEST(test_cap_refresh_refused_before_qualification);               \
+    RUN_TEST(test_cap_refresh_absent_entry_invents_nothing);               \
+    RUN_TEST(test_cap_refresh_bounded_refusal_preserves_the_card);         \
+    RUN_TEST(test_cap_refresh_driver_refusal_fails_the_session);           \
     RUN_TEST(test_mount_readonly_card);                                         \
     RUN_TEST(test_mount_qualification_readback_mismatch);                       \
     RUN_TEST(test_mount_qualification_sync_fails);                              \
@@ -2565,6 +2742,10 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_exfat_zero_mount_calls);                              \
     RUN_TEST(test_adapter_unformatted_zero_mount_calls);                        \
     RUN_TEST(test_adapter_capacity_sanity);                                     \
+    RUN_TEST(test_adapter_capacity_refresh_asks_the_volume_once);          \
+    RUN_TEST(test_adapter_capacity_refresh_dead_card_is_no_card);           \
+    RUN_TEST(test_adapter_capacity_refresh_refuses_a_lie_untouched);       \
+    RUN_TEST(test_adapter_capacity_refresh_alive_card_fault_stays_io);     \
     RUN_TEST(test_adapter_recording_io);                                        \
     RUN_TEST(test_adapter_truncate_semantics);                                  \
     RUN_TEST(test_adapter_unmount_releases_bus);                                \
