@@ -14663,10 +14663,12 @@ static int r20_utf8(r20_cur *c, char *dec, size_t cap, size_t *len)
 }
 
 /* A JSON string, quotes included — AND, for the caller that wants it, the
- * TEXT it spells. Escapes must be well-formed, no raw control byte may sit
- * inside, and every byte above 0x7F must be legal UTF-8 [R21-1]. `dec` may
- * be NULL: the walk validates either way, so the verdict and the decoded
- * text cannot drift apart.                                               */
+ * TEXT it spells plus its length. Escapes must be well-formed, no raw
+ * control byte may sit inside, and every byte above 0x7F must be legal
+ * UTF-8 [R21-1]. `dec` may be NULL: the walk validates either way, so the
+ * verdict and the decoded text cannot drift apart. The token is NOT
+ * NUL-terminated [R22-1]: it is `*len` bytes long, and a token may use the
+ * buffer's last byte.                                                     */
 static int r20_string(r20_cur *c, char *dec, size_t cap, size_t *len)
 {
     size_t dl = 0u;
@@ -14686,9 +14688,16 @@ static int r20_string(r20_cur *c, char *dec, size_t cap, size_t *len)
         }
         ch = (unsigned char)c->t[c->i++];
         if (ch == '"') {
-            if (dec != NULL && cap > 0u && dl <= cap) {
-                dec[dl] = '\0';
-            }
+            /* [R22-1] NOTHING is terminated here. A decoded token has no
+             * spare byte: r20_put may fill all of `cap`, so a NUL written
+             * at dec[dl] would land ONE BYTE PAST the caller's array for a
+             * token that exactly fills it — reachable as a valid 24-byte
+             * member name in kd[24] or a 16-byte "op" value in d[16].
+             * Every caller judges a token by the LENGTH it hands back
+             * (`kdl == 2u / 13u` with a memcmp, `dl != wl` in
+             * r20_is_word), never as a C string, so the terminator bought
+             * nothing and cost a bounds violation. Every other dec[] store
+             * is r20_put's, guarded by *len + need > cap: strictly < cap. */
             if (len != NULL) {
                 *len = dl;
             }
@@ -15932,6 +15941,90 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
                                                "a reader that refused"
                                                " everything would fail HERE,"
                                                " not above [R21-1]");
+            }
+
+            /* [R22-1] EXACT CAPACITY: three tokens that fill a judge's
+             * buffer to its LAST byte, in one well-formed ledger.
+             *   (i)  a member name of 24 decoded bytes — every byte of the
+             *        key buffer kd[24] — and it BEGINS with "op". It is not
+             *        "op" (2 bytes) and not "capture_order" (13), so it
+             *        rides an ordinary member of a REAL reservation row; a
+             *        reader that matched a PREFIX would call this a member
+             *        naming "op" twice and refuse the row.
+             *  (ii)  an "op" VALUE of 16 decoded bytes that begins with
+             *        "reserve" — every byte of r20_is_word's d[16], where
+             *        the judge decodes before it compares.
+             * (iii)  an "op" VALUE of 16 decoded bytes that begins with
+             *        "clip".
+             * A token that exact-fills a buffer is where a one-byte slip in
+             * the writer shows up: a terminator stored at dec[dl] is the
+             * array's neighbour, not its own, so THIS ledger is the one the
+             * host probes (guard page, stack protector) run — see the round
+             * notes. Pinned as clean execution AND as a verdict, so a reader
+             * that refuses or truncates a full buffer fails HERE.        */
+            {
+                char tight[512];
+
+                made = snprintf(tight, sizeof(tight),
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%llu,"
+                                "\"opaaaaaaaaaaaaaaaaaaaaaa\":1}\n"
+                                "{\"v\":1,\"op\":\"reserve012345678\","
+                                "\"capture_order\":%llu}\n"
+                                "{\"v\":1,\"op\":\"clip012345678901\","
+                                "\"capture_order\":%llu}\n",
+                                (unsigned long long)top2,
+                                (unsigned long long)top2,
+                                (unsigned long long)top2);
+                TEST_ASSERT_TRUE_MESSAGE(made > 0 &&
+                                         (size_t)made < sizeof(tight),
+                                         "the exact-capacity ledger is"
+                                         " whole");
+                pub_seed_journal(tight); /* the counts below read THE CARD */
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(
+                    1u, r13_count("\"opaaaaaaaaaaaaaaaaaaaaaa\":1"),
+                    "the name really is 24 bytes, kd's exact capacity"
+                    " [R22-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(
+                    1u, r13_count("\"op\":\"reserve012345678\""),
+                    "and that op value really is 16 bytes, d's exact"
+                    " capacity [R22-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(
+                    1u, r13_count("\"op\":\"clip012345678901\""),
+                    "and so is the third row's [R22-1]");
+                r19_ledger_judge(top2, &L);
+                (void)snprintf(m, sizeof(m),
+                               "[R22-1] exact-capacity ledger for %llu:"
+                               " lines=%u reserves=%u clips=%u orders=%u"
+                               " raw=%u exact=%u mal=%u tail=%u filled=%u"
+                               " missing=%u",
+                               (unsigned long long)top2, L.lines, L.reserves,
+                               L.cliprows, L.orders, L.orders_raw, L.exact,
+                               L.malformed, L.unterminated, L.filled,
+                               L.missing);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.unterminated, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.malformed,
+                                               "a token that fills the"
+                                               " judge's buffer is not"
+                                               " damage [R22-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.lines, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.orders, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.orders_raw, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.cliprows,
+                                               "a 16-byte value that BEGINS"
+                                               " with clip is not a clip"
+                                               " row [R22-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(
+                    1u, L.reserves,
+                    "a 24-byte name that BEGINS with op is not the op"
+                    " member, and a 16-byte value that begins with reserve"
+                    " is not the reserve value [R22-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.exact,
+                                               "and the one real reservation"
+                                               " still seals the order"
+                                               " [R22-1]");
             }
         }
     }
