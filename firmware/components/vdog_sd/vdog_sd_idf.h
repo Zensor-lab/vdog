@@ -83,6 +83,10 @@ typedef struct {
     int last_probe_err;        /* raw esp_err from the last probe step     */
     int last_mount_err;        /* raw esp_err from the last mount attempt  */
     int last_file_err;         /* raw FatFs result of the last file op     */
+    int last_capacity_err;     /* [1.8] raw esp_err of the last volume     */
+                               /* re-read (esp_vfs_fat_info); a separate    */
+                               /* slot so a refresh can never overwrite the */
+                               /* mount answer a lifecycle test is reading  */
     int last_mount_config_format_if_mount_failed; /* must stay 0          */
     int last_mount_config_max_files;               /* bounded             */
     int last_mount_config_disk_status_check;       /* must be 1: medium

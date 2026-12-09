@@ -295,6 +295,53 @@ int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
                             const char *path, vdog_catalog_line_fn cb,
                             void *arg);
 
+/* Stage 1.8 [B3] (plan §6.3): the RESUMABLE sibling of the walk above, for a
+ * caller that must consume a long journal in bounded pieces and be able to say
+ * honestly that it reached the end. It opens the file ONCE and streams through
+ * the SAME chunked reader and the SAME canonical cat_parse as
+ * vdog_catalog_scan_lines, so the on-card format, the two line kinds and
+ * vdog_catalog_line_fn are unchanged and no second grammar exists.
+ *
+ *   io_offset  in/out: where the walk starts (0 = the beginning) and, on every
+ *              return, the byte immediately after the last COMPLETE line the
+ *              callback actually took. Advancing only past a newline-terminated
+ *              line is what makes a resume start at a line boundary and never
+ *              mid-line; an untrusted line (bad CRC, unparseable, over-long)
+ *              still advances it, because it was handed over and consumed — but
+ *              a callback that REFUSES a line (returns non-OK) parks the offset
+ *              before it, so a caller whose own budget ran out never loses the
+ *              row it never processed.
+ *   max_lines  the budget: at most this many lines are consumed per call.
+ *              0 is refused — a budget that cannot make progress is a
+ *              livelock trap, not a bound.
+ *   out_eof    REQUIRED. 1 when the walk reached EOF, 0 when it parked on its
+ *              budget. The caller must ASK rather than infer it from the
+ *              offset: only a walk that reports eof == 1 is evidence that
+ *              "nothing older exists", and a bounded eviction pass is not
+ *              allowed to delete on anything weaker [B3].
+ *
+ * Answers:
+ *   VDOG_OK                     the walk finished its budget or the file. Read
+ *                               *out_eof to learn which. A final line WITHOUT
+ *                               its newline (a crash's residue) is NOT an
+ *                               error and NOT damage: it is not consumed, so
+ *                               *io_offset stays parked before it and the next
+ *                               call sees the same residue — the 1.7 §5.5
+ *                               "torn tail is not damage" rule, reused rather
+ *                               than re-derived. eof is still 1 there, which
+ *                               is what keeps a torn tail from livelocking a
+ *                               pruner that needs a complete scan to delete.
+ *   any other non-OK            a card error, or the callback's own verdict
+ *                               (both primary, as in the sibling above), or
+ *                               VDOG_ERR_INVALID_ARG.
+ *
+ * Refuses rather than wraps: an offset beyond the reader's 32-bit window is
+ * VDOG_ERR_INVALID_ARG, never a silent modulo. */
+int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                 const char *path, uint64_t *io_offset,
+                                 uint32_t max_lines, uint8_t *out_eof,
+                                 vdog_catalog_line_fn cb, void *arg);
+
 /* The manifest facts a proven clip declares (plan §4.1 deep verification
  * input; the SAME canonical matcher the pages use — one parser per
  * grammar). ok==0 + rc==VDOG_OK == "not a canonical manifest" (a miss is

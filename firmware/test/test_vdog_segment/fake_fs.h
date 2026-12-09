@@ -248,6 +248,26 @@ int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 *
  * was mis-counted and the bytes read ran past the inline array.
  * Returns the bytes read (0 for an absent file), -1 if it exceeds cap. */
 int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap);
+
+/* ---- Stage 1.8 [H5]: the OPTIONAL volume re-read (fs_capacity) ----------
+ * All OFF by default, so the static figures f_fs_mount reports are what
+ * every existing case sees. With FFS_capacity_model the fake answers
+ * fs_capacity with total - (FFS_base_used_bytes + one allocation per live
+ * node at the card's 4,096-byte cluster); FFS_capacity_lie makes it claim
+ * free > total; FFS_capacity_fail makes the driver itself refuse with the
+ * posed vdog_sd_drv_t; FFS_capacity_total overrides the volume size while
+ * the model is on; FFS_capacity_calls counts every answer. */
+extern uint8_t FFS_capacity_model;
+extern uint8_t FFS_capacity_lie;
+extern int FFS_capacity_fail;
+extern uint64_t FFS_capacity_total;
+extern uint64_t FFS_base_used_bytes;
+extern uint32_t FFS_sec_per_clus; /* BPB sectors/cluster the next
+                                   * ffs_scenario_fat32() writes
+                                   * (0 => 8, what every case
+                                   * that exists today uses)   */
+extern unsigned FFS_capacity_calls;
+void ffs_set_capacity(uint64_t total_bytes, uint64_t free_bytes);
 unsigned ffs_node_count(void);              /* every surviving node     */
 unsigned ffs_call_count(ffs_op_t op);
 /* Pin an EXISTING node against [M6] recycling (the soak's static tree:

@@ -934,6 +934,16 @@ esp_err_t esp_vfs_fat_info(const char *base_path, uint64_t *out_total_bytes,
          * mount back rather than leak the volume/bus/card.                 */
         return (esp_err_t)esp_sd_stub_fat_info_rc;
     }
+    /* [1.8] record WHICH volume was asked for: the adapter must question
+     * its own mount point, never another volume that happens to be mounted. */
+    if (base_path != NULL) {
+        size_t bn = strlen(base_path);
+        if (bn >= sizeof(FAKE_SD.sdk_fat_info_base)) {
+            bn = sizeof(FAKE_SD.sdk_fat_info_base) - 1u;
+        }
+        memcpy(FAKE_SD.sdk_fat_info_base, base_path, bn);
+        FAKE_SD.sdk_fat_info_base[bn] = '\0';
+    }
     *out_total_bytes = FAKE_SD.fs_total;
     *out_free_bytes = FAKE_SD.fs_free;
     return ESP_OK;

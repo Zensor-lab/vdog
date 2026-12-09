@@ -31,6 +31,16 @@ int FFS_clock_bump_at_sync;   /* [R4-F4] "clock advances during flush" */
 uint64_t FFS_clock_bump_us;
 uint64_t FFS_clock_bump_every_us; /* [R5-4] us added on EVERY sync commit */
 unsigned FFS_open_file_violations;
+
+/* Stage 1.8 [H5]: the fs_capacity knobs (see fake_fs.h). All zero at rest,
+ * and ffs_reset() zeroes them again so a posed verdict cannot leak.      */
+uint8_t FFS_capacity_model;
+uint8_t FFS_capacity_lie;
+int FFS_capacity_fail;
+uint64_t FFS_capacity_total;
+uint64_t FFS_base_used_bytes;
+unsigned FFS_capacity_calls;
+uint32_t FFS_sec_per_clus;
 /* [S1.7] salvage contract latches */
 unsigned FFS_media_opens;      /* opens of video.mjpg or frames.jsonl        */
 unsigned FFS_media_reads;      /* driver reads of those paths               */
@@ -1369,6 +1379,72 @@ static void f_session_quiesce(void *ctx)
     FFS_quiesce_calls++;
 }
 
+/* ---- Stage 1.8 [H5]: the OPTIONAL volume re-read ------------------------
+ * OFF by default: with FFS_capacity_model == 0 the fake answers exactly the
+ * pair f_fs_mount reported, so every case that exists today sees the bytes
+ * it has always seen and the new vtable entry changes nothing. With the
+ * model ON, free is COMPUTED: the volume minus FFS_base_used_bytes (what the
+ * filesystem itself holds, a figure the case sets) minus one allocation per
+ * live node rounded to the card's own 4,096-byte cluster. No synthetic
+ * "/<root>.reserved" file is invented to hold the difference — the fake
+ * simply reports what it would report, and that is the figure the pruner is
+ * allowed to believe.                                                     */
+static uint64_t capacity_used_bytes(void)
+{
+    uint64_t used = FFS_base_used_bytes;
+    uint32_t spc = (FFS_sec_per_clus != 0u) ? FFS_sec_per_clus : 8u;
+    uint64_t unit = (uint64_t)spc * 512ull;
+    unsigned i;
+
+    for (i = 0u; i < FFS_MAX_NODES; ++i) {
+        const ffs_node_t *n = &FFS_nodes[i];
+        uint64_t bytes;
+
+        if (n->exists == 0u) {
+            continue;
+        }
+        /* A directory costs one allocation of its own — the same rule the
+         * pruner prices a clip directory by (§4.3 [H3]), so the fake cannot
+         * report a card with more room than the books claim.               */
+        bytes = (n->is_dir != 0u) ? unit : (uint64_t)n->size;
+        used += ((bytes / unit) + (((bytes % unit) != 0ull) ? 1ull : 0ull))
+                * unit;
+    }
+    return used;
+}
+
+static int f_fs_capacity(void *ctx, vdog_sd_fs_info_t *out)
+{
+    uint64_t total;
+    uint64_t used;
+
+    (void)ctx;
+    FFS_capacity_calls++;
+    if (out == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    if (FFS_capacity_fail != 0) { /* a posed driver verdict, fatal or not   */
+        return FFS_capacity_fail;
+    }
+    out->fs_hint = VDOG_SD_FS_FAT32;
+    total = (FFS_capacity_total != 0ull) ? FFS_capacity_total : s_fs_total;
+    out->total_bytes = total;
+    if (FFS_capacity_lie != 0u) {
+        /* the card claiming MORE free than it has bytes: the core must
+         * refuse the pair and leave its snapshot exactly as it was        */
+        out->free_bytes = total + 1ull;
+        return VDOG_SD_DRV_OK;
+    }
+    if (FFS_capacity_model == 0u) {
+        out->total_bytes = s_fs_total;
+        out->free_bytes = s_fs_free;
+        return VDOG_SD_DRV_OK;
+    }
+    used = capacity_used_bytes();
+    out->free_bytes = (total > used) ? (total - used) : 0ull;
+    return VDOG_SD_DRV_OK;
+}
+
 static const vdog_sd_driver_t s_fake_fs_driver = {
     NULL,
     f_probe,
@@ -1392,6 +1468,8 @@ static const vdog_sd_driver_t s_fake_fs_driver = {
     f_dir_read,
     f_dir_close,
     f_file_stat,
+    /* stage 1.8 (plan 1.8 §6.1): optional volume re-read */
+    f_fs_capacity,
 };
 
 const vdog_sd_driver_t *fake_fs_driver(void)
@@ -1433,11 +1511,12 @@ int ffs_wclock_us(void *ctx, uint64_t *out_us)
 static void bpb_fat32(uint8_t *sec, uint32_t tot_sec)
 {
     uint32_t fat_sz = 1u;
+    uint32_t spc = (FFS_sec_per_clus != 0u) ? FFS_sec_per_clus : 8u;
     unsigned pass;
 
     for (pass = 0u; pass < 8u; ++pass) {
         const uint64_t data = (uint64_t)tot_sec - 32ull - (2ull * fat_sz);
-        const uint64_t clusters = data / 8ull;
+        const uint64_t clusters = data / (uint64_t)spc;
         const uint64_t need = ((clusters + 2ull) * 4ull + 511ull) / 512ull;
         if (need <= fat_sz) {
             break;
@@ -1453,12 +1532,22 @@ static void bpb_fat32(uint8_t *sec, uint32_t tot_sec)
     sec[13] = 8u;
     put16(sec + 14u, 32u);
     sec[16] = 2u;
+    sec[13] = (uint8_t)spc; /* [1.8] the allocation unit a case poses       */
     put32(sec + 28u, 0u);
     put32(sec + 32u, tot_sec);
     put32(sec + 36u, fat_sz);
     put32(sec + 44u, 2u);              /* BPB_RootClus32                    */
     sec[510] = 0x55u;
     sec[511] = 0xAAu;
+}
+
+/* Stage 1.8: pose the volume pair directly (the static path). A case that
+ * wants the fake to COMPUTE free from what is on the card sets
+ * FFS_capacity_model instead. */
+void ffs_set_capacity(uint64_t total_bytes, uint64_t free_bytes)
+{
+    s_fs_total = total_bytes;
+    s_fs_free = free_bytes;
 }
 
 void ffs_scenario_fat32(uint32_t total_sectors)
@@ -1512,6 +1601,13 @@ void ffs_reset(void)
     s_total_sectors = 0ull;
     s_fs_total = 0ull;
     s_fs_free = 0ull;
+    FFS_capacity_model = 0u;   /* [1.8] the fake is static unless a case    */
+    FFS_capacity_lie = 0u;     /*   asks for the computed figure; nothing   */
+    FFS_capacity_fail = 0;     /*   leaks a posed verdict into the next     */
+    FFS_capacity_total = 0ull; /*   case                                    */
+    FFS_base_used_bytes = 0ull;
+    FFS_capacity_calls = 0u;
+    FFS_sec_per_clus = 0u;
     memset(s_lba0, 0, sizeof(s_lba0));
     (void)i;
 }

@@ -155,6 +155,126 @@ void test_adapter_capacity_sanity(void)
     TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&A.core, &cap));
 }
 
+/* ---- [S1.8A] the volume re-read through the REAL SDK call (§6.1) --------
+ * These three run production code: the adapter's fs_capacity entry, its
+ * two-transaction "is the card still there" probe, and the base path it
+ * questions.  Deleting drv_fs_capacity from the vtable tail — the shape
+ * that would leave a pruner permanently unable to price anything — reddens
+ * the first case, which is exactly why it is pinned here and not only in
+ * the core suite (the core suite cannot see the wiring).                  */
+
+void test_adapter_capacity_refresh_asks_the_volume_once(void)
+{
+    vdog_sd_capacity_t cap;
+
+    int asks;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    /* Mount pays its own capacity sanity; what matters is that ONE more
+     * question is asked per refresh, and exactly that many.               */
+    asks = FAKE_SD.sdk_fat_info_calls;
+    FAKE_SD.fs_total = 4000000000ull;
+    FAKE_SD.fs_free = 250000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(&A.core));
+    TEST_ASSERT_EQUAL_UINT((unsigned)(asks + 1),
+                           (unsigned)FAKE_SD.sdk_fat_info_calls);
+    /* It asked OUR volume, not another mount point on the same card.     */
+    TEST_ASSERT_EQUAL_STRING(VDOG_SD_IDF_BASE_PATH,
+                             FAKE_SD.sdk_fat_info_base);
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&A.core, &cap));
+    TEST_ASSERT_EQUAL_UINT64(4000000000ull, cap.total_bytes);
+    TEST_ASSERT_EQUAL_UINT64(250000000ull, cap.free_bytes);
+    TEST_ASSERT_EQUAL_UINT64(3750000000ull, cap.allocated_bytes);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(4096u, cap.bytes_per_cluster,
+                                   "geometry survives a volume re-read");
+}
+
+void test_adapter_capacity_refresh_dead_card_is_no_card(void)
+{
+    int asks;
+    int reads;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    asks = FAKE_SD.sdk_fat_info_calls;
+    reads = FAKE_SD.sdk_read_sectors_calls;
+    esp_sd_stub_fat_info_rc = ESP_FAIL;      /* the re-read is refused     */
+    esp_sd_stub_get_status_rc = ESP_ERR_TIMEOUT; /* and CMD13 goes quiet   */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_CARD,
+                          vdog_sd_capacity_refresh(&A.core));
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_NO_CARD,
+                           (unsigned)vdog_sd_state(&A.core));
+    /* A card that will not answer status is GONE: the probe paid its one
+     * CMD13 and never paid a data read, so the mount-time read count
+     * stands. One extra read here would mean the probe ran on anyway.     */
+    TEST_ASSERT_EQUAL_UINT((unsigned)(asks + 1),
+                           (unsigned)FAKE_SD.sdk_fat_info_calls);
+    TEST_ASSERT_EQUAL_UINT((unsigned)reads,
+                           (unsigned)FAKE_SD.sdk_read_sectors_calls);
+    TEST_ASSERT_EQUAL_UINT(1u, (unsigned)FAKE_SD.sdk_vfs_unmount_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, vdog_sd_led_owner(&A.core.led));
+}
+
+
+void test_adapter_capacity_refresh_refuses_a_lie_untouched(void)
+{
+    vdog_sd_capacity_t cap;
+    uint64_t good_total, good_free, good_alloc, good_usable;
+    int asks;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&A.core, &cap));
+    good_total = cap.total_bytes;
+    good_free = cap.free_bytes;
+    good_alloc = cap.allocated_bytes;
+    good_usable = cap.usable_bytes;
+    asks = FAKE_SD.sdk_fat_info_calls;
+    FAKE_SD.fs_free = FAKE_SD.fs_total + 1ull; /* the SDK answers a lie     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CAPACITY,
+                          vdog_sd_capacity_refresh(&A.core));
+    TEST_ASSERT_EQUAL_UINT((unsigned)(asks + 1),
+                           (unsigned)FAKE_SD.sdk_fat_info_calls);
+    /* Every figure the pruner would price against is byte-for-byte what it
+     * was: a lie updates nothing and is not even reported as a driver
+     * verdict (the SDK answered ESP_OK; the CORE computed the refusal).   */
+    TEST_ASSERT_EQUAL_INT(1, vdog_sd_capacity(&A.core, &cap));
+    TEST_ASSERT_EQUAL_UINT64(good_total, cap.total_bytes);
+    TEST_ASSERT_EQUAL_UINT64(good_free, cap.free_bytes);
+    TEST_ASSERT_EQUAL_UINT64(good_alloc, cap.allocated_bytes);
+    TEST_ASSERT_EQUAL_UINT64(good_usable, cap.usable_bytes);
+    TEST_ASSERT_EQUAL_INT(0, vdog_sd_idf_diag()->last_capacity_err);
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_QUALIFIED,
+                           (unsigned)vdog_sd_state(&A.core));
+}
+
+void test_adapter_capacity_refresh_alive_card_fault_stays_io(void)
+{
+    int asks;
+    int reads;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    asks = FAKE_SD.sdk_fat_info_calls;
+    reads = FAKE_SD.sdk_read_sectors_calls;
+    esp_sd_stub_fat_info_rc = ESP_FAIL;      /* refused ...               */
+    esp_sd_stub_get_status_rc = ESP_OK;      /* ... but CMD13 AND data do
+                                              * answer: a transport fault,
+                                              * not a vanished card        */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sd_capacity_refresh(&A.core));
+    TEST_ASSERT_EQUAL_UINT((unsigned)VDOG_SD_IO_FAULT,
+                           (unsigned)vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_UINT((unsigned)(asks + 1),
+                           (unsigned)FAKE_SD.sdk_fat_info_calls);
+    /* the probe really ran: exactly one data read on top of the reads the
+     * mount itself paid                                                   */
+    TEST_ASSERT_EQUAL_UINT((unsigned)(reads + 1),
+                           (unsigned)FAKE_SD.sdk_read_sectors_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_LED_FREE, vdog_sd_led_owner(&A.core.led));
+}
+
+
 void test_adapter_recording_io(void)
 {
     vdog_sd_handle_t *h = NULL;
@@ -1863,6 +1983,10 @@ void test_adapter_no_card_rollback(void);
 void test_adapter_exfat_zero_mount_calls(void);
 void test_adapter_unformatted_zero_mount_calls(void);
 void test_adapter_capacity_sanity(void);
+void test_adapter_capacity_refresh_asks_the_volume_once(void);
+void test_adapter_capacity_refresh_dead_card_is_no_card(void);
+void test_adapter_capacity_refresh_refuses_a_lie_untouched(void);
+void test_adapter_capacity_refresh_alive_card_fault_stays_io(void);
 void test_adapter_recording_io(void);
 void test_adapter_truncate_semantics(void);
 void test_adapter_unmount_releases_bus(void);
@@ -1885,6 +2009,10 @@ void test_adapter_no_card_rollback(void) {}
 void test_adapter_exfat_zero_mount_calls(void) {}
 void test_adapter_unformatted_zero_mount_calls(void) {}
 void test_adapter_capacity_sanity(void) {}
+void test_adapter_capacity_refresh_asks_the_volume_once(void) {}
+void test_adapter_capacity_refresh_dead_card_is_no_card(void) {}
+void test_adapter_capacity_refresh_refuses_a_lie_untouched(void) {}
+void test_adapter_capacity_refresh_alive_card_fault_stays_io(void) {}
 void test_adapter_recording_io(void) {}
 void test_adapter_truncate_semantics(void) {}
 void test_adapter_unmount_releases_bus(void) {}

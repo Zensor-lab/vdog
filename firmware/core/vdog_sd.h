@@ -331,6 +331,18 @@ typedef struct vdog_sd_driver {
                     vdog_sd_dirent_t *out_entry, uint8_t *out_found);
     int (*dir_close)(void *ctx, vdog_sd_dir_id_t id);
     int (*file_stat)(void *ctx, const char *path, vdog_sd_stat_t *out);
+    /* ---- Stage 1.8 additive volume re-read (plan 1.8 §6.1) -------------
+     * OPTIONAL (NULL allowed): the core wrapper answers
+     * VDOG_ERR_SD_NO_ENTRY with ZERO driver calls, so a pre-1.8 driver
+     * keeps working byte-for-byte and the storage-policy caller refuses
+     * instead of estimating. It reports the SAME two volume figures
+     * fs_mount reported (64-bit, MEASURED, never derived from a file
+     * length), and nothing else: geometry is NOT re-read here — the
+     * allocation unit is established once from the boot record at
+     * qualification and is preserved across every refresh. A caller that
+     * deletes files uses this to learn what the volume ACTUALLY gave
+     * back, which is the only reclaim credit this project takes.        */
+    int (*fs_capacity)(void *ctx, vdog_sd_fs_info_t *out);
 } vdog_sd_driver_t;
 
 /* The committed-byte verdict could not be established: the driver left
@@ -424,6 +436,16 @@ typedef struct {
     uint64_t allocated_bytes;   /* total - free, never underflowed         */
     uint64_t usable_bytes;      /* floor(total * 0.85), overflow-free      */
     uint8_t valid;              /* 0 until capacity sanity passed          */
+    /* Stage 1.8 [Q4][H5]: the volume's ALLOCATION UNIT in bytes, read once
+     * from the boot record the classifier already validated during
+     * qualification (sectors-per-cluster x 512, so always a power of two in
+     * 512..65536 — the classifier refuses anything else). It is GEOMETRY,
+     * not a volume figure: vdog_sd_capacity_refresh() PRESERVES it (a free
+     * space change is not a format change) and teardown_resources() ZEROES
+     * it, so an unmounted handle can never report a stale unit. Zero means
+     * "never established": a caller that needs the unit REFUSES, it never
+     * assumes 4 KiB. */
+    uint32_t bytes_per_cluster;
 } vdog_sd_capacity_t;
 
 /* One measured op class (every value derives from the injected clock). */
@@ -747,6 +769,24 @@ int vdog_sd_last_error(const vdog_sd_t *sd);   /* last vdog_sd_drv_t       */
 uint8_t vdog_sd_open_count(const vdog_sd_t *sd);
 /* Copies when out non-NULL; returns 0/1 validity of the record. */
 int vdog_sd_capacity(const vdog_sd_t *sd, vdog_sd_capacity_t *out);
+/* Stage 1.8 [H5]: re-read the VOLUME figures through the driver's OPTIONAL
+ * fs_capacity entry and update the snapshot. The error map is this file's
+ * existing convention, not a new one — each row's driver-call count is
+ * pinned by a host case:
+ *   sd == NULL                        VDOG_ERR_INVALID_ARG       0 calls
+ *   state != VDOG_SD_QUALIFIED        VDOG_ERR_SD_NOT_QUALIFIED  0 calls
+ *   driver->fs_capacity == NULL       VDOG_ERR_SD_NO_ENTRY       0 calls
+ *     (the snapshot is left exactly as it was: the core never invents a
+ *      volume figure the driver did not supply)
+ *   driver reports a fatal face       that mapped code           1 call
+ *     (fail_session(): the same teardown + state landing every other op
+ *      performs on a fatal driver answer)
+ *   total == 0 or free > total        VDOG_ERR_SD_CAPACITY       1 call
+ *     (sd->cap left EXACTLY as it was: a capacity lie updates nothing)
+ *   a legal answer                    VDOG_OK                    1 call
+ *     (total/free/allocated/usable updated, bytes_per_cluster PRESERVED:
+ *      geometry is established at qualification, not here)                */
+int vdog_sd_capacity_refresh(vdog_sd_t *sd);
 int vdog_sd_stats(const vdog_sd_t *sd, vdog_sd_stats_t *out);
 
 /* Delegates to the pad gate: ONLY when the SD side does not own GPIO21

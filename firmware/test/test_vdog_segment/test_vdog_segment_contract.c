@@ -20,6 +20,7 @@
 #include "vdog_finalizer.h"
 #include "vdog_hash.h"
 #include "vdog_mem.h"
+#include "vdog_pruner.h"
 #include "vdog_salvage.h"
 #include "vdog_sd.h"
 #include "vdog_segment.h"
@@ -449,17 +450,35 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_SALVAGE_NO_SPACE, VDOG_ERR_SALVAGE_PUBLISH,
         VDOG_ERR_SALVAGE_JOURNAL, VDOG_ERR_SALVAGE_NOT_READY,
     };
+    /* [S1.8A] the storage-policy block claims its OWN reserved range
+     * -140..-155 and must stay pairwise distinct from every code that
+     * landed before it, INCLUDING -130 VDOG_ERR_SALVAGE_DEFER_FULL, so it
+     * is proven distinct from the whole prior set and not merely from its
+     * neighbour [H2]. */
+    static const int pru[] = {
+        VDOG_ERR_PRUNER_STATE, VDOG_ERR_PRUNER_RANGE,
+        VDOG_ERR_PRUNER_NO_CAPACITY, VDOG_ERR_PRUNER_BUDGET,
+        VDOG_ERR_PRUNER_NO_EVICTABLE, VDOG_ERR_PRUNER_TOMBSTONE,
+        VDOG_ERR_PRUNER_DELETE, VDOG_ERR_PRUNER_QUOTA,
+        VDOG_ERR_PRUNER_PRESSURE, VDOG_ERR_PRUNER_LEASE_LIMIT,
+        VDOG_ERR_PRUNER_GONE, VDOG_ERR_PRUNER_PROTECTED,
+        VDOG_ERR_PRUNER_CARD, VDOG_ERR_PRUNER_LEASE_EXPIRED,
+        VDOG_ERR_PRUNER_CONFLICT, VDOG_ERR_PRUNER_NOT_FOUND,
+    };
+    static const int owed = VDOG_ERR_SALVAGE_DEFER_FULL; /* -130, listed    */
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
     const size_t nf = sizeof(fin) / sizeof(fin[0]);
     const size_t nc = sizeof(cat) / sizeof(cat[0]);
     const size_t nv = sizeof(salv) / sizeof(salv[0]);
+    const size_t npr = sizeof(pru) / sizeof(pru[0]);
     size_t i, j, k;
 
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nf);
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nc);
     TEST_ASSERT_EQUAL_UINT(10u, (unsigned)nv); /* the ten codes in use       */
+    TEST_ASSERT_EQUAL_UINT(16u, (unsigned)npr); /* -140..-155, all sixteen   */
     for (i = 0u; i < ns; ++i) {
         TEST_ASSERT_TRUE(seg[i] <= -84);
         TEST_ASSERT_TRUE(seg[i] >= -97);
@@ -516,6 +535,36 @@ void test_p_error_code_pairwise_distinct(void)
             TEST_ASSERT_NOT_EQUAL(salv[i], pre[j]);
         }
     }
+    for (i = 0u; i < npr; ++i) {
+        TEST_ASSERT_TRUE(pru[i] <= -140);
+        TEST_ASSERT_TRUE(pru[i] >= -155);
+        for (j = i + 1u; j < npr; ++j) {
+            TEST_ASSERT_NOT_EQUAL(pru[i], pru[j]);
+        }
+        TEST_ASSERT_NOT_EQUAL(owed, pru[i]); /* -130 stays unclaimed here   */
+        for (j = 0u; j < nv; ++j) {
+            TEST_ASSERT_NOT_EQUAL(pru[i], salv[j]);
+        }
+        for (j = 0u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(pru[i], cat[j]);
+        }
+        for (j = 0u; j < nf; ++j) {
+            TEST_ASSERT_NOT_EQUAL(pru[i], fin[j]);
+        }
+        for (j = 0u; j < ns; ++j) {
+            TEST_ASSERT_NOT_EQUAL(pru[i], seg[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(pru[i], pre[j]);
+        }
+    }
+    /* the reserved gap -131..-139 stays unclaimed: a later stage must ask
+     * for it, not quietly take it                                           */
+    for (i = 0u; i < npr; ++i) {
+        for (k = 131u; k <= 139u; ++k) {
+            TEST_ASSERT_NOT_EQUAL((int)(-(int)k), pru[i]);
+        }
+    }
     /* the frozen spellings of the [S1.7] block (the operator runbook maps
      * these codes; a renumber is a contract break)                         */
     TEST_ASSERT_EQUAL_INT(-120, VDOG_ERR_SALVAGE_BUDGET);
@@ -528,6 +577,25 @@ void test_p_error_code_pairwise_distinct(void)
     TEST_ASSERT_EQUAL_INT(-127, VDOG_ERR_SALVAGE_PUBLISH);
     TEST_ASSERT_EQUAL_INT(-128, VDOG_ERR_SALVAGE_JOURNAL);
     TEST_ASSERT_EQUAL_INT(-129, VDOG_ERR_SALVAGE_NOT_READY);
+    TEST_ASSERT_EQUAL_INT(-130, VDOG_ERR_SALVAGE_DEFER_FULL);
+    /* the frozen spellings of the [S1.8A] block: the operator runbook and
+     * the Stage 2 status route map these numbers, a renumber is a break    */
+    TEST_ASSERT_EQUAL_INT(-140, VDOG_ERR_PRUNER_STATE);
+    TEST_ASSERT_EQUAL_INT(-141, VDOG_ERR_PRUNER_RANGE);
+    TEST_ASSERT_EQUAL_INT(-142, VDOG_ERR_PRUNER_NO_CAPACITY);
+    TEST_ASSERT_EQUAL_INT(-143, VDOG_ERR_PRUNER_BUDGET);
+    TEST_ASSERT_EQUAL_INT(-144, VDOG_ERR_PRUNER_NO_EVICTABLE);
+    TEST_ASSERT_EQUAL_INT(-145, VDOG_ERR_PRUNER_TOMBSTONE);
+    TEST_ASSERT_EQUAL_INT(-146, VDOG_ERR_PRUNER_DELETE);
+    TEST_ASSERT_EQUAL_INT(-147, VDOG_ERR_PRUNER_QUOTA);
+    TEST_ASSERT_EQUAL_INT(-148, VDOG_ERR_PRUNER_PRESSURE);
+    TEST_ASSERT_EQUAL_INT(-149, VDOG_ERR_PRUNER_LEASE_LIMIT);
+    TEST_ASSERT_EQUAL_INT(-150, VDOG_ERR_PRUNER_GONE);
+    TEST_ASSERT_EQUAL_INT(-151, VDOG_ERR_PRUNER_PROTECTED);
+    TEST_ASSERT_EQUAL_INT(-152, VDOG_ERR_PRUNER_CARD);
+    TEST_ASSERT_EQUAL_INT(-153, VDOG_ERR_PRUNER_LEASE_EXPIRED);
+    TEST_ASSERT_EQUAL_INT(-154, VDOG_ERR_PRUNER_CONFLICT);
+    TEST_ASSERT_EQUAL_INT(-155, VDOG_ERR_PRUNER_NOT_FOUND);
     /* the frozen spellings of the [M1] block (a renumber is a contract
      * break: the backend maps these codes)                                 */
     TEST_ASSERT_EQUAL_INT(-100, VDOG_ERR_FIN_NO_DIR);

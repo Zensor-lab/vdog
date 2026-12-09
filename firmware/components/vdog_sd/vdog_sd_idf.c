@@ -1555,6 +1555,50 @@ static void drv_session_quiesce(void *ctx)
 
 /* ---- vtable object + thin forwards -------------------------------------- */
 
+/* Stage 1.8 (plan 1.8 §6.1) — the OPTIONAL volume re-read. ONE SDK call,
+ * and it is the SAME entry drv_fs_mount already uses for its measured
+ * volume facts, so no new FatFs/IDF surface appears anywhere.
+ *
+ * The honest cost of asking (pinned by a host case, not glossed over):
+ * esp_vfs_fat_info runs f_getfree, whose mount_volume() consults the drive
+ * status (ff.c mount_volume: "If the volume has been mounted ...
+ * stat = disk_status(fs->pdrv)"), and our mount config sets
+ * disk_status_check_enable = true (§1.4), so that consultation is a real
+ * card-status command. A card that has been pulled therefore answers
+ * FR_NOT_READY here and FatFs invalidates its own volume object exactly as
+ * it would on the next file operation this pass attempted. The driver
+ * reports that as VDOG_SD_DRV_IO — a FATAL answer, so the core performs
+ * the same full rollback every other fatal op performs. What this entry
+ * never does is report a stale figure as if it were fresh. */
+static int drv_fs_capacity(void *ctx, vdog_sd_fs_info_t *out)
+{
+    uint64_t total = 0u;
+    uint64_t freeb = 0u;
+    esp_err_t err;
+
+    (void)ctx;
+    if (out == NULL) {
+        return VDOG_SD_DRV_STATE;
+    }
+    err = esp_vfs_fat_info(VDOG_SD_IDF_BASE_PATH, &total, &freeb);
+    s_diag.last_capacity_err = (int)err;
+    if (err != ESP_OK) {
+        /* The same bounded two-transaction probe every other post-mount op
+         * gets before it is allowed to call a fault plain IO (§6.1): a card
+         * that no longer answers CMD13, or answers it and then refuses to
+         * serve data, is GONE — the core's NO_CARD row runs the complete
+         * mounted teardown. A card that serves data stays IO (also fatal,
+         * a different state row). */
+        if (!card_answers_after_fault()) {
+            return VDOG_SD_DRV_NO_CARD;
+        }
+        return VDOG_SD_DRV_IO;
+    }
+    out->total_bytes = total;
+    out->free_bytes = freeb;
+    return VDOG_SD_DRV_OK;
+}
+
 static const vdog_sd_driver_t s_driver = {
     NULL,          /* ctx: process-wide singleton state above               */
     drv_probe,
@@ -1580,6 +1624,7 @@ static const vdog_sd_driver_t s_driver = {
     drv_dir_read,
     drv_dir_close,
     drv_file_stat,
+    drv_fs_capacity,  /* stage 1.8 (plan 1.8 §6.1): optional volume re-read */
 };
 
 const vdog_sd_driver_t *vdog_sd_idf_driver(void)
