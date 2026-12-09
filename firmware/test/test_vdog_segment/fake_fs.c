@@ -386,7 +386,11 @@ static unsigned s_post_writes;
 static unsigned s_post_truncates;
 static unsigned s_post_renames;
 static uint32_t s_post_bytes_at_swap;
-static uint32_t s_post_bytes_now;
+/* [R21-2] the file's CONTENTS at the instant the swap landed, not a length
+ * remembered from then on: 8 KiB of host DRAM the xtensa link never pays,
+ * and the caller compares the live driver read against it.               */
+static uint8_t s_post_snap[FFS_FILE_CAP];
+static uint32_t s_post_snap_len; /* 0 = no snapshot (no swap yet)          */
 #endif
 
 static void ffs_post_clear(void)
@@ -401,7 +405,7 @@ static void ffs_post_clear(void)
     s_post_truncates = 0u;
     s_post_renames = 0u;
     s_post_bytes_at_swap = 0u;
-    s_post_bytes_now = 0u;
+    s_post_snap_len = 0u;
 #endif
 }
 
@@ -420,24 +424,23 @@ void ffs_post_watch(const char *exact_path)
     }
     memcpy(s_post_path, exact_path, strlen(exact_path) + 1u);
     n = node_at(exact_path);
-    s_post_bytes_now = (n != NULL) ? n->size : 0u;
-    s_post_bytes_at_swap = s_post_bytes_now;
+    s_post_bytes_at_swap = (n != NULL) ? n->size : 0u;
 #else
     (void)exact_path;
 #endif
 }
 
+/* [R21-3] one ACCEPTED mutation of the watched file, whatever its length.
+ * The caller decides what a count means; my job is that a call the driver
+ * said VDOG_OK to is never invisible, and that a write it refused but that
+ * still moved bytes or pushed EOF out is not invisible either.           */
 static void ffs_post_note_write(const char *path)
 {
 #ifndef ESP_PLATFORM
-    const ffs_node_t *n;
-
     if (s_post_path[0] == '\0' || strcmp(path, s_post_path) != 0) {
         return;
     }
     s_post_writes++;
-    n = node_at(path);
-    s_post_bytes_now = (n != NULL) ? n->size : 0u;
 #else
     (void)path;
 #endif
@@ -446,14 +449,10 @@ static void ffs_post_note_write(const char *path)
 static void ffs_post_note_truncate(const char *path)
 {
 #ifndef ESP_PLATFORM
-    const ffs_node_t *n;
-
     if (s_post_path[0] == '\0' || strcmp(path, s_post_path) != 0) {
         return;
     }
     s_post_truncates++;
-    n = node_at(path);
-    s_post_bytes_now = (n != NULL) ? n->size : 0u;
 #else
     (void)path;
 #endif
@@ -461,10 +460,15 @@ static void ffs_post_note_truncate(const char *path)
 
 /* The swap itself: a rename INTO the watched exact path. The window the
  * claim is about STARTS here — everything before it is the pass earning
- * the replacement, not writing behind it.                                */
+ * the replacement, not writing behind it. The bytes are taken HERE, from
+ * the node the driver is holding at that instant, because a length cached
+ * afterwards answers for a file that has since been removed, renamed away
+ * or rewritten in place.                                                 */
 static void ffs_post_note_rename(const char *path_new, uint32_t bytes)
 {
 #ifndef ESP_PLATFORM
+    const ffs_node_t *n;
+
     if (s_post_path[0] == '\0' || strcmp(path_new, s_post_path) != 0) {
         return;
     }
@@ -472,7 +476,13 @@ static void ffs_post_note_rename(const char *path_new, uint32_t bytes)
     s_post_writes = 0u;
     s_post_truncates = 0u;
     s_post_bytes_at_swap = bytes;
-    s_post_bytes_now = bytes;
+    s_post_snap_len = 0u;
+    n = node_at(path_new);
+    if (n != NULL && (uint64_t)n->size <= (uint64_t)FFS_FILE_CAP &&
+        n->size == bytes) {
+        memcpy(s_post_snap, node_buf(n), n->size);
+        s_post_snap_len = n->size;
+    }
 #else
     (void)path_new;
     (void)bytes;
@@ -515,12 +525,21 @@ uint32_t ffs_post_bytes_at_swap(void)
 #endif
 }
 
-uint32_t ffs_post_bytes_now(void)
+uint32_t ffs_post_snap_len(void)
 {
 #ifndef ESP_PLATFORM
-    return s_post_bytes_now;
+    return s_post_snap_len;
 #else
     return 0u;
+#endif
+}
+
+const uint8_t *ffs_post_snap_bytes(void)
+{
+#ifndef ESP_PLATFORM
+    return (s_post_snap_len != 0u) ? s_post_snap : NULL;
+#else
+    return NULL;
 #endif
 }
 
@@ -770,6 +789,7 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
 {
     ffs_node_t *n;
     uint32_t commit;
+    uint32_t before; /* the node's size as this write found it [R21-3]     */
     int rc;
 
     (void)ctx;
@@ -812,26 +832,32 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     if (offset > n->size) {
         memset(node_buf(n) + n->size, 0, (size_t)(offset - n->size));
     }
+    before = n->size;
     if (commit != 0u) {
         memcpy(node_buf(n) + offset, src, commit);
     }
     if (offset + commit > n->size) {
         n->size = (uint32_t)(offset + commit);
     }
-    if (commit != 0u) {
-        ffs_post_note_write(n->path); /* [R20-2] the watched file was written
-                                       * — counted whether or not the whole
-                                       * request landed                      */
-    }
+    /* [R21-3] what a write IS, from the driver's own answer. A call it
+     * returns VDOG_OK for is a write, whatever its length — a zero-length
+     * one is still a call that landed. A short write it refuses is not a
+     * write, unless it really put bytes down or pushed EOF out: that
+     * mutated the watched file, and a counter that only looks at a nonzero
+     * committed payload misses exactly the zero-commit write beyond EOF.  */
     if (commit != len) {
         if (committed_out != NULL) {
             *committed_out = commit; /* TRUTHFUL short count (incl. 0)    */
+        }
+        if (commit != 0u || n->size != before) {
+            ffs_post_note_write(n->path);
         }
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (committed_out != NULL) {
         *committed_out = len;
     }
+    ffs_post_note_write(n->path); /* [R20-2] accepted, so counted          */
     return VDOG_SD_DRV_OK;
 }
 

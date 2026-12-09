@@ -14470,6 +14470,7 @@ typedef struct {
     unsigned clip_at_top;    /* a TOP-LEVEL "op" whose value is "clip"    */
     unsigned op_keys;        /* how many TOP-LEVEL "op" members           */
     unsigned order_vals;     /* how many TOP-LEVEL "capture_order" ones   */
+    unsigned bad;            /* [R21-1] a judgment member named twice     */
     uint32_t oa;             /* the raw digit token of the first such     */
     uint32_t ob;
 } r20_fact;
@@ -14511,23 +14512,186 @@ static int r20_digits(r20_cur *c)
     return c->i != s;
 }
 
-/* a JSON string, quotes included: escapes must be well-formed and no raw
- * control byte may sit inside (the catalog writes none, so anything else
- * is a card handing me bytes it did not mean)                            */
-static int r20_string(r20_cur *c)
+/* [R21-1] One decoded code point into the caller's buffer. Validation never
+ * depends on how much room the caller happened to give me: a key or value
+ * that does not fit is marked too long (len = cap + 1) and simply matches
+ * nothing, which is the honest verdict for a name this reader was not told
+ * to look for.                                                            */
+static void r20_put(char *dec, size_t cap, size_t *len, unsigned cp)
 {
+    unsigned char b[4];
+    size_t need;
+    size_t k;
+
+    if (cp < 0x80u) {
+        need = 1u;
+        b[0] = (unsigned char)cp;
+    } else if (cp < 0x800u) {
+        need = 2u;
+        b[0] = (unsigned char)(0xC0u | (cp >> 6));
+        b[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+        need = 3u;
+        b[0] = (unsigned char)(0xE0u | (cp >> 12));
+        b[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        b[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+    } else {
+        need = 4u;
+        b[0] = (unsigned char)(0xF0u | (cp >> 18));
+        b[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+        b[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        b[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+    }
+    if (dec == NULL || cap == 0u) {
+        return;
+    }
+    if (*len > cap || *len + need > cap) {
+        *len = cap + 1u; /* too long to be one of my judgment names       */
+        return;
+    }
+    for (k = 0u; k < need; ++k) {
+        dec[*len + k] = (char)b[k];
+    }
+    *len += need;
+}
+
+/* exactly four hex digits, as \uXXXX declares them */
+static int r20_hex4(r20_cur *c, unsigned *out)
+{
+    unsigned v = 0u;
+    int d;
+    int k;
+
+    for (k = 0; k < 4; ++k) {
+        if (c->i >= c->n) {
+            return 0;
+        }
+        d = r20_hexv(c->t[c->i]);
+        if (d < 0) {
+            return 0;
+        }
+        v = (v << 4) | (unsigned)d;
+        ++c->i;
+    }
+    *out = v;
+    return 1;
+}
+
+/* [R21-1] \uXXXX, RFC 8259 7 included: a surrogate half is HALF a character,
+ * so a high one must be followed IMMEDIATELY by its low partner and a lone
+ * half of either kind is not a character at all. This is the same bar the
+ * catalog's own parser has held since 1.6 R4-2/R5-2; a reader that lets a
+ * lone surrogate through calls damage text.                              */
+static int r20_uesc(r20_cur *c, char *dec, size_t cap, size_t *len)
+{
+    unsigned cp;
+    unsigned lo;
+
+    if (!r20_hex4(c, &cp)) {
+        return 0;
+    }
+    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+        if ((uint64_t)c->i + 6u > (uint64_t)c->n || c->t[c->i] != '\\' ||
+            c->t[c->i + 1u] != 'u') {
+            return 0; /* a high half with nothing to complete it          */
+        }
+        c->i += 2u;
+        if (!r20_hex4(c, &lo)) {
+            return 0;
+        }
+        if (lo < 0xDC00u || lo > 0xDFFFu) {
+            return 0; /* the partner must be the LOW half, in that order  */
+        }
+        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+    } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        return 0;
+    }
+    r20_put(dec, cap, len, cp);
+    return 1;
+}
+
+/* [R21-1] a RAW byte above 0x7F is text only if RFC 3629 says so. The
+ * catalog writes ASCII, so any multi-byte sequence on this card came from
+ * something else and a strict reader must judge it: no lead outside the
+ * five ranges, every continuation in 80..BF, a value at least as large as
+ * its own length (no overlong), no surrogate, nothing past U+10FFFF.     */
+static int r20_utf8(r20_cur *c, char *dec, size_t cap, size_t *len)
+{
+    unsigned char lead = (unsigned char)c->t[c->i];
+    unsigned min;
+    unsigned cp = 0u;
+    unsigned need;
+    unsigned k;
+
+    if (lead >= 0xC2u && lead <= 0xDFu) {
+        need = 1u;
+        cp = lead & 0x1Fu;
+        min = 0x80u;
+    } else if (lead >= 0xE0u && lead <= 0xEFu) {
+        need = 2u;
+        cp = lead & 0x0Fu;
+        min = 0x800u;
+    } else if (lead >= 0xF0u && lead <= 0xF4u) {
+        need = 3u;
+        cp = lead & 0x07u;
+        min = 0x10000u;
+    } else {
+        return 0; /* 80..BF alone, C0/C1 (always overlong), F5..FF        */
+    }
+    ++c->i;
+    for (k = 0u; k < need; ++k) {
+        unsigned char b;
+
+        if (c->i >= c->n) {
+            return 0; /* the sequence runs off the end of the line        */
+        }
+        b = (unsigned char)c->t[c->i];
+        if (b < 0x80u || b > 0xBFu) {
+            return 0;
+        }
+        cp = (cp << 6) | (b & 0x3Fu);
+        ++c->i;
+    }
+    if (cp < min || cp > 0x10FFFFu) {
+        return 0;
+    }
+    if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        return 0; /* a surrogate cannot travel as UTF-8                   */
+    }
+    r20_put(dec, cap, len, cp);
+    return 1;
+}
+
+/* A JSON string, quotes included — AND, for the caller that wants it, the
+ * TEXT it spells. Escapes must be well-formed, no raw control byte may sit
+ * inside, and every byte above 0x7F must be legal UTF-8 [R21-1]. `dec` may
+ * be NULL: the walk validates either way, so the verdict and the decoded
+ * text cannot drift apart.                                               */
+static int r20_string(r20_cur *c, char *dec, size_t cap, size_t *len)
+{
+    size_t dl = 0u;
+
     if (c->i >= c->n || c->t[c->i] != '"') {
+        if (len != NULL) {
+            *len = 0u;
+        }
         return 0;
     }
     ++c->i;
     for (;;) {
-        char ch;
+        unsigned char ch;
 
         if (c->i >= c->n) {
             return 0; /* the string never closed                          */
         }
-        ch = c->t[c->i++];
+        ch = (unsigned char)c->t[c->i++];
         if (ch == '"') {
+            if (dec != NULL && cap > 0u && dl <= cap) {
+                dec[dl] = '\0';
+            }
+            if (len != NULL) {
+                *len = dl;
+            }
             return 1;
         }
         if (ch == '\\') {
@@ -14537,27 +14701,78 @@ static int r20_string(r20_cur *c)
                 return 0;
             }
             e = c->t[c->i++];
-            if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' ||
-                e == 'n' || e == 'r' || e == 't') {
+            if (e == '"' || e == '\\' || e == '/') {
+                r20_put(dec, cap, &dl, (unsigned)(unsigned char)e);
+                continue;
+            }
+            if (e == 'b') {
+                r20_put(dec, cap, &dl, 8u);
+                continue;
+            }
+            if (e == 'f') {
+                r20_put(dec, cap, &dl, 12u);
+                continue;
+            }
+            if (e == 'n') {
+                r20_put(dec, cap, &dl, 10u);
+                continue;
+            }
+            if (e == 'r') {
+                r20_put(dec, cap, &dl, 13u);
+                continue;
+            }
+            if (e == 't') {
+                r20_put(dec, cap, &dl, 9u);
                 continue;
             }
             if (e == 'u') {
-                int k;
-
-                for (k = 0; k < 4; ++k) {
-                    if (c->i >= c->n || r20_hexv(c->t[c->i]) < 0) {
-                        return 0;
-                    }
-                    ++c->i;
+                if (!r20_uesc(c, dec, cap, &dl)) {
+                    return 0;
                 }
                 continue;
             }
             return 0;
         }
-        if ((unsigned char)ch < 0x20u) {
+        if (ch < 0x20u) {
+            return 0;
+        }
+        if (ch < 0x80u) {
+            r20_put(dec, cap, &dl, (unsigned)ch);
+            continue;
+        }
+        --c->i; /* r20_utf8 reads the sequence from its own lead byte     */
+        if (!r20_utf8(c, dec, cap, &dl)) {
             return 0;
         }
     }
+}
+
+/* [R21-1] the DECODED text of a string token, against a word. Raw-byte
+ * equality made an escape a disguise: "\u006fp" is the member name "op"
+ * and "\u0072eserve" is the op "reserve", whoever spelled them which way.
+ * A judgment that reads bytes and not what they SAY lets a row hide a
+ * second "op", or claim one it did not write.                            */
+static int r20_is_word(const r20_cur *c, uint32_t a, uint32_t b,
+                       const char *word)
+{
+    char d[16];
+    r20_cur v;
+    size_t dl = 0u;
+    const size_t wl = strlen(word);
+
+    if ((uint64_t)b <= (uint64_t)a || (uint64_t)(b - a) > 64u) {
+        return 0;
+    }
+    v.t = c->t;
+    v.i = a;
+    v.n = b;
+    if (!r20_string(&v, d, sizeof(d), &dl)) {
+        return 0;
+    }
+    if (v.i != b || dl != wl || memcmp(d, word, wl) != 0) {
+        return 0;
+    }
+    return 1;
 }
 
 /* a JSON number; *a..*b is the RAW TOKEN, which is the only form this
@@ -14681,7 +14896,7 @@ static int r20_value(r20_cur *c, unsigned depth)
     }
     ch = c->t[c->i];
     if (ch == '"') {
-        return r20_string(c);
+        return r20_string(c, NULL, 0u, NULL);
     }
     if (ch == '{') {
         return r20_object(c, depth + 1u, NULL);
@@ -14712,18 +14927,19 @@ static int r20_object(r20_cur *c, unsigned depth, r20_fact *f)
         return 1;
     }
     for (;;) {
-        uint32_t ka;
-        uint32_t kb;
         uint32_t va;
         uint32_t vb;
         int kind;
+        char kd[24];
+        size_t kdl = 0u;
 
         r20_ws(c);
-        ka = c->i;
-        if (!r20_string(c)) {
+        /* [R21-1] the key is judged as the TEXT it decodes to, not as the
+         * bytes that spell it: "\u006fp" IS "op", so a row cannot hide a
+         * second judgment member behind an escape.                        */
+        if (!r20_string(c, kd, sizeof(kd), &kdl)) {
             return 0; /* keys are strings */
         }
-        kb = c->i;
         r20_ws(c);
         if (c->i >= c->n || c->t[c->i] != ':') {
             return 0;
@@ -14737,21 +14953,25 @@ static int r20_object(r20_cur *c, unsigned depth, r20_fact *f)
         }
         vb = c->i;
         if (f != NULL && depth == 0u) {
-            if (kb - ka == 4u && memcmp(&c->t[ka], "\"op\"", 4u) == 0) {
+            if (kdl == 2u && memcmp(kd, "op", 2u) == 0) {
                 f->op_keys++;
-                if (kind == R20_V_STR) {
-                    if (vb - va == 9u &&
-                        memcmp(&c->t[va], "\"reserve\"", 9u) == 0) {
-                        f->reserve_at_top = 1u;
-                    } else if (vb - va == 6u &&
-                               memcmp(&c->t[va], "\"clip\"", 6u) == 0) {
-                        f->clip_at_top = 1u;
-                    }
+                if (f->op_keys != 1u) {
+                    /* the same member named twice, however it is spelled:
+                     * which value the writer meant is not mine to guess  */
+                    f->bad = 1u;
+                } else if (kind == R20_V_STR &&
+                           r20_is_word(c, va, vb, "reserve")) {
+                    f->reserve_at_top = 1u;
+                } else if (kind == R20_V_STR &&
+                           r20_is_word(c, va, vb, "clip")) {
+                    f->clip_at_top = 1u;
                 }
-            } else if (kb - ka == 15u &&
-                       memcmp(&c->t[ka], "\"capture_order\"", 15u) == 0) {
+            } else if (kdl == 13u &&
+                       memcmp(kd, "capture_order", 13u) == 0) {
                 f->order_vals++;
-                if (kind == R20_V_NUM && f->order_vals == 1u) {
+                if (f->order_vals != 1u) {
+                    f->bad = 1u; /* a reservation names its order ONCE    */
+                } else if (kind == R20_V_NUM) {
                     f->oa = va;
                     f->ob = vb;
                 }
@@ -14830,8 +15050,17 @@ static void r19_line_judge(const char *text, uint32_t a, uint32_t b,
                      text[b - 1u] == '\r')) {
         --b;
     }
-    if (b == a || text[a] != '{' || text[b - 1u] != '}') {
-        return; /* not even the shape of a record: it answers for nothing */
+    if (b == a) {
+        return; /* a blank line makes no claim of any kind                 */
+    }
+    if (text[a] != '{') {
+        /* [R21-1] A REJECTED LINE IS NOT A DROPPED LINE. Anything else the
+         * ledger carries that is not even the shape of a record is damage,
+         * and counting it is what keeps "malformed" meaning what the word
+         * says: a reader that returns quietly here cannot tell a ledger it
+         * judged clean from one it could not read at all.                */
+        ++out->malformed;
+        return;
     }
     c.t = text;
     c.i = a;
@@ -14845,6 +15074,10 @@ static void r19_line_judge(const char *text, uint32_t a, uint32_t b,
     if (c.i != b) {
         ++out->malformed;
         return; /* bytes after the final brace: the line is not one record */
+    }
+    if (f.bad != 0u) {
+        ++out->malformed; /* [R21-1] a judgment member named twice names   */
+        return;           /* nothing, and is not a well-formed record      */
     }
     ++out->lines;
     out->orders += f.order_vals;
@@ -14943,8 +15176,13 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
     unsigned pw = 0u; /* [R20-2] and the same three over the swap window   */
     unsigned pt = 0u;
     unsigned pr = 0u;
-    uint32_t bs = 0u; /* bytes the swap installed / bytes the file holds   */
-    uint32_t bn = 0u;
+    uint32_t bs = 0u; /* bytes the swap installed                          */
+    uint32_t sl = 0u; /* [R21-2] the BYTES the fake saw at that instant     */
+    uint32_t ln = 0u; /* and the LIVE file, re-read through the driver      */
+    const uint8_t *snap = NULL;
+    char live[1024]; /* > the 308-B ledger this case swaps; the pin below
+                      * says so if the file ever outgrows the read          */
+    int live_rc = -1;
     unsigned replayed = 0u; /* the most any boot of this session reported */
     unsigned k;
     uint8_t got;
@@ -15165,7 +15403,17 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
             pt = ffs_post_truncates();
             pr = ffs_post_renames();
             bs = ffs_post_bytes_at_swap();
-            bn = ffs_post_bytes_now();
+            /* [R21-2] the card's own answer, in two halves. The fake took
+             * the SNAPSHOT (the bytes, not a length) at the instant the
+             * rename into the watched path succeeded; the live file is now
+             * re-read through the driver's own open/read/close. A cached
+             * length keeps agreeing with itself when the file has been
+             * removed, renamed away or rewritten in place — these cannot. */
+            snap = ffs_post_snap_bytes();
+            sl = ffs_post_snap_len();
+            live_rc = ffs_read_via_driver(jpath, (uint8_t *)live,
+                                          (uint32_t)sizeof(live));
+            ln = (live_rc >= 0) ? (uint32_t)live_rc : 0u;
             ffs_post_watch(NULL); /* the control at the end of this case
                                    * SEEDS the file itself; that is not the
                                    * pass's work and must not be counted  */
@@ -15207,14 +15455,17 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
          *       instant to the moment I read the file is the card's own
          *       answer to "the ledger is as the swap left it", and the
          *       rename counter being one is what proves the window really
-         *       watched this swap rather than nothing at all. The bytes
-         *       the rename installed are pinned equal to the bytes the
-         *       file holds now, so the text judged below is byte-count
-         *       identical to what the rename put in place. The open ruler
-         *       above stays as the PRICE of the walk (an append is an open
-         *       too), but a substring count of opens across boots cannot
-         *       separate a saved pre-swap open from a post-swap append —
-         *       which is why it is no longer the claim. The swapping
+         *       watched this swap rather than nothing at all. And the
+         *       text judged below is BYTE-FOR-BYTE what the rename put
+         *       in place [R21-2]: the fake's snapshot of the file's
+         *       CONTENTS at that instant against the live file re-read
+         *       through the driver, equal in length and in every byte.
+         *       A remembered length agrees with itself whether or not
+         *       the file still exists; these two do not. The open ruler
+         *       above stays as the PRICE of the walk (an append is an
+         *       open too), but a substring count of opens across boots
+         *       cannot separate a saved pre-swap open from a post-swap
+         *       append — which is why it is no longer the claim. The
          *       boot's own report is pinned with it: `catalog_rebuilt`,
          *       no tombstone replayed, no deferred fixation owed — the
          *       two routes by which this boot could have written a line of
@@ -15236,13 +15487,15 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
                        " the HIGHEST clip-less order %llu: lines=%u"
                        " reserves=%u clips=%u orders=%u raw=%u exact=%u"
                        " mal=%u tail=%u filled=%u missing=%u jopens=%u"
-                       " writes=%u trunc=%u renames=%u bytes=%u/%u"
+                       " writes=%u trunc=%u renames=%u swap=%u"
+                       " snap=%u live=%d/%u"
                        " sess_replayed=%u boot_replayed=%u defer=%u"
                        " rebuilt=%u",
                        (unsigned long long)top2, L2.lines, L2.reserves,
                        L2.cliprows, L2.orders, L2.orders_raw, L2.exact,
                        L2.malformed, L2.unterminated, L2.filled, L2.missing,
-                       jopens, pw, pt, pr, (unsigned)bs, (unsigned)bn,
+                       jopens, pw, pt, pr, (unsigned)bs, (unsigned)sl,
+                       live_rc, (unsigned)ln,
                        replayed,
                        (unsigned)R.tombstones_replayed, (unsigned)sal.n_defer,
                        (unsigned)R.catalog_rebuilt);
@@ -15270,7 +15523,124 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, pr, m);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pw, m);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pt, m);
-        TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)bs, (unsigned)bn, m);
+        /* [R21-2] BYTE FOR BYTE, from the driver, against what the
+         * rename installed: the same length AND the same bytes.
+         * Removed, renamed away or rewritten in place all die here,
+         * where comparing one remembered figure with itself could
+         * not. snap is NULL unless a swap really landed.            */
+        TEST_ASSERT_NOT_NULL_MESSAGE(snap, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)bs, (unsigned)sl, m);
+        TEST_ASSERT_EQUAL_INT_MESSAGE((int)bs, live_rc, m);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)sl, (unsigned)ln, m);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(snap, live, (unsigned)sl, m);
+
+        /* [R21-2] AND THIS PIN HAS TEETH, measured rather than asserted.
+         * One byte of the live ledger is flipped WITHOUT going through the
+         * driver — the way this fixture's own seeding works — leaving its
+         * length EXACTLY as it was. No write and no truncate was accepted,
+         * so the counters above cannot see it, and a byte-COUNT remembered
+         * from the swap cannot either; the byte-for-byte comparison can.
+         * The byte is then put back and the comparison is true again, so
+         * the boots below still run on the ledger the swap installed.
+         * (Disclosed CONTROL: it judges the ruler, not the product.)    */
+        {
+            char tampered[1024];
+            int tam;
+
+            TEST_ASSERT_TRUE_MESSAGE(sl < (uint32_t)sizeof(tampered),
+                                     "the snapshot fits the control buffer");
+            memcpy(tampered, snap, sl);
+            tampered[sl / 2u] = (char)(tampered[sl / 2u] ^ 0x20);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0,
+                                          pub_write_file(jpath,
+                                                         (const uint8_t *)
+                                                             tampered, sl),
+                                          "the length-preserving tamper"
+                                          " lands on the card [R21-2]");
+            tam = ffs_read_via_driver(jpath, (uint8_t *)live,
+                                      (uint32_t)sizeof(live));
+            (void)snprintf(m, sizeof(m),
+                           "[R21-2] after the tamper: live=%d snap=%u", tam,
+                           (unsigned)sl);
+            TEST_ASSERT_EQUAL_INT_MESSAGE((int)sl, tam,
+                                          "the LENGTH still matches — that"
+                                          " is all the old pin could see"
+                                          " [R21-2]");
+            TEST_ASSERT_TRUE_MESSAGE(memcmp(snap, live, sl) != 0,
+                                     "and it is the BYTES that catch it"
+                                     " [R21-2]");
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(jpath, snap, sl),
+                                          "the ledger is put back");
+            tam = ffs_read_via_driver(jpath, (uint8_t *)live,
+                                      (uint32_t)sizeof(live));
+            (void)snprintf(m, sizeof(m), "[R21-2] after the restore: live=%d"
+                           " snap=%u", tam, (unsigned)sl);
+            TEST_ASSERT_EQUAL_INT_MESSAGE((int)sl, tam, m);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(snap, live, (unsigned)sl,
+                                             "the restore is exact: the boots"
+                                             " below see the swapped-in"
+                                             " ledger [R21-2]");
+        }
+
+        /* [R21-3] AND SO DOES THE COUNTER, measured the same way. Two
+         * writes the round-20 rule (`commit != 0u`) could not see: one the
+         * driver ACCEPTS at zero length, and one short write it REFUSES
+         * whose zero committed payload still pushed EOF out. A fresh window
+         * on the same exact path counts BOTH. (Disclosed CONTROL: it judges
+         * the fake's own bookkeeping, and it is red at the commit under
+         * review, where the first of the two was invisible.)             */
+        {
+            const vdog_sd_driver_t *fd = fake_fs_driver();
+            vdog_sd_file_id_t fid = 0u;
+            uint32_t com = 999u;
+            unsigned wa = 0u;
+            unsigned wb = 0u;
+            int orc;
+
+            ffs_post_watch(jpath);
+            wa = ffs_post_writes();
+            orc = fd->file_open(NULL, jpath, VDOG_SD_OF_WRITE, &fid);
+            (void)snprintf(m, sizeof(m), "[R21-3] write-open rc=%d", orc);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_SD_DRV_OK, orc, m);
+            orc = fd->file_write(NULL, fid, (uint64_t)sl,
+                                 (const uint8_t *)live, 0u, &com);
+            (void)snprintf(m, sizeof(m),
+                           "[R21-3] zero-length write rc=%d committed=%u",
+                           orc, (unsigned)com);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_SD_DRV_OK, orc, m);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, com,
+                                           "nothing was committed");
+            (void)fd->file_close(NULL, fid);
+            wb = ffs_post_writes();
+            (void)snprintf(m, sizeof(m),
+                           "[R21-3] the empty write: counter %u -> %u", wa,
+                           wb);
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(wa + 1u, wb,
+                                           "an accepted write counts whatever"
+                                           " its length [R21-3]");
+            FFS_write_short = 0; /* one-shot: commit NOTHING of the request */
+            orc = fd->file_open(NULL, jpath, VDOG_SD_OF_WRITE, &fid);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_SD_DRV_OK, orc, m);
+            orc = fd->file_write(NULL, fid, (uint64_t)sl + 4ull,
+                                 (const uint8_t *)live, 8u, &com);
+            (void)fd->file_close(NULL, fid);
+            wb = ffs_post_writes();
+            (void)snprintf(m, sizeof(m),
+                           "[R21-3] EOF-pushing short write: rc=%d com=%u"
+                           " counter %u -> %u", orc, (unsigned)com,
+                           (unsigned)(wa + 1u), wb);
+            TEST_ASSERT_TRUE_MESSAGE(orc != VDOG_SD_DRV_OK,
+                                     "the short write is refused");
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, com,
+                                           "it commits nothing at all");
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(wa + 2u, wb,
+                                           "but it moved EOF, so the file"
+                                           " really changed [R21-3]");
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, pub_write_file(jpath, snap, sl),
+                                          "the ledger is back as the swap"
+                                          " left it");
+            ffs_post_watch(NULL);
+        }
         /* the swapping boot replayed NO tombstone, so it wrote no ledger
          * line of its own behind the rename. A replay in an EARLIER boot
          * of this session (the figure printed above) is legitimate: it
@@ -15448,6 +15818,120 @@ void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void)
                                                "nested depth, a malformed"
                                                " tail and 2^64+order all"
                                                " reserve NOTHING [R20-1]");
+            }
+
+            /* [R21-1] THREE MORE SHAPES the round-20 reader signs for, in
+             * ONE ledger it must refuse EVERY line of — and be seen to
+             * refuse, not quietly drop:
+             *   (i)   a raw 0xff inside a string. A JSON string is UTF-8
+             *         (RFC 3629), not a bag of bytes: 0xff is the lead of
+             *         no sequence at all, so the line is not text, and the
+             *         catalog's own parser has refused it since 1.6 R4-2.
+             *  (ii)   a second "op" spelled "\u006fp". Compared as raw
+             *         bytes that is some other member; decoded it is "op",
+             *         and a record that names its judgment member twice
+             *         names nothing — which value the writer meant is not
+             *         mine to guess.
+             * (iii)   trailing garbage after the closing brace. The old
+             *         shape test returned at `text[b-1] != '}'`, so such a
+             *         line left malformed == 0: "I judged nothing" wore the
+             *         face of "the ledger is clean".
+             * Every row DOES carry "op":"reserve" and the bytes
+             * "capture_order":<top2>, so a substring reader — and the
+             * reader as shipped at the commit under review — certifies at
+             * least one of them as the seal.
+             * (Disclosed CONTROL: it judges the READER, so it is red at the
+             * commit under review; the repaired ledger underneath is what
+             * stops "refuse everything" from passing.)                  */
+            {
+                char poisoned[512];
+                char repaired[512];
+
+                made = snprintf(poisoned, sizeof(poisoned),
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%llu,"
+                                "\"note\":\"x\377y\"}\n"
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"\\u006fp\":\"clip\","
+                                "\"capture_order\":%llu}\n"
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%llu}xx\n",
+                                (unsigned long long)top2,
+                                (unsigned long long)top2,
+                                (unsigned long long)top2);
+                TEST_ASSERT_TRUE_MESSAGE(made > 0 &&
+                                         (size_t)made < sizeof(poisoned),
+                                         "the poisoned ledger is whole");
+                pub_seed_journal(poisoned);
+                (void)snprintf(needle, sizeof(needle),
+                               "\"capture_order\":%llu",
+                               (unsigned long long)top2);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(
+                    3u, r13_count("\"op\":\"reserve\""),
+                    "all three rows claim to reserve [R21-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, r13_count(needle),
+                                               "and all three name the order"
+                                               " [R21-1]");
+                r19_ledger_judge(top2, &L);
+                (void)snprintf(m, sizeof(m),
+                               "[R21-1] poisoned ledger (raw 0xff, escaped"
+                               " duplicate op, trailing garbage) for %llu:"
+                               " lines=%u reserves=%u clips=%u orders=%u"
+                               " exact=%u mal=%u tail=%u filled=%u"
+                               " missing=%u",
+                               (unsigned long long)top2, L.lines, L.reserves,
+                               L.cliprows, L.orders, L.exact, L.malformed,
+                               L.unterminated, L.filled, L.missing);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.unterminated, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.lines,
+                                               "not one of the three is a"
+                                               " record [R21-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.malformed,
+                                               "and not one was dropped"
+                                               " either: all three COUNT as"
+                                               " damage [R21-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.reserves, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.exact,
+                                               "raw 0xff, an escaped"
+                                               " duplicate \"op\" and"
+                                               " trailing garbage reserve"
+                                               " NOTHING [R21-1]");
+                made = snprintf(repaired, sizeof(repaired),
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%llu,"
+                                "\"note\":\"xy\"}\n"
+                                "{\"v\":1,\"op\":\"clip\","
+                                "\"capture_order\":%llu}\n"
+                                "{\"v\":1,\"op\":\"reserve\","
+                                "\"capture_order\":%llu}\n",
+                                (unsigned long long)top2,
+                                (unsigned long long)top2,
+                                (unsigned long long)top2);
+                TEST_ASSERT_TRUE_MESSAGE(made > 0 &&
+                                         (size_t)made < sizeof(repaired),
+                                         "the repaired ledger is whole");
+                pub_seed_journal(repaired);
+                r19_ledger_judge(top2, &L);
+                (void)snprintf(m, sizeof(m),
+                               "[R21-1] the SAME three rows repaired:"
+                               " lines=%u reserves=%u clips=%u orders=%u"
+                               " exact=%u mal=%u",
+                               L.lines, L.reserves, L.cliprows, L.orders,
+                               L.exact, L.malformed);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.missing, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.filled, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(3u, L.lines,
+                                               "what the catalog does write"
+                                               " is still a record [R21-1]");
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, L.malformed, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, L.cliprows, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, L.reserves, m);
+                TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, L.exact,
+                                               "a reader that refused"
+                                               " everything would fail HERE,"
+                                               " not above [R21-1]");
             }
         }
     }

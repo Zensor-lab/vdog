@@ -189,13 +189,26 @@ extern const char *FFS_dir_tail_bad_dir;
  * judging is the file the swap installed" is an answer the card gives.
  * `ffs_post_watch(NULL)` disarms and clears. Host face; the build-only
  * xtensa test-app keeps the entries present and inert (their state is
- * DRAM that link does not have), as for the path ruler above.           */
+ * DRAM that link does not have), as for the path ruler above.
+ * [R21-3] the write counter answers "was a write ACCEPTED on this path",
+ * so it counts every file_write the driver returns VDOG_OK for — a
+ * zero-length one included — plus any short write that really mutated
+ * the node (bytes committed, or EOF pushed out).
+ * [R21-2] a LENGTH alone is a figure a cache keeps agreeing with itself
+ * long after the file it describes is gone, so the watch ALSO captures
+ * the BYTES at the instant the rename into the watched path succeeded.
+ * The caller then reads the live file through the driver and compares:
+ * removed, renamed away or rewritten all fail there, where two copies of
+ * one remembered number cannot. `ffs_post_snap_bytes()` is NULL until a
+ * swap lands (or the file was too big to hold, which the length pin
+ * shows as snap_len != bytes_at_swap: no byte claim, loudly).          */
 void ffs_post_watch(const char *exact_path);
 unsigned ffs_post_writes(void);
 unsigned ffs_post_truncates(void);
 unsigned ffs_post_renames(void);
 uint32_t ffs_post_bytes_at_swap(void);
-uint32_t ffs_post_bytes_now(void);
+uint32_t ffs_post_snap_len(void);
+const uint8_t *ffs_post_snap_bytes(void);
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);
