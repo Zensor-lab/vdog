@@ -307,10 +307,10 @@ int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
  *              callback actually took. Advancing only past a newline-terminated
  *              line is what makes a resume start at a line boundary and never
  *              mid-line; an untrusted line (bad CRC, unparseable, over-long)
- *              still advances it, because it was handed over and consumed — but
- *              a callback that REFUSES a line (returns non-OK) parks the offset
- *              before it, so a caller whose own budget ran out never loses the
- *              row it never processed.
+ *              still advances it, because it was handed over and consumed;
+ *              a callback that REFUSES a line (returns non-OK) parks the
+ *              offset before it, so a caller whose own budget ran out never
+ *              loses the row it never processed.
  *   max_lines  the budget: at most this many lines are consumed per call.
  *              0 is refused — a budget that cannot make progress is a
  *              livelock trap, not a bound.
