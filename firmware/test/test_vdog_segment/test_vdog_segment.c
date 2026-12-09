@@ -833,6 +833,21 @@ void test_pru_the_register_is_the_oldest_k_and_the_active_never(void);
 void test_pru_no_protection_walk_has_run_so_nothing_is_evictable(void);
 void test_pru_short_without_a_walk_never_claims_full(void);
 void test_pru_init_refuses_what_it_cannot_honour(void);
+void test_pru_a_record_copied_under_another_name_binds_nothing(void);
+void test_pru_a_refused_record_write_leaves_nothing_behind(void);
+void test_pru_a_claim_before_the_card_is_measured_is_refused(void);
+void test_pru_a_stale_lease_handle_answers_for_nothing(void);
+void test_pru_a_record_that_is_not_the_canonical_rendering_is_refused(void);
+void test_pru_a_claim_the_card_does_not_agree_to_is_refused(void);
+void test_pru_two_events_naming_one_clip_protect_it_once(void);
+void test_pru_a_record_that_is_not_a_record_protects_nothing(void);
+void test_pru_the_walk_parks_its_listing_and_keeps_its_place(void);
+void test_pru_a_claim_past_the_ceiling_leaves_no_record_behind(void);
+void test_pru_the_same_set_is_a_noop_and_another_set_conflicts(void);
+void test_pru_a_lease_is_refused_when_nothing_else_is_freeable(void);
+void test_pru_a_lease_protects_only_while_it_is_live(void);
+void test_pru_page_marks_answer_all_three_sources(void);
+void test_pru_a_removed_card_takes_every_lease_and_claim_with_it(void);
 void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -1182,6 +1197,21 @@ void test_pru_cpp_smoke(void);
     X(test_pru_no_protection_walk_has_run_so_nothing_is_evictable) \
     X(test_pru_short_without_a_walk_never_claims_full) \
     X(test_pru_init_refuses_what_it_cannot_honour) \
+    X(test_pru_a_record_copied_under_another_name_binds_nothing) \
+    X(test_pru_a_refused_record_write_leaves_nothing_behind) \
+    X(test_pru_a_claim_before_the_card_is_measured_is_refused) \
+    X(test_pru_a_stale_lease_handle_answers_for_nothing) \
+    X(test_pru_a_record_that_is_not_the_canonical_rendering_is_refused) \
+    X(test_pru_a_claim_the_card_does_not_agree_to_is_refused) \
+    X(test_pru_two_events_naming_one_clip_protect_it_once) \
+    X(test_pru_a_record_that_is_not_a_record_protects_nothing) \
+    X(test_pru_the_walk_parks_its_listing_and_keeps_its_place) \
+    X(test_pru_a_claim_past_the_ceiling_leaves_no_record_behind) \
+    X(test_pru_the_same_set_is_a_noop_and_another_set_conflicts) \
+    X(test_pru_a_lease_is_refused_when_nothing_else_is_freeable) \
+    X(test_pru_a_lease_protects_only_while_it_is_live) \
+    X(test_pru_page_marks_answer_all_three_sources) \
+    X(test_pru_a_removed_card_takes_every_lease_and_claim_with_it) \
     X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

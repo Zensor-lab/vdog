@@ -172,10 +172,12 @@ typedef struct {
 
 typedef struct {
     char     clip_id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t alloc_bytes; /* what this clip costs, priced ONCE when it first
+                           * enters the map: unpin leaves with exactly what it
+                           * brought, with no second measurement to disagree  */
     uint16_t refcount;   /* bytes leave protected_bytes only at refcount 0:
                           * overlapping events SHARE the count and never
                           * double-count a clip (firmware.md §8)             */
-    int16_t  owner;      /* pin record owning this entry, -1 = orphan        */
     uint8_t  used;
 } vdog_pruner_pin_clip_t;
 
@@ -186,6 +188,7 @@ typedef struct {
     uint32_t gen;
     char     clip_id[VDOG_SEG_ID_CHARS + 1u];
     uint64_t expires_us; /* absolute, computed from the CALLER's now_us      */
+    uint32_t ttl_s;      /* the grant's own ttl: a renew extends by THIS     */
     uint8_t  downloading;/* counts against VDOG_PRUNER_MAX_DOWNLOADERS       */
 } vdog_pruner_lease_rec_t;
 
@@ -317,6 +320,22 @@ typedef struct {
     vdog_pruner_lease_rec_t lease[VDOG_PRUNER_LEASE_SLOTS];
     uint32_t downloaders;
 
+    /* The §5.4 protection walk: exactly ONE parked dir handle, owned by this
+     * instance and closed at every abandonment path (the 1.7 discipline). A
+     * parked handle, not a re-opened listing, keeps a budgeted walk
+     * both cheap and COMPLETE: resuming by entry count would let a record that
+     * landed at the skipped position go unseen while the walk still reported
+     * itself finished, and pruning against a partial view of protection is the
+     * one failure [M3] forbids. */
+    vdog_sd_dir_t pin_dir;
+    uint8_t  pin_dir_open;
+    uint8_t  protection_dirty; /* a pin/unpin moved the tree since the last
+                                * complete walk: the file is owed a re-read  */
+    uint8_t  figures_derived;  /* the last derive completed: a ceiling
+                            * and a bar nobody measured answer nothing [M2]  */
+    uint32_t pins_loaded;       /* records folded by the COMPLETED walk       */
+    uint32_t pins_refused;      /* records the walk found and could not use   */
+
     /* foreign-instance detection: the INSTANCE is stamped, never a file-scope
      * array (the 1.7 foreign-pass idea, implemented as a stamp) */
     uint32_t stamp;
@@ -367,18 +386,97 @@ int vdog_pruner_headroom_cb(void *ctx);
 void vdog_pruner_set_active(vdog_pruner_t *p, const char *clip_id,
                             uint64_t generation);
 
-/* ---- protection (pins/leases) and the eviction pass: WORK PACKAGE 2/3 ----
- * This commit ships the ACCOUNTING authority only (plan §10 WP-1): the volume
- * figure, the 85 % pool, the two-bundle bar, the resumable journal walk, the
- * oldest-K register and the status/report figures. The protection authorities
- * (§5.4 pins, §5.5 leases), vdog_pruner_mark_page(), vdog_pruner_run() and
- * vdog_pruner_card_removed() are declared and DEFINED in their own work
- * packages, together with the cases that measure them. They are absent HERE on
- * purpose: a function nothing has measured is not a shipped contract, and
- * protection_walk_complete therefore reports 0 for all of WP-1 — so even
- * a caller that reached for an eviction door would find nothing to evict
- * (Phase B is WP-3). The types above (pin/lease/register records) stay,
- * because vdog_pruner_t is sized by them; T-14 pins that size once.     */
+/* ---- protection: pins (§5.4) and leases (§5.5): WORK PACKAGE 2 -----------
+ * A pin is a DURABLE per-event record under <root>protection/events/, named by
+ * the first 32 lowercase hex characters of SHA-256(event_id) so a client string
+ * never becomes a path element; the file restates the id and the reader
+ * re-derives the digest and refuses a record whose name does not match. A lease
+ * is RAM-only: a reboot ends the session, and a durable lease would protect
+ * footage nobody is reading [Q5]. */
+
+/* Publish one event's protection set. Validates first (the 36-character
+ * canonical lowercase UUID grammar, 1 <= n <= 10, unique, every id
+ * vdog_catalog_id_ok()), sorts into canonical order BEFORE any write or
+ * comparison, re-proves every clip with the same pru_prove_clip() the eviction
+ * pass uses [H4], computes the NEWLY protected bytes (a clip two events both
+ * name is priced ONCE), checks the applied ceiling and the bounded cache, and
+ * only then writes one record (.tmp -> flush -> close -> rename). Any refusal
+ * writes ZERO files and moves protected_bytes by zero [M3]. Same id + same set
+ * is an idempotent no-op; same id + different set is VDOG_ERR_PRUNER_CONFLICT;
+ * a clip the card does not agree to (absent, tombstone-owned, media not at the
+ * declared sizes) is VDOG_ERR_PRUNER_GONE; the ceiling or a full cache is
+ * VDOG_ERR_PRUNER_QUOTA; the §5.5 pressure predicate is
+ * VDOG_ERR_PRUNER_PRESSURE; the card refusing is VDOG_ERR_PRUNER_CARD.
+ * out_protected_bytes reports the module's protected total after the act. */
+int vdog_pruner_pin(vdog_pruner_t *p, const char *event_id,
+                    const char *const *clip_ids, uint32_t n,
+                    uint64_t *out_protected_bytes);
+
+/* Remove one event's record and drop ONLY its contributions: a clip another
+ * event still names stays protected at the same figure (§5.4, T-6). A record
+ * that is not there is VDOG_ERR_PRUNER_NOT_FOUND. */
+int vdog_pruner_unpin(vdog_pruner_t *p, const char *event_id,
+                      uint64_t *out_protected_bytes);
+
+/* Is this clip protected by ANY of the three sources — the writer's active
+ * clip, a live pin refcount, a live lease? Pure RAM: zero card ops, so the page
+ * emitter and the route can ask per row without paying the card. */
+int vdog_pruner_protected(const vdog_pruner_t *p, const char *clip_id,
+                          uint8_t *out);
+
+/* The 1.6 [Q4] hook: fills entry[i].protected_ for n entries from the same
+ * three-source answer. Zero card ops. */
+int vdog_pruner_mark_page(vdog_pruner_t *p, vdog_catalog_entry_t *entries,
+                          uint32_t n);
+
+/* Grant a clip lease. `now_us` is the CALLER's clock value, never read here
+ * (§5.1); ttl_s 0 => the frozen default, 1..3600 accepted, > 3600 refused.
+ * Refusals: VDOG_ERR_PRUNER_GONE (the card does not agree to the clip),
+ * VDOG_ERR_PRUNER_CONFLICT (another live handle holds this clip),
+ * VDOG_ERR_PRUNER_LEASE_LIMIT (the frozen 2 slots), VDOG_ERR_PRUNER_PRESSURE
+ * (the §5.5 arithmetic predicate, or the bar cannot be met once this clip is
+ * held out, or the accounting has never been measured — a grant cannot be
+ * justified against a threshold nobody has measured). */
+int vdog_pruner_lease_grant(vdog_pruner_t *p, const char *clip_id,
+                            uint32_t ttl_s, uint64_t now_us,
+                            vdog_pruner_lease_t *out);
+
+/* Renew extends by the lease's own ttl from the caller's now_us; release frees
+ * the slot; check answers whether the session may still send. A stale, forged
+ * or superseded handle is VDOG_ERR_PRUNER_NOT_FOUND in all three; an elapsed
+ * ttl is VDOG_ERR_PRUNER_LEASE_EXPIRED; renew under the §5.5 pressure
+ * predicate is VDOG_ERR_PRUNER_PRESSURE (renewal is refusible under
+ * pressure). None of the three touches the card. */
+int vdog_pruner_lease_renew(vdog_pruner_t *p, vdog_pruner_lease_t lease,
+                            uint64_t now_us);
+int vdog_pruner_lease_check(vdog_pruner_t *p, vdog_pruner_lease_t lease,
+                            uint64_t now_us);
+int vdog_pruner_lease_release(vdog_pruner_t *p, vdog_pruner_lease_t lease);
+
+/* Frees every elapsed slot and reports how many it freed. Zero card ops. */
+int vdog_pruner_lease_expire(vdog_pruner_t *p, uint64_t now_us,
+                             uint32_t *out_expired);
+
+/* Says whether this lease's client is pulling bytes RIGHT NOW. The frozen
+ * contract caps that at ONE (StorageCapabilities max_concurrent_downloads) and
+ * a cap nobody can enforce is not a cap, so this is the door that enforces it;
+ * Stage 2.6's route calls it when a stream starts and stops. Past the cap:
+ * VDOG_ERR_PRUNER_CONFLICT, the same code the contract names. */
+int vdog_pruner_lease_download(vdog_pruner_t *p, vdog_pruner_lease_t lease,
+                               uint8_t downloading, uint32_t *out_downloaders);
+
+/* The card is gone: every lease is invalidated (firmware.md §2), the
+ * protection caches and the parked walk handle are dropped, and no
+ * completed pass claims to describe the card any more. */
+int vdog_pruner_card_removed(vdog_pruner_t *p);
+
+/* ---- the eviction pass: WORK PACKAGE 3 -----------------------------------
+ * vdog_pruner_run() (Phase A scan then the T0-T6 transaction) is declared and
+ * DEFINED with the cases that measure it. It is absent HERE on purpose: a
+ * function nothing has measured is not a shipped contract. Until it lands
+ * nothing is evictable even with protection_walk_complete set — Phase B is
+ * WP-3. The types above (pin/lease/register records) stay, because
+ * vdog_pruner_t is sized by them; T-14 pins that size once.                */
 
 /* ---- pure arithmetic face (host-testable with no card) ------------------
  * Exported because the plan pins the THRESHOLD ITSELF (T-2): dropping any term
