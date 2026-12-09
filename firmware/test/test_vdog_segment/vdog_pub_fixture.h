@@ -20,6 +20,8 @@
 #include "vdog_segment.h"
 
 extern void seg_up_card_mode(const char *record_prefix);
+extern void seg_up_card_mode_mount(const char *record_prefix,
+                                   uint8_t do_mount);
 /* [1.6 R3-1] same bring-up but with a chosen firmware_version label (NULL =
  * the 4,096-character label at the media-v1 cap, which pushes active.json
  * past 4 KiB). */

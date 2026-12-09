@@ -103,7 +103,14 @@ static vdog_sd_config_t CFG;
 static vdog_segment_t W;
 static vdog_segment_config_t SCFG;
 
-static uint8_t FRAME[1024];
+/* The suite composes every frame in this ONE shared buffer, and the widest
+ * case is the 2000-byte chunking probe (test_p_chunking_bounded_window) that
+ * proves the writer never hands the driver a window over 512 B. The buffer
+ * must therefore cover the WIDEST frame, not the modal one: an ASAN run of
+ * this suite showed a 2000-byte frame writing 976 bytes past the old 1 KB
+ * FRAME, trampling whatever global sat next to it.                         */
+#define SEG_FRAME_MAX 2048u
+static uint8_t FRAME[SEG_FRAME_MAX];
 
 void setUp(void)
 {
@@ -133,7 +140,7 @@ void seg_default_cfg(vdog_segment_config_t *c)
     c->now_ctx = NULL;
 }
 
-void seg_up_card_mode(const char *record_prefix)
+void seg_up_card_mode_mount(const char *record_prefix, uint8_t do_mount)
 {
     ffs_scenario_fat32(4u * 1024u * 1024u);
     (void)vdog_sd_shutdown(&SD); /* idempotent from every state           */
@@ -152,11 +159,22 @@ void seg_up_card_mode(const char *record_prefix)
     CFG.now_ctx = NULL;
     CFG.drv = fake_fs_driver();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&SD, &CFG));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
-    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&SD));
+    if (do_mount != 0u) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&SD));
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&SD));
+    } else {
+        /* [R2-11] the power-died-before-any-mount shape: the driver is
+         * configured, the pin gate passed, NOTHING is mounted.            */
+        TEST_ASSERT_EQUAL_INT(VDOG_SD_READY, vdog_sd_state(&SD));
+    }
 
     seg_default_cfg(&SCFG);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&W, &SD, &SCFG));
+}
+
+void seg_up_card_mode(const char *record_prefix)
+{
+    seg_up_card_mode_mount(record_prefix, 1u);
 }
 
 void seg_up_card(void)
@@ -215,7 +233,10 @@ static void seg_ready(void)
 void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed)
 {
     uint32_t i;
+
     TEST_ASSERT_TRUE(len >= 4u);
+    TEST_ASSERT_TRUE_MESSAGE(len <= SEG_FRAME_MAX,
+                             "a composed frame fits the shared buffer");
     b[0] = 0xFFu;
     b[1] = 0xD8u;
     for (i = 2u; i + 2u < len; ++i) {
@@ -623,6 +644,178 @@ void test_fin_interleaved_drain_bounds_the_queue(void);
 void test_finalizer_cpp_smoke(void);
 void test_catalog_cpp_smoke(void);
 
+/* [S1.7] boot-salvage battery cases (test_vdog_salvage.c) */
+void test_sal_clean_boot_zero_media_opens(void);
+void test_sal_recovers_partial_prefix(void);
+void test_sal_golden_recovered_manifest_bytes(void);
+void test_sal_quarantines_bad_crc(void);
+void test_sal_quarantines_broken_index_chain(void);
+void test_sal_quarantines_broken_grammar(void);
+void test_sal_quarantines_untrusted_active(void);
+void test_sal_quarantine_is_tombstone_first_and_idempotent(void);
+void test_sal_rebuild_damaged_journal(void);
+void test_sal_rebuild_absent_journal_zero_media(void);
+void test_sal_torn_tail_is_not_damage_and_never_claimed(void);
+void test_sal_rebuild_fail_closed_on_write_fault(void);
+void test_sal_dry_run_zero_mutations(void);
+void test_sal_budget_stops_the_pass(void);
+void test_sal_refuses_verify_hash_off_and_bad_cfg(void);
+void test_sal_not_ready_states(void);
+void test_sal_mixed_spellings_quarantined(void);
+void test_sal_stale_active_cleaned_on_published_clip(void);
+void test_sal_watermark_never_reissues_quarantined_orders(void);
+void test_sal_report_artifact_written(void);
+void test_sal_id_and_rel_paths(void);
+void test_sal_line_builders_pairing(void);
+void test_sal_journal_health_census(void);
+void test_sal_active_validator_spans_and_refusals(void);
+void test_sal_probe_and_known(void);
+void test_sal_live_writer_refusals_are_kept(void);
+void test_sal_label_readmission_refuses_mutation(void);
+void test_sal_marker_chain_publishes_verified_prefix(void);
+void test_sal_jpeg_garbage_after_eoi_cuts_prefix(void);
+void test_sal_quarantine_forces_journal_rebuild(void);
+void test_sal_r2_manifest_precedence_divergent_publishes(void);
+void test_sal_r2_old_survives_until_rebuild_commit(void);
+void test_sal_r2_reserve_claim_is_a_real_line(void);
+void test_sal_r2_sweep_scales_under_budget(void);
+void test_sal_r2_quarantine_collision_denied(void);
+void test_sal_r2_quarantine_resume_is_cap_neutral(void);
+void test_sal_r2_tomb_replay_ignores_junk(void);
+void test_sal_r2_oversized_tombstone_deleted(void);
+void test_sal_r2_t_us_hard_max_cuts_prefix(void);
+void test_sal_r2_ff_fill_tail_not_restored(void);
+void test_sal_r2_row_conflict_holds_publish(void);
+void test_sal_r2_close_failure_refuses_rebuild(void);
+void test_sal_r2_clean_boot_writes_no_report(void);
+void test_sal_r2_archive_only_card_rebuilds_reserve(void);
+void test_sal_r2_failed_rebuild_never_mounts(void);
+void test_sal_r2_fixture_active_with_manifest(void);
+void test_sal_r2_fixture_torn_manifest_recovers(void);
+void test_sal_r2_sof_eoi_without_sos_rejected(void);
+void test_sal_r2_ff_fill_marker_accepted(void);
+void test_sal_r2_close_failure_sidecar_refuses(void);
+void test_sal_r2_close_failure_truncate_refuses(void);
+void test_sal_r2_long_label_manifest_recovers(void);
+void test_sal_r3_tomb_multipage_replays_last(void);
+void test_sal_r3_tomb_retry_after_refused_move(void);
+void test_sal_r3_slot9_survives_interrupted_rotation(void);
+void test_sal_r4_two_interrupted_rotations_keep_the_high_reservation(void);
+void test_sal_r4_resumed_hop_reads_nothing(void);
+void test_sal_r4_quarantine_holds_the_sole_reservation(void);
+void test_sal_r4_stale_geometry_manifest_cannot_veto(void);
+void test_sal_r4_malformed_tombstone_remove_failure_fails_closed(void);
+void test_sal_r4_listing_and_stat_are_charged(void);
+void test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor(void);
+void test_sal_r4_rejected_init_is_the_pass_error(void);
+void test_sal_r5_equal_grants_converge_across_rebuild_and_drain(void);
+void test_sal_r5_frame_larger_than_grant_advances(void);
+void test_sal_r5_hop_budget_stop_is_not_a_short_file(void);
+void test_sal_r5_ambiguous_dir_claim_read_error_holds_the_directory(void);
+void test_sal_r5_healthy_census_scales_linearly(void);
+void test_sal_r6_order0_reservation_survives_rotation(void);
+void test_sal_r6_slot9_winner_vacates_slot9_for_the_shift(void);
+void test_sal_r6_rebuild_grant_parks_the_tmp(void);
+void test_sal_r8_probe_resumes_after_budget(void);
+void test_sal_r8_reopen_failure_restarts_selection(void);
+void test_sal_r8_starved_listing_advances_forward(void);
+void test_sal_r8_foreign_session_invalidates_caches(void);
+void test_sal_r8_torn_part_repair_with_parked_root(void);
+void test_sal_r8_filtered_entries_billed(void);
+void test_sal_r8_resumed_journal_charge_is_honest(void);
+void test_sal_r8_rebuild_rotates_once(void);
+void test_sal_r9_rotate_retry_keeps_slot9(void);
+void test_sal_r9_selection_reserve_boundary(void);
+void test_sal_r9_abandoned_session_releases_park(void);
+void test_sal_r9_raw_calls_fit_the_grant(void);
+void test_sal_r9_post_swap_drain_is_charged(void);
+void test_sal_r9_archive_charge_bounded(void);
+void test_sal_r9_partial_page_no_prefix_rewalk(void);
+void test_sal_r9_selection_second_stop_no_dupes(void);
+void test_sal_r11_midshift_fault_keeps_slot9(void);
+void test_sal_r11_fresh_rotation_shifts_whole_chain(void);
+void test_sal_r11_foreign_init_keeps_resume(void);
+void test_sal_r11_park_cells_are_allocated(void);
+void test_sal_r11_grant_pays_every_dir_read(void);
+void test_sal_r11_dir_bound_pauses_not_eof(void);
+void test_sal_r11_forty_clip_rebuild_keeps_every_row(void);
+void test_sal_r11_one_boot_pays_its_burst(void);
+void test_sal_r11_missing_row_append_is_paid_for(void);
+void test_sal_r12_init_of_other_keeps_live_park(void);
+void test_sal_r12_rotate_budget_stop_keeps_tmp(void);
+void test_sal_r12_recovered_row_appends_the_ledger_once(void);
+void test_sal_r12_torn_tail_heal_is_bounded(void);
+void test_sal_r12_bounded_dir_call_honours_its_pointers(void);
+void test_sal_r12_selection_second_stop_parks_the_cursor(void);
+void test_sal_r13_oversized_torn_tail_reconciles(void);
+void test_sal_r13_torn_walk_is_charged_before_the_row(void);
+void test_sal_r14_pruned_tombstone_never_returns_in_a_rebuild(void);
+void test_sal_r14_close_verdict_decides_the_heal_claim(void);
+void test_sal_r15_replacement_journal_owes_the_skipped_orders_reservation(void);
+void test_sal_r15_both_journal_doors_need_flush_and_close(void);
+void test_sal_r15_a_paused_pass_claims_no_elsewhere_heal(void);
+void test_sal_r17_tombstone_fold_pauses_on_its_own_page(void);
+void test_sal_r17_discarded_replacement_owes_every_row_again(void);
+void test_sal_r17_completed_pass_never_lowers_the_cursor(void);
+void test_sal_r18_rebuilt_seal_covers_the_live_allocator(void);
+void test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent(void);
+void test_sal_r14_a_boot_reports_only_its_own_heal(void);
+void test_sal_r6_frame0_and_second_clip_digests_true(void);
+void test_sal_r6_deferred_row_reevaluated_not_stale_ok(void);
+void test_sal_r6_intraframe_hop_fault_fails_closed(void);
+void test_sal_r6_duplicate_spelling_forces_deep_proof(void);
+void test_sal_r6_unreadable_claim_disagreement_is_ambiguous(void);
+void test_sal_r6_healthy_census_beyond_table_converges_billed(void);
+void test_sal_r6_ready_boot_first_reserve_immediate(void);
+void test_sal_r6_deferred_seed_first_reserve_lands(void);
+void test_sal_r7_failed_swap_retry_emits_each_clip_once(void);
+void test_sal_r7_selection_pause_advances_and_tmp_is_durable(void);
+void test_sal_r7_five_conflicts_all_discharged_before_ready(void);
+void test_sal_r7_repair_in_later_window_completes(void);
+void test_sal_r7_dir_billing_edge_and_filtered_progress(void);
+void test_sal_r7_orphan_tmp_mandates_rebuild(void);
+void test_sal_r7_claim_free_ready_first_reserve_zero(void);
+void test_sal_r5_scan_incomplete_seed_still_recovers(void);
+void test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume(void);
+void test_sal_r4_defer_overflow_refuses_mount_then_converges(void);
+void test_sal_r4_rebuild_sweeps_past_the_old_batch_cap(void);
+void test_sal_r3_dry_run_zero_mutations_all_shapes(void);
+void test_sal_r3_dry_run_ready_never_mounts(void);
+void test_sal_r3_orphan_tombstone_retires_at_cap(void);
+void test_sal_r3_empty_active_claim_survives(void);
+void test_sal_r3_replayed_order_not_reissued(void);
+void test_sal_r3_ready_zeroed_catalog_boots(void);
+void test_sal_r3_cap_one_still_completes(void);
+void test_sal_r3_equal_grants_finish(void);
+void test_sal_r3_unproven_manifest_cannot_veto(void);
+void test_sal_r3_malformed_tail_keeps_prefix(void);
+void test_sal_r3_sweep_reads_each_entry_once(void);
+void test_sal_r3_census_beyond_table_stays_healthy(void);
+void test_sal_r2_row_conflict_manifest_path_keeps_active(void);
+void test_sal_r2_active_removal_failure_keeps_record(void);
+void test_sal_r2_boot_from_ready_mounts_card(void);
+void test_sal_sof_dims_disagree_quarantined(void);
+void test_sal_junk_index_tail_is_not_a_tear(void);
+void test_sal_torn_tail_publishes_verified_prefix(void);
+void test_sal_quarantine_tree_sidecar_and_tombstone_retired(void);
+void test_sal_quarantine_cap_refused_when_full(void);
+void test_sal_tombstone_replay_prunes_and_never_resurrects(void);
+void test_sal_rebuild_keeps_watermark_reserve(void);
+void test_sal_rebuild_skips_manifest_without_finals(void);
+void test_sal_rebuild_orders_by_capture_order_not_dir_order(void);
+void test_sal_recovered_row_projection_repair(void);
+void test_sal_recovered_manifest_keeps_quality(void);
+void test_sal_wide_quality_claim_is_archived(void);
+void test_sal_manifest_wide_quality_is_archived(void);
+void test_sal_publish_keeps_wide_quality(void);
+void test_sal_stale_active_yields_to_verified_manifest(void);
+void test_sal_same_length_media_corruption_keeps_active(void);
+void test_sal_lone_final_file_without_records_is_archived(void);
+void test_sal_foreign_child_in_active_clip_is_archived(void);
+void test_sal_zero_frame_final_is_archived_not_journalled(void);
+void test_sal_journal_census_is_not_per_clip(void);
+void test_sal_cpp_smoke(void);
+
 /* ---- runner ---------------------------------------------------------------- */
 
 
@@ -782,6 +975,176 @@ void test_catalog_cpp_smoke(void);
     X(test_fin_soak_steady_state_1000)                                                          \
     X(test_fin_starvation_evicts_oldest_and_keeps_it_recoverable)                                                          \
     X(test_fin_interleaved_drain_bounds_the_queue)                                                          \
+    X(test_sal_clean_boot_zero_media_opens)                                                     \
+    X(test_sal_recovers_partial_prefix)                                                         \
+    X(test_sal_golden_recovered_manifest_bytes)                                                 \
+    X(test_sal_quarantines_bad_crc)                                                             \
+    X(test_sal_quarantines_broken_index_chain)                                                  \
+    X(test_sal_quarantines_broken_grammar)                                                      \
+    X(test_sal_quarantines_untrusted_active)                                                    \
+    X(test_sal_quarantine_is_tombstone_first_and_idempotent)                                    \
+    X(test_sal_rebuild_damaged_journal)                                                         \
+    X(test_sal_rebuild_absent_journal_zero_media)                                               \
+    X(test_sal_torn_tail_is_not_damage_and_never_claimed)                                               \
+    X(test_sal_rebuild_fail_closed_on_write_fault)                                              \
+    X(test_sal_dry_run_zero_mutations)                                                          \
+    X(test_sal_budget_stops_the_pass)                                                           \
+    X(test_sal_refuses_verify_hash_off_and_bad_cfg)                                             \
+    X(test_sal_not_ready_states)                                                                \
+    X(test_sal_mixed_spellings_quarantined)                                                     \
+    X(test_sal_stale_active_cleaned_on_published_clip)                                          \
+    X(test_sal_watermark_never_reissues_quarantined_orders)                                     \
+    X(test_sal_report_artifact_written)                                                         \
+    X(test_sal_id_and_rel_paths)                                                                \
+    X(test_sal_line_builders_pairing)                                                           \
+    X(test_sal_journal_health_census)                                                           \
+    X(test_sal_active_validator_spans_and_refusals)                                             \
+    X(test_sal_probe_and_known)                                                                 \
+    X(test_sal_live_writer_refusals_are_kept)                                                   \
+    X(test_sal_label_readmission_refuses_mutation)                                              \
+    X(test_sal_marker_chain_publishes_verified_prefix)                                                         \
+    X(test_sal_jpeg_garbage_after_eoi_cuts_prefix)                                                         \
+    X(test_sal_quarantine_forces_journal_rebuild)                                                         \
+    X(test_sal_r2_manifest_precedence_divergent_publishes)                                                \
+    X(test_sal_r2_old_survives_until_rebuild_commit)                                                      \
+    X(test_sal_r2_reserve_claim_is_a_real_line)                                                           \
+    X(test_sal_r2_sweep_scales_under_budget)                                                              \
+    X(test_sal_r2_quarantine_collision_denied)                                                            \
+    X(test_sal_r2_quarantine_resume_is_cap_neutral)                                                       \
+    X(test_sal_r2_tomb_replay_ignores_junk)                                                               \
+    X(test_sal_r2_oversized_tombstone_deleted)                                                            \
+    X(test_sal_r2_t_us_hard_max_cuts_prefix)                                                              \
+    X(test_sal_r2_ff_fill_tail_not_restored)                                                              \
+    X(test_sal_r2_row_conflict_holds_publish)                                                             \
+    X(test_sal_r2_close_failure_refuses_rebuild)                                                          \
+    X(test_sal_r2_clean_boot_writes_no_report)                                                            \
+    X(test_sal_r2_archive_only_card_rebuilds_reserve)                                                     \
+    X(test_sal_r2_failed_rebuild_never_mounts)                                                            \
+    X(test_sal_r2_fixture_active_with_manifest)                                                           \
+    X(test_sal_r2_fixture_torn_manifest_recovers)                                                         \
+    X(test_sal_r2_sof_eoi_without_sos_rejected)                                                           \
+    X(test_sal_r2_ff_fill_marker_accepted)                                                                \
+    X(test_sal_r2_close_failure_sidecar_refuses)                                                          \
+    X(test_sal_r2_close_failure_truncate_refuses)                                                         \
+    X(test_sal_r2_long_label_manifest_recovers)                                                           \
+    X(test_sal_r2_row_conflict_manifest_path_keeps_active)                                     \
+    X(test_sal_r3_cap_one_still_completes)                                                                \
+    X(test_sal_r3_equal_grants_finish)                                                                \
+    X(test_sal_r3_unproven_manifest_cannot_veto)                                                                \
+    X(test_sal_r3_malformed_tail_keeps_prefix)                                                                \
+    X(test_sal_r3_sweep_reads_each_entry_once)                                                                \
+    X(test_sal_r3_census_beyond_table_stays_healthy)                                                                \
+    X(test_sal_r3_tomb_multipage_replays_last)                                        \
+    X(test_sal_r3_tomb_retry_after_refused_move)                                      \
+    X(test_sal_r3_slot9_survives_interrupted_rotation)                                \
+    X(test_sal_r4_two_interrupted_rotations_keep_the_high_reservation)                                                                          \
+    X(test_sal_r4_resumed_hop_reads_nothing)                                                                          \
+    X(test_sal_r4_quarantine_holds_the_sole_reservation)                                                                          \
+    X(test_sal_r4_stale_geometry_manifest_cannot_veto)                                                                          \
+    X(test_sal_r4_malformed_tombstone_remove_failure_fails_closed)                                                                          \
+    X(test_sal_r4_listing_and_stat_are_charged)                                                                          \
+    X(test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor)                                                                          \
+    X(test_sal_r4_rejected_init_is_the_pass_error)                                                                          \
+    X(test_sal_r4_budget_cut_in_the_drain_is_finished_by_resume)                                                                          \
+    X(test_sal_r4_defer_overflow_refuses_mount_then_converges)                                                                          \
+    X(test_sal_r4_rebuild_sweeps_past_the_old_batch_cap)                                                                          \
+    X(test_sal_r5_equal_grants_converge_across_rebuild_and_drain)\
+    X(test_sal_r5_frame_larger_than_grant_advances)\
+    X(test_sal_r5_hop_budget_stop_is_not_a_short_file)\
+    X(test_sal_r5_ambiguous_dir_claim_read_error_holds_the_directory)\
+    X(test_sal_r5_healthy_census_scales_linearly)                                                            \
+    X(test_sal_r6_order0_reservation_survives_rotation)                                          \
+    X(test_sal_r6_slot9_winner_vacates_slot9_for_the_shift)                                      \
+    X(test_sal_r6_rebuild_grant_parks_the_tmp)                                                   \
+    X(test_sal_r8_probe_resumes_after_budget)                                                    \
+    X(test_sal_r8_reopen_failure_restarts_selection)                                             \
+    X(test_sal_r8_foreign_session_invalidates_caches)                                            \
+    X(test_sal_r8_torn_part_repair_with_parked_root)                                             \
+    X(test_sal_r8_filtered_entries_billed)                                                       \
+    X(test_sal_r8_resumed_journal_charge_is_honest)                                              \
+    X(test_sal_r8_rebuild_rotates_once)                                                          \
+    X(test_sal_r8_starved_listing_advances_forward)                                                   \
+    X(test_sal_r9_partial_page_no_prefix_rewalk)                                                      \
+    X(test_sal_r9_post_swap_drain_is_charged)                                                         \
+    X(test_sal_r9_archive_charge_bounded)                                                             \
+    X(test_sal_r9_rotate_retry_keeps_slot9)                                                      \
+    X(test_sal_r9_selection_second_stop_no_dupes)                                                \
+    X(test_sal_r11_midshift_fault_keeps_slot9)                                                   \
+    X(test_sal_r11_fresh_rotation_shifts_whole_chain)                                            \
+    X(test_sal_r11_foreign_init_keeps_resume)                                                    \
+    X(test_sal_r11_park_cells_are_allocated)                                                     \
+    X(test_sal_r11_grant_pays_every_dir_read)                                                    \
+    X(test_sal_r11_dir_bound_pauses_not_eof)                                                    \
+    X(test_sal_r11_forty_clip_rebuild_keeps_every_row)                                                    \
+    X(test_sal_r11_one_boot_pays_its_burst)                                                            \
+    X(test_sal_r11_missing_row_append_is_paid_for)                                                       \
+    X(test_sal_r12_init_of_other_keeps_live_park)                                                          \
+    X(test_sal_r12_rotate_budget_stop_keeps_tmp)                                                          \
+    X(test_sal_r12_recovered_row_appends_the_ledger_once)                                                          \
+    X(test_sal_r12_torn_tail_heal_is_bounded)                                                          \
+    X(test_sal_r12_bounded_dir_call_honours_its_pointers)                                                          \
+    X(test_sal_r12_selection_second_stop_parks_the_cursor)                                                          \
+    X(test_sal_r13_oversized_torn_tail_reconciles)                                                                  \
+    X(test_sal_r13_torn_walk_is_charged_before_the_row)                                                             \
+    X(test_sal_r14_a_boot_reports_only_its_own_heal)                                                                \
+    X(test_sal_r14_close_verdict_decides_the_heal_claim)                                                            \
+    X(test_sal_r14_pruned_tombstone_never_returns_in_a_rebuild)                                                     \
+    X(test_sal_r15_replacement_journal_owes_the_skipped_orders_reservation) \
+    X(test_sal_r15_both_journal_doors_need_flush_and_close) \
+    X(test_sal_r15_a_paused_pass_claims_no_elsewhere_heal) \
+    X(test_sal_r17_tombstone_fold_pauses_on_its_own_page) \
+    X(test_sal_r17_discarded_replacement_owes_every_row_again) \
+    X(test_sal_r17_completed_pass_never_lowers_the_cursor) \
+    X(test_sal_r18_rebuilt_seal_covers_the_live_allocator) \
+    X(test_sal_r16_rebuilt_journal_reserves_every_outstanding_intent) \
+    X(test_sal_r9_raw_calls_fit_the_grant)                                                      \
+    X(test_sal_r9_selection_reserve_boundary)                                                   \
+    X(test_sal_r9_abandoned_session_releases_park)                                               \
+    X(test_sal_r6_frame0_and_second_clip_digests_true)                                           \
+    X(test_sal_r6_deferred_row_reevaluated_not_stale_ok)                                         \
+    X(test_sal_r6_intraframe_hop_fault_fails_closed)                                             \
+    X(test_sal_r6_duplicate_spelling_forces_deep_proof)                                          \
+    X(test_sal_r6_unreadable_claim_disagreement_is_ambiguous)                                    \
+    X(test_sal_r6_healthy_census_beyond_table_converges_billed)                                  \
+    X(test_sal_r6_ready_boot_first_reserve_immediate)                                            \
+    X(test_sal_r6_deferred_seed_first_reserve_lands)\
+    X(test_sal_r7_failed_swap_retry_emits_each_clip_once)\
+    X(test_sal_r7_selection_pause_advances_and_tmp_is_durable)\
+    X(test_sal_r7_five_conflicts_all_discharged_before_ready)\
+    X(test_sal_r7_repair_in_later_window_completes)\
+    X(test_sal_r7_dir_billing_edge_and_filtered_progress)\
+    X(test_sal_r7_orphan_tmp_mandates_rebuild)\
+    X(test_sal_r7_claim_free_ready_first_reserve_zero)\
+    X(test_sal_r5_scan_incomplete_seed_still_recovers)                                                            \
+    X(test_sal_r3_dry_run_zero_mutations_all_shapes)                                  \
+    X(test_sal_r3_dry_run_ready_never_mounts)                                         \
+    X(test_sal_r3_orphan_tombstone_retires_at_cap)                                    \
+    X(test_sal_r3_empty_active_claim_survives)                                        \
+    X(test_sal_r3_replayed_order_not_reissued)                                        \
+    X(test_sal_r3_ready_zeroed_catalog_boots)                                         \
+    X(test_sal_r2_active_removal_failure_keeps_record)                                                       \
+    X(test_sal_r2_boot_from_ready_mounts_card)                                                               \
+    X(test_sal_sof_dims_disagree_quarantined)                                                         \
+    X(test_sal_junk_index_tail_is_not_a_tear)                                                         \
+    X(test_sal_torn_tail_publishes_verified_prefix)                                                         \
+    X(test_sal_quarantine_tree_sidecar_and_tombstone_retired)                                                         \
+    X(test_sal_quarantine_cap_refused_when_full)                                                         \
+    X(test_sal_tombstone_replay_prunes_and_never_resurrects)                                                         \
+    X(test_sal_rebuild_keeps_watermark_reserve)                                                         \
+    X(test_sal_rebuild_skips_manifest_without_finals)                                                         \
+    X(test_sal_rebuild_orders_by_capture_order_not_dir_order)                                                         \
+    X(test_sal_recovered_row_projection_repair)                                                         \
+    X(test_sal_recovered_manifest_keeps_quality)                                                         \
+    X(test_sal_wide_quality_claim_is_archived)                                                           \
+    X(test_sal_manifest_wide_quality_is_archived)                                                           \
+    X(test_sal_publish_keeps_wide_quality)                                                           \
+    X(test_sal_stale_active_yields_to_verified_manifest)                                                           \
+    X(test_sal_same_length_media_corruption_keeps_active)                                                           \
+    X(test_sal_lone_final_file_without_records_is_archived)                                                           \
+    X(test_sal_foreign_child_in_active_clip_is_archived)                                                           \
+    X(test_sal_zero_frame_final_is_archived_not_journalled)                                                           \
+    X(test_sal_journal_census_is_not_per_clip)                                                         \
+    X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3

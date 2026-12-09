@@ -36,11 +36,23 @@
                             * link fits 320 KB internal DRAM [nodes carry
                             * a FFS_FILE_CAP data[] each]               */
 #else
-#define FFS_MAX_NODES 64u /* the host build has no DRAM budget, and the
-                           * §6.2 soak + the catalog batteries need real
-                           * headroom to exercise eviction/aging         */
+#define FFS_MAX_NODES 4300u /* the host build has no DRAM budget; the
+                           * soak, the catalog batteries AND the [R4-2]
+                           * 1025-clip rebuild need real headroom      */
 #endif
+#ifdef ESP_PLATFORM
+#define FFS_FILE_CAP  4096u /* the xtensa test-app is BUILD-only [M6] (the
+                             * battery runs on the host), and every file any
+                             * suite writes on that path is <= 2 KB, so the
+                             * per-node data[] stays at HALF the host cap —
+                             * FFS_nodes is the DRAM the xtensa link is
+                             * measured against, and Stage 1.7 needs the node
+                             * COUNT (a clips/ tree of candidates) more than
+                             * it needs the width. Host keeps 8192 for the
+                             * §6.2 soak.                                   */
+#else
 #define FFS_FILE_CAP  8192u /* test payload sizes stay far below this  */
+#endif
 /* The ONE oversized file the host soak needs (a 1000-line catalog
  * journal is ~200 KB, far past FFS_FILE_CAP). It lives in a host-only
  * arena — the embedded test-app is build-only and must stay inside the
@@ -64,6 +76,7 @@ typedef enum {
 
 typedef struct {
     char path[FFS_PATH_MAX];
+    uint16_t plen; /* [perf] strlen(path): node_at prefilter  */
     uint8_t data[FFS_FILE_CAP];
     uint8_t *ext;      /* the host-only big-file arena (NULL = data[])     */
     uint32_t ext_cap;  /* bytes behind ext (0 when ext == NULL)             */
@@ -116,6 +129,19 @@ extern uint64_t FFS_clock_bump_us;
  * when a flush takes measurable time. */
 extern uint64_t FFS_clock_bump_every_us;
 extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
+/* [S1.7] Stage 1.7 salvage contract latches (all reset by FFS_reset). */
+extern unsigned FFS_media_opens; /* opens of video.mjpg or frames.jsonl     */
+/* [R5-6/R5-7] path-scoped fail + census hooks (host test face). */
+extern const char *FFS_fail_path;
+extern int FFS_fail_at_path[FFS_OP_COUNT];
+extern const char *FFS_count_path;
+extern unsigned FFS_count_hits[FFS_OP_COUNT];
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub);
+
+extern unsigned FFS_media_reads; /* driver reads of those paths             */
+extern unsigned FFS_dir_mutate_violations; /* rename/remove under open dir  */
+extern unsigned FFS_final_truncate_violations; /* truncate of final names   */
 extern uint32_t FFS_max_write_len; /* largest write window seen (O(1)
                                     * memory / chunking assertion)      */
 /* [M6] Embedded-DRAM recycling for the 1000-segment soak: when enabled,
@@ -143,6 +169,46 @@ extern unsigned FFS_dir_bad;
  * stay below the 4,096 per-call scan guard so that call answers EOF rather
  * than the guard. Cleared by ffs_reset(). */
 extern unsigned FFS_dir_tail_bad;
+/* Optional scope for the suffix: only the listing of the directory whose
+ * NAME (last path component) is this string yields the filtered tail
+ * (NULL = the first listing to finish).                                  */
+extern const char *FFS_dir_tail_bad_dir;
+
+/* [S1.7 R20-2] THE EXACT-PATH POST-SWAP WATCH.
+ *
+ * A path CONTAINING "catalog.jsonl" is not the live ledger: the rebuild's
+ * "catalog.jsonl.tmp", the rotation's "catalog.damaged-3.jsonl" and every
+ * READ of the live file all answer to that substring, and a total of opens
+ * cannot separate "the pass never touched the ledger after the swap" from
+ * "it saved one open before the rename and appended once after it". So
+ * this watches ONE path EXACTLY (strcmp, not strstr): every file_write and
+ * file_truncate the driver ACCEPTS on it, counted from the instant the
+ * LAST successful rename INTO that exact path returned (the swap) — or
+ * from the arming call, if no such rename happens. The bytes the rename
+ * installed are snapshotted at that same instant, so "the file I am
+ * judging is the file the swap installed" is an answer the card gives.
+ * `ffs_post_watch(NULL)` disarms and clears. Host face; the build-only
+ * xtensa test-app keeps the entries present and inert (their state is
+ * DRAM that link does not have), as for the path ruler above.
+ * [R21-3] the write counter answers "was a write ACCEPTED on this path",
+ * so it counts every file_write the driver returns VDOG_OK for — a
+ * zero-length one included — plus any short write that really mutated
+ * the node (bytes committed, or EOF pushed out).
+ * [R21-2] a LENGTH alone is a figure a cache keeps agreeing with itself
+ * long after the file it describes is gone, so the watch ALSO captures
+ * the BYTES at the instant the rename into the watched path succeeded.
+ * The caller then reads the live file through the driver and compares:
+ * removed, renamed away or rewritten all fail there, where two copies of
+ * one remembered number cannot. `ffs_post_snap_bytes()` is NULL until a
+ * swap lands (or the file was too big to hold, which the length pin
+ * shows as snap_len != bytes_at_swap: no byte claim, loudly).          */
+void ffs_post_watch(const char *exact_path);
+unsigned ffs_post_writes(void);
+unsigned ffs_post_truncates(void);
+unsigned ffs_post_renames(void);
+uint32_t ffs_post_bytes_at_swap(void);
+uint32_t ffs_post_snap_len(void);
+const uint8_t *ffs_post_snap_bytes(void);
 
 const vdog_sd_driver_t *fake_fs_driver(void);
 int ffs_now_us(void *ctx, uint64_t *out_us);
@@ -171,6 +237,17 @@ int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
                     uint8_t fill, uint32_t fill_len, const uint8_t *tail,
                     uint32_t tail_len);
 int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 */
+/* [R11-M] Read a file the way PRODUCTION reads it: through the fake
+ * driver's own file_open/file_read/file_close, so the bytes come from
+ * wherever the fake actually keeps them (the inline node below
+ * FFS_FILE_CAP, the promoted arena above it) and the reads count in
+ * ffs_call_count just as a boot's do. Counting rows by hand off
+ * node->data was the Round-10 mistake — past FFS_FILE_CAP the content
+ * lives in the promoted arena and the inline array keeps STALE bytes
+ * from whatever this node held before, so a 40-clip journal (9.8 KB)
+ * was mis-counted and the bytes read ran past the inline array.
+ * Returns the bytes read (0 for an absent file), -1 if it exceeds cap. */
+int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap);
 unsigned ffs_node_count(void);              /* every surviving node     */
 unsigned ffs_call_count(ffs_op_t op);
 /* Pin an EXISTING node against [M6] recycling (the soak's static tree:

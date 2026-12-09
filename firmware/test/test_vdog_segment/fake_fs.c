@@ -31,6 +31,11 @@ int FFS_clock_bump_at_sync;   /* [R4-F4] "clock advances during flush" */
 uint64_t FFS_clock_bump_us;
 uint64_t FFS_clock_bump_every_us; /* [R5-4] us added on EVERY sync commit */
 unsigned FFS_open_file_violations;
+/* [S1.7] salvage contract latches */
+unsigned FFS_media_opens;      /* opens of video.mjpg or frames.jsonl        */
+unsigned FFS_media_reads;      /* driver reads of those paths               */
+unsigned FFS_dir_mutate_violations; /* rename/remove under an open dir      */
+unsigned FFS_final_truncate_violations; /* truncate of a final media name   */
 uint32_t FFS_max_write_len;
 int FFS_reclaim_enabled;
 /* [1.6 R2-3] See f_dir_read: the number of EXTRA (synthetic, regular-file)
@@ -38,12 +43,75 @@ int FFS_reclaim_enabled;
 unsigned FFS_dir_extra;
 unsigned FFS_dir_bad;
 unsigned FFS_dir_tail_bad;
+const char *FFS_dir_tail_bad_dir; /* NULL = any directory */
 static uint32_t s_born; /* monotonic creation stamp for the [M6] recycler   */
 #ifndef ESP_PLATFORM
 /* The ONE host-only big-file arena (the §6.2 soak's journal). Compiled out
  * of the embedded test-app entirely: that build is a link qualification and
  * must stay inside the ESP32-S3 320 KB DRAM budget [M6]. */
-static uint8_t s_big_arena[FFS_BIG_CAP];
+const char *FFS_fail_path; /* [R5-6] when set, FFS_fail_at_path[op] fails
+                            * ONLY the Nth call whose path holds this sub   */
+int FFS_fail_at_path[FFS_OP_COUNT];
+static int FFS_path_seen[FFS_OP_COUNT];
+const char *FFS_count_path; /* [R5-7] when set, FFS_count_hits[op] counts
+                             * calls whose path holds this substring       */
+unsigned FFS_count_hits[FFS_OP_COUNT];
+
+static int ffs_path_gate(int op, const char *path)
+{
+    if (path == NULL) {
+        return 0;
+    }
+    if (FFS_count_path != NULL && strstr(path, FFS_count_path) != NULL) {
+        FFS_count_hits[op]++;
+    }
+    if (FFS_fail_path != NULL && strstr(path, FFS_fail_path) != NULL) {
+        FFS_path_seen[op]++;
+        if (FFS_fail_at_path[op] >= 0 &&
+            FFS_path_seen[op] == FFS_fail_at_path[op]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub)
+{
+    unsigned i;
+    for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+        FFS_path_seen[i] = 0;
+        FFS_count_hits[i] = 0u;
+        FFS_fail_at_path[i] = -1;
+    }
+    FFS_fail_path = fail_sub;
+    FFS_count_path = count_sub;
+    if (fail_sub != NULL && fail_at_open > 0) {
+        FFS_fail_at_path[FFS_OP_OPEN] = fail_at_open;
+    }
+}
+
+static uint8_t s_big_arena[2][FFS_BIG_CAP]; /* [R4-2]: a ground-truth
+ * rebuild needs the live ledger AND its .tmp big at once           */
+#else /* ESP_PLATFORM: the path-injection ruler is host-only; the
+       * compile/link test-app keeps the hooks present and inert.        */
+const char *FFS_count_path;
+unsigned FFS_count_hits[FFS_OP_COUNT];
+
+static int ffs_path_gate(int op, const char *path)
+{
+    (void)op;
+    (void)path;
+    return 0;
+}
+
+void ffs_path_arm(const char *fail_sub, int fail_at_open,
+                  const char *count_sub)
+{
+    (void)fail_sub;
+    (void)fail_at_open;
+    (void)count_sub;
+}
 #endif
 
 /* One node's bytes: the host-only big-file arena when promoted, the inline
@@ -52,6 +120,48 @@ static uint8_t *node_buf(const ffs_node_t *n)
 {
     return (n->ext != NULL) ? n->ext : (uint8_t *)n->data;
 }
+
+#ifndef ESP_PLATFORM
+/* [R4-2] a real card grows a file as far as the volume allows. The host
+ * fake parks big files in a host-only arena; hand a node a FREE arena the
+ * first time a write or truncate outgrows its inline data, exactly as
+ * ffs_promote_big does for the pub helpers. The embedded test-app keeps
+ * the frozen inline caps and fails closed [M6].                            */
+static uint8_t try_grow(ffs_node_t *n, uint64_t need)
+{
+    unsigned a;
+    unsigned i;
+
+    if (n->ext != NULL || need > FFS_BIG_CAP) {
+        return 0u; /* already big (and still too small) or past the arena    */
+    }
+    for (a = 0u; a < 2u; ++a) {
+        uint8_t used = 0u;
+
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            if (FFS_nodes[i].exists &&
+                FFS_nodes[i].ext == s_big_arena[a]) {
+                used = 1u;
+                break;
+            }
+        }
+        if (used == 0u) {
+            memcpy(s_big_arena[a], node_buf(n), n->size);
+            n->ext = s_big_arena[a];
+            n->ext_cap = FFS_BIG_CAP;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+#else
+static uint8_t try_grow(ffs_node_t *n, uint64_t need)
+{
+    (void)n;
+    (void)need;
+    return 0u;
+}
+#endif
 
 static uint32_t node_cap(const ffs_node_t *n)
 {
@@ -148,11 +258,15 @@ static int scripted(ffs_op_t op)
 static ffs_node_t *node_at(const char *path)
 {
     unsigned i;
+
     if (path == NULL) {
         return NULL;
     }
+    size_t tlen = strlen(path);
+
     for (i = 0u; i < FFS_MAX_NODES; ++i) {
-        if (FFS_nodes[i].exists && path_ieq(FFS_nodes[i].path, path)) {
+        if (FFS_nodes[i].exists && FFS_nodes[i].plen == (uint16_t)tlen &&
+            path_ieq(FFS_nodes[i].path, path)) {
             return &FFS_nodes[i];
         }
     }
@@ -262,6 +376,173 @@ static ffs_node_t *live_node(vdog_sd_file_id_t id)
     return &FFS_nodes[s];
 }
 
+/* [S1.7 R20-2] The exact-path post-swap watch (see fake_fs.h). Host-only
+ * state: the xtensa test-app is a build-only qualification [M6] and every
+ * static here is DRAM that link does not have, so the entries stay present
+ * and inert there exactly as FFS_fail_at_path/FFS_count_hits do.         */
+#ifndef ESP_PLATFORM
+static char s_post_path[FFS_PATH_MAX]; /* "" = disarmed                    */
+static unsigned s_post_writes;
+static unsigned s_post_truncates;
+static unsigned s_post_renames;
+static uint32_t s_post_bytes_at_swap;
+/* [R21-2] the file's CONTENTS at the instant the swap landed, not a length
+ * remembered from then on: 8 KiB of host DRAM the xtensa link never pays,
+ * and the caller compares the live driver read against it.               */
+static uint8_t s_post_snap[FFS_FILE_CAP];
+static uint32_t s_post_snap_len; /* 0 = no snapshot (no swap yet)          */
+#endif
+
+static void ffs_post_clear(void)
+{
+#ifndef ESP_PLATFORM
+    unsigned i;
+
+    for (i = 0u; i < (unsigned)FFS_PATH_MAX; ++i) {
+        s_post_path[i] = '\0';
+    }
+    s_post_writes = 0u;
+    s_post_truncates = 0u;
+    s_post_renames = 0u;
+    s_post_bytes_at_swap = 0u;
+    s_post_snap_len = 0u;
+#endif
+}
+
+void ffs_post_watch(const char *exact_path)
+{
+#ifndef ESP_PLATFORM
+    const ffs_node_t *n;
+
+    ffs_post_clear();
+    if (exact_path == NULL) {
+        return;
+    }
+    if (strlen(exact_path) >= (size_t)FFS_PATH_MAX) {
+        return; /* refuse to watch a path the model cannot hold: the
+                 * caller's "renames >= 1" pin then says so loudly        */
+    }
+    memcpy(s_post_path, exact_path, strlen(exact_path) + 1u);
+    n = node_at(exact_path);
+    s_post_bytes_at_swap = (n != NULL) ? n->size : 0u;
+#else
+    (void)exact_path;
+#endif
+}
+
+/* [R21-3] one ACCEPTED mutation of the watched file, whatever its length.
+ * The caller decides what a count means; my job is that a call the driver
+ * said VDOG_OK to is never invisible, and that a write it refused but that
+ * still moved bytes or pushed EOF out is not invisible either.           */
+static void ffs_post_note_write(const char *path)
+{
+#ifndef ESP_PLATFORM
+    if (s_post_path[0] == '\0' || strcmp(path, s_post_path) != 0) {
+        return;
+    }
+    s_post_writes++;
+#else
+    (void)path;
+#endif
+}
+
+static void ffs_post_note_truncate(const char *path)
+{
+#ifndef ESP_PLATFORM
+    if (s_post_path[0] == '\0' || strcmp(path, s_post_path) != 0) {
+        return;
+    }
+    s_post_truncates++;
+#else
+    (void)path;
+#endif
+}
+
+/* The swap itself: a rename INTO the watched exact path. The window the
+ * claim is about STARTS here — everything before it is the pass earning
+ * the replacement, not writing behind it. The bytes are taken HERE, from
+ * the node the driver is holding at that instant, because a length cached
+ * afterwards answers for a file that has since been removed, renamed away
+ * or rewritten in place.                                                 */
+static void ffs_post_note_rename(const char *path_new, uint32_t bytes)
+{
+#ifndef ESP_PLATFORM
+    const ffs_node_t *n;
+
+    if (s_post_path[0] == '\0' || strcmp(path_new, s_post_path) != 0) {
+        return;
+    }
+    s_post_renames++;
+    s_post_writes = 0u;
+    s_post_truncates = 0u;
+    s_post_bytes_at_swap = bytes;
+    s_post_snap_len = 0u;
+    n = node_at(path_new);
+    if (n != NULL && (uint64_t)n->size <= (uint64_t)FFS_FILE_CAP &&
+        n->size == bytes) {
+        memcpy(s_post_snap, node_buf(n), n->size);
+        s_post_snap_len = n->size;
+    }
+#else
+    (void)path_new;
+    (void)bytes;
+#endif
+}
+
+unsigned ffs_post_writes(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_writes;
+#else
+    return 0u;
+#endif
+}
+
+unsigned ffs_post_truncates(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_truncates;
+#else
+    return 0u;
+#endif
+}
+
+unsigned ffs_post_renames(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_renames;
+#else
+    return 0u;
+#endif
+}
+
+uint32_t ffs_post_bytes_at_swap(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_bytes_at_swap;
+#else
+    return 0u;
+#endif
+}
+
+uint32_t ffs_post_snap_len(void)
+{
+#ifndef ESP_PLATFORM
+    return s_post_snap_len;
+#else
+    return 0u;
+#endif
+}
+
+const uint8_t *ffs_post_snap_bytes(void)
+{
+#ifndef ESP_PLATFORM
+    return (s_post_snap_len != 0u) ? s_post_snap : NULL;
+#else
+    return NULL;
+#endif
+}
+
 static int f_probe(void *ctx, vdog_sd_card_info_t *out)
 {
     (void)ctx;
@@ -330,9 +611,97 @@ static int f_card_deinit(void *ctx)
     return VDOG_SD_DRV_OK;
 }
 
+/* [S1.7] Substring containment, case-insensitive (FAT volumes are). */
+static int sub_ieq(const char *hay, const char *needle)
+{
+    size_t nl = strlen(needle);
+    size_t i;
+
+    for (i = 0u; hay[i] != '\0'; ++i) {
+        size_t k;
+        int hit = 1;
+
+        for (k = 0u; k < nl; ++k) {
+            char a = hay[i + k];
+            char b = needle[k];
+
+            if (a >= 'A' && a <= 'Z') {
+                a = (char)(a - 'A' + 'a');
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = (char)(b - 'A' + 'a');
+            }
+            if (a == '\0' || a != b) {
+                hit = 0;
+                break;
+            }
+        }
+        if (hit != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A media artifact path: video.mjpg* or frames.jsonl* (the salvage
+ * zero-media-read contract is measured on these opens/reads only). */
+static int is_media_path(const char *p)
+{
+    return (sub_ieq(p, "mjpg") || sub_ieq(p, "frames.jsonl")) ? 1 : 0;
+}
+
+/* The FINAL (immutable once published) media-tree names — truncating one
+ * of these is a structural violation the core must never perform. */
+static int is_final_name(const char *p)
+{
+    return (sub_ieq(p, "video.mjpg") || sub_ieq(p, "frames.jsonl") ||
+            sub_ieq(p, "manifest.json") || sub_ieq(p, "active.json")) &&
+           !sub_ieq(p, ".part")
+               ? 1
+               : 0;
+}
+
+/* [S1.7] Open-dir ledger mirror: is p == d or strictly UNDER d
+ * (case-insensitive, element boundary required)? */
+static int under_dir(const char *p, const char *d)
+{
+    size_t dl = strlen(d);
+
+    if (path_ieq(p, d)) {
+        return 1;
+    }
+    if (strlen(p) > dl && path_ieq_n(p, d, dl) && p[dl] == '/') {
+        return 1;
+    }
+    return 0;
+}
+
+struct ffs_dir_slot {
+    int used;
+    uint32_t gen;
+    char path[FFS_PATH_MAX];
+    unsigned idx;
+};
+static struct ffs_dir_slot s_ffs_dirs[4];
+
+static int open_dir_hit(const char *p)
+{
+    unsigned di;
+
+    for (di = 0u; di < 4u; ++di) {
+        if (s_ffs_dirs[di].used != 0 && under_dir(p, s_ffs_dirs[di].path)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int f_file_open(void *ctx, const char *path, uint32_t opts,
                        vdog_sd_file_id_t *out)
 {
+    if (ffs_path_gate(FFS_OP_OPEN, path)) {
+        return FFS_fail_rc[FFS_OP_OPEN];
+    }
     ffs_node_t *n;
     int rc;
 
@@ -344,6 +713,9 @@ static int f_file_open(void *ctx, const char *path, uint32_t opts,
     }
     if (path == NULL || out == NULL) {
         return VDOG_SD_DRV_STATE;
+    }
+    if (is_media_path(path) != 0) {
+        FFS_media_opens++; /* [S1.7] the zero-media-read healthy-boot gate   */
     }
     n = node_at(path);
     if ((opts & VDOG_SD_OF_CREATE) != 0u) {
@@ -361,6 +733,7 @@ static int f_file_open(void *ctx, const char *path, uint32_t opts,
         n->exists = 1u;
         n->born = ++s_born; /* [M6] age stamp for the recycler */
         memcpy(n->path, path, strlen(path) + 1u);
+        n->plen = (uint16_t)strlen(path);
     } else {
         if (n == NULL || n->is_dir) {
             return VDOG_SD_DRV_NOT_FOUND;
@@ -387,6 +760,12 @@ static int f_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     if (n == NULL || dst == NULL) {
         return VDOG_SD_DRV_STATE;
     }
+    if (ffs_path_gate(FFS_OP_READ, n->path)) {
+        return FFS_fail_rc[FFS_OP_READ];
+    }
+    if (is_media_path(n->path) != 0) {
+        FFS_media_reads++; /* [S1.7] zero-media-read healthy-boot gate       */
+    }
     if (offset >= n->size) {
         if (got != NULL) {
             *got = 0u;
@@ -410,6 +789,7 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
 {
     ffs_node_t *n;
     uint32_t commit;
+    uint32_t before; /* the node's size as this write found it [R21-3]     */
     int rc;
 
     (void)ctx;
@@ -445,27 +825,39 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         commit = (want < len) ? want : len;
         FFS_write_short_at = 0; /* one-shot face                           */
     }
-    if (offset + commit > node_cap(n)) {
+    if (offset + commit > node_cap(n) &&
+        try_grow(n, offset + commit) == 0u) {
         return VDOG_SD_DRV_OUT_OF_SPACE; /* medium bound, silent face     */
     }
     if (offset > n->size) {
         memset(node_buf(n) + n->size, 0, (size_t)(offset - n->size));
     }
+    before = n->size;
     if (commit != 0u) {
         memcpy(node_buf(n) + offset, src, commit);
     }
     if (offset + commit > n->size) {
         n->size = (uint32_t)(offset + commit);
     }
+    /* [R21-3] what a write IS, from the driver's own answer. A call it
+     * returns VDOG_OK for is a write, whatever its length — a zero-length
+     * one is still a call that landed. A short write it refuses is not a
+     * write, unless it really put bytes down or pushed EOF out: that
+     * mutated the watched file, and a counter that only looks at a nonzero
+     * committed payload misses exactly the zero-commit write beyond EOF.  */
     if (commit != len) {
         if (committed_out != NULL) {
             *committed_out = commit; /* TRUTHFUL short count (incl. 0)    */
+        }
+        if (commit != 0u || n->size != before) {
+            ffs_post_note_write(n->path);
         }
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (committed_out != NULL) {
         *committed_out = len;
     }
+    ffs_post_note_write(n->path); /* [R20-2] accepted, so counted          */
     return VDOG_SD_DRV_OK;
 }
 
@@ -537,13 +929,25 @@ static int f_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
     if (n == NULL) {
         return VDOG_SD_DRV_STATE;
     }
-    if (size > node_cap(n)) {
+    if (is_final_name(n->path) != 0) {
+        FFS_final_truncate_violations++; /* [S1.7] immutable-name truncate   */
+        return VDOG_SD_DRV_DENIED;
+    }
+    if (open_dir_hit(n->path) != 0) { /* [S1.7 R8-5] mutation under a live
+                                       * dir handle: the driver's ancestor
+                                       * rule refuses it                    */
+        FFS_dir_mutate_violations++;
+        return VDOG_SD_DRV_DENIED;
+    }
+    if (size > node_cap(n) && try_grow(n, size) == 0u) {
         return VDOG_SD_DRV_OUT_OF_SPACE;
     }
     if (size > n->size) {
         memset(node_buf(n) + n->size, 0, (size_t)(size - n->size));
     }
     n->size = (uint32_t)size;
+    ffs_post_note_truncate(n->path); /* [R20-2] a truncate of the watched
+                                      * file is a mutation of it           */
     /* [R1-L6] A truncate is NOT a durability event: real FatFs answers
      * f_truncate without landing anything. The shrink only becomes
      * visible-durable at the next f_sync/f_close — never claim it here. */
@@ -586,6 +990,10 @@ static int f_file_remove(void *ctx, const char *path)
     n = node_at(path);
     if (n == NULL) {
         return VDOG_SD_DRV_NOT_FOUND;
+    }
+    if (open_dir_hit(path) != 0) {
+        FFS_dir_mutate_violations++; /* [S1.7] mutate under an open dir      */
+        return VDOG_SD_DRV_DENIED;
     }
     if (is_open(n)) {
         FFS_open_file_violations++; /* structural B2 catch (never reached) */
@@ -636,6 +1044,7 @@ static int f_dir_make(void *ctx, const char *path)
     n->born = ++s_born; /* [M6] age stamp for the recycler */
     n->is_dir = 1u;
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     return VDOG_SD_DRV_OK;
 }
 
@@ -644,6 +1053,8 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     ffs_node_t *o;
     ffs_node_t *nn;
     int rc;
+    unsigned i;
+    size_t ol;
 
     (void)ctx;
     rc = scripted(FFS_OP_RENAME);
@@ -651,9 +1062,17 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     if (rc != VDOG_SD_DRV_OK) {
         return rc;
     }
+    if (ffs_path_gate(FFS_OP_RENAME, path_old)) { /* [R7-1] path-scoped    */
+        return FFS_fail_rc[FFS_OP_RENAME] != 0 ? FFS_fail_rc[FFS_OP_RENAME]
+                                               : VDOG_SD_DRV_IO;
+    }
     o = node_at(path_old);
     if (o == NULL) {
         return VDOG_SD_DRV_NOT_FOUND;
+    }
+    if (open_dir_hit(path_old) != 0 || open_dir_hit(path_new) != 0) {
+        FFS_dir_mutate_violations++; /* [S1.7] mutate under an open dir      */
+        return VDOG_SD_DRV_DENIED;
     }
     nn = node_at(path_new);
     if (nn != NULL) {
@@ -666,7 +1085,61 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
     if (!parent_ok(path_new)) {
         return VDOG_SD_DRV_NOT_FOUND;
     }
+    ol = strlen(path_old);
+    if (o->is_dir) {
+        /* [S1.7] DIRECTORY rename: the whole subtree moves, exactly like a
+         * FAT same-parent rename. EVERY precondition is checked BEFORE any
+         * path is rewritten — a partial relocation would orphan a clip.    */
+        if (open_dir_hit(path_old) == 0) { /* (already refused above)        */
+            for (i = 0u; i < FFS_MAX_NODES; ++i) {
+                ffs_node_t *d = &FFS_nodes[i];
+
+                if (!d->exists || d == o || strlen(d->path) <= ol ||
+                    !path_ieq_n(d->path, path_old, ol) ||
+                    d->path[ol] != '/') {
+                    continue;
+                }
+                if (d->open_count != 0u) {
+                    FFS_open_file_violations++;
+                    return VDOG_SD_DRV_DENIED;
+                }
+                if (strlen(d->path) - ol + strlen(path_new) >=
+                    (size_t)FFS_PATH_MAX) {
+                    return VDOG_SD_DRV_DENIED; /* would not fit: all-or-none */
+                }
+            }
+        }
+        for (i = 0u; i < FFS_MAX_NODES; ++i) {
+            ffs_node_t *d = &FFS_nodes[i];
+            char tmp[FFS_PATH_MAX];
+            size_t nl = strlen(path_new);
+
+            if (!d->exists) {
+                continue;
+            }
+            if (d == o) {
+                memcpy(d->path, path_new, nl + 1u);
+                d->plen = (uint16_t)nl;
+                continue;
+            }
+            /* [perf] cheapest test FIRST: one byte at the boundary kills
+             * every unrelated path before the prefix compare.               */
+            if (d->plen <= ol || d->path[ol] != '/' ||
+                !path_ieq_n(d->path, path_old, ol)) {
+                continue;
+            }
+            memcpy(tmp, path_new, nl);
+            memcpy(tmp + nl, d->path + ol, strlen(d->path) - ol + 1u);
+            memcpy(d->path, tmp, nl + (strlen(d->path) - ol) + 1u);
+            d->plen = (uint16_t)strlen(d->path); /* [perf] keep it in sync   */
+        }
+        return VDOG_SD_DRV_OK;
+    }
     memcpy(o->path, path_new, strlen(path_new) + 1u);
+    o->plen = (uint16_t)strlen(path_new);
+    ffs_post_note_rename(path_new, o->size); /* [R20-2] a rename INTO the
+                                              * watched path IS the swap:
+                                              * the window starts here     */
     return VDOG_SD_DRV_OK;
 }
 
@@ -680,12 +1153,7 @@ static int f_file_rename(void *ctx, const char *path_old, const char *path_new)
 #define FFS_DIR_ID_SLOT(id) ((int)((((uint32_t)(id)) & 0xFFu) - 1u))
 #define FFS_DIR_ID_GEN(id) ((uint32_t)(((uint32_t)(id)) >> 8))
 
-static struct {
-    int used;
-    uint32_t gen;
-    char path[FFS_PATH_MAX];
-    unsigned idx;
-} s_ffs_dirs[4];
+/* s_ffs_dirs moved up with the [S1.7] open-dir latches (single home). */
 
 static int f_dir_open(void *ctx, const char *path, vdog_sd_dir_id_t *out_id)
 {
@@ -789,8 +1257,12 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
                 continue;
             }
         } else {
-            if (!path_ieq_n(nm, dir, dl) || nm[dl] != '/' ||
-                nm[dl + 1u] == '\0') {
+            /* [perf] one byte at the boundary, then the prefix compare.     */
+            if (FFS_nodes[i].plen <= dl + 1u) {
+                continue;
+            }
+            if (nm[dl] != '/' || nm[dl + 1u] == '\0' ||
+                !path_ieq_n(nm, dir, dl)) {
                 continue;
             }
         }
@@ -826,8 +1298,12 @@ static int f_dir_read(void *ctx, vdog_sd_dir_id_t id,
      * real listing is exhausted — the dir_read call that ANSWERS EOF then
      * spends its whole internal scan on names the core filters away, which
      * is the run a scan that charges only after a delivered entry would
-     * never bill. */
-    if (FFS_dir_tail_bad != 0u) {
+     * never bill. [R9-5] FFS_dir_tail_bad_dir scopes the suffix to ONE
+     * directory so a test can price the listing it means to price.        */
+    if (FFS_dir_tail_bad != 0u &&
+        (FFS_dir_tail_bad_dir == NULL ||
+         strcmp((strrchr(dir, '/') != NULL) ? strrchr(dir, '/') + 1 : dir,
+                FFS_dir_tail_bad_dir) == 0)) {
         FFS_dir_tail_bad--;
         memset(out_entry, 0, sizeof(*out_entry));
         strcpy(out_entry->name, "zz-suffix");
@@ -997,6 +1473,7 @@ void ffs_scenario_fat32(uint32_t total_sectors)
 void ffs_reset(void)
 {
     unsigned i;
+    ffs_post_clear(); /* [R20-2] the watch never leaks into the next case  */
     memset(FFS_nodes, 0, sizeof(FFS_nodes));
     memset(FFS_calls, 0, sizeof(FFS_calls));
     memset(FFS_fail_at, 0, sizeof(FFS_fail_at));
@@ -1019,11 +1496,16 @@ void ffs_reset(void)
     FFS_clock_bump_us = 0ull;
     FFS_clock_bump_every_us = 0ull;
     FFS_open_file_violations = 0u;
+    FFS_media_opens = 0u;
+    FFS_media_reads = 0u;
+    FFS_dir_mutate_violations = 0u;
+    FFS_final_truncate_violations = 0u;
     FFS_max_write_len = 0u;
     FFS_reclaim_enabled = 0;
     FFS_dir_extra = 0u;
     FFS_dir_bad = 0u;
     FFS_dir_tail_bad = 0u;
+    FFS_dir_tail_bad_dir = NULL;
     s_born = 0u; /* [M6] aging restarts with the world                      */
     memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;
@@ -1062,6 +1544,7 @@ int ffs_seed_dir(const char *path)
     n->born = ++s_born; /* [M6] age stamp for the recycler */
     n->is_dir = 1u;
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     return 0;
 }
 
@@ -1084,16 +1567,32 @@ int ffs_promote_big(const char *path)
     if (n->ext != NULL) {
         return 0; /* already promoted                                        */
     }
-    for (i = 0u; i < FFS_MAX_NODES; ++i) {
-        if (FFS_nodes[i].exists && FFS_nodes[i].ext != NULL) {
-            return -2; /* the ONE arena is taken                            */
+    {
+        uint8_t *free_arena = NULL;
+        unsigned a;
+
+        for (a = 0u; a < 2u && free_arena == NULL; ++a) {
+            uint8_t used = 0u;
+
+            for (i = 0u; i < FFS_MAX_NODES; ++i) {
+                if (FFS_nodes[i].exists && FFS_nodes[i].ext == s_big_arena[a]) {
+                    used = 1u;
+                    break;
+                }
+            }
+            if (used == 0u) {
+                free_arena = s_big_arena[a];
+            }
         }
+        if (free_arena == NULL) {
+            return -2; /* both arenas are taken                             */
+        }
+        if (n->size > FFS_BIG_CAP) {
+            return -1;
+        }
+        memcpy(free_arena, node_buf(n), n->size);
+        n->ext = free_arena;
     }
-    if (n->size > FFS_BIG_CAP) {
-        return -1;
-    }
-    memcpy(s_big_arena, node_buf(n), n->size);
-    n->ext = s_big_arena;
     n->ext_cap = FFS_BIG_CAP;
     return 0;
 #endif
@@ -1124,6 +1623,7 @@ int ffs_seed_tailed(const char *path, const uint8_t *head, uint32_t head_len,
     n->exists = 1u;
     n->born = ++s_born;
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     if (len > FFS_FILE_CAP && ffs_promote_big(path) != 0) {
         memset(n, 0, sizeof(*n));
         return -1; /* embedded target: no arena, fail CLOSED [M6]           */
@@ -1160,6 +1660,7 @@ int ffs_seed_file(const char *path, const uint8_t *data, uint32_t len)
     n->exists = 1u;
     n->born = ++s_born; /* [M6] age stamp for the recycler */
     memcpy(n->path, path, strlen(path) + 1u);
+    n->plen = (uint16_t)strlen(path);
     if (len > FFS_FILE_CAP) {
         /* A test needs a file bigger than the inline data[] (the [H2]
          * manifest-size ceiling, the §6.2 soak journal): take the ONE
@@ -1190,6 +1691,47 @@ int ffs_read_back(const char *path, uint8_t *out, uint32_t cap)
     }
     memcpy(out, node_buf(n), n->size);
     return (int)n->size;
+}
+
+int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap)
+{
+    const vdog_sd_driver_t *d = fake_fs_driver();
+    vdog_sd_file_id_t id = 0u;
+    uint64_t off = 0ull;
+    uint32_t total = 0u;
+    int rc;
+
+    if (d == NULL || d->file_open == NULL || d->file_read == NULL ||
+        d->file_close == NULL) {
+        return -1;
+    }
+    rc = d->file_open(NULL, path, VDOG_SD_OF_READ, &id);
+    if (rc != VDOG_SD_DRV_OK) {
+        return -1; /* absent or refused: the caller sees "no such file"   */
+    }
+    for (;;) {
+        uint8_t buf[256];
+        uint32_t want = (uint32_t)sizeof(buf);
+        uint32_t got = 0u;
+
+        if ((uint64_t)total + want > (uint64_t)cap) {
+            (void)d->file_close(NULL, id);
+            return -1; /* never overflow the caller's buffer               */
+        }
+        rc = d->file_read(NULL, id, off, buf, want, &got);
+        if (rc != VDOG_SD_DRV_OK) {
+            (void)d->file_close(NULL, id);
+            return -1;
+        }
+        if (got == 0u) {
+            break; /* the driver's repeatable EOF                           */
+        }
+        memcpy(out + total, buf, got);
+        total += got;
+        off += (uint64_t)got;
+    }
+    rc = d->file_close(NULL, id);
+    return (rc == VDOG_SD_DRV_OK) ? (int)total : -1;
 }
 
 unsigned ffs_node_count(void)

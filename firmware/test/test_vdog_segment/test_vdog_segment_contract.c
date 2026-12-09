@@ -20,6 +20,7 @@
 #include "vdog_finalizer.h"
 #include "vdog_hash.h"
 #include "vdog_mem.h"
+#include "vdog_salvage.h"
 #include "vdog_sd.h"
 #include "vdog_segment.h"
 
@@ -439,15 +440,26 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_CAT_CURSOR_EXPIRED, VDOG_ERR_CAT_FULL,
         VDOG_ERR_CAT_SCAN_INCOMPLETE, /* [R2-3] the seed scan gave up        */
     };
+    /* [S1.7] the salvage block claims its OWN reserved range -120..-129 and
+     * must stay pairwise distinct from every code that landed before it.  */
+    static const int salv[] = {
+        VDOG_ERR_SALVAGE_BUDGET, VDOG_ERR_SALVAGE_NO_PREFIX,
+        VDOG_ERR_SALVAGE_BAD_HEADER, VDOG_ERR_SALVAGE_FRAME,
+        VDOG_ERR_SALVAGE_INDEX, VDOG_ERR_SALVAGE_QUARANTINE_FULL,
+        VDOG_ERR_SALVAGE_NO_SPACE, VDOG_ERR_SALVAGE_PUBLISH,
+        VDOG_ERR_SALVAGE_JOURNAL, VDOG_ERR_SALVAGE_NOT_READY,
+    };
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
     const size_t nf = sizeof(fin) / sizeof(fin[0]);
     const size_t nc = sizeof(cat) / sizeof(cat[0]);
+    const size_t nv = sizeof(salv) / sizeof(salv[0]);
     size_t i, j, k;
 
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nf);
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nc);
+    TEST_ASSERT_EQUAL_UINT(10u, (unsigned)nv); /* the ten codes in use       */
     for (i = 0u; i < ns; ++i) {
         TEST_ASSERT_TRUE(seg[i] <= -84);
         TEST_ASSERT_TRUE(seg[i] >= -97);
@@ -485,6 +497,37 @@ void test_p_error_code_pairwise_distinct(void)
             TEST_ASSERT_NOT_EQUAL(cat[i], pre[j]);
         }
     }
+    for (i = 0u; i < nv; ++i) {
+        TEST_ASSERT_TRUE(salv[i] <= -120);
+        TEST_ASSERT_TRUE(salv[i] >= -129);
+        for (j = i + 1u; j < nv; ++j) {
+            TEST_ASSERT_NOT_EQUAL(salv[i], salv[j]);
+        }
+        for (j = 0u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(salv[i], cat[j]);
+        }
+        for (j = 0u; j < nf; ++j) {
+            TEST_ASSERT_NOT_EQUAL(salv[i], fin[j]);
+        }
+        for (j = 0u; j < ns; ++j) {
+            TEST_ASSERT_NOT_EQUAL(salv[i], seg[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(salv[i], pre[j]);
+        }
+    }
+    /* the frozen spellings of the [S1.7] block (the operator runbook maps
+     * these codes; a renumber is a contract break)                         */
+    TEST_ASSERT_EQUAL_INT(-120, VDOG_ERR_SALVAGE_BUDGET);
+    TEST_ASSERT_EQUAL_INT(-121, VDOG_ERR_SALVAGE_NO_PREFIX);
+    TEST_ASSERT_EQUAL_INT(-122, VDOG_ERR_SALVAGE_BAD_HEADER);
+    TEST_ASSERT_EQUAL_INT(-123, VDOG_ERR_SALVAGE_FRAME);
+    TEST_ASSERT_EQUAL_INT(-124, VDOG_ERR_SALVAGE_INDEX);
+    TEST_ASSERT_EQUAL_INT(-125, VDOG_ERR_SALVAGE_QUARANTINE_FULL);
+    TEST_ASSERT_EQUAL_INT(-126, VDOG_ERR_SALVAGE_NO_SPACE);
+    TEST_ASSERT_EQUAL_INT(-127, VDOG_ERR_SALVAGE_PUBLISH);
+    TEST_ASSERT_EQUAL_INT(-128, VDOG_ERR_SALVAGE_JOURNAL);
+    TEST_ASSERT_EQUAL_INT(-129, VDOG_ERR_SALVAGE_NOT_READY);
     /* the frozen spellings of the [M1] block (a renumber is a contract
      * break: the backend maps these codes)                                 */
     TEST_ASSERT_EQUAL_INT(-100, VDOG_ERR_FIN_NO_DIR);
