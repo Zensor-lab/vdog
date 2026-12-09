@@ -39,6 +39,10 @@ uint8_t FFS_capacity_lie;
 int FFS_capacity_fail;
 uint64_t FFS_capacity_total;
 uint64_t FFS_base_used_bytes;
+uint8_t FFS_capacity_frozen;   /* [S1.8] every later ask replays the LAST pair
+                                * the fake reported: the pose for "the card
+                                * deleted my files and told me nothing was
+                                * free" [H2]                                  */
 unsigned FFS_capacity_calls;
 uint32_t FFS_sec_per_clus;
 /* [S1.7] salvage contract latches */
@@ -811,6 +815,13 @@ static int f_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     if (n == NULL || (src == NULL && len != 0u)) {
         return VDOG_SD_DRV_STATE;
     }
+    /* [S1.8] path ruler on the write too: "the card refused THIS write" is a
+     * pose a case must be able to name. Refused before any byte is committed,
+     * so the write-accounting rules above see no mutation [R21-3].         */
+    if (ffs_path_gate(FFS_OP_WRITE, n->path)) {
+        return FFS_fail_rc[FFS_OP_WRITE] != 0 ? FFS_fail_rc[FFS_OP_WRITE]
+                                             : VDOG_SD_DRV_DENIED;
+    }
     if (FFS_write_silent > 0 ||
         (FFS_write_silent_at != 0 &&
          FFS_calls[FFS_OP_WRITE] == (unsigned)FFS_write_silent_at)) {
@@ -903,6 +914,10 @@ static int f_file_sync(void *ctx, vdog_sd_file_id_t id)
     if (n == NULL) {
         return VDOG_SD_DRV_STATE;
     }
+    if (ffs_path_gate(FFS_OP_SYNC, n->path)) { /* [S1.8] */
+        return FFS_fail_rc[FFS_OP_SYNC] != 0 ? FFS_fail_rc[FFS_OP_SYNC]
+                                            : VDOG_SD_DRV_DENIED;
+    }
     n->synced = n->size;
     n->ever_flushed = 1u;
     /* [R4-F4] Script the clock to advance DURING the flush: after the Nth
@@ -978,6 +993,11 @@ static int f_file_close(void *ctx, vdog_sd_file_id_t id)
     if (n == NULL) {
         return VDOG_SD_DRV_STATE;
     }
+    if (ffs_path_gate(FFS_OP_CLOSE, n->path)) { /* [S1.8] a failing CLOSE is
+                                                 * a failing write [R2-12]   */
+        return FFS_fail_rc[FFS_OP_CLOSE] != 0 ? FFS_fail_rc[FFS_OP_CLOSE]
+                                             : VDOG_SD_DRV_DENIED;
+    }
     if (n->open_count != 0u) {
         n->open_count--;
     }
@@ -996,6 +1016,14 @@ static int f_file_remove(void *ctx, const char *path)
     log_rec(FFS_OP_REMOVE, path);
     if (rc != VDOG_SD_DRV_OK) {
         return rc;
+    }
+    /* [S1.8] The same path ruler the other mutations answer to: a case that
+     * asks "the card refused to remove THIS path" must be able to name the
+     * path, not count its way to the fifth removal and hope. Inert unless
+     * FFS_fail_path/FFS_count_path is armed, so no existing case moves.    */
+    if (ffs_path_gate(FFS_OP_REMOVE, path)) {
+        return FFS_fail_rc[FFS_OP_REMOVE] != 0 ? FFS_fail_rc[FFS_OP_REMOVE]
+                                               : VDOG_SD_DRV_DENIED;
     }
     n = node_at(path);
     if (n == NULL) {
@@ -1413,6 +1441,9 @@ static uint64_t capacity_used_bytes(void)
     return used;
 }
 
+static uint64_t s_cap_total_last; /* what the fake last reported [S1.8]     */
+static uint64_t s_cap_free_last;
+
 static int f_fs_capacity(void *ctx, vdog_sd_fs_info_t *out)
 {
     uint64_t total;
@@ -1422,6 +1453,12 @@ static int f_fs_capacity(void *ctx, vdog_sd_fs_info_t *out)
     FFS_capacity_calls++;
     if (out == NULL) {
         return VDOG_SD_DRV_STATE;
+    }
+    if (FFS_capacity_frozen != 0u) {
+        out->fs_hint = VDOG_SD_FS_FAT32;
+        out->total_bytes = s_cap_total_last;
+        out->free_bytes = s_cap_free_last;
+        return VDOG_SD_DRV_OK;
     }
     if (FFS_capacity_fail != 0) { /* a posed driver verdict, fatal or not   */
         return FFS_capacity_fail;
@@ -1442,6 +1479,8 @@ static int f_fs_capacity(void *ctx, vdog_sd_fs_info_t *out)
     }
     used = capacity_used_bytes();
     out->free_bytes = (total > used) ? (total - used) : 0ull;
+    s_cap_total_last = out->total_bytes;
+    s_cap_free_last = out->free_bytes;
     return VDOG_SD_DRV_OK;
 }
 
@@ -1602,6 +1641,9 @@ void ffs_reset(void)
     s_fs_total = 0ull;
     s_fs_free = 0ull;
     FFS_capacity_model = 0u;   /* [1.8] the fake is static unless a case    */
+    FFS_capacity_frozen = 0u;  /* [S1.8] see f_fs_capacity                  */
+    s_cap_total_last = 0ull;
+    s_cap_free_last = 0ull;
     FFS_capacity_lie = 0u;     /*   asks for the computed figure; nothing   */
     FFS_capacity_fail = 0;     /*   leaks a posed verdict into the next     */
     FFS_capacity_total = 0ull; /*   case                                    */

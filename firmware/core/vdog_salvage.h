@@ -476,6 +476,23 @@ int vdog_salvage_dry_run(vdog_sd_t *sd, vdog_catalog_t *cat,
 int vdog_salvage_report_write(vdog_sd_t *sd, const vdog_catalog_t *cat,
                               const vdog_salvage_report_t *report);
 
+/* The ONE exported writer of a <root>tombstones/ deletion intent (§6.2)
+ * [M4]. Thin over the pass's own static, so the grammar 1.7's replay judges
+ * keeps ONE implementation: same field order, same CRC over the bytes before
+ * the CRC field, same tmp+flush+sync+close+rename durability.
+ *
+ * Validates before it touches the card: `clip_id` must be one of ours,
+ * `reason` must be exactly VDOG_SALVAGE_R_PRUNED or
+ * VDOG_SALVAGE_R_QUARANTINED (a third word would be read back and ignored,
+ * which is a silent no-op), `detail` is NULL or a no-escape, no-control-byte
+ * string below VDOG_SALVAGE_REASON_CHARS, and `*order` must be JSON-
+ * expressible. A pre-existing intent for the same clip is a documented NO-OP
+ * returning VDOG_OK - it is never overwritten, so no caller can rewrite a
+ * live intent. Zero driver calls on every refusal. */
+int vdog_salvage_write_tombstone(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                 const char *clip_id, const char *reason,
+                                 const char *detail, const uint64_t *order);
+
 #ifdef __cplusplus
 }
 #endif

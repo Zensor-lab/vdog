@@ -8210,3 +8210,70 @@ int vdog_salvage_report_write(vdog_sd_t *sd, const vdog_catalog_t *cat,
     }
     return vdog_sd_rename(sd, tmp, path);
 }
+
+/* ---- the one exported tombstone writer (§6.2) [M4] ----------------------
+ * 1.8's pruner must write a deletion intent it did not invent: the boot
+ * replay at sal_tomb_owns()/sal_tombstoned() judges these bytes, so a second
+ * implementation of the grammar in the pruner could drift into an intent the
+ * replay silently ignores. This is that single implementation, reached from
+ * outside the boot pass.
+ *
+ * It is a thin face over sal_tombstone_write(): the tmp+flush+sync+close+
+ * rename durability, the canonical field order and the CRC over the bytes
+ * before the CRC field all stay exactly where 1.7 froze them. Everything that
+ * decides WHAT may be recorded - which clip, which reason - is validated here,
+ * before a single driver call. */
+int vdog_salvage_write_tombstone(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                 const char *clip_id, const char *reason,
+                                 const char *detail, const uint64_t *order)
+{
+    sal_t S;
+    size_t i;
+
+    if (sd == NULL || cat == NULL || reason == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (vdog_catalog_id_ok(clip_id) != 1) {
+        return VDOG_ERR_INVALID_ARG;   /* a name the replay could never bind */
+    }
+    /* Only the two words the boot reader understands. A third reason would be
+     * written, read back and IGNORED: a silent no-op is the worst failure this
+     * module can ship, so an unknown reason is refused here rather than
+     * discovered by a replay that never saw it [M4].                         */
+    if (strcmp(reason, VDOG_SALVAGE_R_PRUNED) != 0 &&
+        strcmp(reason, VDOG_SALVAGE_R_QUARANTINED) != 0) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (detail != NULL) {
+        /* Rendered inside a JSON string by the writer below with no
+         * escaping, so an escape or a control byte here would put bytes
+         * in the file that no reader of this grammar can reproduce.         */
+        for (i = 0u; detail[i] != '\0'; ++i) {
+            const unsigned char c = (unsigned char)detail[i];
+
+            if (c < 0x20u || c == 0x7Fu || c == '"' || c == '\\') {
+                return VDOG_ERR_INVALID_ARG;
+            }
+            if (i + 1u >= VDOG_SALVAGE_REASON_CHARS) {
+                return VDOG_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (order != NULL && *order > VDOG_SEG_UINT53_MAX) {
+        return VDOG_ERR_INVALID_ARG;   /* not expressible in the frozen JSON */
+    }
+    /* A pruner-owned (not boot-owned) instance: no session, so every parked
+     * listing, cached page and cursor this pass owns is simply absent - which
+     * is what sal_page_close()/sal_mutate_close() already tolerate. Nothing
+     * here can invalidate a sweep cursor that does not exist, and nothing here
+     * may pretend to advance one that does.                                  */
+    memset(&S, 0, sizeof(S));
+    S.sd = sd;
+    /* The pass holds a non-const catalog because its own rebuild writes to
+     * it. This face only ever DERIVES paths from it (sal_root_rel asks
+     * vdog_catalog_rel_path, which takes const), so the caller's const is
+     * honoured by every line that runs below; the cast says exactly that.  */
+    S.cat = (vdog_catalog_t *)cat;
+    S.sal = NULL;
+    return sal_tombstone_write(&S, clip_id, reason, detail, order);
+}

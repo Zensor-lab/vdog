@@ -259,6 +259,11 @@ int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap);
  * the model is on; FFS_capacity_calls counts every answer. */
 extern uint8_t FFS_capacity_model;
 extern uint8_t FFS_capacity_lie;
+/* Stage 1.8 [H2]: freeze the volume's ANSWER, not the tree. With this on,
+ * f_fs_capacity replays the pair it reported on its last accepted call, so a
+ * case can pose "the card removed my files and reports nothing freed" while
+ * the files really are gone (a delete the pruner must not credit itself).   */
+extern uint8_t FFS_capacity_frozen;
 extern int FFS_capacity_fail;
 extern uint64_t FFS_capacity_total;
 extern uint64_t FFS_base_used_bytes;

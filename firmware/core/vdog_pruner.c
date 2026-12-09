@@ -2452,6 +2452,18 @@ int vdog_pruner_pin(vdog_pruner_t *p, const char *event_id,
         return VDOG_OK; /* the record is already there: a no-op              */
     }
 
+    /* §5.7: a FULL pruner takes on no new protection. That is the whole
+     * meaning of the verdict - "pruning cannot help here" - and accepting a
+     * fresh claim while it stands is how a card gets pinned at the bar with
+     * the one remedy (letting bytes go) refused. Release stays open: giving
+     * protection back is always allowed, and it is how the card recovers.  */
+    if (p->state == VDOG_PRUNER_FULL) {
+        if (out_protected_bytes != NULL) {
+            *out_protected_bytes = p->protected_bytes; /* unmoved            */
+        }
+        pru_leave();
+        return VDOG_ERR_PRUNER_QUOTA;
+    }
     rc = pru_price_new(p, ids, n, prices, &slots, &add);
     if (rc != VDOG_OK) {
         if (out_protected_bytes != NULL) {
@@ -2798,6 +2810,16 @@ int vdog_pruner_lease_grant(vdog_pruner_t *p, const char *clip_id,
                                        * nobody measured [M2]. It also asks
                                        * the card nothing on the way out.     */
     }
+    /* §5.7: while the card is FULL this door is shut. A lease is a refusal to
+     * evict, and the whole meaning of FULL is "pruning cannot help here" -
+     * taking on new protection while it stands is how a card stays at the bar
+     * with its only remedy (letting bytes go) refused. It is refused BEFORE
+     * the card is asked, so a refusal under FULL costs the driver nothing;
+     * release stays open, which is how the card gets out.                  */
+    if (p->state == VDOG_PRUNER_FULL) {
+        pru_leave();
+        return VDOG_ERR_PRUNER_PRESSURE;
+    }
     /* Never protect what the card does not agree to: absent, tombstone-owned
      * or media not at the declared sizes all answer GONE, and a lease on such
      * a clip would keep a half-clip alive. */
@@ -3048,4 +3070,396 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
     p->sum_unprotected_duration_us = 0ull;
     pru_leave();
     return VDOG_OK;
+}
+
+/* ---- the pass (§5.2): Phase A, then Phase B ------------------------------
+ * Two phases in this order because the catalog is an APPEND-ORDER journal:
+ * a walk that has not reached EOF is not evidence that "nothing older
+ * exists", so nothing is ever deleted from a partial scan [B3]. Phase B then
+ * evicts from the bounded oldest-K register, one candidate at a time, through
+ * the transaction T0..T6 - and every figure it reports was answered by the
+ * card, not projected.                                                     */
+
+/* T1, at the last moment: the writer's clip, a half-written frame file, an
+ * existing intent, a pin or a live lease each refuse this candidate. Each of
+ * the three protection sources is a separate question to a separate witness,
+ * and the report's protected_skips counts all of them because the reviewer's
+ * question is "which door closed", answered by reading this function.       */
+static int pru_t1_guard(vdog_pruner_t *p, pru_budget_t *b, const char *clip_id,
+                        uint8_t *refused_out)
+{
+    static const char *const parts[2] = { "video.mjpg.part",
+                                          "frames.jsonl.part" };
+    char path[VDOG_SD_PATH_MAX + 1u];
+    uint8_t exists = 0u;
+    uint8_t is_dir = 0u;
+    uint64_t size = 0ull;
+    uint32_t i;
+    int rc;
+
+    *refused_out = 0u;
+    if (pru_is_active(p, clip_id) != 0u || pru_is_pinned(p, clip_id) != 0u ||
+        pru_is_leased(p, clip_id) != 0u) {
+        *refused_out = 1u;
+        return VDOG_OK;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        if (pru_clip_file(p, clip_id, parts[i], path, sizeof(path)) != 0) {
+            return VDOG_ERR_PRUNER_RANGE;
+        }
+        rc = pru_stat(p, b, path, &exists, &is_dir, &size);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        if (exists != 0u) {
+            *refused_out = 1u; /* the writer is still filling it              */
+            return VDOG_OK;
+        }
+    }
+    if (pru_tomb_file(p, clip_id, path, sizeof(path)) != 0) {
+        return VDOG_ERR_PRUNER_RANGE;
+    }
+    rc = pru_stat(p, b, path, &exists, &is_dir, &size);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    if (exists != 0u) {
+        *refused_out = 1u; /* already being taken by someone else             */
+    }
+    return VDOG_OK;
+}
+
+/* T3: the tree, in the order 1.7's replay expects, then the intent retired
+ * IMMEDIATELY after the directory is gone and before any credit is taken
+ * [B4]. A "pruned" intent that outlives its removal would make the next boot
+ * answer RECOVERED forever, so it survives only on the path where the removal
+ * itself did not finish - and there it is exactly what the replay needs.     */
+static int pru_t3_remove(vdog_pruner_t *p, const char *clip_id,
+                         uint8_t *retired_out)
+{
+    static const char *const names[4] = { VDOG_CATALOG_MANIFEST_NAME,
+                                          VDOG_CATALOG_PAYLOAD_NAME,
+                                          VDOG_CATALOG_INDEX_NAME,
+                                          VDOG_CATALOG_ACTIVE_NAME };
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    char path[VDOG_SD_PATH_MAX + 1u];
+    uint8_t retired = 0u;
+    uint32_t i;
+    int rc;
+
+    *retired_out = 0u;
+    if (vdog_catalog_clip_dir_path(p->cat, clip_id, dir, sizeof(dir)) != 0) {
+        return VDOG_ERR_PRUNER_RANGE;
+    }
+    for (i = 0u; i < 4u; ++i) {
+        if (pru_join(dir, names[i], path, sizeof(path)) != 0) {
+            return VDOG_ERR_PRUNER_RANGE;
+        }
+        rc = vdog_sd_remove(p->sd, path);
+        if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
+            return rc;
+        }
+    }
+    rc = vdog_sd_remove(p->sd, dir);
+    if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
+        return rc;
+    }
+    /* The intent is this module's own to retire: it was written by T2 for
+     * this very candidate.                                                  */
+    if (pru_tomb_file(p, clip_id, path, sizeof(path)) == 0) {
+        rc = vdog_sd_remove(p->sd, path);
+        if (rc == VDOG_OK || rc == VDOG_ERR_SD_NOT_FOUND) {
+            retired = 1u;
+        }
+    }
+    *retired_out = retired;
+    return VDOG_OK;
+}
+
+/* The oldest candidate Phase B has not finished with: a total order over the
+ * register by (capture_order, clip_id), which is the ONLY ordering this module
+ * obeys when it decides what to take first (§5.2). */
+static int pru_oldest_pending(const vdog_pruner_t *p)
+{
+    int best = -1;
+    uint32_t i;
+
+    for (i = 0u; i < VDOG_PRUNER_REGISTER_K; ++i) {
+        if (p->candidates[i].used == 0u || p->candidates[i].evicted != 0u) {
+            continue;
+        }
+        if (best < 0 ||
+            pru_order_before(p->candidates[i].capture_order,
+                             p->candidates[i].clip_id,
+                             p->candidates[best].capture_order,
+                             p->candidates[best].clip_id)) {
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
+static void pru_retire(vdog_pruner_t *p, uint32_t idx)
+{
+    memset(&p->candidates[idx], 0, sizeof(p->candidates[idx]));
+    if (p->register_live > 0u) {
+        p->register_live--;
+    }
+}
+
+static void pru_fill_report(const vdog_pruner_t *p,
+                            const vdog_pruner_report_t *r,
+                            vdog_pruner_report_t *out)
+{
+    *out = *r;
+    out->state = p->state;
+    out->accounting_overrun = p->accounting_overrun;
+    out->scanned_lines = p->scanned_lines;
+    out->scan_offset = p->scan_offset;
+    out->order_collisions = p->order_collisions_seen;
+    out->headroom_bytes = p->headroom_bytes;
+    out->need_bytes = p->need_bytes;
+    /* FULL's consequences, and nothing else (§5.7): the fault code, the
+     * transfer/preview shed, and the request that the recorder close the
+     * segment it has open. The pruner NEVER calls into the writer - the
+     * recorder's own vdog_segment_close(..., VDOG_SEG_CLOSE_STORAGE_FAULT)
+     * is the safe close, and admit_segment() is already answering "no"
+     * because the state says so.                                            */
+    out->shed_work = (p->state == VDOG_PRUNER_FULL) ? 1u : 0u;
+    out->close_active_requested = (p->state == VDOG_PRUNER_FULL) ? 1u : 0u;
+}
+
+int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
+{
+    vdog_pruner_report_t r;
+    pru_budget_t b;
+    uint8_t eof = 0u;
+    uint32_t deletions = 0u;
+    int rc;
+
+    if (!pru_live(p) || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (pru_enter(p) != 0) {
+        return VDOG_ERR_PRUNER_STATE;
+    }
+    memset(&r, 0, sizeof(r));
+
+    rc = pru_read_volume(p);
+    if (rc != VDOG_OK) {
+        if (rc == VDOG_ERR_PRUNER_CARD) {
+            p->state = VDOG_PRUNER_FAULT; /* never autoformat (§5.7)         */
+        }
+        pru_fill_report(p, &r, out);
+        pru_leave();
+        return rc;
+    }
+    /* Eligibility is a protection question, so the records are read before
+     * anything is deleted: T1 must be asking a map the card vouches for.     */
+    if (p->protection_walk_complete == 0u || p->protection_dirty != 0u) {
+        rc = pru_protection_walk(p);
+        if (rc != VDOG_OK) {
+            if (rc == VDOG_ERR_PRUNER_CARD) {
+                p->state = VDOG_PRUNER_FAULT;
+            }
+            p->accounting_valid = 0u;
+            p->state = VDOG_PRUNER_PRUNING; /* owed, not answered [B1]       */
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return rc;
+        }
+    }
+    /* ---- Phase A: the resumable walk. Zero deletions until EOF [B3]. ---- */
+    if (p->accounting_valid == 0u || p->scan_complete == 0u) {
+        b.stats_left = p->cfg.stat_budget;
+        b.stats_used = 0u;
+        rc = pru_pass(p, &b, &eof);
+        if (rc != VDOG_OK) {
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return rc;
+        }
+        if (eof == 0u) {
+            p->state = VDOG_PRUNER_PRUNING;
+            r.resumed = 1u; /* progress made; call again, delete nothing     */
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
+    }
+    rc = pru_derive(p);
+    if (rc != VDOG_OK) {
+        pru_fill_report(p, &r, out);
+        pru_leave();
+        return rc;
+    }
+    pru_classify(p);
+    if (p->headroom_bytes >= p->need_bytes) {
+        pru_fill_report(p, &r, out);   /* nothing owed: IDLE, zero mutations */
+        pru_leave();
+        return VDOG_OK;
+    }
+
+    /* ---- Phase B: the transaction, oldest first, within the grant. ----- */
+    while (deletions < p->cfg.max_deletions &&
+           p->headroom_bytes < p->need_bytes) {
+        const int idx = pru_oldest_pending(p);
+        vdog_pruner_cand_t *c;
+        uint64_t alloc = 0ull;
+        uint64_t before;
+        uint64_t credit;
+        uint8_t refused = 0u;
+        uint8_t retired = 0u;
+
+        if (idx < 0) {
+            break; /* asked, and nothing eligible exists: FULL's evidence    */
+        }
+        c = &p->candidates[(uint32_t)idx];
+        b.stats_left = p->cfg.stat_budget;
+        b.stats_used = 0u;
+
+        /* T0: the row has aged since Phase A - re-prove it against the card
+         * and re-price it from the manifest it declares.                    */
+        rc = pru_prove_clip(p, &b, c->clip_id, 0u, 0ull, NULL, NULL, &alloc);
+        if (rc == VDOG_ERR_PRUNER_BUDGET) {
+            r.resumed = 1u;
+            p->state = VDOG_PRUNER_PRUNING;
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
+        if (rc == VDOG_ERR_PRUNER_CARD) {
+            p->state = VDOG_PRUNER_FAULT;
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return rc;
+        }
+        if (rc != VDOG_OK || alloc == 0ull) {
+            r.stale_candidates++; /* nothing touched, nothing deleted        */
+            pru_retire(p, (uint32_t)idx);
+            continue;
+        }
+        /* T1: the last-moment guard against all three protection sources.  */
+        rc = pru_t1_guard(p, &b, c->clip_id, &refused);
+        if (rc == VDOG_ERR_PRUNER_BUDGET) {
+            r.resumed = 1u;
+            p->state = VDOG_PRUNER_PRUNING;
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
+        if (rc != VDOG_OK) {
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return rc;
+        }
+        if (refused != 0u) {
+            /* The pass ASKED this candidate and the answer was "protected".
+             * The entry has no further use in Phase B - a clip that the
+             * writer is still filling, or that a record or a lease covers,
+             * must be re-discovered by a walk that re-asks the witnesses, not
+             * retried against this pass's snapshot - so it leaves the register
+             * here. That is also what lets the FULL verdict below mean
+             * "asked, and nobody is eligible": an answered entry that stayed
+             * registered would hold register_live up and keep the honest
+             * verdict out of reach [B1].                                     */
+            r.protected_skips++;
+            pru_retire(p, (uint32_t)idx);
+            continue;
+        }
+        /* T2: the deletion intent, durable through the ONE writer of that
+         * grammar. Refused means NOTHING was deleted [T-13].                */
+        {
+            const uint64_t order = c->capture_order;
+
+            rc = vdog_salvage_write_tombstone(p->sd, p->cat, c->clip_id,
+                                              VDOG_SALVAGE_R_PRUNED, NULL,
+                                              &order);
+        }
+        if (rc != VDOG_OK) {
+            /* [T-10] The card would not record the intent, so it has told us
+             * it will not take the durable write that makes a deletion
+             * tellable. Churning on to the next candidate would ask a card
+             * that just refused a write to let us remove files: the pass
+             * STOPS here with zero files touched, the candidate stays
+             * registered (nothing about it was disproved, and the intent
+             * write is a documented no-op when it already exists), and the
+             * answer names the step that failed.                            */
+            r.tombstone_refused++;
+            p->state = VDOG_PRUNER_PRUNING; /* short, and candidates remain  */
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return VDOG_ERR_PRUNER_TOMBSTONE;
+        }
+        r.tombstones_written++;
+        /* T3: the tree, then the intent retired before any credit is taken. */
+        rc = pru_t3_remove(p, c->clip_id, &retired);
+        if (rc != VDOG_OK) {
+            r.prune_incomplete++; /* the intent STAYS for the boot replay    */
+            pru_retire(p, (uint32_t)idx);
+            continue;
+        }
+        r.clips_evicted++;
+        if (retired != 0u) {
+            r.tombstones_retired++;
+        } else {
+            r.prune_incomplete++; /* the tree is gone; the intent outlived it */
+        }
+        /* T4: credit ONLY what the card reports. A delete the volume does
+         * not acknowledge credits zero and says so - this module never
+         * projects a reclaim from the size of what it removed [H2].         */
+        before = p->allocated_bytes;
+        rc = pru_read_volume(p);
+        if (rc != VDOG_OK) {
+            if (rc == VDOG_ERR_PRUNER_CARD) {
+                p->state = VDOG_PRUNER_FAULT;
+            }
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return rc;
+        }
+        rc = pru_derive(p);
+        if (rc != VDOG_OK) {
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return rc;
+        }
+        credit = pru_sub_saturating(before, p->allocated_bytes);
+        if (credit == 0ull) {
+            r.reclaim_unreported++;
+        }
+        if (pru_add_u64(r.bytes_reclaimed, credit, &r.bytes_reclaimed) != 0) {
+            r.accounting_overrun = 1u;
+            pru_fill_report(p, &r, out);
+            pru_leave();
+            return VDOG_ERR_PRUNER_RANGE;
+        }
+        /* T5: accounting only [B4]. T1 already refused anything pinned or
+         * leased, so this clip's bytes are the ONLY thing this step moves;
+         * pins, leases and event records are never T5's to touch.           */
+        p->rolling_bytes = pru_sub_saturating(p->rolling_bytes, alloc);
+        p->sum_unprotected_duration_us =
+            pru_sub_saturating(p->sum_unprotected_duration_us,
+                               c->duration_us);
+        pru_retire(p, (uint32_t)idx);
+        deletions++;
+    }
+
+    /* A card this pass deleted from has not been seen since: unless the
+     * grant simply ran out with candidates still registered, the next call
+     * re-enters Phase A rather than evicting against a stale view [B3].     */
+    if (p->headroom_bytes < p->need_bytes && deletions > 0u &&
+        pru_oldest_pending(p) < 0) {
+        pru_scan_invalidate(p);
+    }
+    pru_classify(p);
+    pru_fill_report(p, &r, out);
+    pru_leave();
+    if (p->state == VDOG_PRUNER_FULL) {
+        return VDOG_ERR_PRUNER_NO_EVICTABLE;
+    }
+    if (p->headroom_bytes >= p->need_bytes) {
+        return VDOG_OK;
+    }
+    return VDOG_ERR_PRUNER_BUDGET;
 }

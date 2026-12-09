@@ -364,6 +364,16 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
  * bounded walk parked. */
 int vdog_pruner_eval(vdog_pruner_t *p, vdog_pruner_status_t *out);
 
+/* The pass itself (§5.2): Phase A's resumable walk, then the T0-T6 eviction
+ * transaction from the bounded oldest-K register. Answers VDOG_OK when the
+ * bar is met, VDOG_ERR_PRUNER_BUDGET when progress was made and the caller
+ * should call again (a parked scan or a spent grant: DELETIONS NEVER happen
+ * before the walk has seen the end of the journal [B3]), and
+ * VDOG_ERR_PRUNER_NO_EVICTABLE when the eligibility question was ASKED and
+ * answered "nobody" - the FULL verdict, whose report carries the shed and the
+ * recorder's safe-close request (§5.7). *out is filled on every answer.   */
+int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out);
+
 /* The two-bundle admission bar (firmware.md §5), consulted BEFORE a segment
  * starts and never per frame: *out_admit is 1 only when headroom_bytes
  * >= need_bytes on a freshly read volume. FAILS CLOSED — an unanswered volume

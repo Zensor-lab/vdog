@@ -839,6 +839,19 @@ void test_pru_a_claim_before_the_card_is_measured_is_refused(void);
 void test_pru_a_stale_lease_handle_answers_for_nothing(void);
 void test_pru_a_record_that_is_not_the_canonical_rendering_is_refused(void);
 void test_pru_a_claim_the_card_does_not_agree_to_is_refused(void);
+void test_pru_nothing_is_deleted_before_the_journal_has_been_fully_seen(void);
+void test_pru_the_oldest_clip_goes_first_and_a_tie_breaks_on_the_id(void);
+void test_pru_a_refused_intent_deletes_nothing(void);
+void test_pru_a_removal_that_did_not_finish_keeps_its_intent(void);
+void test_pru_full_asks_for_the_safe_close_and_refuses_new_claims(void);
+void test_pru_the_intent_the_pruner_writes_is_the_grammars_own_bytes(void);
+void test_pru_a_run_that_could_not_finish_keeps_its_place(void);
+void test_pru_no_deletion_past_any_intent_boundary(void);
+void test_pru_a_pruned_card_boots_clean(void);
+void test_pru_an_interrupted_prune_converges_on_boot(void);
+void test_pru_the_grant_not_the_card_sets_the_price(void);
+void test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing(void);
+void test_pru_after_a_deletion_the_pass_asks_the_journal_again(void);
 void test_pru_two_events_naming_one_clip_protect_it_once(void);
 void test_pru_a_record_that_is_not_a_record_protects_nothing(void);
 void test_pru_the_walk_parks_its_listing_and_keeps_its_place(void);
@@ -1203,6 +1216,19 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_stale_lease_handle_answers_for_nothing) \
     X(test_pru_a_record_that_is_not_the_canonical_rendering_is_refused) \
     X(test_pru_a_claim_the_card_does_not_agree_to_is_refused) \
+    X(test_pru_nothing_is_deleted_before_the_journal_has_been_fully_seen) \
+    X(test_pru_the_oldest_clip_goes_first_and_a_tie_breaks_on_the_id) \
+    X(test_pru_a_refused_intent_deletes_nothing) \
+    X(test_pru_a_removal_that_did_not_finish_keeps_its_intent) \
+    X(test_pru_full_asks_for_the_safe_close_and_refuses_new_claims) \
+    X(test_pru_the_intent_the_pruner_writes_is_the_grammars_own_bytes) \
+    X(test_pru_a_run_that_could_not_finish_keeps_its_place) \
+    X(test_pru_no_deletion_past_any_intent_boundary) \
+    X(test_pru_a_pruned_card_boots_clean) \
+    X(test_pru_an_interrupted_prune_converges_on_boot) \
+    X(test_pru_the_grant_not_the_card_sets_the_price) \
+    X(test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing) \
+    X(test_pru_after_a_deletion_the_pass_asks_the_journal_again) \
     X(test_pru_two_events_naming_one_clip_protect_it_once) \
     X(test_pru_a_record_that_is_not_a_record_protects_nothing) \
     X(test_pru_the_walk_parks_its_listing_and_keeps_its_place) \
