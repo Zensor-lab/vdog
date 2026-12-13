@@ -198,11 +198,20 @@ static int cs_close(cat_stream_t *st)
 /* One journal line, newline stripped. found==0 only on a clean EOF with
  * nothing pending; torn==1 marks a final line WITHOUT its newline (a
  * crash's residue); overflow==1 marks a line beyond cap. Both are skipped
- * and counted by the callers — never emitted, never fatal.               */
+ * and counted by the callers — never emitted, never fatal.
+ * [R1-F9] drain_max bounds ONE line's consumption when the caller passes a
+ * nonzero cap (NULL gave_up means the legacy unbounded faces: they drain a
+ * too-long line to its newline however far that is). A caller that must
+ * answer WITHIN its grant — the pruner's offset-resumable walk — passes a
+ * cap and gets gave_up==1 when a no-newline run exceeds it: the record is
+ * REFUSED inside a fixed bound instead of occupying the whole call, and the
+ * caller converts that into its own bounded-refusal verdict. */
 static int cat_line_next(cat_stream_t *st, char *line, uint32_t cap,
-                         uint8_t *found, uint8_t *torn, uint8_t *overflow)
+                         uint8_t *found, uint8_t *torn, uint8_t *overflow,
+                         uint32_t drain_max, uint8_t *gave_up)
 {
     uint32_t n = 0u;
+    uint32_t start;
     uint8_t any = 0u;
     uint8_t over = 0u;
     uint8_t c;
@@ -212,7 +221,19 @@ static int cat_line_next(cat_stream_t *st, char *line, uint32_t cap,
     *found = 0u;
     *torn = 0u;
     *overflow = 0u;
+    if (gave_up != NULL) {
+        *gave_up = 0u;
+    }
+    start = st->total;
     for (;;) {
+        if (gave_up != NULL && drain_max != 0u &&
+            (st->total - start) > drain_max) {
+            /* A line this long has NO legal shape (VDOG_CATALOG_LINE_MAX
+             * is the grammar's own bound): stop inside the grant rather
+             * than drain a damaged run to a newline that may never come. */
+            *gave_up = 1u;
+            return VDOG_OK;
+        }
         rc = cs_get(st, &c, &ok);
         if (rc != VDOG_OK) {
             return rc;
@@ -242,6 +263,12 @@ static int cat_line_next(cat_stream_t *st, char *line, uint32_t cap,
 
 /* ---------------------------------------------------------------------- */
 /* Canonical builders + the strict parser (all-or-nothing grammar)         */
+
+/* [R1-F9] The fixed bound for the pruner's grant-respecting scan: a legal
+ * line never exceeds VDOG_CATALOG_LINE_MAX, so twice that plus terminators
+ * with NO newline is proof the run can never become a record. Generous
+ * above the grammar, bounded for the caller.                              */
+#define CAT_SCAN_DRAIN_MAX (2u * (VDOG_CATALOG_LINE_MAX + 1u))
 
 #define CAT_NEEDLE_CRC   ",\"crc32\":\""
 #define CAT_NEEDLE_LEN   10u              /* strlen(CAT_NEEDLE_CRC)          */
@@ -1446,7 +1473,7 @@ static int cat_scan(vdog_catalog_t *cat, cat_line_cb cb, void *arg)
     stop = 0u;
     for (;;) {
         rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
-                           &over);
+                           &over, 0u, NULL);
         if (rc != VDOG_OK) {
             (void)cs_close(&st); /* the READ failure is the primary error    */
             return rc;
@@ -3259,7 +3286,7 @@ int vdog_catalog_journal_health(vdog_catalog_t *cat,
         uint64_t order;
 
         rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
-                           &over);
+                           &over, 0u, NULL);
         if (rc != VDOG_OK) {
             (void)cs_close(&st);
             out->scan_incomplete = 1u;
@@ -3971,7 +3998,7 @@ int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
         uint8_t trusted = 0u;
 
         rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
-                           &over);
+                           &over, 0u, NULL);
         if (rc != VDOG_OK) {
             (void)cs_close(&st); /* the READ failure is the primary error     */
             return rc;
@@ -4040,7 +4067,7 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
     cat_stream_t st;
     uint64_t start;
     uint32_t lines = 0u;
-    uint8_t exists, found, torn, over, stop;
+    uint8_t exists, found, torn, over, stop, gave_up;
     int rc;
     int crc;
 
@@ -4093,10 +4120,22 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
         }
         before = st.total;
         rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,
-                           &over);
+                           &over, CAT_SCAN_DRAIN_MAX, &gave_up);
         if (rc != VDOG_OK) {
             (void)cs_close(&st); /* the READ failure is the primary error     */
             return rc;
+        }
+        if (gave_up != 0u) {
+            /* [R1-F9] A no-newline run longer than the grammar's own worst
+             * line can never become a record: refuse the WHOLE scan inside a
+             * fixed bound (-114, zero mutations, the offset left before the
+             * damage) rather than drain it to a newline — or to EOF — and
+             * spend the caller's entire call on bytes that judge nothing.
+             * The caller that can heal (salvage's bounded tail walk, a
+             * later append that settles the line) still gets its chance;
+             * a walk that cannot certify the journal claims NO eof.        */
+            (void)cs_close(&st);
+            return VDOG_ERR_CAT_SCAN_INCOMPLETE;
         }
         if (found == 0u) {
             *out_eof = 1u;

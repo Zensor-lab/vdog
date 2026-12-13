@@ -861,6 +861,15 @@ void test_pru_a_lease_is_refused_when_nothing_else_is_freeable(void);
 void test_pru_a_lease_protects_only_while_it_is_live(void);
 void test_pru_page_marks_answer_all_three_sources(void);
 void test_pru_a_removed_card_takes_every_lease_and_claim_with_it(void);
+void test_pru_a_walk_that_ran_out_mid_record_finishes_that_record(void);
+void test_pru_a_fresh_instance_files_no_claim_before_the_walk_ran(void);
+void test_pru_the_books_let_go_of_every_clip_the_card_gave_back(void);
+void test_pru_an_answered_batch_never_becomes_the_whole_card(void);
+void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void);
+void test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion(void);
+void test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real(void);
+void test_pru_a_handle_from_a_previous_instance_frees_nothing(void);
+void test_pru_a_line_that_never_ends_refuses_inside_its_grant(void);
 void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -1238,6 +1247,15 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_lease_protects_only_while_it_is_live) \
     X(test_pru_page_marks_answer_all_three_sources) \
     X(test_pru_a_removed_card_takes_every_lease_and_claim_with_it) \
+    X(test_pru_a_walk_that_ran_out_mid_record_finishes_that_record) \
+    X(test_pru_a_fresh_instance_files_no_claim_before_the_walk_ran) \
+    X(test_pru_the_books_let_go_of_every_clip_the_card_gave_back) \
+    X(test_pru_an_answered_batch_never_becomes_the_whole_card) \
+    X(test_pru_two_pin_doors_never_stand_inside_the_pruner_together) \
+    X(test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion) \
+    X(test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real) \
+    X(test_pru_a_handle_from_a_previous_instance_frees_nothing) \
+    X(test_pru_a_line_that_never_ends_refuses_inside_its_grant) \
     X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

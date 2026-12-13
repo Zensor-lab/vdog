@@ -193,11 +193,16 @@ typedef struct {
 } vdog_pruner_lease_rec_t;
 
 /* The caller's lease handle: a VALUE stamped magic + slot + generation, so a
- * stale or forged one can never alias a later grant [H2]. */
+ * stale or forged one can never alias a later grant [H2]. [R1-F8] carries the
+ * stamping instance's owner word too: a re-initialised pruner restarts its
+ * slot generations at 1, so magic + slot + generation alone would let a
+ * handle from a PREVIOUS instance free a same-slot grant of the next one.
+ * The handle is still a value type: no pointers, no references. */
 typedef struct {
     uint32_t magic;
     uint16_t slot;
     uint32_t generation;
+    uint32_t owner; /* the stamp of the vdog_pruner_t that issued it [R1-F8] */
 } vdog_pruner_lease_t;
 
 /* Status figures this module is the SINGLE source of (§5.6 [M2]): the route
@@ -305,6 +310,12 @@ typedef struct {
     uint64_t scan_offset;
     uint8_t  scan_complete;
     uint8_t  pass_open;      /* 1 while a pass is accumulating its buckets   */
+    uint8_t  scan_overflow;  /* the last COMPLETED walk walled its oldest-K
+                              * register: a proven candidate stood BEHIND the
+                              * K set. It is what separates "the register
+                              * happened to be full of answered entries" from
+                              * an honest FULL when a pass advances past an
+                              * answered batch [R1-F4].                      */
     uint32_t scanned_lines;
     uint32_t register_next;  /* next eviction position, NOT a count  */
     uint32_t register_live;  /* entries that remain evictable        */
@@ -329,8 +340,41 @@ typedef struct {
      * one failure [M3] forbids. */
     vdog_sd_dir_t pin_dir;
     uint8_t  pin_dir_open;
+    /* [R1-F1] the ONE record whose pricing the budget interrupted. The dir
+     * cursor is already past it when pru_prove_clip parks, so without this
+     * checkpoint a resume would read the NEXT entry, reach EOF, call the
+     * walk complete, and evict a clip the skipped record protects. The
+     * digest, the id count and the per-id prices survive so the resume
+     * re-reads that one record, continues pricing where it stopped, folds,
+     * and only then advances the cursor. Cleared whenever the walk is left
+     * (EOF fold, any abandonment path, fresh open).                          */
+    uint8_t  pin_pend_valid;
+    uint32_t pin_pend_n;
+    uint32_t pin_pend_next; /* first id whose price is still owed            */
+    char     pin_pend_digest[VDOG_PRUNER_DIGEST_CHARS + 1u];
+    uint64_t pin_pend_prices[VDOG_PRUNER_MAX_CLIPS_PER_EVENT];
+    /* [R1-F4] the selection floor Phase B advances past candidates it ASKED
+     * and refused (a row the card no longer proves, .part residue, a
+     * foreign intent). A refused batch must not be mistaken for "the card
+     * is full": the next scan skips everything at-or-before the floor and
+     * registers the clips BEHIND it, so the oldest-K register cannot stay
+     * walled at eight answered entries forever. External invalidations
+     * (set_active, a pin, a lease move, card removal) clear it - the
+     * witnesses get re-asked then; a Phase-B continuation scan keeps it.   */
+    uint8_t  beyond_valid;
+    uint64_t beyond_order;
+    char     beyond_id[VDOG_SEG_ID_CHARS + 1u];
     uint8_t  protection_dirty; /* a pin/unpin moved the tree since the last
                                 * complete walk: the file is owed a re-read  */
+    /* [R1-F2] has the §5.4 walk EVER completed for THIS mounted card? The
+     * transient protection_walk_complete says "my view is current"; this
+     * says "this instance has actually read the tree at least once", which
+     * is the honest precondition for a NEW claim: an instance that has
+     * never completed a walk holds an EMPTY CACHE, not an empty tree, and
+     * a quota judged against it is a quota nobody measured. It is cleared
+     * only when the card (the authority) goes away - a repair-time reset
+     * of the view keeps the fact that the tree WAS read.                    */
+    uint8_t  protection_walk_ever;
     uint8_t  figures_derived;  /* the last derive completed: a ceiling
                             * and a bar nobody measured answer nothing [M2]  */
     uint32_t pins_loaded;       /* records folded by the COMPLETED walk       */

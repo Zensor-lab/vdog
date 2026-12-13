@@ -37,8 +37,10 @@
  * The bit, plus the stamp of the instance that holds it: a nested call is a
  * bug that must be REPORTED as VDOG_ERR_PRUNER_STATE rather than silently
  * re-entered, and a second instance can never be mistaken for the first.
- * These three words are the whole file-scope .bss. */
-static uint32_t s_pru_busy;
+ * These three words are the whole file-scope .bss. [R1-F5] busy is volatile
+ * AND taken with one __atomic_exchange below: the pair is what makes the
+ * critical section a critical section. */
+static volatile uint32_t s_pru_busy;
 static uint32_t s_pru_owner;
 static uint32_t s_pru_stamp;
 
@@ -197,20 +199,25 @@ static int pru_unit_is_legal(uint32_t c)
 
 /* ---- latching ------------------------------------------------------------ */
 
+/* [R1-F5] The take is ONE atomic exchange, not a load-then-store pair. A
+ * check-then-set latch lets two callers pass the check before either sets,
+ * and the lease contract (§5.5 "pruning and grants are serialized") dies in
+ * that window: a grant could slip in after the pass had already asked the
+ * protection witnesses. The builtins are the same ones the 1.3 capture
+ * module uses for its ticket/serial: compiler primitives, no OS, no IDF.  */
 static int pru_enter(vdog_pruner_t *p)
 {
-    if (s_pru_busy != 0u) {
+    if (__atomic_exchange_n(&s_pru_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return -1; /* nested, whatever the owner claim says                  */
     }
-    s_pru_busy = 1u;
     s_pru_owner = p->stamp;
     return 0;
 }
 
 static void pru_leave(void)
 {
-    s_pru_busy = 0u;
     s_pru_owner = 0u;
+    __atomic_store_n(&s_pru_busy, 0u, __ATOMIC_RELEASE);
 }
 
 static int pru_live(const vdog_pruner_t *p)
@@ -290,6 +297,13 @@ static int pru_tomb_file(const vdog_pruner_t *p, const char *clip_id,
  * own enumeration convention), and a driver-level NOT_FOUND is treated as
  * the same honest absence the catalog's own proof applies. */
 #define PRU_PROVE_STATS 5u /* payload, index, manifest, tombstone, active   */
+/* [R1-F6] The minimum grant that can FINISH one deletion. T0 re-proves the
+ * candidate (PRU_PROVE_STATS stats) and T1 then asks three more (both .part
+ * files and the intent). Phase B resets the per-candidate grant, so a budget
+ * in 5..7 spends itself in T0, parks in T1, and the next call re-pays T0 -
+ * the same candidate, forever. Anything accepted at init must be able to
+ * carry one T0+T1; that is the floor below.                                 */
+#define PRU_DELETE_MIN_STATS (PRU_PROVE_STATS + 3u)
 
 typedef struct {
     uint32_t stats_left;
@@ -650,6 +664,14 @@ static void pru_scan_invalidate(vdog_pruner_t *p)
     p->scan_complete = 0u;
     p->pass_open = 0u;
     p->scan_offset = 0ull;
+    /* [R1-F4] The callers of this face are EXTERNAL changes of fact (the
+     * writer moved, a lease moved, the card left): the witnesses must be
+     * re-asked about every clip, so the selection floor goes too. A
+     * Phase-B continuation scan keeps the floor by restoring it around the
+     * call. */
+    p->beyond_valid = 0u;
+    p->beyond_order = 0ull;
+    p->beyond_id[0] = '\0';
     pru_buckets_reset(p);
 }
 
@@ -662,6 +684,16 @@ static void pru_register_insert(vdog_pruner_t *p, const char *clip_id,
 
     if (pru_register_index_of(p, clip_id) >= 0) {
         return; /* one clip, one entry, one claim                            */
+    }
+    if (p->beyond_valid != 0u &&
+        !pru_order_before(p->beyond_order, p->beyond_id, order, clip_id)) {
+        /* [R1-F4] This candidate was ASKED and refused by the eviction
+         * pass (its row no longer proves, .part residue held it, an intent
+         * someone else wrote stands over it) or older: re-registering it
+         * would wall the register at the same answered batch forever. Its
+         * bytes still belong in the buckets - only CANDIDACY is advanced
+         * past, never the accounting.                                        */
+        return;
     }
     if (p->register_live < VDOG_PRUNER_REGISTER_K) {
         for (i = 0u; i < VDOG_PRUNER_REGISTER_K; ++i) {
@@ -686,6 +718,12 @@ static void pru_register_insert(vdog_pruner_t *p, const char *clip_id,
         if (!pru_order_before(order, clip_id,
                               p->candidates[worst].capture_order,
                               p->candidates[worst].clip_id)) {
+            /* The oldest-K set is full and this proven candidate belongs
+             * BEHIND it: the register walled. A scan that walled cannot
+             * answer FULL while the pass above advanced past an answered
+             * batch - what the register could not hold, the next scan must
+             * be free to find. [R1-F4] */
+            p->scan_overflow = 1u;
             return;
         }
         p->candidates[worst].used = 0u; /* the newest held drops out         */
@@ -838,6 +876,7 @@ static int pru_pass(vdog_pruner_t *p, pru_budget_t *b, uint8_t *eof)
     *eof = 0u;
     if (p->pass_open == 0u && p->scan_offset == 0ull) {
         pru_buckets_reset(p);
+        p->scan_overflow = 0u; /* recomputed by THIS walk [R1-F4]             */
         p->pass_open = 1u;
     } else if (p->pass_open == 0u) {
         p->pass_open = 1u; /* resuming a pass this instance had closed       */
@@ -1057,13 +1096,14 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
         cfg == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    /* Budgets: 0 means the frozen default; anything below what one proof
-     * costs is a configuration that cannot make progress, so it is refused
-     * at init rather than discovered mid-pass. */
+    /* Budgets: 0 means the frozen default; anything below what ONE deletion
+     * costs (T0's proof + T1's guard [R1-F6]) is a configuration that can
+     * park in Phase B forever without ever completing an eviction, so it is
+     * refused at init rather than discovered mid-pass. */
     if (cfg->max_deletions > 64u) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (cfg->stat_budget != 0u && cfg->stat_budget < PRU_PROVE_STATS) {
+    if (cfg->stat_budget != 0u && cfg->stat_budget < PRU_DELETE_MIN_STATS) {
         return VDOG_ERR_INVALID_ARG;
     }
     /* dir_entry_budget: 0 => the frozen default; every other value is a
@@ -1190,6 +1230,19 @@ int vdog_pruner_eval(vdog_pruner_t *p, vdog_pruner_status_t *out)
             return rc;
         }
         if (rc == VDOG_ERR_PRUNER_RANGE) {
+            pru_fill_status(p, out);
+            pru_leave();
+            return rc;
+        }
+        if (rc == VDOG_ERR_CAT_SCAN_INCOMPLETE) {
+            /* [R1-F9] The journal holds a no-newline run too long to ever
+             * become a record. That is neither a card fault nor progress:
+             * the walk certified NOTHING, so no verdict (FULL included) may
+             * be built from it - and the code travels to the caller
+             * UNCHANGED instead of falling through to the "progress made,
+             * call again" BUDGET below, which would hide a permanent
+             * refusal behind the shape of a transient one.                  */
+            p->state = VDOG_PRUNER_PRUNING;
             pru_fill_status(p, out);
             pru_leave();
             return rc;
@@ -2230,18 +2283,82 @@ static int pru_protection_walk(vdog_pruner_t *p)
     if (p->pin_dir_open == 0u) { /* a fresh walk starts from an empty map   */
         pru_protection_reset(p);
         p->protection_dirty = 0u; /* this walk IS the re-read we owed        */
+        p->pin_pend_valid = 0u;   /* a fresh walk owes no checkpoint [R1-F1]  */
         if (pru_pin_dir_path(p, dir, sizeof(dir)) != 0) {
             return VDOG_ERR_PRUNER_RANGE;
         }
         rc = vdog_sd_dir_open(p->sd, dir, &p->pin_dir);
         if (rc == VDOG_ERR_SD_NOT_FOUND) {
             p->protection_walk_complete = 1u; /* no tree: nothing protected  */
+            p->protection_walk_ever = 1u; /* the driver ANSWERED for the tree */
             return VDOG_OK;
         }
         if (rc != VDOG_OK) {
             return VDOG_ERR_PRUNER_CARD;
         }
         p->pin_dir_open = 1u;
+    }
+    /* [R1-F1] The record whose pricing the budget interrupted lives BEHIND
+     * the cursor already: settle it before the listing moves on, or the walk
+     * would reach EOF with a durable record un-answered and call itself
+     * complete. Re-reading the file is deliberate: the card is the authority
+     * for its own bytes, and a record that changed since the park is damage
+     * the walk must meet, not something a remembered id list hides.         */
+    if (p->pin_pend_valid != 0u) {
+        uint32_t k;
+
+        if (pru_pin_record_path(p, p->pin_pend_digest, 0u, path,
+                                sizeof(path)) != 0) {
+            (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+            p->pin_dir_open = 0u;
+            p->pin_pend_valid = 0u;
+            p->pins_refused++;
+            return VDOG_ERR_PRUNER_RANGE;
+        }
+        rc = pru_pin_read_at(p, path, p->pin_pend_digest, buf, sizeof(buf),
+                             event_id, ids, &n);
+        if (rc != VDOG_OK || n != p->pin_pend_n) {
+            int why = (rc == VDOG_ERR_PRUNER_NOT_FOUND)
+                          ? rc
+                          : ((rc == VDOG_ERR_PRUNER_CARD)
+                                 ? rc
+                                 : VDOG_ERR_PRUNER_RANGE);
+            (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+            p->pin_dir_open = 0u;
+            p->pin_pend_valid = 0u;
+            p->pins_refused++;
+            return why;
+        }
+        (void)pru_pin_own_ids(ids, n, own_store, owned);
+        for (k = p->pin_pend_next; k < n; ++k) {
+            p->pin_pend_prices[k] = 0ull;
+            if (pru_pclip_find(p, owned[k]) != NULL) {
+                continue; /* priced by a record folded earlier: same rule as
+                           * the main loop, so the resume spends nothing the
+                           * park had already paid for                       */
+            }
+            rc = pru_prove_clip(p, &b, owned[k], 0u, 0ull, NULL, &facts,
+                                &p->pin_pend_prices[k]);
+            if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                p->pin_pend_next = k; /* still owed: park, handle stays open */
+                return VDOG_ERR_PRUNER_BUDGET;
+            }
+            if (rc == VDOG_ERR_PRUNER_CARD) {
+                (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+                p->pin_dir_open = 0u;
+                p->pin_pend_valid = 0u;
+                return VDOG_ERR_PRUNER_CARD;
+            }
+        }
+        rc = pru_pin_fold(p, p->pin_pend_digest, owned, p->pin_pend_prices,
+                          n);
+        p->pin_pend_valid = 0u;
+        if (rc != VDOG_OK) {
+            (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+            p->pin_dir_open = 0u;
+            p->pins_refused++;
+            return rc;
+        }
     }
     /* Every CALL gets its own grant; what makes this resumable is the parked
      * handle alone. A remembered remainder would starve the resume that the
@@ -2262,6 +2379,7 @@ static int pru_protection_walk(vdog_pruner_t *p)
             (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
             p->pin_dir_open = 0u;
             p->protection_walk_complete = 1u;
+            p->protection_walk_ever = 1u; /* the tree HAS been read, once    */
             return VDOG_OK;
         }
         if (ent.is_dir != 0u || strcmp(ent.name, ".") == 0 ||
@@ -2282,9 +2400,35 @@ static int pru_protection_walk(vdog_pruner_t *p)
                 memcpy(digest, ent.name, dl);
                 digest[dl] = '\0';
                 if (pru_pin_record_path(p, digest, 1u, path,
-                                        sizeof(path)) == 0) {
-                    (void)vdog_sd_remove(p->sd, path);
+                                        sizeof(path)) != 0) {
+                    (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+                    p->pin_dir_open = 0u;
+                    p->pins_refused++;
+                    return VDOG_ERR_PRUNER_RANGE;
                 }
+                /* [R1-F7] The driver REFUSES to remove a file under a
+                 * directory this handle has open for enumeration (the 1.7
+                 * live-ancestor rule) - so the sweep goes with the handle
+                 * CLOSED, and a refusal is a verdict, not something to
+                 * (void). After the remove the listing is re-opened: this
+                 * module owns the name, and a leftover .tmp would hold the
+                 * exclusive-create of the next pin shut forever.            */
+                (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+                p->pin_dir_open = 0u;
+                rc = vdog_sd_remove(p->sd, path);
+                if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
+                    p->pins_refused++;
+                    return VDOG_ERR_PRUNER_CARD; /* sweep not proven         */
+                }
+                if (pru_pin_dir_path(p, dir, sizeof(dir)) != 0) {
+                    return VDOG_ERR_PRUNER_RANGE;
+                }
+                rc = vdog_sd_dir_open(p->sd, dir, &p->pin_dir);
+                if (rc != VDOG_OK) {
+                    return VDOG_ERR_PRUNER_CARD; /* cannot keep seeing [M3]  */
+                }
+                p->pin_dir_open = 1u; /* re-enumeration: folded records are
+                                       * skipped by digest without a re-read */
                 continue;
             }
         }
@@ -2313,7 +2457,6 @@ static int pru_protection_walk(vdog_pruner_t *p)
             return rc; /* NOT_FOUND / CARD / RANGE: the view is incomplete   */
         }
         (void)pru_pin_own_ids(ids, n, own_store, owned);
-        (void)pru_pin_own_ids(ids, n, own_store, owned);
         for (i = 0u; i < n; ++i) {
             prices[i] = 0ull;
             if (pru_pclip_find(p, owned[i]) != NULL) {
@@ -2322,6 +2465,20 @@ static int pru_protection_walk(vdog_pruner_t *p)
             rc = pru_prove_clip(p, &b, owned[i], 0u, 0ull, NULL, &facts,
                                 &prices[i]);
             if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                /* [R1-F1] Park WITH the record: the cursor already passed
+                 * this entry, so the digest, the id count, the prices paid
+                 * so far and the first unpriced index all survive; the next
+                 * call settles this record before reading another entry.   */
+                uint32_t k;
+
+                p->pin_pend_valid = 1u;
+                p->pin_pend_n = n;
+                p->pin_pend_next = i;
+                memcpy(p->pin_pend_digest, digest,
+                       VDOG_PRUNER_DIGEST_CHARS + 1u);
+                for (k = 0u; k < i; ++k) {
+                    p->pin_pend_prices[k] = prices[k];
+                }
                 return VDOG_ERR_PRUNER_BUDGET; /* PARK with the handle OPEN  */
             }
             if (rc == VDOG_ERR_PRUNER_CARD) {
@@ -2452,6 +2609,26 @@ int vdog_pruner_pin(vdog_pruner_t *p, const char *event_id,
         return VDOG_OK; /* the record is already there: a no-op              */
     }
 
+    /* [R1-F2] A NEW claim moves the protected total, and the total this door
+     * checks against is the pin CACHE's figure - which is only the card's
+     * truth once the §5.4 walk has folded the durable records. A fresh
+     * instance whose walk has NEVER COMPLETED holds an empty cache, not an
+     * empty tree: admitting a claim against the empty figure would let one
+     * restart re-fill the quota the card already holds. The fact that a walk
+     * completed ONCE for this mounted card is the precondition - a view
+     * later invalidated keeps EVICTION shut (the walk is owed) but must not
+     * shut this door, because re-filing a claim whose own record the walk
+     * could not read is exactly how a damaged tree gets repaired [M3]. An
+     * idempotent no-op above never reaches here because it moves nothing;
+     * release (unpin) stays open regardless: giving protection back is
+     * always allowed.                                                        */
+    if (p->protection_walk_ever == 0u) {
+        if (out_protected_bytes != NULL) {
+            *out_protected_bytes = p->protected_bytes; /* unmoved            */
+        }
+        pru_leave();
+        return VDOG_ERR_PRUNER_STATE;
+    }
     /* §5.7: a FULL pruner takes on no new protection. That is the whole
      * meaning of the verdict - "pruning cannot help here" - and accepting a
      * fresh claim while it stands is how a card gets pinned at the bar with
@@ -2509,6 +2686,17 @@ int vdog_pruner_pin(vdog_pruner_t *p, const char *event_id,
         }
         pru_leave();
         return VDOG_ERR_PRUNER_QUOTA;
+    }
+    /* [R1-F7] From here the door WRITES the tree (remove, tmp-create,
+     * rename) - and a walk parked mid-listing holds that very directory
+     * open, which the driver's live-ancestor rule would make every one of
+     * those ops refuse, leaking the .tmp and reporting the card as broken.
+     * Close the parked listing: the walk restarts from its beginning on the
+     * next call (protection_dirty below says so anyway).                    */
+    if (p->pin_dir_open != 0u) {
+        (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+        p->pin_dir_open = 0u;
+        p->pin_pend_valid = 0u;
     }
     rc = pru_ensure_pin_dir(p);
     if (rc != VDOG_OK) {
@@ -2603,6 +2791,14 @@ int vdog_pruner_unpin(vdog_pruner_t *p, const char *event_id,
         pru_protection_reset(p);
         pru_leave();
         return rc;
+    }
+    /* [R1-F7] Same rule as the pin door: the remove below is refused while
+     * the walk's listing holds the events directory open. Release is always
+     * allowed, so what it costs is a re-walk, never a refusal.              */
+    if (p->pin_dir_open != 0u) {
+        (void)vdog_sd_dir_close(p->sd, &p->pin_dir);
+        p->pin_dir_open = 0u;
+        p->pin_pend_valid = 0u;
     }
     rc = vdog_sd_remove(p->sd, path);
     if (rc != VDOG_OK) {
@@ -2719,6 +2915,12 @@ static int pru_lease_slot(const vdog_pruner_t *p, vdog_pruner_lease_t h)
     if (h.magic != VDOG_PRUNER_LEASE_MAGIC) {
         return -1;
     }
+    if (h.owner == 0u || h.owner != p->stamp) {
+        return -1; /* [R1-F8] issued by a different (or never-issued) instance:
+                    * a re-initialised pruner restarts generations at 1, so
+                    * slot + generation alone would let yesterday's handle
+                    * free today's grant in the same slot.                    */
+    }
     if (h.slot >= (uint16_t)VDOG_PRUNER_LEASE_SLOTS) {
         return -1;
     }
@@ -2779,7 +2981,7 @@ int vdog_pruner_lease_grant(vdog_pruner_t *p, const char *clip_id,
     if (!pru_live(p) || out == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    *out = (vdog_pruner_lease_t){0u, 0u, 0u};
+    *out = (vdog_pruner_lease_t){0u, 0u, 0u, 0u};
     if (pru_enter(p) != 0) {
         return VDOG_ERR_PRUNER_STATE;
     }
@@ -2890,6 +3092,7 @@ int vdog_pruner_lease_grant(vdog_pruner_t *p, const char *clip_id,
     out->magic = VDOG_PRUNER_LEASE_MAGIC;
     out->slot = (uint16_t)slot;
     out->generation = p->lease[slot].gen;
+    out->owner = p->stamp; /* [R1-F8] this instance, not the next one        */
     pru_leave();
     return VDOG_OK;
 }
@@ -3059,7 +3262,13 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
     }
     p->downloaders = 0u;
     pru_protection_reset(p); /* the protection authorities lived on that card */
+    p->protection_walk_ever = 0u; /* a NEW card owes its own first walk [F2] */
     pru_scan_invalidate(p);  /* so do the accounting figures [M2]             */
+    /* [R1-F1][R1-F7] A parked listing and a pending pricing checkpoint
+     * belong to the card that just left: forget both, the next walk opens
+     * fresh and re-asks everything.                                         */
+    p->pin_dir_open = 0u;
+    p->pin_pend_valid = 0u;
     p->mounted = 0u;
     p->figures_derived = 0u; /* every figure it believed was on that card    */
     p->state = VDOG_PRUNER_IDLE;
@@ -3084,9 +3293,19 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
  * existing intent, a pin or a live lease each refuse this candidate. Each of
  * the three protection sources is a separate question to a separate witness,
  * and the report's protected_skips counts all of them because the reviewer's
- * question is "which door closed", answered by reading this function.       */
+ * question is "which door closed", answered by reading this function.
+ * [R1-F4] why_out separates the two answers that matter to SELECTION:
+ * 0 = allowed, 1 = a protection witness said no (re-askable: the witnesses
+ * moved, so the clip may become eligible later and must be findable again),
+ * 2 = the CARD said no (the writer's .part, an intent already standing over
+ * it, a row that no longer proves) - that candidate is advanced past by the
+ * selection floor until an external change clears it.                       */
+#define PRU_T1_ALLOW 0u
+#define PRU_T1_PROTECTED 1u
+#define PRU_T1_CARDBLOCK 2u
+
 static int pru_t1_guard(vdog_pruner_t *p, pru_budget_t *b, const char *clip_id,
-                        uint8_t *refused_out)
+                        uint8_t *refused_out, uint32_t *why_out)
 {
     static const char *const parts[2] = { "video.mjpg.part",
                                           "frames.jsonl.part" };
@@ -3098,9 +3317,11 @@ static int pru_t1_guard(vdog_pruner_t *p, pru_budget_t *b, const char *clip_id,
     int rc;
 
     *refused_out = 0u;
+    *why_out = PRU_T1_ALLOW;
     if (pru_is_active(p, clip_id) != 0u || pru_is_pinned(p, clip_id) != 0u ||
         pru_is_leased(p, clip_id) != 0u) {
         *refused_out = 1u;
+        *why_out = PRU_T1_PROTECTED;
         return VDOG_OK;
     }
     for (i = 0u; i < 2u; ++i) {
@@ -3113,6 +3334,7 @@ static int pru_t1_guard(vdog_pruner_t *p, pru_budget_t *b, const char *clip_id,
         }
         if (exists != 0u) {
             *refused_out = 1u; /* the writer is still filling it              */
+            *why_out = PRU_T1_CARDBLOCK;
             return VDOG_OK;
         }
     }
@@ -3125,6 +3347,7 @@ static int pru_t1_guard(vdog_pruner_t *p, pru_budget_t *b, const char *clip_id,
     }
     if (exists != 0u) {
         *refused_out = 1u; /* already being taken by someone else             */
+        *why_out = PRU_T1_CARDBLOCK;
     }
     return VDOG_OK;
 }
@@ -3199,6 +3422,43 @@ static int pru_oldest_pending(const vdog_pruner_t *p)
     return best;
 }
 
+/* [R1-F4] Mark this candidate as ASKED-and-ANSWERED by the eviction pass:
+ * selection moves monotonically past it (and everything older) until an
+ * external change of fact clears the floor. The Phase B loop walks strictly
+ * ascending, so each advance is larger than the last; the guard is written
+ * anyway because the floor is instance state a future reordering must not
+ * be able to walk backwards. */
+static void pru_advance_beyond(vdog_pruner_t *p, const vdog_pruner_cand_t *c)
+{
+    if (p->beyond_valid != 0u &&
+        !pru_order_before(c->capture_order, c->clip_id,
+                          p->beyond_order, p->beyond_id)) {
+        return;
+    }
+    p->beyond_valid = 1u;
+    p->beyond_order = c->capture_order;
+    memcpy(p->beyond_id, c->clip_id, sizeof(p->beyond_id));
+}
+
+/* A pass that deleted (or answered) something has not seen the card since:
+ * the next call re-enters Phase A rather than evicting against a stale view
+ * [B3]. Unlike the plain pru_scan_invalidate the EXTERNAL doors use, this
+ * continuation keeps the [R1-F4] selection floor - the batch this pass
+ * already asked and was refused by the CARD stays advanced past while
+ * everything else is re-asked. */
+static void pru_rescan_pending(vdog_pruner_t *p)
+{
+    const uint8_t keep = p->beyond_valid;
+    const uint64_t korder = p->beyond_order;
+    char kid[VDOG_SEG_ID_CHARS + 1u];
+
+    memcpy(kid, p->beyond_id, sizeof(kid));
+    pru_scan_invalidate(p);
+    p->beyond_valid = keep;
+    p->beyond_order = korder;
+    memcpy(p->beyond_id, kid, sizeof(kid));
+}
+
 static void pru_retire(vdog_pruner_t *p, uint32_t idx)
 {
     memset(&p->candidates[idx], 0, sizeof(p->candidates[idx]));
@@ -3235,6 +3495,7 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
     pru_budget_t b;
     uint8_t eof = 0u;
     uint32_t deletions = 0u;
+    uint32_t advances = 0u; /* [R1-F4] candidates the pass asked and refused */
     int rc;
 
     if (!pru_live(p) || out == NULL) {
@@ -3310,6 +3571,7 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
         uint64_t credit;
         uint8_t refused = 0u;
         uint8_t retired = 0u;
+        uint32_t why = 0u;
 
         if (idx < 0) {
             break; /* asked, and nothing eligible exists: FULL's evidence    */
@@ -3336,11 +3598,16 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
         }
         if (rc != VDOG_OK || alloc == 0ull) {
             r.stale_candidates++; /* nothing touched, nothing deleted        */
+            /* [R1-F4] The card no longer proves this row: re-registering it
+             * on the next scan would wall the oldest-K set at the same
+             * answered batch. Advance selection past it.                     */
+            pru_advance_beyond(p, c);
+            advances++;
             pru_retire(p, (uint32_t)idx);
             continue;
         }
         /* T1: the last-moment guard against all three protection sources.  */
-        rc = pru_t1_guard(p, &b, c->clip_id, &refused);
+        rc = pru_t1_guard(p, &b, c->clip_id, &refused, &why);
         if (rc == VDOG_ERR_PRUNER_BUDGET) {
             r.resumed = 1u;
             p->state = VDOG_PRUNER_PRUNING;
@@ -3362,8 +3629,20 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
              * here. That is also what lets the FULL verdict below mean
              * "asked, and nobody is eligible": an answered entry that stayed
              * registered would hold register_live up and keep the honest
-             * verdict out of reach [B1].                                     */
+             * verdict out of reach [B1].                                     *
+             * [R1-F4] Only the CARD's own refusals (.part residue, an intent
+             * already standing over the clip) advance the selection floor:
+             * they will not change while this boot keeps the same view, and
+             * without advancing, eight answered candidates could be mistaken
+             * for "the card is full" while a clean ninth waits behind them.
+             * A PROTECTION refusal does not: the witnesses are re-asked the
+             * moment the tree or a lease moves, and that clip must stay
+             * findable when it becomes eligible again.                       */
             r.protected_skips++;
+            if (why == PRU_T1_CARDBLOCK) {
+                pru_advance_beyond(p, c);
+                advances++;
+            }
             pru_retire(p, (uint32_t)idx);
             continue;
         }
@@ -3405,6 +3684,21 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
         } else {
             r.prune_incomplete++; /* the tree is gone; the intent outlived it */
         }
+        /* [R1-F3][R1-F4->T5] The tree IS gone from the card at this point,
+         * so its bytes leave the rolling bucket and its duration leaves the
+         * retained sum HERE - BEFORE the volume is re-asked and the identity
+         * re-checked. Deriving the new (lower) allocation against books that
+         * still name the deleted clip asks the identity to absorb a deficit
+         * of exactly alloc_bytes, and a card with less overhead than that
+         * answers RANGE forever: the clip stays in the bucket, the register
+         * keeps the entry, and every later pass re-meets the same lie. An
+         * accounting retired consistently is the SAME arithmetic T5 always
+         * performed; only its position moved, and it now runs whatever the
+         * capacity refresh answers.                                        */
+        p->rolling_bytes = pru_sub_saturating(p->rolling_bytes, alloc);
+        p->sum_unprotected_duration_us =
+            pru_sub_saturating(p->sum_unprotected_duration_us,
+                               c->duration_us);
         /* T4: credit ONLY what the card reports. A delete the volume does
          * not acknowledge credits zero and says so - this module never
          * projects a reclaim from the size of what it removed [H2].         */
@@ -3414,12 +3708,20 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
             if (rc == VDOG_ERR_PRUNER_CARD) {
                 p->state = VDOG_PRUNER_FAULT;
             }
+            pru_retire(p, (uint32_t)idx); /* [R1-F3] answered-and-gone: the
+                                            * register entry has no future  */
+            pru_rescan_pending(p);       /* [R1-F3] the card moved under
+                                          * the pass: no verdict from a
+                                          * stale view                      */
             pru_fill_report(p, &r, out);
             pru_leave();
             return rc;
         }
         rc = pru_derive(p);
         if (rc != VDOG_OK) {
+            pru_retire(p, (uint32_t)idx); /* [R1-F3] same reason             */
+            pru_rescan_pending(p);        /* [R1-F3] books rebuilt from the
+                                           * card on the next pass, no wedge */
             pru_fill_report(p, &r, out);
             pru_leave();
             return rc;
@@ -3430,27 +3732,35 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
         }
         if (pru_add_u64(r.bytes_reclaimed, credit, &r.bytes_reclaimed) != 0) {
             r.accounting_overrun = 1u;
+            pru_retire(p, (uint32_t)idx);
+            pru_rescan_pending(p);
             pru_fill_report(p, &r, out);
             pru_leave();
             return VDOG_ERR_PRUNER_RANGE;
         }
-        /* T5: accounting only [B4]. T1 already refused anything pinned or
-         * leased, so this clip's bytes are the ONLY thing this step moves;
-         * pins, leases and event records are never T5's to touch.           */
-        p->rolling_bytes = pru_sub_saturating(p->rolling_bytes, alloc);
-        p->sum_unprotected_duration_us =
-            pru_sub_saturating(p->sum_unprotected_duration_us,
-                               c->duration_us);
+        /* T5: accounting only [B4]. The clip's own bytes and duration left
+         * the books above, right where the card gave them back; T1 already
+         * refused anything pinned or leased, so pins, leases and event
+         * records are not T5's to touch - and never were.                   */
         pru_retire(p, (uint32_t)idx);
         deletions++;
     }
 
     /* A card this pass deleted from has not been seen since: unless the
      * grant simply ran out with candidates still registered, the next call
-     * re-enters Phase A rather than evicting against a stale view [B3].     */
-    if (p->headroom_bytes < p->need_bytes && deletions > 0u &&
-        pru_oldest_pending(p) < 0) {
-        pru_scan_invalidate(p);
+     * re-enters Phase A rather than evicting against a stale view [B3]. An
+     * answered batch joins that rule ONLY when the walk actually WALLED its
+     * oldest-K register [R1-F4]: when the scan saw everything (no overflow),
+     * "asked and refused" IS the complete answer and FULL means what it says
+     * - which is exactly what [B4][T-13] pins for a half-taken candidate.
+     * The refused batch stays advanced past by the selection floor; what the
+     * register could not hold BECOMES reachable on the re-scan, so the FULL
+     * verdict can only mean "ASKED, and the walk found nobody" - never "the
+     * register happened to be full of answered entries".                   */
+    if (p->headroom_bytes < p->need_bytes && pru_oldest_pending(p) < 0 &&
+        (deletions > 0u ||
+         (advances > 0u && p->scan_overflow != 0u))) {
+        pru_rescan_pending(p);
     }
     pru_classify(p);
     pru_fill_report(p, &r, out);

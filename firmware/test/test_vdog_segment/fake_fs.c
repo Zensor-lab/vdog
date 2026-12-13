@@ -43,6 +43,10 @@ uint8_t FFS_capacity_frozen;   /* [S1.8] every later ask replays the LAST pair
                                 * the fake reported: the pose for "the card
                                 * deleted my files and told me nothing was
                                 * free" [H2]                                  */
+uint8_t FFS_capacity_fail_after_remove; /* [R1-F3] the next SUCCESSFUL remove
+                                         * arms FFS_capacity_fail = IO: the
+                                         * credit read that FOLLOWS a delete
+                                         * is the one that faults            */
 unsigned FFS_capacity_calls;
 uint32_t FFS_sec_per_clus;
 /* [S1.7] salvage contract latches */
@@ -1050,6 +1054,14 @@ static int f_file_remove(void *ctx, const char *path)
         }
     }
     memset(n, 0, sizeof(*n));
+    /* [R1-F3] "the card took the bytes and THEN refused to say so": arm the
+     * volume refusal at the instant a removal succeeds, so the credit read
+     * that FOLLOWS the delete is the one that comes back a fault. Inert
+     * unless a case arms it, and one-shot by nature (the run is over the
+     * moment the credit read refuses).                                      */
+    if (FFS_capacity_fail_after_remove != 0u) {
+        FFS_capacity_fail = VDOG_SD_DRV_IO;
+    }
     return VDOG_SD_DRV_OK;
 }
 
@@ -1646,6 +1658,7 @@ void ffs_reset(void)
     s_cap_free_last = 0ull;
     FFS_capacity_lie = 0u;     /*   asks for the computed figure; nothing   */
     FFS_capacity_fail = 0;     /*   leaks a posed verdict into the next     */
+    FFS_capacity_fail_after_remove = 0u; /* [R1-F3] see f_file_remove        */
     FFS_capacity_total = 0ull; /*   case                                    */
     FFS_base_used_bytes = 0ull;
     FFS_capacity_calls = 0u;

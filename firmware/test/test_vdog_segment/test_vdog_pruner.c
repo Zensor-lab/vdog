@@ -3409,3 +3409,581 @@ void test_pru_a_removed_card_takes_every_lease_and_claim_with_it(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(&p, a, &is_prot));
     TEST_ASSERT_EQUAL_UINT8(1u, is_prot);
 }
+
+/* ==========================================================================
+ * Round 1 closure (independent re-review of a4f55c79): one discriminating
+ * case per finding, [R1-F1] .. [R1-F9]. Each is RED on the parent tree (or
+ * on a named mutation, disclosed where so) and GREEN here.
+ * ========================================================================== */
+
+/* [R1-F1] The protection walk must not skip the record whose PRICING the
+ * stat budget interrupted: the dir cursor has already passed that entry, so
+ * a resume that only continues the listing reaches EOF with a durable record
+ * un-answered and calls the walk complete - and the clip it protects becomes
+ * evictable. Three one-clip events; a 10-stat grant pays two records and
+ * meets the wall inside the third. */
+void test_pru_a_walk_that_ran_out_mid_record_finishes_that_record(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char b[VDOG_SEG_ID_CHARS + 1u];
+    char c[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t prot = 0ull;
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_publish(&cat, 2u, 73ull);
+    pru_clip_id(a, 0u);
+    pru_clip_id(b, 1u);
+    pru_clip_id(c, 2u);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+
+    one[0] = a;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    one[0] = b;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_B, one, 1u,
+                                                   &prot));
+    one[0] = c;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_C, one, 1u,
+                                                   &prot));
+    ASSERT_U64(3ull * PRU_CLIP_PRICE, prot);
+
+    /* Re-seat: the fold map dies with the card, and only the FILE can put
+     * it back. One stat grant per call then forces the wall into the price
+     * of ONE record (5 + 5 pays two; the third meets stats_left == 0). */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_card_removed(&p));
+    p.cfg.stat_budget = 10u;
+    rc = vdog_pruner_eval(&p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, st.protection_walk_complete,
+                                    "a parked walk has not asked everything");
+
+    /* The resume must FINISH the interrupted record before the listing
+     * moves on. The parent parks the handle but forgets WHICH record was
+     * mid-priced: its resume reads the NEXT entry, finds EOF, completes -
+     * and this figure comes out two clips short while the third clip's
+     * bytes sit in the evictable register. */
+    p.cfg.stat_budget = VDOG_PRUNER_DEFAULT_STAT_BUDGET;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT8(1u, st.protection_walk_complete);
+    ASSERT_U64_M(3ull * PRU_CLIP_PRICE, st.protected_bytes,
+                 "the record the budget interrupted is one the walk "
+                 "may not forget [R1-F1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p.register_live,
+                                   "and its clip never becomes a candidate");
+}
+
+/* [R1-F2] A fresh instance whose §5.4 walk has never COMPLETED holds an
+ * EMPTY CACHE, not an empty tree. admit_segment() measures the volume and
+ * sets figures_derived, so the old door stood open on an unasked question:
+ * one restart could re-fill the quota the card already holds. The pin's
+ * idempotent no-op (its record read OK) and the release stay open. */
+void test_pru_a_fresh_instance_files_no_claim_before_the_walk_ran(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t prot = 999ull;
+    uint8_t admit = 9u;
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(a, 0u);
+    one[0] = a;
+
+    /* The measured volume comes from admit alone - no eval, no walk. */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_admit_segment(&p, &admit));
+    TEST_ASSERT_EQUAL_UINT8(1u, admit);
+
+    rc = vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u, &prot);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc,
+                                  "a new claim moves the protected total "
+                                  "against a tree nobody has read [R1-F2]");
+    ASSERT_U64_M(0ull, prot, "the refusal moves the figure by nothing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pru_pin_tree_files(&cat),
+                                   "and writes no record");
+
+    /* The completed walk opens the door: the same call now passes, so the
+     * refusal above is the walk and nothing else. */
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT8(1u, st.protection_walk_complete);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    ASSERT_U64(PRU_CLIP_PRICE, prot);
+    TEST_ASSERT_EQUAL_UINT(1u, pru_pin_tree_files(&cat));
+}
+
+/* [R1-F3] A completed deletion must leave the books at the SAME instant the
+ * card gave the bytes back. The parent subtracted the clip from the rolling
+ * bucket only AFTER re-reading the volume and re-deriving the identity, and
+ * it returned EARLY from both of those steps - so on the very path where the
+ * card takes the files and then refuses the credit read, the register kept
+ * the entry and the bucket kept a clip the card no longer holds: a deleted
+ * clip still in the books, forever, until some later pass happened to reach
+ * T5. Two legs: (1) the ordinary two-clip payment (a lock - the parent also
+ * passes it, and it keeps "refuse to credit" from becoming "refuse to let
+ * go"); (2) THE FINDING: arm the fake so the first successful removal makes
+ * the following fs_capacity refuse. The parent leaves rolling_bytes at one
+ * clip's price and register_live at 1; the fix has already let both go
+ * before it asks the card anything. */
+void test_pru_the_books_let_go_of_every_clip_the_card_gave_back(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    const uint64_t pool_want = PRU_NEED_4KIB + 30000ull;
+    /* Margin law for leg 1: the residue (journal + trees + FS) costs
+     * ~20.5 KiB once both clips are gone, and ONE clip (16 KiB) must NOT be
+     * enough - so the margin sits between: over the residue short so the
+     * pass needs two clips, under residue+clip so two clips DO reach the
+     * bar. Both figures are MEASURED here, never remembered.               */
+    uint64_t pool = pool_want;
+    uint64_t total;
+    uint64_t short_by;
+    uint64_t rolling_before;
+    int rc;
+
+    while ((pool % 17ull) != 0ull) {
+        pool++;
+    }
+    total = (pool / 17ull) * 20ull; /* floor(total * 0.85) == pool exactly   */
+    ASSERT_U64_M(pool, pru_expected_pool(total),
+                 "the posed card holds the pool named");
+
+    prune_up_cfg(&p, &cat, 0u, 0u); /* default grants, no leases            */
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_model_volume(total, 0ull); /* free is the card's own live nodes      */
+    pru_eval_ok(&p, &st);
+
+    /* Pose preconditions: short, but by less than the two clips can pay. */
+    TEST_ASSERT_TRUE_MESSAGE(st.headroom_bytes < st.need_bytes,
+                             "the posed card is short of the bar");
+    short_by = st.need_bytes - st.headroom_bytes;
+    TEST_ASSERT_TRUE_MESSAGE(short_by < 2ull * PRU_CLIP_PRICE,
+                             "and the two clips CAN cover the shortfall");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, p.register_live,
+                                   "both are proven candidates");
+
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "one grant pays BOTH clips and the bar "
+                                  "comes back [R1-F3]");
+    TEST_ASSERT_EQUAL_UINT(2u, rp.clips_evicted);
+
+    /* The identity re-checks against what the card NOW holds. If either
+     * deleted clip still sat in the rolling bucket this would be RANGE or
+     * a lying non-zero figure, never zero. */
+    pru_eval_ok(&p, &st);
+    ASSERT_U64_M(0ull, p.rolling_bytes,
+                 "the books hold nothing the card no longer does [R1-F3]");
+    ASSERT_U64(0ull, st.protected_bytes);
+
+    /* ---- leg 2: THE FINDING. Fresh world; the credit read refuses right
+     * after the card takes the tree. The parent runs T4/T5 AFTER the
+     * removal and returns early from BOTH: the deleted clip stays booked. */
+    prune_up_cfg(&p, &cat, 0u, 0u);
+    pru_publish(&cat, 0u, 81ull);
+    pru_model_volume(total, 0ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, p.register_live,
+                                   "one proven candidate in this world");
+    TEST_ASSERT_TRUE_MESSAGE(st.headroom_bytes < st.need_bytes,
+                             "and this card is still short");
+    rolling_before = p.rolling_bytes;
+    ASSERT_U64_M(PRU_CLIP_PRICE, rolling_before,
+                 "the pose: the clip is booked before the pass");
+    pru_clip_id(id, 0u);
+    (void)pru_clip_path(dir, sizeof(dir), id, "");
+    FFS_capacity_fail_after_remove = 1u; /* fs_capacity faults after a
+                                          * removal succeeds [see fake_fs]  */
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CARD, rc,
+                                  "the card took the tree and then refused "
+                                  "the credit read [R1-F3 pose]");
+    TEST_ASSERT_EQUAL_UINT(1u, rp.clips_evicted);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(dir),
+                             "the tree really did leave the card");
+    TEST_ASSERT_EQUAL_UINT8(1u, p.state == VDOG_PRUNER_FAULT);
+    /* THE PIN: at the instant the card gave the bytes back the books let go,
+     * whatever the credit read then answered. The parent is red here: it is
+     * still PRU_CLIP_PRICE, a clip the card no longer holds.               */
+    ASSERT_U64_M(0ull, p.rolling_bytes,
+                 "a deleted clip is not in the books, even when the credit "
+                 "read faults behind it [R1-F3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p.register_live,
+                                   "and the answered-and-gone entry left the "
+                                   "register with it [R1-F3]");
+    /* No credit was taken for a read that refused [H2 stays true]. */
+    ASSERT_U64(0ull, rp.bytes_reclaimed);
+}
+
+/* [R1-F4] Eight candidates the CARD refused (.part residue) must not be
+ * mistaken for "the card is full". They are the oldest K, so they wall the
+ * register at an answered batch while a clean ninth waits behind them. */
+void test_pru_an_answered_batch_never_becomes_the_whole_card(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char path[VDOG_SD_PATH_MAX + 1u];
+    unsigned i;
+    int rc;
+
+    prune_up(&p, &cat, NULL); /* the register is the frozen oldest-K        */
+    for (i = 0u; i < 9u; ++i) {
+        pru_publish(&cat, i, 71ull + (uint64_t)i);
+    }
+    for (i = 0u; i < 8u; ++i) { /* the eight OLDEST carry writer residue    */
+        pru_clip_id(id, i);
+        pru_clip_path(path, sizeof(path), id, "video.mjpg.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"x",
+                                                1u));
+    }
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT(8u, p.register_live); /* K answered, ninth unsee */
+
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "eight card-refused candidates are not a "
+                                  "verdict: go and look again [R1-F4]");
+    TEST_ASSERT_EQUAL_UINT(8u, rp.protected_skips);
+    TEST_ASSERT_EQUAL_UINT(0u, rp.clips_evicted);
+
+    /* The continuation scan skips what it already ASKED and reaches the
+     * clean ninth. The parent re-registers the same eight forever and its
+     * FIRST call above already answered FULL. */
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
+                                   "the ninth clip BEHIND the answered batch "
+                                   "becomes reachable [R1-F4]");
+    pru_clip_id(id, 8u);
+    pru_clip_path(path, sizeof(path), id, "video.mjpg");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "and it really left the card");
+}
+
+/* [R1-F5] The re-entrancy latch must BE the take, not a look-then-set. The
+ * observable consequence: two PIN doors racing with a quota of exactly one
+ * clip may BOTH pass the ceiling test while each is still inside the other's
+ * proof, and the card ends up holding two durable records the quota says can
+ * not coexist - while protected_bytes, the figure the writer judges FULL
+ * against, lies. The pin door is the one with real work inside the latch (a
+ * tmp+rename record write through the driver), so a check-then-set window is
+ * long enough for the scheduler to fall into. Host-only: the embedded app is
+ * build-only [M6]. */
+#ifndef ESP_PLATFORM
+#include <pthread.h>
+
+typedef struct {
+    vdog_pruner_t *p;
+    const char *id;
+    const char *event;
+    volatile unsigned *violations;
+} r1_race_t;
+
+static void *r1_grant_worker(void *arg)
+{
+    r1_race_t *r = (r1_race_t *)arg;
+    const char *ids[1];
+    uint64_t prot;
+    unsigned i;
+
+    ids[0] = r->id;
+    for (i = 0u; i < 4000u; ++i) {
+        int pr = vdog_pruner_pin(r->p, r->event, ids, 1u, &prot);
+
+        if (pr == VDOG_OK) { /* the DIRECT witness: the applied quota is one
+                              * clip, so two live claims - visible in the
+                              * figure the ceiling was supposed to bound -
+                              * mean the latch was a look, not a take.      */
+            if (r->p->protected_bytes > r->p->applied_protected_limit_bytes) {
+                (*r->violations)++;
+            }
+            (void)vdog_pruner_unpin(r->p, r->event, &prot);
+        }
+    }
+    return NULL;
+}
+#endif /* !ESP_PLATFORM */
+
+void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void)
+{
+#ifndef ESP_PLATFORM
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_cfg_t cfg;
+    r1_race_t ra, rb;
+    static char ia[VDOG_SEG_ID_CHARS + 1u];
+    static char ib[VDOG_SEG_ID_CHARS + 1u];
+    static volatile unsigned violations;
+    pthread_t ta, tb;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = PRU_CLIP_PRICE; /* the quota is ONE clip       */
+    pru_up_cfg(&p, &cat, 8u, &cfg);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_clip_id(ia, 0u);
+    pru_clip_id(ib, 1u);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st); /* the walk ran: new claims are admissible [F2]   */
+    ASSERT_U64_M(PRU_CLIP_PRICE, p.applied_protected_limit_bytes,
+                 "the posed quota admits exactly one clip");
+
+    violations = 0u;
+    ra.p = rb.p = &p;
+    ra.id = ia; rb.id = ib;
+    ra.event = PRU_EVENT_A; rb.event = PRU_EVENT_B;
+    ra.violations = rb.violations = &violations;
+
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&ta, NULL, r1_grant_worker, &ra));
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&tb, NULL, r1_grant_worker, &rb));
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, violations,
+                                   "two doors never occupy the pruner at "
+                                   "once: the take IS the check [R1-F5]");
+#else
+    /* Build-only target: no threads exist here to race. */
+    TEST_ASSERT_EQUAL_INT(1, 1);
+#endif /* !ESP_PLATFORM */
+}
+
+/* [R1-F6] A stat grant in 5..7 can never finish a deletion: T0's proof
+ * costs PRU_PROVE_STATS and T1's guard three more, and Phase B re-pays T0
+ * on every resume - the same candidate, forever. Such a config is refused
+ * at init, and the accepted floor really completes one eviction. */
+void test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    vdog_pruner_cfg_t cfg;
+    int rc;
+
+    /* (a) accepted boundary: the minimum carries one T0 (5 stats) + T1 (3
+     * stats) and a deletion lands. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+    cfg.stat_budget = 8u;
+    pru_up_cfg(&p, &cat, 8u, &cfg);
+    pru_publish(&cat, 0u, 71ull);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
+                                   "the accepted floor completes a deletion");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc); /* re-looks, no lies */
+
+    /* (b) refused floor: 5, 6 and 7 are livelock configurations [R1-F6]. */
+    pru_up(&p, &cat); /* clean instance to init against                     */
+    cfg.stat_budget = 5u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
+    cfg.stat_budget = 6u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
+    cfg.stat_budget = 7u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_INVALID_ARG,
+                                  vdog_pruner_init(&p, seg_sd(), &cat, &cfg),
+                                  "a grant that parks in T1 forever is a "
+                                  "config, not a contract [R1-F6]");
+    cfg.stat_budget = 8u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
+}
+
+/* [R1-F7] The walk sweeps its OWN residue (<digest>.json.tmp from an
+ * interrupted write) - but the sd core refuses to remove a file under a
+ * directory this handle has open for enumeration, and the parent (void)-ed
+ * exactly that refusal: the tmp survived, the walk called itself complete,
+ * and the next pin's exclusive-create found its name taken forever. */
+void test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char json[VDOG_SD_PATH_MAX + 1u];
+    char tmp[VDOG_SD_PATH_MAX + 1u];
+    uint64_t prot = 999ull;
+    size_t jl;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(a, 0u);
+
+    /* The power cut: our own tmp stands in the events tree (seed the tree
+     * the door owns, then leave the residue a real power cut would).       */
+    pru_pin_path(json, sizeof(json), PRU_EVENT_C);
+    jl = strlen(json);
+    TEST_ASSERT_TRUE(jl >= 5u);
+    memcpy(tmp, json, jl - 5u);
+    memcpy(tmp + (jl - 5u), ".json.tmp", 10u);
+    {
+        char dir[VDOG_SD_PATH_MAX + 1u];
+        char *slash;
+        memcpy(dir, json, jl + 1u);
+        slash = strrchr(dir, '/');
+        TEST_ASSERT_NOT_NULL(slash);
+        *slash = '\0';
+        TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    }
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(tmp, (const uint8_t *)"x", 1u));
+
+    /* The walk must actually CLEAR it - which means closing the listing
+     * while the card is asked, checking the answer, and re-opening. */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(tmp),
+                             "the residue sweep is not a (void): the driver "
+                             "refuses it behind an open listing [R1-F7]");
+
+    /* The claim that tmp would have blocked forever is now fileable. */
+    one[0] = a;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_C, one, 1u,
+                                                   &prot));
+    ASSERT_U64(PRU_CLIP_PRICE, prot);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(json), "under its own name");
+}
+
+/* [R1-F8] A lease handle is magic + slot + generation, and a re-initialised
+ * instance restarts slot generations at 1: yesterday's handle then aliases
+ * today's grant in the same slot and frees it. The handle must carry the
+ * issuing instance's owner word. */
+void test_pru_a_handle_from_a_previous_instance_frees_nothing(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_cfg_t cfg;
+    vdog_pruner_lease_t ha, hb;
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char b[VDOG_SEG_ID_CHARS + 1u];
+    uint8_t is_prot = 9u;
+    int rc;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+    cfg.max_clip_leases = 2u;
+    pru_up_cfg(&p, &cat, 8u, &cfg);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_clip_id(a, 0u);
+    pru_clip_id(b, 1u);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_grant(&p, a, 60u,
+                                                           1000ull, &ha));
+    /* A boot on the same buffer: the slot ledger restarts at slot 0,
+     * generation 1 - exactly what the old handle spells. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(&p, seg_sd(), &cat,
+                                                    &cfg));
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_grant(&p, b, 60u,
+                                                           2000ull, &hb));
+    TEST_ASSERT_EQUAL_UINT16(ha.slot, hb.slot);
+    TEST_ASSERT_EQUAL_UINT32(ha.generation, hb.generation);
+
+    rc = vdog_pruner_lease_release(&p, ha);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_NOT_FOUND, rc,
+                                  "an alien instance's handle frees nothing "
+                                  "[R1-F8]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_check(&p, hb, 2000ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(&p, b, &is_prot));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, is_prot,
+                                    "and today's grant still protects");
+}
+
+/* [R1-F9] vdog_catalog_scan_lines_from() is the pruner's grant-respecting
+ * face, but cat_line_next drains a too-long line to its newline - or to EOF
+ * - UNBOUNDED: a damaged run costs the whole call and the pruner either
+ * launders the refusal into "call again" or claims an eof it bought with an
+ * unbounded read. A no-newline run past the grammar's own bound now refuses
+ * inside a fixed budget (-114, zero mutation, offset left before it). */
+static int r1_count_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
+                       uint64_t order, const vdog_catalog_entry_t *entry,
+                       uint8_t *stop)
+{
+    (void)trusted; (void)is_reserve; (void)order; (void)entry;
+    (*(uint32_t *)arg)++;
+    *stop = 0u;
+    return VDOG_OK;
+}
+
+void test_pru_a_line_that_never_ends_refuses_inside_its_grant(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    static const char good[] = "junkline\n";
+    char journal[VDOG_SD_PATH_MAX + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    char big[9 + 40000u + 1u]; /* stack: the embedded app is build-only     */
+    size_t good_len = strlen(good);
+    size_t junk = 40000u; /* far past 2 * (VDOG_CATALOG_LINE_MAX + 1)       */
+    uint8_t eof = 9u;
+    uint32_t seen = 0u;
+    uint64_t off = 0ull;
+    int rc;
+
+    pru_up(&p, &cat);
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_journal_path(&cat, journal,
+                                                       sizeof(journal)));
+    memcpy(dir, journal, strlen(journal) + 1u);
+    dir[strrchr(dir, '/') - dir] = '\0';
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+
+    TEST_ASSERT_TRUE(good_len + junk + 1u <= sizeof(big));
+    memcpy(big, good, good_len);
+    memset(big + good_len, 'x', junk); /* no newline, ever                   */
+
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(journal, (const uint8_t *)big,
+                                            (uint32_t)(good_len + junk)));
+
+    /* The catalog face: refused, eof NOT claimed, the one real line kept,
+     * the offset left at its boundary. The parent drains all 40 KiB and
+     * answers "clean EOF" - the very lie the bound exists to refuse. */
+    rc = vdog_catalog_scan_lines_from(seg_sd(), &cat, journal, &off, 64u,
+                                      &eof, r1_count_cb, &seen);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_CAT_SCAN_INCOMPLETE, rc,
+                                  "a no-newline run longer than the grammar "
+                                  "is refused, not drained to forever "
+                                  "[R1-F9]");
+    TEST_ASSERT_EQUAL_UINT8(0u, eof);
+    ASSERT_U64((uint64_t)good_len, off);
+    TEST_ASSERT_EQUAL_UINT(1u, seen);
+
+    /* And the pruner says WHAT refuses instead of laundering it into the
+     * "progress made, call again" BUDGET. */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    rc = vdog_pruner_eval(&p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAT_SCAN_INCOMPLETE, rc);
+    TEST_ASSERT_EQUAL_UINT8(0u, st.accounting_valid);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE((int)VDOG_PRUNER_FAULT, (int)st.state,
+                                  "a damaged shape is not a storage fault");
+}

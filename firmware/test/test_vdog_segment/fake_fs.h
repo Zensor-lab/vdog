@@ -264,6 +264,10 @@ extern uint8_t FFS_capacity_lie;
  * case can pose "the card removed my files and reports nothing freed" while
  * the files really are gone (a delete the pruner must not credit itself).   */
 extern uint8_t FFS_capacity_frozen;
+extern uint8_t FFS_capacity_fail_after_remove; /* [R1-F3] the next SUCCESSFUL
+                                                 * remove makes the driver
+                                                 * refuse the credit read that
+                                                 * follows the delete         */
 extern int FFS_capacity_fail;
 extern uint64_t FFS_capacity_total;
 extern uint64_t FFS_base_used_bytes;
