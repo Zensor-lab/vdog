@@ -701,6 +701,17 @@ struct ffs_dir_slot {
     unsigned idx;
 };
 static struct ffs_dir_slot s_ffs_dirs[4];
+/* [R4-F3] "the card refuses to put THIS listing down". The pinned IDF 6.1
+ * f_closedir() leaves the DIR object exactly as it was unless it returns
+ * FR_OK (ff.c), so a refusal is NOT a close: the same handle must stay
+ * presentable and the close askable again. These knobs pose that at ONE
+ * path, which is the only way a test can say WHICH listing the card
+ * grumbled about: an ordinal arm cannot, and a pose that refuses an
+ * arbitrary close measures whatever happened to be closed first.        */
+char FFS_close_fail_dir[FFS_PATH_MAX];
+uint8_t FFS_close_fail_once = 1u; /* 1 = refuse the first, 0 = keep refusing */
+unsigned FFS_close_refusals;      /* how many closes this case was refused  */
+unsigned FFS_close_calls_on_fail; /* close calls aimed at the armed path    */
 
 static int open_dir_hit(const char *p)
 {
@@ -1381,6 +1392,16 @@ static int f_dir_close(void *ctx, vdog_sd_dir_id_t id)
         s_ffs_dirs[slot].gen != FFS_DIR_ID_GEN(id)) {
         return VDOG_SD_DRV_STATE;
     }
+    if (FFS_close_fail_dir[0] != '\0' &&
+        strcmp(s_ffs_dirs[slot].path, FFS_close_fail_dir) == 0) {
+        FFS_close_calls_on_fail++;
+        if (FFS_close_fail_once != 0u) {
+            FFS_close_fail_dir[0] = '\0'; /* the retry is a clean ask      */
+        }
+        FFS_close_refusals++;
+        return VDOG_SD_DRV_DENIED; /* the slot, its generation and its read
+                                    * position all stay: nothing was closed */
+    }
     s_ffs_dirs[slot].used = 0;
     s_ffs_dirs[slot].gen += 1u;
     return VDOG_SD_DRV_OK;
@@ -1402,6 +1423,14 @@ volatile unsigned FFS_stat_gate_arm;
 volatile unsigned FFS_stat_gate_hit;
 unsigned (*FFS_stat_gate_is_target)(void);
 
+/* [R4-F7] WHICH stat is the boundary. [R2-F4]'s filter says WHOSE stat (the
+ * armed pass's own thread); this says WHICH ask: when non-NULL the park
+ * belongs only to a stat of a path containing these bytes. Without it a test
+ * that means to freeze the pass at T2's destination stat is frozen at T0's
+ * first stat instead - and a lease or writer probe taken at T0 answers for
+ * the wrong moment, which is the gap Round 4 named. NULL keeps [R2-F4].    */
+const char *FFS_stat_gate_substr;
+
 static int f_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
 {
     ffs_node_t *n;
@@ -1410,7 +1439,9 @@ static int f_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
     (void)ctx;
     if (__atomic_load_n(&FFS_stat_gate_arm, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) == 0u &&
-        (FFS_stat_gate_is_target == NULL || FFS_stat_gate_is_target())) {
+        (FFS_stat_gate_is_target == NULL || FFS_stat_gate_is_target()) &&
+        (FFS_stat_gate_substr == NULL ||
+         strstr(path, FFS_stat_gate_substr) != NULL)) {
         __atomic_store_n(&FFS_stat_gate_hit, 1u, __ATOMIC_RELEASE);
         while (__atomic_load_n(&FFS_stat_gate_arm, __ATOMIC_ACQUIRE) != 0u) {
         }
@@ -1664,6 +1695,7 @@ void ffs_reset(void)
     FFS_stat_gate_arm = 0u; /* [R2-F4] a stale arm must never haunt the next */
     FFS_stat_gate_hit = 0u; /* case: the gate belongs to the arming case    */
     FFS_stat_gate_is_target = NULL;
+    FFS_stat_gate_substr = NULL; /* [R4-F7] belongs to the arming case       */
     FFS_dir_mutate_violations = 0u;
     FFS_final_truncate_violations = 0u;
     FFS_max_write_len = 0u;
@@ -1672,6 +1704,10 @@ void ffs_reset(void)
     FFS_dir_bad = 0u;
     FFS_dir_tail_bad = 0u;
     FFS_dir_tail_bad_dir = NULL;
+    FFS_close_fail_dir[0] = '\0'; /* [R4-F3] belongs to the arming case     */
+    FFS_close_fail_once = 1u;
+    FFS_close_refusals = 0u;
+    FFS_close_calls_on_fail = 0u;
     s_born = 0u; /* [M6] aging restarts with the world                      */
     memset(s_ffs_dirs, 0, sizeof(s_ffs_dirs)); /* 1.6: no enumeration leak */
     s_present = 0u;

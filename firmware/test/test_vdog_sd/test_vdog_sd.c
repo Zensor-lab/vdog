@@ -119,6 +119,7 @@ extern void test_enum_malformed_configured_prefix_zero_calls(void);
 extern void test_enum_scripted_driver_faces(void);
 extern void test_enum_teardown_releases_open_dirs(void);
 extern void test_adapter_enum_seam_forwards_the_production_vtable(void);
+extern void test_adapter_a_refused_dir_close_keeps_the_slot_for_the_retry(void);
 extern void test_adapter_enum_overlong_counts_through_vtable(void);
 extern void test_adapter_dir_open_propagates_fatal_stat(void);
 extern void test_dirs_sdk_face_drive_scoped(void);
@@ -2808,6 +2809,7 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_enum_scripted_driver_faces); \
     RUN_TEST(test_enum_teardown_releases_open_dirs); \
     RUN_TEST(test_adapter_enum_seam_forwards_the_production_vtable); \
+    RUN_TEST(test_adapter_a_refused_dir_close_keeps_the_slot_for_the_retry); \
     RUN_TEST(test_adapter_enum_overlong_counts_through_vtable); \
     RUN_TEST(test_adapter_dir_open_propagates_fatal_stat);
 

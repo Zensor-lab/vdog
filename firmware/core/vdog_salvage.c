@@ -303,8 +303,30 @@ static int sal_bill_dir_read(sal_t *S, vdog_sd_dir_t *d,
 /* [R6-7] Retire the sweep's open dir cursor: ANY directory mutation (or
  * phase reset) invalidates the position it holds.                        */
 static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner);
-static void sal_page_close(sal_t *S)
+/* [R4-F3] ONE directory-close contract for the whole stage, and this helper is
+ * the salvage half of it: a listing is DONE being held when the driver says
+ * "down", and not before.
+ *
+ * vdog_sd keeps its ledger slot (and the IDF adapter now keeps its FatFs slot)
+ * on every refused close precisely so that "close it" stays an instruction with
+ * an effect: the SAME handle can be handed back and the close asked again.
+ * Round 3 answered the refusal here by clearing pg_open/rp_open and dropping
+ * the park registry cell anyway - which threw away the only thing that made a
+ * retry possible. The listing stayed live in the driver, this module no longer
+ * knew it existed, and the live-ancestor guard then refused every remove and
+ * rename under that directory for the rest of the mount: quarantine, disposal
+ * and rotation all refuse to claim a mutation they could not perform, so a
+ * pass stopped converging on a card whose only fault was one grumble.
+ *
+ * So the page CURSORS die on every call (a mutation can shift the listing and
+ * a shifted page may never answer a resume - [R7-5]/[R9-1]/[R17-2], unchanged),
+ * but the HANDLE AND ITS PARK survive a refusal, and the verdict travels back:
+ * VDOG_OK means every listing this helper was asked to put down IS down, and
+ * nothing that mutates under the tree may run on any other answer.          */
+static int sal_page_close(sal_t *S)
 {
+    int rc = VDOG_OK;
+
     if (S->sal != NULL) {
         /* [R7-5] ANY mutation under the tree can SHIFT the listing: the
          * paused ENTRY position dies with it (entries SHIFTED must be
@@ -331,29 +353,48 @@ static void sal_page_close(sal_t *S)
         S->sal->rb_tomb_pg_rk[0] = '\0';
     }
     if (S->sal != NULL && S->sal->pg_open != 0u) {
-        (void)vdog_sd_dir_close(S->sd, &S->sal->pg_d);
-        S->sal->pg_open = 0u;
-        S->sal->pg_inpage = 0u;
-        S->sal->pg_kept = 0u;
-        sal_park_clear(SAL_PARK_PG, S->sal);
+        const int crc = vdog_sd_dir_close(S->sd, &S->sal->pg_d);
+
+        if (crc != VDOG_OK) {
+            rc = crc; /* the listing is STILL live: pg_open, its cursor and
+                       * its park cell all stay, so the next call can hand
+                       * this very handle back and ask again [R4-F3]         */
+        } else {
+            S->sal->pg_open = 0u;
+            S->sal->pg_inpage = 0u;
+            S->sal->pg_kept = 0u;
+            sal_park_clear(SAL_PARK_PG, S->sal);
+        }
     }
     if (S->sal != NULL && S->sal->rp_open != 0u) {
         /* [R8-3] a paused selection listing is retired by every mutation
          * too: the shifted listing must be re-seen, never half-trusted.  */
-        (void)vdog_sd_dir_close(S->sd, &S->sal->rp_d);
-        S->sal->rp_open = 0u;
-        sal_park_clear(SAL_PARK_RP, S->sal);
+        const int rrc = vdog_sd_dir_close(S->sd, &S->sal->rp_d);
+
+        if (rrc != VDOG_OK) {
+            rc = rrc; /* kept for the same reason: still open [R4-F3]      */
+        } else {
+            S->sal->rp_open = 0u;
+            sal_park_clear(SAL_PARK_RP, S->sal);
+        }
     }
+    return rc;
 }
 
 /* [R7-4] vdog_sd's ancestor guard REFUSES remove/rename beneath a
  * directory the same client still holds open - and the parked sweep
  * cursor parks clips/ itself. EVERY mutation under clips/ therefore
  * retires the parked handle FIRST (idempotent when nothing is parked):
- * classification may run with the handle live, acting may not.         */
-static void sal_mutate_close(sal_t *S)
+ * classification may run with the handle live, acting may not.
+ * [R4-F3] The verdict is the caller's to honour: anything but VDOG_OK means
+ * the tree is NOT quiesced - a listing is still live in the driver, kept open
+ * on purpose because its close was refused and the close must stay retryable -
+ * so the mutation that follows would be refused by the ancestor guard and must
+ * never be attempted, let alone claimed. The 47 call sites below answer with
+ * that verdict instead of walking into a refusal.                           */
+static int sal_mutate_close(sal_t *S)
 {
-    sal_page_close(S);
+    return sal_page_close(S);
 }
 
 static int sal_list(sal_t *S, const char *path, sal_ent_t *ents,
@@ -881,14 +922,32 @@ static int sal_write_atomic(sal_t *S, const char *path, const char *text,
         }
     }
     if (rc != VDOG_OK) {
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp);
         return rc;
     }
-    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = vdog_sd_rename(S->sd, tmp, path);
     if (rc != VDOG_OK && rc != VDOG_ERR_SD_EXISTS) {
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp);
     }
     return rc;
@@ -903,7 +962,13 @@ static int sal_remove_tree(sal_t *S, const char *path, uint32_t depth)
     uint32_t n = 0u, total = 0u;
     int rc;
 
-    sal_page_close(S); /* [R6-7] this walk MUTATES: retire the cursor      */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_page_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     if (depth > 4u) {
         return SAL_ERR_STATE;
     }
@@ -928,7 +993,13 @@ static int sal_remove_tree(sal_t *S, const char *path, uint32_t depth)
             if (ents[i].is_dir != 0u) {
                 rc = sal_remove_tree(S, kid, depth + 1u);
             } else {
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = sal_remove_ok(S->sd, kid);
             }
             if (rc != VDOG_OK) {
@@ -936,7 +1007,13 @@ static int sal_remove_tree(sal_t *S, const char *path, uint32_t depth)
             }
         }
     }
-    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = vdog_sd_remove(S->sd, path);
     return (rc == VDOG_ERR_SD_NOT_FOUND) ? VDOG_OK : rc;
 }
@@ -1686,7 +1763,13 @@ static int sal_tombstone_write(sal_t *S, const char *clip_id,
 
     rc = sal_root_rel(S, VDOG_SALVAGE_TOMB_REL, dir, sizeof(dir));
     if (rc == VDOG_OK) {
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = sal_mkdir_ok(S->sd, dir);
     }
     if (rc != VDOG_OK) {
@@ -2008,7 +2091,13 @@ static int sal_quarantine(sal_t *S, const char *clip_id, const char *reason,
     if (rc != VDOG_OK) {
         return rc;
     }
-    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = sal_mkdir_ok(S->sd, qdir);
     if (rc != VDOG_OK) {
         return rc;
@@ -2022,7 +2111,13 @@ static int sal_quarantine(sal_t *S, const char *clip_id, const char *reason,
             return SAL_ERR_STATE; /* a FILE wearing a clip-id name: hostile  */
         }
         (void)memcpy(from, clips, strlen(clips) + 1u);
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = vdog_sd_rename(S->sd, from, to);
         if (rc != VDOG_OK && rc != VDOG_ERR_SD_EXISTS) {
             return rc; /* the tombstone stays: the next boot finishes the job */
@@ -2603,7 +2698,12 @@ static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
 
 static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner)
 {
-    if (owner != NULL && g_sal_park[slot].owner != owner) {
+    /* [R4-F3] A registration with NO owner is an orphan left by a release the
+     * card refused: it has no session to protect, and the only caller that
+     * reaches this line has just put the handle down, so clearing it is the
+     * truth. Any other mismatch stays nobody's to touch.                   */
+    if (owner != NULL && g_sal_park[slot].owner != owner &&
+        g_sal_park[slot].owner != NULL) {
         return; /* not this session's registration: leave it alone        */
     }
     g_sal_park[slot].open = 0u;
@@ -2641,17 +2741,47 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
 }
 
 /* Explicit release path [R9-4]: close every parked handle still open for
- * `owner` (NULL = ANY owner, the abandonment path). Idempotent.          */
-static void sal_park_release(const vdog_salvage_t *owner)
+ * `owner` (NULL = ANY owner, the abandonment path). Idempotent.
+ *
+ * [R4-F3] ONE directory-close contract for the whole stage, and this is the
+ * release door of it: the card's answer is the point of the call, so it is
+ * ANSWERED. vdog_sd keeps its ledger slot on a refused close precisely so
+ * that "put this down" stays an instruction with an effect - a release that
+ * cleared the registration anyway made the close UNASKABLE: the listing stayed
+ * live in the driver, the module no longer knew it existed, no later call could
+ * name the handle, and the live-ancestor guard refused every remove and rename
+ * under that directory for the rest of the mount (quarantine, disposal and
+ * rotation all decline to claim a mutation they could not perform). So a
+ * refusal keeps the registration, with its owner cleared: an ORPHAN that every
+ * later boot's release-ALL asks again, and that nobody may settle state for,
+ * because the session that owned it is gone. VDOG_OK means every handle this
+ * call was asked to put down IS down.                                      */
+static int sal_park_release(const vdog_salvage_t *owner)
 {
+    int rc = VDOG_OK;
     unsigned i;
 
     for (i = 0u; i < 2u; ++i) {
+        /* A live session's registration belongs to that session and to
+         * nobody else [R12-1]. An ORPHAN - a listing the card refused to
+         * take down when its own session released it - has no session left
+         * to protect, and the only thing that can still happen to it is
+         * being put down: every release therefore asks the card again about
+         * one, whoever calls.                                              */
         if (g_sal_park[i].open != 0u &&
-            (owner == NULL || g_sal_park[i].owner == owner)) {
+            (owner == NULL || g_sal_park[i].owner == owner ||
+             g_sal_park[i].owner == NULL)) {
             vdog_salvage_t *lost = g_sal_park[i].owner;
+            const int crc = vdog_sd_dir_close(g_sal_park[i].sd,
+                                              &g_sal_park[i].d);
 
-            (void)vdog_sd_dir_close(g_sal_park[i].sd, &g_sal_park[i].d);
+            if (crc != VDOG_OK) {
+                g_sal_park[i].owner = NULL; /* orphan: open, retryable     */
+                if (rc == VDOG_OK) {
+                    rc = crc; /* the card's own answer, verbatim            */
+                }
+                continue;
+            }
             g_sal_park[i].open = 0u;
             g_sal_park[i].owner = NULL;
             if (lost != NULL && lost != owner) {
@@ -2661,6 +2791,7 @@ static void sal_park_release(const vdog_salvage_t *owner)
             }
         }
     }
+    return rc;
 }
 
 static int sal_rows_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
@@ -2883,7 +3014,13 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         kept = (S->sal->pg_inpage != 0u) ? S->sal->pg_kept : 0u;
         last[0] = '\0';
     } else {
-        sal_page_close(S); /* [R6-7] a stale cursor is never trusted        */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_page_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         memset(&freshd, 0, sizeof(freshd));
         rc = vdog_sd_dir_open(S->sd, dir, &freshd);
         if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
@@ -2990,7 +3127,15 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         }
     }
     if (eof != 0u) {
-        (void)vdog_sd_dir_close(S->sd, d); /* listing ended: retire it      */
+        rc = vdog_sd_dir_close(S->sd, d);
+        if (rc != VDOG_OK) {
+            /* [R4-F3] "I read the whole tree" and "a listing is still open
+             * under it" cannot both be this pass's answer: the handle, its
+             * cursor and its park cell stay exactly as they are and the
+             * verdict travels back, so the next call finishes the close it
+             * was refused instead of stranding the ancestor forever.       */
+            return rc;
+        }
         if (S->sal != NULL) {
             S->sal->pg_open = 0u;
             S->sal->pg_inpage = 0u;
@@ -3038,15 +3183,26 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
         S->sal->pg_total = total;
         S->sal->pg_after = after;
     } else {
+        /* [R4-F3] The named strand. Round 3 put the checkpoint down BEFORE
+         * reading the answer: on a refused close this pass returned an error
+         * (good) while having already forgotten pg_open, pg_inpage, pg_kept
+         * and the park cell (bad). The listing stayed live in the driver and
+         * the core's ledger kept its slot for it, so the ONLY handle able to
+         * release it was gone - the live-ancestor guard then refused every
+         * remove and rename under that directory for the rest of the mount,
+         * and the retry this refusal exists to allow had nothing to retry.
+         * The books now follow the answer: put them down only when the card
+         * says the listing is down.                                         */
         rc = vdog_sd_dir_close(S->sd, d);
+        if (rc != VDOG_OK) {
+            return rc; /* still live: pg_open, its cursor and its park cell
+                        * all stay, so the next call can close this listing  */
+        }
         if (S->sal != NULL) {
             S->sal->pg_open = 0u;
             S->sal->pg_inpage = 0u;
             S->sal->pg_kept = 0u;
             sal_park_clear(SAL_PARK_PG, S->sal);
-        }
-        if (rc != VDOG_OK) {
-            return rc;
         }
     }
     *missed = (past == 0u) ? 1u : 0u;
@@ -3306,7 +3462,13 @@ static int sal_replay_one(sal_t *S, const char *name, sal_wm_t *wm,
         if (S->dry_run != 0u) {
             return VDOG_OK; /* a dry run names the junk, touches nothing  */
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = sal_remove_ok(S->sd, path);
         if (rc != VDOG_OK) {
             return rc;
@@ -3327,7 +3489,13 @@ static int sal_replay_one(sal_t *S, const char *name, sal_wm_t *wm,
         if (S->dry_run != 0u) {
             return VDOG_OK;
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = sal_remove_ok(S->sd, path);
         if (rc != VDOG_OK) {
             return rc;
@@ -3633,7 +3801,13 @@ static int sal_truncate_part(sal_t *S, const char *dir, const char *name,
     /* [R8-5] truncation IS a mutation under the tree: retire the parked
      * clips/ root BEFORE open/truncate/flush, so a torn .part repair in
      * a full continuation window can never start with a live ancestor.  */
-    sal_mutate_close(S);
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = vdog_sd_open_recording(S->sd, path, 0u, 1u, &h);
     if (rc != VDOG_OK) {
         return rc;
@@ -3805,7 +3979,13 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
                 return rc;
             }
             if (lives != 0u) {
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = sal_remove_ok(S->sd, stale);
                 if (rc != VDOG_OK) {
                     return rc;
@@ -3834,7 +4014,13 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
     /* [R8-5] the finalizer RENAMES media under clips/ (vdog_finalizer.c
      * rename face): no parked root may survive into publication — the SD
      * ancestor guard would refuse the rename and fail the repair.       */
-    sal_mutate_close(S);
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
 #if SAL_BILL_APPEND & 2u
     rc = sal_bill_append(S); /* [R11-4] publication's step-6 journal append
                               * is a whole-journal walk: paid first, against
@@ -3892,7 +4078,13 @@ static int sal_publish_prefix(sal_t *S, const char *clip_id,
      * fixation above is idempotent and the row must never be doubled.    */
     /* active.json is the writer's own record and the clip is now published
      * from it: it retires LAST, after the renames and the journal line.    */
-    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = sal_remove_ok(S->sd, labels);
     if (rc != VDOG_OK) {
         c->first_error = rc;
@@ -4049,7 +4241,13 @@ static int sal_dispose_residue(sal_t *S, const char *clip_id, const char *dir,
     uint32_t i;
     int rc = VDOG_OK;
 
-    sal_page_close(S); /* [R6-7] disposal removes dirs: cursor must go     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_page_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     if (S->dry_run != 0u) {
         c->disposed = 1u;
         return VDOG_OK;
@@ -4064,13 +4262,25 @@ static int sal_dispose_residue(sal_t *S, const char *clip_id, const char *dir,
         if (rc != VDOG_OK) {
             return rc;
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = sal_remove_ok(S->sd, path);
         if (rc != VDOG_OK) {
             return rc;
         }
     }
-    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = vdog_sd_remove(S->sd, dir);
     if (rc == VDOG_ERR_SD_NOT_FOUND) {
         rc = VDOG_OK;
@@ -4138,7 +4348,13 @@ static int sal_clear_parts(sal_t *S, const char *dir)
         if (rc != VDOG_OK) {
             return rc;
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = sal_remove_ok(S->sd, path);
         if (rc != VDOG_OK) {
             return rc;
@@ -4211,7 +4427,13 @@ static int sal_act_quarantine(sal_t *S, const char *clip_id, const char *why,
 {
     int rc;
 
-    sal_page_close(S); /* [R6-7] the archive MOVE mutates the dir tree     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_page_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = sal_quarantine(S, clip_id, why, why, order, wm);
 
     if (rc == VDOG_OK) {
@@ -4324,7 +4546,13 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
 
         rc = sal_join(path, sizeof(path), dir, SAL_MANIFEST_TMP);
         if (rc == VDOG_OK) {
-            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+            { /* [R4-F3] quiesce, or refuse the mutation */
+                const int qrc = sal_mutate_close(S);
+
+                if (qrc != VDOG_OK) {
+                    return qrc;
+                }
+            }
             rc = sal_remove_ok(S->sd, path);
         }
         if (rc != VDOG_OK) {
@@ -4542,7 +4770,13 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                         rc = sal_join(stale, sizeof(stale), dir,
                                       SAL_ACTIVE_NAME);
                         if (rc == VDOG_OK) {
-                            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                            { /* [R4-F3] quiesce, or refuse the mutation */
+                                const int qrc = sal_mutate_close(S);
+
+                                if (qrc != VDOG_OK) {
+                                    return qrc;
+                                }
+                            }
                             rc = sal_remove_ok(S->sd, stale);
                         }
                         if (rc != VDOG_OK) {
@@ -4775,7 +5009,13 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                         rc = sal_join(path, sizeof(path), dir,
                                       SAL_ACTIVE_NAME);
                         if (rc == VDOG_OK) {
-                            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                            { /* [R4-F3] quiesce, or refuse the mutation */
+                                const int qrc = sal_mutate_close(S);
+
+                                if (qrc != VDOG_OK) {
+                                    return qrc;
+                                }
+                            }
                             rc = sal_remove_ok(S->sd, path);
                         }
                         if (rc != VDOG_OK) {
@@ -4833,7 +5073,13 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
 
                 rc = sal_join(path, sizeof(path), dir, SAL_MANIFEST_NAME);
                 if (rc == VDOG_OK) {
-                    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                    { /* [R4-F3] quiesce, or refuse the mutation */
+                        const int qrc = sal_mutate_close(S);
+
+                        if (qrc != VDOG_OK) {
+                            return qrc;
+                        }
+                    }
                     rc = sal_remove_ok(S->sd, path);
                 }
                 if (rc != VDOG_OK) {
@@ -4855,7 +5101,13 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
 
             rc = sal_join(path, sizeof(path), dir, SAL_MANIFEST_NAME);
             if (rc == VDOG_OK) {
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = sal_remove_ok(S->sd, path);
             }
             if (rc != VDOG_OK) {
@@ -5849,7 +6101,13 @@ static int sal_rotate(sal_t *S)
             sal_fold_ck_reset(S);
             if (sal_wm_ge(&w9, &wo) != 0u && sal_wm_ge(&w9, &wb) != 0u) {
                 (void)sal_remove_ok(S->sd, bak); /* dominated by slot 9  */
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = vdog_sd_rename(S->sd, park, bak);
                 if (rc != VDOG_OK) {
                     return rc;
@@ -5859,28 +6117,52 @@ static int sal_rotate(sal_t *S)
                  * occupied slot 9 fails on a healthy card). The durable
                  * high never drops: slot 9 dominated BOTH retirees, so
                  * max(.old, .bak) across this instant still holds it.    */
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = vdog_sd_rename(S->sd, from, park);
                 if (rc != VDOG_OK) {
                     return rc;
                 }
             } else if (sal_wm_ge(&wo, &wb) != 0u) {
                 (void)sal_remove_ok(S->sd, bak); /* dominated by the park */
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = vdog_sd_rename(S->sd, from, bak);
                 if (rc != VDOG_OK) {
                     return rc;
                 }
             } else {
                 (void)sal_remove_ok(S->sd, park); /* dominated by .bak    */
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 rc = vdog_sd_rename(S->sd, from, park);
                 if (rc != VDOG_OK) {
                     return rc;
                 }
             }
         } else {
-            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+            { /* [R4-F3] quiesce, or refuse the mutation */
+                const int qrc = sal_mutate_close(S);
+
+                if (qrc != VDOG_OK) {
+                    return qrc;
+                }
+            }
             rc = vdog_sd_rename(S->sd, from, park);
             if (rc != VDOG_OK) {
                 return rc;
@@ -5919,7 +6201,13 @@ static int sal_rotate(sal_t *S)
         if (S->sal != NULL) {
             S->sal->rb_chain_i = (uint8_t)i; /* retry resumes HERE       */
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = vdog_sd_rename(S->sd, a, b);
         if (rc != VDOG_OK) {
             return rc;
@@ -5942,7 +6230,13 @@ static int sal_rotate(sal_t *S)
         if (rc != VDOG_OK) {
             return rc;
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         rc = vdog_sd_rename(S->sd, from, to);
         if (rc != VDOG_OK) {
             return rc;
@@ -5983,12 +6277,24 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
          * fault below gives up the replacement. The mutation-close still
          * runs: no parked ancestor may survive into the next call's
          * renames [R7-4][R8-5].                                            */
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         return rc;
     }
     if (rc != VDOG_OK) {
         sal_fold_ck_reset(S); /* the rotation is abandoned: re-derive       */
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp);
         sal_rb_discard(S); /* [R17-1] and the abandoned replacement
                             * owes its rows AND its walk again     */
@@ -5997,7 +6303,13 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
     if (S->sal != NULL) {
         S->sal->rb_rotated = 1u;
     }
-    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+    { /* [R4-F3] quiesce, or refuse the mutation */
+        const int qrc = sal_mutate_close(S);
+
+        if (qrc != VDOG_OK) {
+            return qrc;
+        }
+    }
     rc = vdog_sd_rename(S->sd, tmp, fin);
     if (rc != VDOG_OK) {
         return rc; /* [R7-1] rb_ready stands: the retry lands the swap    */
@@ -6022,7 +6334,13 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
         if (rc != VDOG_OK) {
             return rc;
         }
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, old);
         /* [R3-3] ONLY now — committed — does the parked slot 9 retire.     */
         (void)snprintf(old, sizeof(old), "catalog.damaged-9.old");
@@ -6033,7 +6351,13 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
             if (rc != VDOG_OK) {
                 return rc;
             }
-            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+            { /* [R4-F3] quiesce, or refuse the mutation */
+                const int qrc = sal_mutate_close(S);
+
+                if (qrc != VDOG_OK) {
+                    return qrc;
+                }
+            }
             (void)sal_remove_ok(S->sd, park);
             /* [R4-1] the backup of the PREVIOUS park retires too: the
              * committed replacement journal now carries the watermark.    */
@@ -6042,7 +6366,13 @@ static int sal_rebuild_swap(sal_t *S, const char *tmp, const char *fin,
             if (rc != VDOG_OK) {
                 return rc;
             }
-            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+            { /* [R4-F3] quiesce, or refuse the mutation */
+                const int qrc = sal_mutate_close(S);
+
+                if (qrc != VDOG_OK) {
+                    return qrc;
+                }
+            }
             (void)sal_remove_ok(S->sd, park);
         }
     }
@@ -6169,7 +6499,13 @@ static int sal_rb_park(sal_t *S, sal_w_t *w, const char *tmp,
     int prc = sw_finish(w); /* flush + sync + CLOSE the rows so far         */
 
     if (prc != VDOG_OK) {
-        sal_mutate_close(S); /* [R7-4] no live ancestor                     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp);
         if (S->sal != NULL) {
             S->sal->rb_active = 0u;
@@ -6606,7 +6942,13 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
     rc = (resuming != 0u) ? sw_open_append(&w, S, tmp, tsz)
                           : sw_open(&w, S, tmp);
     if (rc != VDOG_OK && resuming != 0u) {
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp);
         if (S->sal != NULL) {
             /* [R17-1] THE .tmp THIS reopen failed on is GONE, and a new
@@ -6680,7 +7022,13 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
             }
             if (rc != VDOG_OK) {
                 sw_abort(&w);
-                sal_mutate_close(S); /* [R7-4] no live ancestor            */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 (void)sal_remove_ok(S->sd, tmp);
                 sal_rb_discard(S); /* [R17-1] the file is gone: so are
                                     * its rows and its watermark walk  */
@@ -6734,7 +7082,13 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
             }
             if (rc != VDOG_OK) {
                 sw_abort(&w);
-                sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                { /* [R4-F3] quiesce, or refuse the mutation */
+                    const int qrc = sal_mutate_close(S);
+
+                    if (qrc != VDOG_OK) {
+                        return qrc;
+                    }
+                }
                 (void)sal_remove_ok(S->sd, tmp);
                 sal_rb_discard(S); /* [R17-1] one face, every fact   */
                 return rc;
@@ -6782,7 +7136,13 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
     }
     if (rc != VDOG_OK) {
         sw_abort(&w);
-        sal_mutate_close(S); /* [R7-4] no live ancestor            */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp); /* old journal stays       */
         sal_rb_discard(S); /* [R16-1]/[R17-1] nothing of this one
                             * survives: not its rows, not its walk  */
@@ -6795,7 +7155,13 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
         if (vdog_catalog_build_reserve_line(wm->max_order, line,
                                             (size_t)sizeof(line)) != 0) {
             sw_abort(&w);
-            sal_mutate_close(S); /* [R7-4] no live ancestor     */
+            { /* [R4-F3] quiesce, or refuse the mutation */
+                const int qrc = sal_mutate_close(S);
+
+                if (qrc != VDOG_OK) {
+                    return qrc;
+                }
+            }
             (void)sal_remove_ok(S->sd, tmp);
             sal_rb_discard(S); /* [R17-1] one face, every fact   */
             return VDOG_ERR_CAT_LINE_TOO_LONG;
@@ -6804,7 +7170,13 @@ static int sal_rebuild(sal_t *S, sal_wm_t *wm, uint8_t *rebuilt)
     }
     rc = sw_finish(&w); /* flushed, synced and CLOSED before the swap       */
     if (rc != VDOG_OK) {
-        sal_mutate_close(S); /* [R7-4] no live ancestor     */
+        { /* [R4-F3] quiesce, or refuse the mutation */
+            const int qrc = sal_mutate_close(S);
+
+            if (qrc != VDOG_OK) {
+                return qrc;
+            }
+        }
         (void)sal_remove_ok(S->sd, tmp);
         sal_rb_discard(S); /* [R17-1] one face, every fact       */
         return rc;
@@ -7238,7 +7610,13 @@ static int sal_journal_probe(sal_t *S, sal_wm_t *wm, uint8_t *need)
                      * time burned the evidence a crashed (or refused) rebuild
                      * still needs on the next boot.                          */
                 } else if (S->dry_run == 0u) {
-                    sal_mutate_close(S); /* [R7-4] no live ancestor     */
+                    { /* [R4-F3] quiesce, or refuse the mutation */
+                        const int qrc = sal_mutate_close(S);
+
+                        if (qrc != VDOG_OK) {
+                            return qrc;
+                        }
+                    }
                     rc = sal_remove_ok(S->sd, path);
                     if (rc != VDOG_OK) {
                         return rc;
@@ -7653,6 +8031,7 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
     uint8_t need = 0u;
     uint8_t fresh = 0u;
     int rc;
+    int prc; /* a release verdict this boot must not lose [R4-F3]          */
 
     if (sal == NULL || sd == NULL || cat == NULL || report == NULL ||
         !sal_cfg_ok(cfg) || cfg->verify_hash != 1u) {
@@ -7773,10 +8152,19 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->rb_tomb_have = 0u;
         sal->rb_tomb_order = 0ull;
         sal->rb_tomb_key[0] = '\0';
-        sal_park_release(sal); /* [R9-4] close MY parked handles too: the
-                                * flags below are cleared, so nothing else
-                                * on this instance could ever reach them  */
-        sal->pg_open = 0u;   /* [R6-7] a stale dir handle is never trusted   */
+        prc = sal_park_release(sal); /* [R9-4] close MY parked handles too:
+                                      * the flags below are cleared, so nothing
+                                      * else on this instance could ever reach
+                                      * them. [R4-F3] When the card refuses one,
+                                      * the flag STAYS: the listing is live, the
+                                      * registration is an orphan, and over-
+                                      * claiming a handle this instance still
+                                      * owes is the only honest direction.   */
+        if (prc != VDOG_OK) {
+            /* kept on purpose [R4-F3]                                      */
+        } else {
+            sal->pg_open = 0u; /* [R6-7] a stale dir handle is never trusted */
+        }
         sal->pg_past = 0u;    /* [R8-3] parked position state is fresh too   */
         sal->pg_mode = 0u;
         sal->pg_inpage = 0u;  /* [R9-1] no partial-page park across a boot   */
@@ -7791,7 +8179,9 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->sw_pg_valid = 0u;
         sal->sw_pg_n = 0u;
         sal->sw_pg_total = 0u;
-        sal->rp_open = 0u;    /* [R8-3] no stale selection listing either    */
+        if (prc == VDOG_OK) {
+            sal->rp_open = 0u; /* [R8-3] no stale selection listing either  */
+        }
         sal->probe_done = 0u; /* [R8-1] a fresh boot probes from scratch     */
         sal->jp_fold = 0u;
         sal->jp_suspect = 0u;
@@ -7850,11 +8240,13 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
          * (a dead owner could never be reached through its flags, and the
          * reviewer pinned exactly that: a foreign live handle blocking
          * this session's repairs). My own flags are cleared below.        */
-        sal_park_release(NULL);
-        sal->pg_open = 0u;
+        prc = sal_park_release(NULL);
         sal->pg_inpage = 0u;
         sal->pg_kept = 0u;
-        sal->rp_open = 0u;
+        if (prc == VDOG_OK) { /* [R4-F3] a listing the card kept is not gone */
+            sal->pg_open = 0u;
+            sal->rp_open = 0u;
+        }
     }
     budget = (cfg->budget_bytes != 0ull) ? cfg->budget_bytes
               : (uint64_t)(VDOG_SEG_PAYLOAD_MAX + VDOG_SEG_INDEX_MAX);
@@ -7982,7 +8374,10 @@ void vdog_salvage_init(vdog_salvage_t *sal)
          * MUTATE the card, and a surviving foreign ancestor handle would
          * then refuse those repairs [R9-4]. Init writes nothing, so it
          * closes nothing but its own.                                     */
-        sal_park_release(sal);
+        (void)sal_park_release(sal); /* [R4-F3] init's contract is its own
+                                      * handles; a refusal keeps the cell as
+                                      * an orphan for the next boot's
+                                      * release-ALL                           */
         memset(sal, 0, sizeof(*sal));
     }
 }
@@ -8000,6 +8395,7 @@ int vdog_salvage_mount(vdog_sd_t *sd, vdog_catalog_t *cat,
 {
     vdog_salvage_t sal;
     int rc;
+    int prc; /* the release this door promised to complete [R4-F3]         */
 
     vdog_salvage_init(&sal);
     /* [R8-4]/[R9-4] one-shot: its session dies with the call, so it must
@@ -8009,7 +8405,16 @@ int vdog_salvage_mount(vdog_sd_t *sd, vdog_catalog_t *cat,
     if (g_sal_data == &sal) {
         g_sal_data = NULL;
     }
-    sal_park_release(&sal);
+    /* [R4-F3] This door promised to leave NO parked handle behind, so the
+     * promise is part of its verdict: a session that dies with the call and
+     * cannot put its listing down may not report the pass's success. The
+     * registration survives as an orphan and the next boot's release-ALL asks
+     * again - which is the only way the card's ledger ever comes back to
+     * zero.                                                                */
+    prc = sal_park_release(&sal);
+    if (rc == VDOG_OK) {
+        rc = prc;
+    }
     return rc;
 }
 
@@ -8019,13 +8424,17 @@ int vdog_salvage_dry_run(vdog_sd_t *sd, vdog_catalog_t *cat,
 {
     vdog_salvage_t sal;
     int rc;
+    int prc; /* the release this door promised to complete [R4-F3]         */
 
     vdog_salvage_init(&sal);
     rc = sal_start(&sal, sd, cat, cfg, report, 1u, 1u);
     if (g_sal_data == &sal) { /* [R9-4] same release discipline */
         g_sal_data = NULL;
     }
-    sal_park_release(&sal);
+    prc = sal_park_release(&sal); /* [R4-F3] the same promise, kept          */
+    if (rc == VDOG_OK) {
+        rc = prc;
+    }
     return rc;
 }
 

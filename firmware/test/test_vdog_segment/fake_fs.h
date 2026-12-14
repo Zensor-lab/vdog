@@ -142,6 +142,10 @@ extern unsigned FFS_media_opens; /* opens of video.mjpg or frames.jsonl     */
 extern volatile unsigned FFS_stat_gate_arm;
 extern volatile unsigned FFS_stat_gate_hit;
 extern unsigned (*FFS_stat_gate_is_target)(void);
+/* [R4-F7] WHICH stat may take the park: when non-NULL only a stat of a path
+ * containing these bytes does, so a case that means to freeze the pass at T2's
+ * destination stat is not frozen at T0's first stat. NULL = [R2-F4] as-is.  */
+extern const char *FFS_stat_gate_substr;
 
 extern const char *FFS_fail_path;
 extern int FFS_fail_at_path[FFS_OP_COUNT];
@@ -184,6 +188,15 @@ extern unsigned FFS_dir_tail_bad;
  * NAME (last path component) is this string yields the filtered tail
  * (NULL = the first listing to finish).                                  */
 extern const char *FFS_dir_tail_bad_dir;
+/* [R4-F3] refuse f_dir_close for ONE named directory (see fake_fs.c): the
+ * slot, its generation and its read position all stay, exactly as the pinned
+ * IDF 6.1 f_closedir() leaves a DIR it refused. FFS_close_fail_once = 0 keeps
+ * refusing, which is how a case poses a card that will not take the listing
+ * down at all. Both belong to the arming case.                            */
+extern char FFS_close_fail_dir[];
+extern uint8_t FFS_close_fail_once;
+extern unsigned FFS_close_refusals;
+extern unsigned FFS_close_calls_on_fail;
 
 /* [S1.7 R20-2] THE EXACT-PATH POST-SWAP WATCH.
  *

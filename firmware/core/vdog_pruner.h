@@ -39,11 +39,17 @@ extern "C" {
 #endif
 
 /* ---- Disjoint Stage 1.8 error block (§4.6) -----------------------------
- * -140 .. -155. -131..-139 and -156..-159 stay reserved for later stages.
+ * -140 .. -156. -131..-139 and -157..-159 stay reserved for later stages.
  * The block joins the pairwise-distinctness case in
  * test_vdog_segment_contract.c, which must keep listing every earlier code
  * INCLUDING -130 VDOG_ERR_SALVAGE_DEFER_FULL, so the block is proven distinct
- * from the whole prior set and not merely from its neighbour [H2]. */
+ * from the whole prior set and not merely from its neighbour [H2].
+ * [R4-F1] One code beyond the plan's -140..-155 block is now claimed: the
+ * writer's set_active() door is SERIALIZED on the module latch, and "a pass
+ * is inside right now, ask again" must not share a number with "your
+ * instance is dead" - the first is a retry and the second is a bug, and one
+ * verdict cannot tell the writer which to do. DISCLOSED plan deviation
+ * (docs/plans/1.8-assignment.md §4.6 reserves -156). */
 #define VDOG_ERR_PRUNER_STATE          (-140) /* not initialised / not
                                                 * QUALIFIED / nested call    */
 #define VDOG_ERR_PRUNER_RANGE          (-141) /* an impossible capacity
@@ -78,6 +84,17 @@ extern "C" {
                                                 * 409                        */
 #define VDOG_ERR_PRUNER_NOT_FOUND      (-155) /* no live lease for that
                                                 * handle (NOT_FOUND)         */
+#define VDOG_ERR_PRUNER_BUSY           (-156) /* a pass or another door
+                                                * holds the section: THIS call
+                                                * changed nothing - retry
+                                                * [R4-F1] (a disclosed claim
+                                                * of the plan's reserved
+                                                * slot)                      */
+/* Feature marker for the serialized writer's door: a battery that must compile
+ * against a baseline without it (the parent-overlay measurement) poses the BUSY
+ * face only when this is defined, exactly as the 1.7 battery gated on
+ * VDOG_SALVAGE_FOLD_CKPT. Nothing in the product reads it.                   */
+#define VDOG_PRUNER_HAS_BUSY 1u
 
 /* ---- Frozen bounds and declared engineering constants (§4.2, §5.5) ----- */
 
@@ -322,23 +339,16 @@ typedef struct {
     uint64_t active_generation;
     uint64_t active_clip_bytes;
     uint8_t  have_active;
-    /* [R2-F3] set_active is the ratified void door, so a request that arrives
-     * while a pass holds the section can neither be dropped nor written
-     * through it: it is remembered here and applied by the next door that
-     * takes the latch (pru_enter applies it before that section reads
-     * anything). Every door applies it at its own entry, so no caller can
-     * observe a status, a marked page, an admission or a pass while the
-     * writer's newest clip is unaccounted for. id[0] == '\0' means the
-     * request was "no active clip".                                          */
-    /* [R3-F3] the mailbox's own critical section: the writer publishes three
-     * fields here while a door reads them under the section latch, so the
-     * copy is serialised by THIS (never by the section, which the writer can
-     * never take). Its critical section is stores only, so a door holding
-     * the latch can wait for it without inverting against a writer.         */
-    uint32_t pending_lock;
-    uint8_t  pending_active_set;
-    char     pending_active_id[VDOG_SEG_ID_CHARS + 1u];
-    uint64_t pending_active_gen;
+    /* [R4-F1] The writer's word is applied ONLY under the module latch, and
+     * set_active() takes that same latch: there is no mailbox any more. A
+     * round-2/3 design remembered the request in instance fields and let the
+     * next door apply it, and a pass that drained the mailbox at its point of
+     * no return then deleted a clip the writer named a moment LATER - the
+     * last check had already passed, so the request could never be observed.
+     * Serialization makes that shape impossible: while a pass holds the
+     * latch the writer's door answers VDOG_ERR_PRUNER_BUSY and moves
+     * NOTHING, and an accepted call has already landed before it returns.
+     * id[0] == '\0' in active_clip_id means "no active clip".               */
 
     /* Phase A state: the resumable walk plus the bounded oldest-K register */
     uint64_t scan_offset;
@@ -484,10 +494,19 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
  * again is an instruction with an effect, not a re-lease of a slot nobody
  * owns. Success clears the instance: every door then answers
  * VDOG_ERR_PRUNER_STATE until vdog_pruner_init() runs again. Calling it on an
- * instance that was never initialised, or is already given back, answers
- * VDOG_OK and changes nothing. Lifecycle: init -> doors -> deinit; init over a
- * live instance re-answers the same two questions (busy, parked listing)
- * BEFORE it reads the caller's cfg or catalog. */
+ * instance that was never initialised or is already given back answers VDOG_OK
+ * and changes nothing. Retirement is PER INSTANCE: giving one instance back
+ * closes ITS parked listing through ITS own binding and leaves every other
+ * instance's bytes alone - a global liveness bit made someone else's parked
+ * handle invisible to this door [R4-F2].
+ * Lifecycle: init -> doors -> deinit. init keeps the section latch from its
+ * first decision to its last store, and reads the destination ONLY when that
+ * storage is the instance this module published and still carries the magic
+ * and the stamp it was given; a fresh, zeroed or poisoned destination is read
+ * by nothing at all. When the proof holds, the parked listing goes back
+ * through the instance's OLD binding (never the incoming sd, which on a
+ * rebind names a different card) BEFORE the caller's cfg is validated
+ * [R4-F2]. */
 int vdog_pruner_deinit(vdog_pruner_t *p);
 
 /* The accounting answer: cheap when it can be, full when it must be. One
@@ -527,9 +546,16 @@ int vdog_pruner_headroom_cb(void *ctx);
 /* Names the writer's in-progress clip, so it is priced into rolling_bytes and
  * can never be a candidate (§5.3). `generation` rises on every begin/cutover
  * so a pruner holding a stale id can neither protect the wrong directory nor
- * unprotect the right one. clip_id == NULL clears it. No card op at all.   */
-void vdog_pruner_set_active(vdog_pruner_t *p, const char *clip_id,
-                            uint64_t generation);
+ * unprotect the right one. clip_id == NULL clears it. No card op at all.
+ * [R4-F1] The door is SERIALIZED with every other door under the module
+ * latch, and it says so: VDOG_ERR_PRUNER_BUSY means a pass or another door
+ * is inside the pruner right now, NOTHING was remembered (no deferred apply
+ * exists), and the caller - the writer, at its own retry cadence - must ask
+ * again. Returning without the word landing is never silent: VDOG_OK means
+ * the view moved before this call returned. VDOG_ERR_INVALID_ARG refuses a
+ * name this module cannot trust; VDOG_ERR_PRUNER_STATE a dead instance.    */
+int vdog_pruner_set_active(vdog_pruner_t *p, const char *clip_id,
+                           uint64_t generation);
 
 /* ---- protection: pins (§5.4) and leases (§5.5): WORK PACKAGE 2 -----------
  * A pin is a DURABLE per-event record under <root>protection/events/, named by

@@ -5666,6 +5666,7 @@ void test_sal_r4_malformed_tombstone_remove_failure_fails_closed(void)
     TEST_ASSERT_EQUAL_UINT8(1u, R.mount_allowed);
 }
 
+
 /* [R4-9] enumerating and stat-ing the card IS media work: the byte budget
  * is an honest bound. A hostile 100-entry listing cannot complete on a
  * grant the round-4 free-enumeration model could.                        */
@@ -16561,4 +16562,149 @@ void test_sal_r18_rebuilt_seal_covers_the_live_allocator(void)
                    (unsigned long long)handed, rc);
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
     TEST_ASSERT_TRUE_MESSAGE(handed > last, m);
+}
+
+/* [R4-F3] HIGH - the salvage half of the ONE directory-close contract.
+ *
+ * A parked listing is a debt owed to the card, and a close the card REFUSED is
+ * not a close: the pinned IDF 6.1 f_closedir() leaves the DIR object exactly as
+ * it was unless it answers FR_OK (ff.c). vdog_sd keeps its ledger slot on a
+ * refusal (that is what keeps the close askable), so the module above it owes
+ * the same honesty. Round 3 threw the bookkeeping away whatever the card said,
+ * at BOTH doors: the pass's own close helper cleared pg_open/rp_open and
+ * dropped the park cell, and the release path did the same whatever it was
+ * handed. The consequence is not cosmetic: the listing stayed live in the
+ * driver with NO module left that knew it existed, so no later call could name
+ * the handle to ask again - and the live-ancestor guard then refused every
+ * remove and rename under that directory for the rest of the mount, which is
+ * where quarantine, disposal and rotation quietly stop converging.
+ *
+ * Pose. A 600-intent card makes the tombstone sweep stop below its page with a
+ * REAL listing parked (the state round 12 measured: pg_open=1, pg_inpage=1,
+ * pg_kept>=8, one live driver handle), and the fake is armed to refuse the
+ * close of THAT path, so the pose says which listing the card grumbled about.
+ *   leg 1  a refused close is the pass's ANSWER and the handle stays ITS OWN
+ *          to retry: the pass may not report success, and the park - the only
+ *          thing that made a retry possible - survives;
+ *   leg 2  the same module asks again and the retained handle goes down: the
+ *          card's ledger comes back to ZERO, which is what a module that
+ *          forgot the handle can never do, however many boots run after it;
+ *
+ *   leg 2  the release door: retiring the session asks the card for every
+ *          listing this module parked. While the card keeps refusing, the
+ *          registration must SURVIVE - a cell that says "closed" over a dir
+ *          the card still counts makes the close unaskable forever;
+ *   leg 3  the same release, asked again once the card relents, brings the
+ *          ledger back to ZERO: the only end a debt can honestly have.
+ *
+ * RED at e52ed16d on leg 1 (pg_open cleared while the card still counts the
+ * dir) and on leg 2 (the stranded handle means the ledger NEVER returns to
+ * zero, however many boots run afterwards).
+ */
+void test_sal_a_refused_dir_close_is_answered_and_the_park_survives(void)
+{
+    vdog_catalog_t cat;
+    char parked[FFS_PATH_MAX];
+    char m[320];
+    char m2[512];
+    unsigned c3 = 0u;
+    unsigned dr = 0u;
+    unsigned i;
+    int rc;
+
+    r9_seed_starve_card(&cat, 600u, SAL_S_EMPTY);
+    rc = r9s_boot(&cat, 600ull, &dr);
+    (void)snprintf(m, sizeof(m),
+                   "the pose must park a REAL listing: rc=%d dr=%u pg=%u "
+                   "in=%u kept=%u count=%u", rc, dr, (unsigned)sal.pg_open,
+                   (unsigned)sal.pg_inpage, (unsigned)sal.pg_kept,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_open, m);
+    TEST_ASSERT_TRUE_MESSAGE(sal.pg_inpage != 0u && sal.pg_kept >= 8u, m);
+    (void)strncpy(parked, r9s_parked_dir(), sizeof(parked) - 1u);
+    parked[sizeof(parked) - 1u] = '\0';
+    TEST_ASSERT_TRUE_MESSAGE(parked[0] != '\0',
+                             "the parked path is knowable [R4-F3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "the card holds exactly that one listing");
+
+    /* ---- leg 1: the card refuses to put THAT listing down, and keeps
+     * refusing it: the pass cannot settle the debt, so it must KEEP the
+     * handle and answer the refusal. ------------------------------------- */
+    (void)strncpy(FFS_close_fail_dir, parked, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* sticky: this card will not do it at all    */
+    FFS_close_refusals = 0u;
+    rc = r6_boot_b(&cat, 700ull);
+    (void)snprintf(m, sizeof(m), "rc=%d fe=%d refusals=%u pg=%u count=%u", rc,
+                   R.first_error, FFS_close_refusals, (unsigned)sal.pg_open,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals >= 1u,
+                             m); /* the refusal this case poses really happened
+                                  * [R4-F3]                                 */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a pass whose listing the card refused to "
+                                  "take down does not report the pass's own "
+                                  "success [R4-F3]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_open,
+                                    "a close the card refused is not a close: "
+                                    "the handle stays this module's to retry "
+                                    "[R4-F3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   m); /* and the card still counts it       */
+
+    /* ---- leg 2: the release door. Retiring the session is the call that
+     * asks the card for every listing this module ever parked. While the
+     * card keeps refusing, the answer must be the refusal KEPT, not a
+     * cleared registration: a cell that says "closed" over a dir the card
+     * still counts makes the close UNASKABLE, and no later call can name
+     * that handle again - which is exactly how round 3 stranded it.        */
+    vdog_salvage_init(&sal);
+    (void)snprintf(m, sizeof(m),
+                   "pg=%u count=%u: a release the card refused does not "
+                   "settle the debt - the registration stays, so the close "
+                   "stays askable [R4-F3]", (unsigned)sal.pg_open,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   m);
+
+    /* ---- leg 3: the same release, asked again once the card relents, and
+     * the listing goes down. This is the leg a module that FORGOT the handle
+     * cannot pass: its ledger keeps that one live dir for the rest of the
+     * mount, and the ancestor guard refuses every mutation under it.      */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    for (i = 0u; i < 8u; ++i) { /* the pass runs on: a kept park resumes */
+        rc = r6_boot_b(&cat, 700ull);
+        if (rc != VDOG_ERR_SALVAGE_BUDGET) {
+            break;
+        }
+    }
+    (void)snprintf(m, sizeof(m), "rc=%d fe=%d boots=%u pg=%u rp=%u",
+                   rc, R.first_error, i, (unsigned)sal.pg_open,
+                   (unsigned)sal.rp_open);
+    c3 = (unsigned)vdog_sd_dir_open_count(seg_sd());
+    vdog_salvage_init(&sal); /* the session is retired: every listing it own
+                              * owed must go down now or never [R9-4]       */
+    (void)snprintf(m2, sizeof(m2),
+                   "%.200s | before=%u after=%u: the listing it was refused "
+                   "closed on the retry - a kept park is a debt, a forgotten "
+                   "one is a leak [R4-F3]", m, c3,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   m2);
+
+    /* A refusal that NEVER lifts is deliberately not posed here: a sticky
+     * arm also refuses the close of a listing a frame holds LOCALLY
+     * (sal_list's own handle), and a refused close of a handle that dies
+     * with its frame is un-retryable by any module - that pose would
+     * measure the fake's four slots, not this contract. What the release
+     * door owes is leg 2's last pin: retiring the session is the call that
+     * asks the card for every listing this module ever parked, and that is
+     * the answer round 3 discarded.                                        */
 }

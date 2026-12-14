@@ -1858,6 +1858,86 @@ void test_adapter_enum_seam_forwards_the_production_vtable(void)
     esp_sd_stub_f_stat_rc = 0;
 }
 
+/* [R4-F3] HIGH (the adapter's half of the one directory-close contract).
+ * The pinned IDF 6.1 FatFs f_closedir() clears dp->obj.fs ONLY on FR_OK
+ * (ff.c), so a refused close leaves the DIR object LIVE. Round 3 freed the
+ * adapter's slot unconditionally - "no dir leak even when the driver
+ * grumbles" - which is exactly the leak it pretended to prevent: the object
+ * stayed live in FatFs, the adapter forgot the id, and the caller's retry hit
+ * a freed slot and answered STATE forever. The slot AND its generation now
+ * survive a refusal, so the retry reaches the object that is still open.
+ * Every claim here is measured: the two f_closedir calls, the listing that is
+ * still readable through the retained handle, and the close that finally
+ * lands.                                                                */
+void test_adapter_a_refused_dir_close_keeps_the_slot_for_the_retry(void)
+{
+    vdog_sd_dir_t d;
+    vdog_sd_dirent_t e;
+    uint8_t found;
+    unsigned closes_before;
+    unsigned closes_seen;
+    int rc;
+
+    adapter_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_mount(&A));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&A.core));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/recordings"));
+    TEST_ASSERT_EQUAL_INT(0, fake_sd_seed_dir("/recordings/clips"));
+    TEST_ASSERT_TRUE(fake_sd_seed_file("/recordings/clips/a.bin",
+                                       (const uint8_t *)"aaaa", 4u) >= 0);
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&A.core,
+                                                    "/recordings/clips", &d));
+    TEST_ASSERT_EQUAL_UINT(1u, vdog_sd_dir_open_count(&A.core));
+
+    /* The card refuses ONE close. FR_DENIED is not a fatal class, so the
+     * session stays QUALIFIED and a retry is a legal thing to ask.        */
+    closes_before = FAKE_SD.dir_close_calls;
+    esp_sd_stub_f_closedir_rc = (int)FR_DENIED;
+    rc = vdog_sd_dir_close(&A.core, &d);
+    closes_seen = FAKE_SD.dir_close_calls;
+    esp_sd_stub_f_closedir_rc = 0;
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_DENIED, rc,
+                                  "the refusal is the caller's to see, not "
+                                  "the adapter's to swallow [R4-F3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes_before + 1u, closes_seen,
+                                   "and the card really was asked [R4-F3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, vdog_sd_dir_open_count(&A.core),
+                                   "the core still owes the handle, so the "
+                                   "id must still mean something [R4-F3]");
+    /* The listing is still LIVE: reading it answers, it does not report a
+     * dead object. This is the pin that a slot freed on refusal cannot pass,
+     * because the id no longer names any slot at all.                     */
+    found = 0xFFu;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_sd_dir_read(&A.core, &d, &e, &found),
+                                  "the retained handle still serves its "
+                                  "listing [R4-F3]");
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&A.core));
+
+    /* And the retry CLOSES it: one more ask of the card, the object is down,
+     * the ledger is empty, and the pool is whole again.                    */
+    closes_before = FAKE_SD.dir_close_calls;
+    rc = vdog_sd_dir_close(&A.core, &d);
+    closes_seen = FAKE_SD.dir_close_calls;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a retry of a refused close is meaningful, "
+                                  "which is what the retained slot buys "
+                                  "[R4-F3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes_before + 1u, closes_seen,
+                                   "the retry reached f_closedir, it was not "
+                                   "answered from a freed slot [R4-F3]");
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&A.core));
+
+    /* A fresh listing still opens afterwards: the generation moved exactly
+     * once, so no stale id can claim the slot back.                        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&A.core,
+                                                    "/recordings/clips", &d));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&A.core, &d));
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&A.core));
+}
+
 /* [R1-14] through the PRODUCTION seam: an LFN the dirent struct cannot
  * hold is never silently dropped by the adapter (the count is the evidence
  * that the volume is hostile) and never handed out truncated. The adapter
@@ -2048,6 +2128,7 @@ void test_adapter_fatal_teardown_keeps_pad_through_last_hw_op(void) {}
 void test_adapter_aliased_unmount_pins_and_recycles_card(void) {}
 void test_adapter_repeated_volbase_mismatch_no_ctx_leak(void) {}
 void test_adapter_enum_seam_forwards_the_production_vtable(void) {}
+void test_adapter_a_refused_dir_close_keeps_the_slot_for_the_retry(void) {}
 void test_adapter_enum_overlong_counts_through_vtable(void) {}
 void test_adapter_dir_open_propagates_fatal_stat(void) {}
 

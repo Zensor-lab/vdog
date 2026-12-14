@@ -705,6 +705,7 @@ void test_sal_r4_resumed_hop_reads_nothing(void);
 void test_sal_r4_quarantine_holds_the_sole_reservation(void);
 void test_sal_r4_stale_geometry_manifest_cannot_veto(void);
 void test_sal_r4_malformed_tombstone_remove_failure_fails_closed(void);
+void test_sal_a_refused_dir_close_is_answered_and_the_park_survives(void);
 void test_sal_r4_listing_and_stat_are_charged(void);
 void test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor(void);
 void test_sal_r4_rejected_init_is_the_pass_error(void);
@@ -889,6 +890,17 @@ void test_pru_a_listing_the_card_keeps_is_not_forgotten(void);
 void test_pru_a_refused_listing_close_is_answered_not_recorded(void);
 void test_pru_a_lifecycle_door_never_forgets_a_listing_the_card_kept(void);
 void test_pru_a_active_update_just_before_the_delete_stops_the_pass(void);
+void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void);
+void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void);
+void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void);
+void test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed(void);
+void test_pru_retiring_one_instance_never_forgets_another_s_debt(void);
+void test_pru_the_selection_floor_records_the_newest_refusal(void);
+void test_pru_a_row_that_aged_out_owes_the_rewalk_that_finds_a_clean_clip(void);
+void test_pru_unpin_releases_the_receipt_not_the_cards_latest_word(void);
+void test_pru_a_damaged_record_can_still_give_its_name_back(void);
+void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void);
+void test_pru_a_hostile_listing_pays_for_what_the_card_examined(void);
 void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -1117,6 +1129,7 @@ void test_pru_cpp_smoke(void);
     X(test_sal_r4_quarantine_holds_the_sole_reservation)                                                                          \
     X(test_sal_r4_stale_geometry_manifest_cannot_veto)                                                                          \
     X(test_sal_r4_malformed_tombstone_remove_failure_fails_closed)                                                                          \
+    X(test_sal_a_refused_dir_close_is_answered_and_the_park_survives) \
     X(test_sal_r4_listing_and_stat_are_charged)                                                                          \
     X(test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor)                                                                          \
     X(test_sal_r4_rejected_init_is_the_pass_error)                                                                          \
@@ -1294,6 +1307,17 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_refused_listing_close_is_answered_not_recorded) \
     X(test_pru_a_lifecycle_door_never_forgets_a_listing_the_card_kept) \
     X(test_pru_a_active_update_just_before_the_delete_stops_the_pass) \
+    X(test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost) \
+    X(test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted) \
+    X(test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given) \
+    X(test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed) \
+    X(test_pru_retiring_one_instance_never_forgets_another_s_debt) \
+    X(test_pru_the_selection_floor_records_the_newest_refusal) \
+    X(test_pru_a_row_that_aged_out_owes_the_rewalk_that_finds_a_clean_clip) \
+    X(test_pru_unpin_releases_the_receipt_not_the_cards_latest_word) \
+    X(test_pru_a_damaged_record_can_still_give_its_name_back) \
+    X(test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip) \
+    X(test_pru_a_hostile_listing_pays_for_what_the_card_examined) \
     X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

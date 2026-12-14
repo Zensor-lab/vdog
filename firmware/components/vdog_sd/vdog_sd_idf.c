@@ -1480,6 +1480,35 @@ static int drv_dir_read(void *ctx, vdog_sd_dir_id_t id,
     return VDOG_SD_DRV_STATE; /* pathological listing: bounded refusal      */
 }
 
+/* [R4-F3] ONE directory-close convention across core, adapter and salvage:
+ * the slot frees when and only when FatFs says the object is down.
+ *
+ * The pinned ff.c (framework-espidf/components/fatfs/src/ff.c, f_closedir)
+ * clears dp->obj.fs ONLY on the FR_OK path: on every refusal - a failing
+ * validate(), or FF_FS_LOCK's dec_share() - the directory object is left
+ * EXACTLY as it was, so asking f_closedir again is not a formality, it is a
+ * second chance to put a live enumeration down. Round 3 freed the slot and
+ * bumped the generation BEFORE looking at the answer, on the reasoning that a
+ * grumble should not cost a slot. It cost more than that:
+ *
+ *   - the FatFs DIR object stayed open, and the adapter lost the only handle
+ *     on it, so that enumeration can never be closed for the rest of the
+ *     mount;
+ *   - the core's ledger - which keeps its own slot on a refused close, the
+ *     [R3-F4] rule - calls dir_close again with the SAME id, and this table
+ *     now answered VDOG_SD_DRV_STATE forever. "Close it" stopped being an
+ *     instruction with an effect, which is the exact failure [R3-F4] was
+ *     written against, one layer down;
+ *   - a listing the driver still holds but nobody can release keeps the
+ *     live-ancestor rule armed, so every remove under that directory is
+ *     refused until the card is remounted - and salvage, which refuses to
+ *     quarantine while a remove may be refused, stops converging too.
+ *
+ * So the slot is REAL while the object is open, and a bounded table that
+ * reports its own occupancy honestly is worth more than a slot that was never
+ * free to take. A leaked slot dies with the mount: the setup/teardown path
+ * blanks s_dirs[] (:1720), and a fatal close answer takes the session down
+ * through the core, which reaches that same rollback.                    */
 static int drv_dir_close(void *ctx, vdog_sd_dir_id_t id)
 {
     vdog_sd_dir_slot_t *s;
@@ -1491,10 +1520,14 @@ static int drv_dir_close(void *ctx, vdog_sd_dir_id_t id)
     }
     fr = f_closedir(&s->dir);
     s_diag.last_file_err = (int)fr;
-    /* The slot ALWAYS frees — no dir leak even when the driver grumbles.  */
-    s->used = 0u;
+    if (fr != FR_OK) {
+        return map_fr_file(fr); /* refusal: the slot AND its generation    */
+                                 /* stay, so the caller's retry reaches the  */
+                                 /* still-live FatFs object [R4-F3]          */
+    }
+    s->used = 0u; /* the object answered "down": the slot is truly free      */
     s->gen += 1u;
-    return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
+    return VDOG_SD_DRV_OK;
 }
 
 static int drv_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
