@@ -4114,9 +4114,13 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
             /* Budget spent with the file not yet exhausted: PARK. The offset
              * already carries the last complete line's boundary, so the next
              * call resumes exactly here — and eof stays 0, so the caller may
-             * NOT claim it has seen the whole journal.                      */
-            (void)cs_close(&st);
-            return VDOG_OK;
+             * NOT claim it has seen the whole journal.                      *
+             * [R2-F9] "Parked, call again" is only honest if the reader came
+             * down when asked: a close the driver refused means this scan
+             * neither finished nor provably paused, so its answer is the
+             * driver's verdict, never the shape of progress.                 */
+            crc = cs_close(&st);
+            return (crc != VDOG_OK) ? VDOG_ERR_DRIVER : VDOG_OK;
         }
         before = st.total;
         rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,

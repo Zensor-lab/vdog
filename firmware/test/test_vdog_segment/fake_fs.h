@@ -132,6 +132,17 @@ extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
 /* [S1.7] Stage 1.7 salvage contract latches (all reset by FFS_reset). */
 extern unsigned FFS_media_opens; /* opens of video.mjpg or frames.jsonl     */
 /* [R5-6/R5-7] path-scoped fail + census hooks (host test face). */
+/* [R2-F4] Stop the next vdog_sd_stat from THE ARMED PASS'S thread inside the
+ * driver until the test lets it go (see fake_fs.c): the ONE way to ask a
+ * door while a pass provably holds the pruner's latch. Arm, spin on
+ * FFS_stat_gate_hit, probe, then clear arm. The test MUST set
+ * FFS_stat_gate_is_target to answer nonzero only on the armed pass's own
+ * thread - the probing thread is never a target, or its own stat would
+ * consume the park and spin forever with no other thread able to open it. */
+extern volatile unsigned FFS_stat_gate_arm;
+extern volatile unsigned FFS_stat_gate_hit;
+extern unsigned (*FFS_stat_gate_is_target)(void);
+
 extern const char *FFS_fail_path;
 extern int FFS_fail_at_path[FFS_OP_COUNT];
 extern const char *FFS_count_path;

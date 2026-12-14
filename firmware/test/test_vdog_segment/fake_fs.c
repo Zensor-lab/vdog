@@ -1386,12 +1386,35 @@ static int f_dir_close(void *ctx, vdog_sd_dir_id_t id)
     return VDOG_SD_DRV_OK;
 }
 
+/* [R2-F4] A door probed "while a pass is inside the pruner" is only a
+ * measurement if the pass is PROVABLY inside. When armed, the next stat from
+ * THE ARMED PASS'S OWN THREAD parks HERE - the caller is then holding
+ * s_pru_busy, so the test's door probes afterwards are not a race with a
+ * pass that may already have finished - and stays parked until the test
+ * opens the gate. ONE shot per arming: the pass's own later stats run free.
+ * FFS_stat_gate_is_target is what keeps this from becoming a trap: without a
+ * thread filter the test's OWN probe stat could consume the park, and since
+ * only another thread can open the gate, that probe would spin forever.
+ * With the filter, a pass that never reached the driver leaves the park
+ * unconsumed and the case answers its own visible RED
+ * ("the pass really reached the driver") instead of livelocking the suite. */
+volatile unsigned FFS_stat_gate_arm;
+volatile unsigned FFS_stat_gate_hit;
+unsigned (*FFS_stat_gate_is_target)(void);
+
 static int f_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
 {
     ffs_node_t *n;
     int rc;
 
     (void)ctx;
+    if (__atomic_load_n(&FFS_stat_gate_arm, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) == 0u &&
+        (FFS_stat_gate_is_target == NULL || FFS_stat_gate_is_target())) {
+        __atomic_store_n(&FFS_stat_gate_hit, 1u, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&FFS_stat_gate_arm, __ATOMIC_ACQUIRE) != 0u) {
+        }
+    }
     rc = scripted(FFS_OP_STAT);
     log_rec(FFS_OP_STAT, path);
     if (rc != VDOG_SD_DRV_OK) {
@@ -1638,6 +1661,9 @@ void ffs_reset(void)
     FFS_open_file_violations = 0u;
     FFS_media_opens = 0u;
     FFS_media_reads = 0u;
+    FFS_stat_gate_arm = 0u; /* [R2-F4] a stale arm must never haunt the next */
+    FFS_stat_gate_hit = 0u; /* case: the gate belongs to the arming case    */
+    FFS_stat_gate_is_target = NULL;
     FFS_dir_mutate_violations = 0u;
     FFS_final_truncate_violations = 0u;
     FFS_max_write_len = 0u;

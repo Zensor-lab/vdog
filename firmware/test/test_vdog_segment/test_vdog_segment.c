@@ -866,7 +866,17 @@ void test_pru_a_fresh_instance_files_no_claim_before_the_walk_ran(void);
 void test_pru_the_books_let_go_of_every_clip_the_card_gave_back(void);
 void test_pru_an_answered_batch_never_becomes_the_whole_card(void);
 void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void);
+void test_pru_a_pass_and_the_lease_door_never_read_the_pruner_apart(void);
 void test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion(void);
+void test_pru_one_stat_grant_covers_the_whole_call(void);
+void test_pru_a_refresh_folded_into_a_parked_walk_keeps_the_quota(void);
+void test_pru_a_displaced_candidate_is_not_the_whole_card(void);
+void test_pru_a_record_the_card_no_longer_holds_stops_protecting(void);
+void test_pru_set_active_does_not_write_through_a_running_pass(void);
+void test_pru_the_doors_refuse_while_a_pass_is_inside_the_driver(void);
+void test_pru_evicting_a_file_the_card_denies_refuses_the_eviction(void);
+void test_pru_re_initialising_a_pruner_with_a_parked_walk_releases_it(void);
+void test_pru_a_scanner_io_failure_is_a_verdict_not_a_pause(void);
 void test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real(void);
 void test_pru_a_handle_from_a_previous_instance_frees_nothing(void);
 void test_pru_a_line_that_never_ends_refuses_inside_its_grant(void);
@@ -1252,7 +1262,17 @@ void test_pru_cpp_smoke(void);
     X(test_pru_the_books_let_go_of_every_clip_the_card_gave_back) \
     X(test_pru_an_answered_batch_never_becomes_the_whole_card) \
     X(test_pru_two_pin_doors_never_stand_inside_the_pruner_together) \
+    X(test_pru_a_pass_and_the_lease_door_never_read_the_pruner_apart) \
     X(test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion) \
+    X(test_pru_one_stat_grant_covers_the_whole_call) \
+    X(test_pru_a_refresh_folded_into_a_parked_walk_keeps_the_quota) \
+    X(test_pru_a_displaced_candidate_is_not_the_whole_card) \
+    X(test_pru_a_record_the_card_no_longer_holds_stops_protecting) \
+    X(test_pru_set_active_does_not_write_through_a_running_pass) \
+    X(test_pru_the_doors_refuse_while_a_pass_is_inside_the_driver) \
+    X(test_pru_evicting_a_file_the_card_denies_refuses_the_eviction) \
+    X(test_pru_re_initialising_a_pruner_with_a_parked_walk_releases_it) \
+    X(test_pru_a_scanner_io_failure_is_a_verdict_not_a_pause) \
     X(test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real) \
     X(test_pru_a_handle_from_a_previous_instance_frees_nothing) \
     X(test_pru_a_line_that_never_ends_refuses_inside_its_grant) \

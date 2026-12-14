@@ -2898,8 +2898,12 @@ void test_pru_a_record_that_is_not_a_record_protects_nothing(void)
     TEST_ASSERT_EQUAL_UINT8(0u, st.accounting_valid);
     TEST_ASSERT_EQUAL_INT_MESSAGE((int)VDOG_PRUNER_PRUNING, (int)st.state,
                                   "an incomplete walk is not a NO [B1]");
-    ASSERT_U64_M(0ull, st.protected_bytes,
-                 "bytes that fail the grammar protect NOTHING [M3]");
+    ASSERT_U64_M(PRU_CLIP_PRICE, st.protected_bytes,
+                 "the view stays the last COMPLETELY certified one: the "
+                 "claim this event committed before the corruption remains "
+                 "(over-protection is the safe direction), and the record "
+                 "that does not vouch for itself folds NOTHING new - no "
+                 "double credit, no fresh certification [R2-F1][M3]");
     TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
                                  "and the walk deletes nothing it cannot read");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p.register_live,
@@ -3696,7 +3700,7 @@ typedef struct {
     vdog_pruner_t *p;
     const char *id;
     const char *event;
-    volatile unsigned *violations;
+    unsigned *violations;   /* shared: touched only through __atomic ops    */
 } r1_race_t;
 
 static void *r1_grant_worker(void *arg)
@@ -3713,9 +3717,21 @@ static void *r1_grant_worker(void *arg)
         if (pr == VDOG_OK) { /* the DIRECT witness: the applied quota is one
                               * clip, so two live claims - visible in the
                               * figure the ceiling was supposed to bound -
-                              * mean the latch was a look, not a take.      */
-            if (r->p->protected_bytes > r->p->applied_protected_limit_bytes) {
-                (*r->violations)++;
+                              * mean the latch was a look, not a take.
+                              * [R2-F5] Both figures are read with an atomic
+                              * load and the counter is bumped with an atomic
+                              * add: the observation this case judges by has
+                              * to be well-defined while the other door is
+                              * writing underneath it.                      */
+            const uint64_t seen = __atomic_load_n(&r->p->protected_bytes,
+                                                  __ATOMIC_ACQUIRE);
+            const uint64_t cap =
+                __atomic_load_n(&r->p->applied_protected_limit_bytes,
+                                __ATOMIC_ACQUIRE);
+
+            if (seen > cap) {
+                (void)__atomic_add_fetch(r->violations, 1u,
+                                         __ATOMIC_RELAXED);
             }
             (void)vdog_pruner_unpin(r->p, r->event, &prot);
         }
@@ -3734,7 +3750,7 @@ void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void)
     r1_race_t ra, rb;
     static char ia[VDOG_SEG_ID_CHARS + 1u];
     static char ib[VDOG_SEG_ID_CHARS + 1u];
-    static volatile unsigned violations;
+    static unsigned violations;
     pthread_t ta, tb;
 
     memset(&cfg, 0, sizeof(cfg));
@@ -3749,7 +3765,7 @@ void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void)
     ASSERT_U64_M(PRU_CLIP_PRICE, p.applied_protected_limit_bytes,
                  "the posed quota admits exactly one clip");
 
-    violations = 0u;
+    __atomic_store_n(&violations, 0u, __ATOMIC_RELAXED);
     ra.p = rb.p = &p;
     ra.id = ia; rb.id = ib;
     ra.event = PRU_EVENT_A; rb.event = PRU_EVENT_B;
@@ -3760,7 +3776,9 @@ void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void)
     pthread_join(ta, NULL);
     pthread_join(tb, NULL);
 
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, violations,
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   __atomic_load_n(&violations,
+                                                   __ATOMIC_ACQUIRE),
                                    "two doors never occupy the pruner at "
                                    "once: the take IS the check [R1-F5]");
 #else
@@ -3769,49 +3787,1232 @@ void test_pru_two_pin_doors_never_stand_inside_the_pruner_together(void)
 #endif /* !ESP_PLATFORM */
 }
 
-/* [R1-F6] A stat grant in 5..7 can never finish a deletion: T0's proof
- * costs PRU_PROVE_STATS and T1's guard three more, and Phase B re-pays T0
- * on every resume - the same candidate, forever. Such a config is refused
- * at init, and the accepted floor really completes one eviction. */
+/* [R2-F5] round-2 finding 4 named the OTHER pair of doors: the pass (which
+ * deletes) and the lease door (which refuses a deletion), at the FINAL GUARD.
+ * Both take the latch and both ask the card - the pass through T1's guard,
+ * the lease through pru_prove_clip() - so the only legal orders are "the
+ * lease landed first and the pass refused that clip" and "the pass deleted
+ * it first and the grant answered GONE". A grant that comes back OK for
+ * bytes a pass of this same storm already deleted is a door that read the
+ * pruner from outside the section: the lease was LIVE (granted, unreleased,
+ * and run() cannot expire one - it takes no clock) while the card lost the
+ * clip. Synchronized throughout as the finding asks: every shared figure is
+ * touched with __atomic ops, and each witness is taken by the worker whose
+ * own act it judges. Host-only: the embedded app is build-only [M6].      */
+#ifndef ESP_PLATFORM
+typedef struct {
+    vdog_pruner_t *p;
+    const char *clip_id;   /* the clip the lease door hammers             */
+    const char *media;     /* that clip's payload on the card             */
+    const char *dir;       /* that clip's directory on the card           */
+    unsigned *violations;  /* shared: grants that vouched for dead bytes  */
+    unsigned *illegal;     /* shared: pass verdicts no door may answer    */
+    unsigned *granted;     /* shared: grants answered OK (non-vacuity)    */
+    unsigned *evicted;     /* shared: clips a pass of this storm deleted  */
+    unsigned *gone;        /* shared: the leased clip's bytes left the card*/
+    unsigned iters;
+    uint64_t now_us;
+} r2_door_race_t;
+
+static volatile int r2_illegal_rc; /* one pass verdict outside the legal set*/
+static volatile unsigned long long r2_last_head; /* last pass's own figures  */
+static volatile unsigned long long r2_last_need;
+static volatile int r2_last_state;                /* for the failure message  */
+static volatile unsigned r2_last_ev;
+static volatile unsigned r2_tries; /* latch retries the pass had to pay     */
+static volatile unsigned r2_both_ever; /* a grant and a deletion were true
+                                        * at the same instant, each worker's
+                                        * own observation of the other's flag */
+
+/* The lease door. It touches NOTHING but the pruner's own latched doors and
+ * two atomic flags: the card is read only by the PASS thread, which is the
+ * only thread that mutates it, so this worker never inspects a node another
+ * thread is writing - the finding's unsynchronised observation is not
+ * reproduced by the very witness that judges it.                           */
+static void *r2_lease_storm(void *arg)
+{
+    r2_door_race_t *r = (r2_door_race_t *)arg;
+    unsigned i;
+
+    for (i = 0u; i < r->iters; ++i) {
+        vdog_pruner_lease_t lease;
+        const int rc = vdog_pruner_lease_grant(r->p, r->clip_id, 60u,
+                                               r->now_us, &lease);
+
+        if (rc == VDOG_OK) {
+            (void)__atomic_add_fetch(r->granted, 1u, __ATOMIC_RELAXED);
+            if (__atomic_load_n(r->evicted, __ATOMIC_ACQUIRE) != 0u) {
+                (void)__atomic_store_n(&r2_both_ever, 1u, __ATOMIC_RELEASE);
+            }
+            /* The witness: a grant vouches that this clip's bytes are safe
+             * to keep. If the pass deleted them while this grant stood, the
+             * two doors read the pruner apart.                              */
+            if (__atomic_load_n(r->gone, __ATOMIC_ACQUIRE) != 0u) {
+                (void)__atomic_add_fetch(r->violations, 1u,
+                                         __ATOMIC_RELAXED);
+            }
+            (void)vdog_pruner_lease_release(r->p, lease);
+        }
+    }
+    return NULL;
+}
+
+/* The pass. It is the thread that deletes, so it is also the only thread
+ * allowed to look at the card: its own act, its own read, no writer running
+ * underneath it. */
+static void *r2_pass_storm(void *arg)
+{
+    r2_door_race_t *r = (r2_door_race_t *)arg;
+    unsigned i;
+    unsigned spins = 0u;
+
+    /* Rendezvous: the lease door answers at least once before the first
+     * byte is deleted, so the overlap below is arranged, not hoped for.    */
+    while (__atomic_load_n(r->granted, __ATOMIC_ACQUIRE) == 0u &&
+           ++spins < 2000000u) {
+        /* spin */
+    }
+    for (i = 0u; i < r->iters; ++i) {
+        vdog_pruner_report_t rp;
+        int rc;
+
+        unsigned tries = 0u;
+
+        memset(&rp, 0, sizeof(rp)); /* a refusal may answer before filling  */
+        do {
+            rc = vdog_pruner_run(r->p, &rp);
+        } while (rc == VDOG_ERR_PRUNER_STATE && ++tries < 400u);
+        /* Retrying a held latch is what the route does; without it the lease
+         * storm could starve the pass out of this case and the witness would
+         * judge a storm that never overlapped.                              */
+        (void)__atomic_add_fetch(&r2_tries, tries, __ATOMIC_RELAXED);
+
+        /* Legal parked/finished answers only: OK, its grant ran out (BUDGET)
+         * or the card has nothing left to free (NO_EVICTABLE), or the latch
+         * was held (STATE) - which is THIS latch working. Anything else is
+         * a verdict no door may answer, counted the same way.              */
+        if (rc != VDOG_OK && rc != VDOG_ERR_PRUNER_BUDGET &&
+            rc != VDOG_ERR_PRUNER_NO_EVICTABLE &&
+            rc != VDOG_ERR_PRUNER_STATE) {
+            (void)__atomic_add_fetch(r->illegal, 1u, __ATOMIC_RELAXED);
+            (void)__atomic_store_n(&r2_illegal_rc, rc, __ATOMIC_RELAXED);
+        }
+        (void)__atomic_store_n(&r2_last_head, rp.headroom_bytes,
+                               __ATOMIC_RELAXED);
+        (void)__atomic_store_n(&r2_last_need, rp.need_bytes,
+                               __ATOMIC_RELAXED);
+        (void)__atomic_store_n(&r2_last_state, (int)rp.state,
+                               __ATOMIC_RELAXED);
+        (void)__atomic_store_n(&r2_last_ev, (unsigned)rp.clips_evicted,
+                               __ATOMIC_RELAXED);
+        if (rp.clips_evicted != 0u) {
+            (void)__atomic_add_fetch(r->evicted, (unsigned)rp.clips_evicted,
+                                     __ATOMIC_RELAXED);
+            if (__atomic_load_n(r->granted, __ATOMIC_ACQUIRE) != 0u) {
+                (void)__atomic_store_n(&r2_both_ever, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        if (ffs_find(r->media) == NULL) {
+            (void)__atomic_store_n(r->gone, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+#endif /* !ESP_PLATFORM */
+
+void test_pru_a_pass_and_the_lease_door_never_read_the_pruner_apart(void)
+{
+#ifndef ESP_PLATFORM
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    static unsigned violations;
+    static unsigned illegal;
+    static unsigned granted;
+    static unsigned evicted;
+    static unsigned gone;
+    static char ic[VDOG_SEG_ID_CHARS + 1u];
+    static char media[VDOG_SD_PATH_MAX + 1u];
+    static char cdir[VDOG_SD_PATH_MAX + 1u];
+    r2_door_race_t lr, pr;
+    pthread_t tl, tp;
+    unsigned calls;
+    unsigned i;
+    int rc;
+
+    /* (a) The card CAN be made to delete, and this case can see it. A storm
+     * that never evicted anything would leave the witness in (b) green no
+     * matter what the latch did, so one funded pass is asked to complete a
+     * real deletion first, with no thread in existence.                     */
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    calls = 0u;
+    do {
+        memset(&rp, 0, sizeof(rp));
+        rc = vdog_pruner_run(&p, &rp);
+        calls++;
+    } while (rp.clips_evicted == 0u && calls < 8u);
+    {
+        char am[160];
+
+        snprintf(am, sizeof(am),
+                 "rc=%d calls=%u ev=%u: a funded pass really does delete on "
+                 "this card, and a storm that could evict nothing tested "
+                 "nothing", rc, calls, (unsigned)rp.clips_evicted);
+        TEST_ASSERT_TRUE_MESSAGE(rp.clips_evicted > 0u, am);
+    }
+
+    /* (b) The pair the finding named: vdog_pruner_run() against
+     * vdog_pruner_lease_grant() at its final guard. Six clips, the leased
+     * one the YOUNGEST, so the pass reaches it last and the two doors
+     * overlap over the whole tail of the eviction order. Eviction is
+     * judged by the CARD; a pass whose grant ran out inside the driver
+     * parks with BUDGET, which is the honest answer, so no report figure
+     * is demanded anywhere below.                                           */
+    prune_up(&p, &cat, NULL);
+    for (i = 0u; i < 6u; ++i) {
+        pru_publish(&cat, i, 71ull + (uint64_t)i);
+    }
+    pru_clip_id(ic, 5u);
+    pru_clip_path(media, sizeof(media), ic, "video.mjpg");
+    (void)snprintf(cdir, sizeof(cdir), "%s%s", PUB_CLIPS_PREFIX, ic);
+    {
+        char pm[192];
+
+        snprintf(pm, sizeof(pm),
+                 "the leased clip's payload is on the card at the name this "
+                 "case asks about (%s)", media);
+        TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(media), pm);
+    }
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st); /* figures derived: the lease door may answer now  */
+    /* Short by a byte in the COMPUTED pose, where free is what the card's
+     * own live nodes add up to: that is the only shape in which a delete
+     * moves the volume figure, so the pass stays honest about the identity
+     * instead of calling its own bytes a lie (a fixed posed-free pose makes
+     * the first deletion break the accounting and the pass then answers OK
+     * with nothing to do - which is how this leg first went red). The grant
+     * is the honest per-deletion floor, so one call completes one deletion
+     * and parks: the overlap runs over many calls.                          */
+    pru_model_headroom(&p, PRU_NEED_4KIB - 1ull);
+    p.cfg.stat_budget = VDOG_PRUNER_DELETE_MIN_STATS;
+
+    __atomic_store_n(&violations, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&illegal, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&granted, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&evicted, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gone, 0u, __ATOMIC_RELAXED);
+    r2_illegal_rc = 0;
+    lr.p = pr.p = &p;
+    lr.clip_id = ic;
+    lr.media = pr.media = media;
+    lr.dir = pr.dir = cdir;
+    lr.now_us = 500ull;
+    lr.violations = pr.violations = &violations;
+    lr.illegal = pr.illegal = &illegal;
+    lr.granted = pr.granted = &granted;
+    lr.evicted = pr.evicted = &evicted;
+    lr.gone = pr.gone = &gone;
+    lr.iters = 400u;
+    pr.iters = 400u;
+    r2_tries = 0u;
+
+    /* The lease door starts first and the pass does not begin deleting
+     * until it has answered once: the overlap is a rendezvous, not a
+     * coincidence of scheduling.                                            */
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&tl, NULL, r2_lease_storm, &lr));
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&tp, NULL, r2_pass_storm, &pr));
+    pthread_join(tl, NULL);
+    pthread_join(tp, NULL);
+
+    /* Both halves of non-vacuity, from the workers themselves: a storm that
+     * granted nothing, and a storm in which nothing was ever deleted, could
+     * each report zero violations with the latch doing nothing at all.      */
+    {
+        char nm[256];
+
+        snprintf(nm, sizeof(nm),
+                 "grants=%u evicted=%u gone=%u illegal=%u last_rc=%d "
+                 "ev=%u head=%llu need=%llu state=%d tries=%u",
+                 (unsigned)__atomic_load_n(&granted, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&evicted, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&gone, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&illegal, __ATOMIC_ACQUIRE),
+                 (int)r2_illegal_rc, (unsigned)r2_last_ev,
+                 (unsigned long long)r2_last_head,
+                 (unsigned long long)r2_last_need, (int)r2_last_state,
+                 (unsigned)r2_tries);
+        TEST_ASSERT_TRUE_MESSAGE(
+            __atomic_load_n(&granted, __ATOMIC_ACQUIRE) > 0u, nm);
+        TEST_ASSERT_TRUE_MESSAGE(
+            __atomic_load_n(&evicted, __ATOMIC_ACQUIRE) > 0u, nm);
+        /* And the two facts must have been simultaneously true at some
+         * point: the pass deleted while the lease door was open.            */
+        TEST_ASSERT_TRUE_MESSAGE(
+            __atomic_load_n(&r2_both_ever, __ATOMIC_ACQUIRE) != 0u, nm);
+    }
+    {
+        char vm[192];
+
+        snprintf(vm, sizeof(vm),
+                 "grants=%u evicted=%u gone=%u violations=%u illegal=%u "
+                 "last_rc=%d",
+                 (unsigned)__atomic_load_n(&granted, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&evicted, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&gone, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&violations, __ATOMIC_ACQUIRE),
+                 (unsigned)__atomic_load_n(&illegal, __ATOMIC_ACQUIRE),
+                 (int)r2_illegal_rc);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(
+            0u, __atomic_load_n(&violations, __ATOMIC_ACQUIRE), vm);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(
+            0u, __atomic_load_n(&illegal, __ATOMIC_ACQUIRE), vm);
+    }
+#else
+    /* Build-only target: no threads exist here to race. */
+    TEST_ASSERT_EQUAL_INT(1, 1);
+#endif /* !ESP_PLATFORM */
+}
+
+/* [R1-F6][R2-F6] A stat grant below what ONE deletion really costs is a
+ * livelock configuration - and "what it really costs" is a fact about the
+ * DRIVER, not about the asks this module happens to charge itself. T0's proof
+ * is five pru_stat() asks PLUS the manifest stat vdog_catalog_manifest_probe()
+ * asks on its own, T1's guard asks three more and the post-delete re-look
+ * asks one: TEN, counted here with FFS_calls[FFS_OP_STAT]. Round 1 said
+ * eight (it did not count the probe's stat), this round's first draft said
+ * nine (it did not count the re-look) - the card's own counter settled it,
+ * which is the whole point of counting it here. RE-PINNED, same case. */
 void test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_report_t rp;
+    vdog_pruner_cfg_t cfg;
+    unsigned snap[FFS_OP_COUNT];
+    unsigned asked;
+    uint32_t bad;
+    int rc;
+
+    /* (a) the refused band: everything below ONE honest deletion. */
+    prune_up(&p, &cat, NULL);
+    for (bad = 1u; bad < VDOG_PRUNER_DELETE_MIN_STATS; ++bad) {
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+        cfg.stat_budget = bad;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_INVALID_ARG,
+                                      vdog_pruner_init(&p, seg_sd(), &cat,
+                                                       &cfg),
+                                      "a grant that parks in T1 forever is a "
+                                      "config, not a contract [R2-F6]");
+    }
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+    cfg.stat_budget = VDOG_PRUNER_DELETE_MIN_STATS + 1u; /* [R2-F6]: one
+        * above the MEASURED floor - the floor grew when the manifest-probe
+        * stats became charged, and a pose that hard-codes the old figure
+        * silently tests acceptance of a number the rule now refuses.      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
+
+    /* (b) the accepted floor carries one deletion, and the CALL never asks
+     * the driver for more than the cap it was handed. */
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_model_headroom(&p, PRU_NEED_4KIB - 1ull);
+    /* the floor itself */
+    p.cfg.stat_budget = VDOG_PRUNER_DELETE_MIN_STATS;
+    ffs_counters_snapshot(snap);
+    rc = vdog_pruner_run(&p, &rp);
+    asked = FFS_calls[FFS_OP_STAT] - snap[FFS_OP_STAT];
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
+                                   "the accepted floor completes a deletion");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNER_DELETE_MIN_STATS, asked,
+                                   "the honest floor counted on the driver, "
+                                   "not on a flag this module could fudge "
+                                   "[R2-F6]");
+    /* The single clip the world holds IS gone and the card itself reported
+     * the credit (T4), so the pass that re-measured the volume and derived
+     * need-from-itself owes no further work: OK is the honest verdict. A
+     * BUDGET here would claim a park over work that does not exist - and the
+     * next call would answer the same OK anyway. The park-when-spent law is
+     * pinned where a second candidate genuinely is on the menu
+     * (test_pru_one_stat_grant_covers_the_whole_call) [R2-F6].            */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, "the grant earned the answer");
+    TEST_ASSERT_EQUAL_INT((int)VDOG_PRUNER_IDLE, (int)rp.state);
+}
+
+/* [R2-F6] The grant is the CALL's. Phase B used to hand every candidate a
+ * fresh cfg.stat_budget, so one run() with a cap of nine asked the driver
+ * twice nine - the figure the caller configured was a per-candidate figure
+ * wearing a per-call name. One grant now covers every candidate the pass
+ * asks, and a spent grant parks the pass instead. */
+void test_pru_one_stat_grant_covers_the_whole_call(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_report_t rp;
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char path[VDOG_SD_PATH_MAX + 1u];
+    unsigned snap[FFS_OP_COUNT];
+    unsigned asked;
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    /* Short by BOTH clips' prices plus a byte: the bar cannot be met by one
+     * deletion, so a second candidate is genuinely on the menu. */
+    pru_model_headroom(&p, PRU_NEED_4KIB - (2ull * PRU_CLIP_PRICE) + 1ull);
+    /* ONE deletion's worth, not two */
+    p.cfg.stat_budget = VDOG_PRUNER_DELETE_MIN_STATS;
+    ffs_counters_snapshot(snap);
+    rc = vdog_pruner_run(&p, &rp);
+    asked = FFS_calls[FFS_OP_STAT] - snap[FFS_OP_STAT];
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
+                                   "one grant, one deletion [R2-F6]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNER_DELETE_MIN_STATS, asked,
+                                   "the grant is the call's, not each "
+                                   "candidate's [R2-F6]");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+
+    /* The survivor was only waiting for the grant: with funding the very
+     * next call takes it, so the pin above is about the LEDGER, not about
+     * the candidate having lost its eligibility on the way. */
+    p.cfg.stat_budget = VDOG_PRUNER_DEFAULT_STAT_BUDGET;
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
+                                   "the second clip was only grant-blocked");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+
+    /* (c) The finding's own shape: TWO candidates ASKED inside ONE call. The
+     * oldest carries writer residue, so the pass pays for its whole proof and
+     * T1's three guard asks and is then told the card itself refuses this one
+     * - and the survivor is that same pass's next question. Under the bug the
+     * finding named (a fresh cfg.stat_budget handed to every candidate) the
+     * second candidate is funded from a NEW allowance, so one grant of ten
+     * spends twenty driver stats and frees two clips; under the per-call
+     * lease the survivor parks on the SPENT grant. Pinned by the driver's own
+     * counter and by what actually left the card, never by a report figure. */
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_clip_id(id, 0u);
+    pru_clip_path(path, sizeof(path), id, "video.mjpg.part");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"x", 1u));
+    /* short by BOTH prices plus a byte: one deletion cannot meet the bar, so
+     * the pass reaches for the second candidate                              */
+    pru_model_headroom(&p, PRU_NEED_4KIB - (2ull * PRU_CLIP_PRICE) - 1ull);
+    p.cfg.stat_budget = VDOG_PRUNER_DELETE_MIN_STATS;
+    ffs_counters_snapshot(snap);
+    rc = vdog_pruner_run(&p, &rp);
+    asked = FFS_calls[FFS_OP_STAT] - snap[FFS_OP_STAT];
+    {
+        char cm[256];
+
+        snprintf(cm, sizeof(cm),
+                 "rc=%d asked=%u ev=%u ps=%u sc=%u reg=%u head=%llu "
+                 "need=%llu state=%d",
+                 rc, asked, (unsigned)rp.clips_evicted,
+                 (unsigned)rp.protected_skips,
+                 (unsigned)rp.stale_candidates, (unsigned)p.register_live,
+                 (unsigned long long)rp.headroom_bytes,
+                 (unsigned long long)rp.need_bytes, (int)rp.state);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.protected_skips, cm);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, rp.clips_evicted, cm);
+        TEST_ASSERT_TRUE_MESSAGE(
+            asked <= (unsigned)VDOG_PRUNER_DELETE_MIN_STATS, cm);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc, cm);
+    }
+
+    /* and it was only ever grant-blocked: funded, the very next call frees
+     * it - which is what keeps the pin above from being "nothing works".   */
+    p.cfg.stat_budget = VDOG_PRUNER_DEFAULT_STAT_BUDGET;
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
+                                   "the survivor was grant-blocked, not "
+                                   "ineligible [R2-F6]");
+    pru_clip_id(id, 1u);
+    pru_clip_path(path, sizeof(path), id, "video.mjpg");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path), "and it really left the card");
+}
+
+#ifndef ESP_PLATFORM /* host-only: these exist for the threaded [R2-F3]/[R2-F4]
+                      * witnesses; the embedded app is build-only [M6], so an
+                      * unreferenced static here would break -Werror.        */
+static volatile unsigned r2_witness; /* 1 = the pass really completed       */
+static volatile int r2_pass_rc; /* the worker pass's verdict, measured      */
+static volatile unsigned r2_stats_seen; /* driver stats that pass paid      */
+static volatile unsigned r2_diag_bits; /* instance state at pass exit       */
+static pthread_t r2_worker_th; /* the worker's own id, set by the worker    */
+
+static unsigned r2_is_worker(void)
+{
+    return pthread_equal(pthread_self(), r2_worker_th) ? 1u : 0u;
+}
+
+static void *r2_run_worker(void *arg)
+{
+    vdog_pruner_t *p = (vdog_pruner_t *)arg;
+    vdog_pruner_report_t rp;
+    int rc;
+
+    r2_worker_th = pthread_self();
+    {
+        const unsigned before = FFS_calls[FFS_OP_STAT];
+        rc = vdog_pruner_run(p, &rp);
+        __atomic_store_n(&r2_stats_seen,
+                         FFS_calls[FFS_OP_STAT] - before, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&r2_diag_bits,
+                     (p->register_live > 0u ? 1u : 0u) |
+                         (p->scan_complete != 0u ? 2u : 0u) |
+                         (p->accounting_valid != 0u ? 4u : 0u) |
+                         (p->protection_walk_complete != 0u ? 8u : 0u) |
+                         (p->protection_dirty != 0u ? 16u : 0u) |
+                         (p->headroom_bytes < p->need_bytes ? 32u : 0u) |
+                         (p->pass_open != 0u ? 64u : 0u) |
+                         (rp.resumed != 0u ? 128u : 0u),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_pass_rc, rc, __ATOMIC_RELEASE);
+    if (rc == VDOG_OK || rc == VDOG_ERR_PRUNER_BUDGET) {
+        __atomic_store_n(&r2_witness, 1u, __ATOMIC_RELEASE);
+    }
+    (void)rc;
+    return NULL;
+}
+
+static void r2_gate_open(void)
+{
+    __atomic_store_n(&FFS_stat_gate_arm, 0u, __ATOMIC_RELEASE);
+}
+#endif /* !ESP_PLATFORM */
+
+/* [R2-F1] A §5.4 REFRESH must never hand a door a partial cache. Round 1
+ * cleared the protection map when a dirty re-read began, so for the length of
+ * the walk protected_bytes was an UNDER-estimate - and the pin door judged its
+ * ceiling against it. Two events at the ceiling here; the listing grant only
+ * carries ONE name per call, and a third claim arrives while the refresh is
+ * parked. If the refresh empties the map, the third claim reads a total that
+ * is missing the record the walk has not reached, commits, and the card ends
+ * up holding three clips under a ceiling of two: the clip that tipped it over
+ * is one whose record the refresh never read, so the pass is free to delete
+ * footage the card still says is protected.                                 */
+void test_pru_a_refresh_folded_into_a_parked_walk_keeps_the_quota(void)
 {
     vdog_pruner_t p;
     vdog_catalog_t cat;
     vdog_pruner_status_t st;
     vdog_pruner_report_t rp;
-    vdog_pruner_cfg_t cfg;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char b[VDOG_SEG_ID_CHARS + 1u];
+    char c[VDOG_SEG_ID_CHARS + 1u];
+    uint8_t is_prot = 9u;
+    uint64_t prot = 999ull;
+    uint64_t ceiling = 2ull * PRU_CLIP_PRICE;
     int rc;
 
-    /* (a) accepted boundary: the minimum carries one T0 (5 stats) + T1 (3
-     * stats) and a deletion lands. */
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
-    cfg.stat_budget = 8u;
-    pru_up_cfg(&p, &cat, 8u, &cfg);
+    prune_up(&p, &cat, NULL);
     pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_publish(&cat, 2u, 73ull);
+    pru_clip_id(a, 0u);
+    pru_clip_id(b, 1u);
+    pru_clip_id(c, 2u);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - (2ull * PRU_CLIP_PRICE));
+    pru_eval_ok(&p, &st);
+    p.cfg.protected_max_bytes = ceiling;
+    p.applied_protected_limit_bytes = ceiling;
+
+    one[0] = a;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    ASSERT_U64(PRU_CLIP_PRICE, prot);
+    one[0] = b;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_B, one, 1u,
+                                                   &prot));
+    ASSERT_U64(2ull * PRU_CLIP_PRICE, prot);
+
+    /* (a) the refresh is owed and one call cannot pay for the listing: the
+     * walk folds a name and parks with its handle open. */
+    p.cfg.dir_entry_budget = 1u; /* one driver entry per call                 */
+    rc = vdog_pruner_eval(&p, &st);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "the refresh really parks mid-listing");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, st.protection_walk_complete,
+                                    "and has answered nothing yet [M3]");
+
+    /* (b) THE WINDOW THE FINDING LIVED IN. protected_bytes is still BOTH
+     * records: a refresh folds into the map it holds and lets go of a record
+     * only at EOF, once the listing has proved it gone. So the figure a door
+     * judges the ceiling against is an OVER-estimate that only ever refuses
+     * too much - never an under-estimate that deletes a pinned clip. The
+     * third claim is refused, and the ledger stays inside its ceiling.     */
+    one[0] = c;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_QUOTA,
+                                  vdog_pruner_pin(&p, "cafe0000-0000-4000-8000"
+                                                     "-000000000003",
+                                                  one, 1u, &prot),
+                                  "a clip stays pinned behind a refresh that "
+                                  "has not finished [R2-F1]");
+    /* and nothing is evicted while that walk is owed [M3] */
+    rc = vdog_pruner_run(&p, &rp);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, rp.clips_evicted,
+                                   "nothing is deleted on an unproven map");
+
+    /* (c) the walk COMPLETES: the two records the listing named keep their
+     * exact figures, and the third clip is evictable - because no record on
+     * this card names it. A refresh that dropped claims it had never seen
+     * would leave this clip protected forever, and one that kept claims the
+     * card no longer holds would leave it evictable while pinned.          */
+    p.cfg.dir_entry_budget = 64u;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - (2ull * PRU_CLIP_PRICE));
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, st.protection_walk_complete,
+                                    "the refresh reached its EOF");
+    ASSERT_U64_M(2ull * PRU_CLIP_PRICE, st.protected_bytes,
+                 "both records survived the refresh, no more [R2-F1]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(&p, c, &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, is_prot,
+                                   "a clip no record names is evictable once "
+                                   "the walk has answered [T-6]");
+}
+
+/* [R2-F1] The other half of the refresh: a record the listing does NOT name
+ * has to leave the books, exactly and by its own figures. The card is the
+ * authority for what is protected, so a claim whose record is gone protects
+ * nothing - and a clip no record names that stays protected is a clip nobody
+ * can ever evict, on a card that is filling up. The drop happens at the
+ * listing's EOF (never at its start, which is what made round 1's refresh an
+ * under-estimate), and the figure that leaves is the figure that record's own
+ * fold brought [T-6], so a shared clip priced once leaves once.             */
+void test_pru_a_record_the_card_no_longer_holds_stops_protecting(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char b[VDOG_SEG_ID_CHARS + 1u];
+    char rec[VDOG_SD_PATH_MAX + 1u];
+    uint8_t is_prot = 9u;
+    uint64_t prot = 999ull;
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_clip_id(a, 0u);
+    pru_clip_id(b, 1u);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
     pru_eval_ok(&p, &st);
-    rc = vdog_pruner_run(&p, &rp);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, rp.clips_evicted,
-                                   "the accepted floor completes a deletion");
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc); /* re-looks, no lies */
 
-    /* (b) refused floor: 5, 6 and 7 are livelock configurations [R1-F6]. */
-    pru_up(&p, &cat); /* clean instance to init against                     */
-    cfg.stat_budget = 5u;
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
-                          vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
-    cfg.stat_budget = 6u;
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
-                          vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
-    cfg.stat_budget = 7u;
-    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_INVALID_ARG,
-                                  vdog_pruner_init(&p, seg_sd(), &cat, &cfg),
-                                  "a grant that parks in T1 forever is a "
-                                  "config, not a contract [R1-F6]");
-    cfg.stat_budget = 8u;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                          vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
+    one[0] = a;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    ASSERT_U64(PRU_CLIP_PRICE, prot);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(&p, a, &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, is_prot, "the record protects its clip");
+
+    /* the record goes away on the CARD (another instance's release, a card-
+     * side loss): nothing this instance did touches its own cache. */
+    pru_pin_path(rec, sizeof(rec), PRU_EVENT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(seg_sd(), rec));
+
+    /* this instance's own next write owes a re-read; that refresh is where
+     * the listing's answer replaces the cache. */
+    one[0] = b;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_B, one, 1u,
+                                                   &prot));
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, st.protection_walk_complete,
+                                    "the refresh answered for the whole tree");
+    ASSERT_U64_M(PRU_CLIP_PRICE, st.protected_bytes,
+                 "only the record the listing named is still protected "
+                 "[R2-F1]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(&p, a, &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, is_prot,
+                                   "a clip no record names is evictable, not "
+                                   "held on a dead record's word [R2-F1]");
+    rc = vdog_pruner_admit_segment(&p, &is_prot);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+}
+
+/* [R2-F2] scan_overflow is the fact that lets a pass advance past an answered
+ * batch instead of calling it a verdict [B4][T-13]. Round 1 marked it when a
+ * proven candidate STOOD BEHIND the oldest-K set and never entered; the other
+ * half of the same fact went unmarked - a candidate already IN the register
+ * being DISPLACED out of it by an older arrival. Pose the rows out of order:
+ * the clean clip is the newest and is read FIRST, so it enters; then eight
+ * older ones carrying writer residue arrive, and the oldest-K set keeps them
+ * and throws the clean one out. The walk saw it, proved it, priced it and
+ * lost it - and then reports a scan that held everything, so eight card-
+ * refused candidates become the whole card and a device with one genuinely
+ * evictable clip is declared FULL. Marking the displacement is what makes
+ * the next scan free to find the clip the register could not hold.          */
+void test_pru_a_displaced_candidate_is_not_the_whole_card(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char path[VDOG_SD_PATH_MAX + 1u];
+    uint32_t evicted = 0u;
+    unsigned i;
+    int calls = 0;
+    int rc;
+
+    prune_up(&p, &cat, NULL); /* the register is the frozen oldest-K        */
+    pru_publish(&cat, 0u, 79ull); /* the CLEAN clip: newest, read FIRST     */
+    for (i = 0u; i < VDOG_PRUNER_REGISTER_K; ++i) {
+        pru_publish(&cat, 1u + i, 71ull + (uint64_t)i); /* eight older      */
+    }
+    for (i = 0u; i < VDOG_PRUNER_REGISTER_K; ++i) { /* all eight answered   */
+        pru_clip_id(id, 1u + i);
+        pru_clip_path(path, sizeof(path), id, "video.mjpg.part");
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)"x",
+                                                1u));
+    }
+    pru_model_headroom(&p, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, p.scan_overflow,
+                                   "a register that DISPLACED a proven clip "
+                                   "walled, exactly like one it could not "
+                                   "enter [R2-F2]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)VDOG_PRUNER_REGISTER_K,
+                                   p.register_live,
+                                   "the register holds the eight answered "
+                                   "candidates - not the clean clip");
+
+    /* Eight card-refused candidates are not a verdict while the register has
+     * THROWN AWAY a clip it proved: the pass goes and looks again, and the
+     * displaced clip - behind the answered batch on the journal - becomes
+     * evictable. Under the unmarked displacement this loop ends with nothing
+     * evicted and a FULL verdict that the card never agreed to.             */
+    do {
+        rc = vdog_pruner_run(&p, &rp);
+        evicted += rp.clips_evicted;
+        calls++;
+    } while (rc == VDOG_ERR_PRUNER_BUDGET && calls < 6);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, evicted,
+                                   "the clip the register DISPLACED becomes "
+                                   "evictable [R2-F2]");
+    pru_clip_id(id, 0u);
+    pru_clip_path(path, sizeof(path), id, "video.mjpg");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "and it really left the card [R2-F2]");
+    TEST_ASSERT_TRUE_MESSAGE(rc == VDOG_OK ||
+                             rc == VDOG_ERR_PRUNER_BUDGET ||
+                             rc == VDOG_ERR_PRUNER_NO_EVICTABLE,
+                             "a legal verdict, with the eviction earned");
+}
+
+/* [R2-F3] The writer's door was the ONE face that did not ask the section
+ * latch: it wrote have_active / active_clip_id while a pass held the instance
+ * - and that pass prices active.json and the two .part files at the END of
+ * its walk, from those very fields, before it publishes accounting_valid. A
+ * boot that began a clip mid-pass therefore certified accounting that had
+ * never priced the writer's own clip, and the pass could put that clip in the
+ * candidate register, because candidacy is judged from the same two fields.
+ * set_active is the ratified void interface, so the request is not dropped:
+ * it is remembered and applied by the next door under its own latch, and no
+ * door can observe a state with the writer's newest clip unaccounted for.  */
+void test_pru_set_active_does_not_write_through_a_running_pass(void)
+{
+#ifndef ESP_PLATFORM
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    uint8_t is_prot_a = 9u;
+    uint8_t is_prot_b = 9u;
+    int rc_prot_a;
+    int rc_prot_b;
+    int rc_admit;
+    unsigned spin;
+    char wid[VDOG_SEG_ID_CHARS + 1u]; /* the writer's mid-fill clip         */
+    pthread_t th;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(wid, 7u); /* a name of the SAME family the writer itself
+                           * publishes: vdog_catalog_id_ok is the gate every
+                           * set_active/protected name must pass, and a
+                           * hand-typed "6666..." UUID that the segment
+                           * grammar never emits is silently refused - a
+                           * refused name made this whole [R2-F3] pose
+                           * assert about a clip that was never asked for. */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    /* short by a byte now: the worker's pass MUST go looking for a clip to
+     * free, which is where the driver stat the gate is waiting on lives.
+     * (A pass that found the card roomy would return before ever asking.)  */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    FFS_stat_gate_is_target = r2_is_worker;
+    __atomic_store_n(&FFS_stat_gate_arm, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&FFS_stat_gate_hit, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_witness, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_pass_rc, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_stats_seen, 0u, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&th, NULL,
+                                           r2_run_worker, &p));
+    for (spin = 0u; spin < 200000000u; spin++) {
+        if (__atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+    }
+    /* Everything below runs while the pass is PROVABLY inside the driver.
+     * Nothing asserts here: a failed assert longjmps out of the case, and a
+     * thread parked on the gate would then hang the whole suite at join.
+     * Verdicts are recorded and judged only once the gate is open and the
+     * worker is back.                                                        */
+    vdog_pruner_set_active(&p, wid, 7ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, vdog_catalog_id_ok(wid),
+                                  "the writer's name is one this module may "
+                                  "trust at all (a refused name is silently "
+                                  "no set_active [R2-F3])");
+    rc_prot_a = vdog_pruner_protected(&p, wid, &is_prot_a);
+
+    r2_gate_open();
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
+
+    /* The parked pass answers a legal verdict (its grant ran out inside the
+     * driver: BUDGET is the honest parked answer, OK the finished one), and
+     * once the gate released it the candidate it was working on is GONE -
+     * whichever of the released pass or this follow-up run earned it. The
+     * card is the witness, never a report figure.                           */
+    TEST_ASSERT_TRUE_MESSAGE(r2_pass_rc == VDOG_OK ||
+                             r2_pass_rc == VDOG_ERR_PRUNER_BUDGET,
+                             "the parked pass answers BUDGET or OK");
+    {
+        vdog_pruner_report_t rp2;
+        char id0[VDOG_SEG_ID_CHARS + 1u];
+        char media[VDOG_SD_PATH_MAX + 1u];
+        const int rc2 = vdog_pruner_run(&p, &rp2);
+
+        TEST_ASSERT_TRUE_MESSAGE(rc2 == VDOG_OK ||
+                                 rc2 == VDOG_ERR_PRUNER_BUDGET ||
+                                 rc2 == VDOG_ERR_PRUNER_NO_EVICTABLE,
+                                 "a legal verdict after the release");
+        pru_clip_id(id0, 0u);
+        pru_clip_path(media, sizeof(media), id0, "video.mjpg");
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(media),
+                                 "the clip the parked pass was working on "
+                                 "left the card once the gate opened");
+    }
+    {
+        char hm[160];
+        snprintf(hm, sizeof(hm),
+                 "the pass really reached the driver (bits=%u stat=%u rc=%d)",
+                 __atomic_load_n(&r2_diag_bits, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&r2_stats_seen, __ATOMIC_ACQUIRE),
+                 (int)__atomic_load_n(&r2_pass_rc, __ATOMIC_ACQUIRE));
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                       __atomic_load_n(&FFS_stat_gate_hit,
+                                                       __ATOMIC_ACQUIRE), hm);
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r2_witness,
+                                   "the pass really ran while the request was "
+                                   "held back [R2-F3]");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc_prot_a);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, is_prot_a,
+                                   "the writer's clip is not in the books "
+                                   "while a pass is pricing the last one "
+                                   "[R2-F3]");
+
+    /* and nothing is lost: the next door applies it under its own latch */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    rc_prot_b = vdog_pruner_protected(&p, wid, &is_prot_b);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc_prot_b);
+    {
+        char am[192];
+        snprintf(am, sizeof(am),
+                 "the held request landed with the next door [R2-F3] "
+                 "(have=%u act=%.40s ask=%.40s)",
+                 (unsigned)p.have_active, p.active_clip_id, wid);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, is_prot_b, am);
+    }
+    rc_admit = vdog_pruner_admit_segment(&p, &is_prot_b);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc_admit);
+#else
+    TEST_ASSERT_EQUAL_INT(1, 1);
+#endif /* !ESP_PLATFORM */
+}
+
+/* [R1-F5][R2-F4] The re-entrancy latch has to BE the gate, and the measurement
+ * of it has to be one. Round 1's case started a pass on a thread and asked the
+ * doors "while it ran" - but the pass finished in nanoseconds, so the STATE
+ * refusals it asserted had no witness and the case could not fail. Here the
+ * pass is STOPPED INSIDE the driver: the first stat of its walk does not
+ * return until this thread opens the gate, so every probe below provably
+ * happens while the latch is held. Round 1's lease doors did not take the
+ * latch at all, so they folded their caches and moved the books under a pass
+ * that was pricing the very clips they touched.                             */
+void test_pru_the_doors_refuse_while_a_pass_is_inside_the_driver(void)
+{
+#ifndef ESP_PLATFORM
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_lease_t lease;
+    const char *one[1];
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t prot = 999ull;
+    unsigned pins_at_probe;
+    unsigned lease_used_at_probe;
+    unsigned active_at_probe;
+    unsigned spin;
+    int rc_grant;
+    int rc_check;
+    int rc_pin;
+    int rc_unpin;
+    pthread_t th;
+
+    memset(&lease, 0, sizeof(lease));
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    one[0] = id;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    /* the pass must be hunting for something to free, or it never asks the
+     * card and the gate below would wait on a pass that never came          */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+
+    FFS_stat_gate_is_target = r2_is_worker;
+    __atomic_store_n(&FFS_stat_gate_arm, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&FFS_stat_gate_hit, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_witness, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_pass_rc, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_stats_seen, 0u, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&th, NULL,
+                                           r2_run_worker, &p));
+    for (spin = 0u; spin < 200000000u; spin++) {
+        if (__atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+    }
+    /* Probe, never assert, while the worker sits inside the driver: see the
+     * [R2-F3] case for why (a longjmp past the join would hang the suite). */
+    rc_grant = vdog_pruner_lease_grant(&p, id, 60u, 500ull, &lease);
+    rc_check = vdog_pruner_lease_check(&p, lease, 500ull);
+    rc_pin = vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u, &prot);
+    rc_unpin = vdog_pruner_unpin(&p, PRU_EVENT_A, &prot);
+    pins_at_probe = p.pins_loaded;
+    lease_used_at_probe = p.lease[0].used;
+    active_at_probe = p.have_active;
+
+    r2_gate_open();
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
+
+    /* The parked pass answers a legal verdict (its grant ran out inside the
+     * driver: BUDGET is the honest parked answer, OK the finished one), and
+     * once the gate released it the candidate it was working on is GONE -
+     * whichever of the released pass or this follow-up run earned it. The
+     * card is the witness, never a report figure.                           */
+    TEST_ASSERT_TRUE_MESSAGE(r2_pass_rc == VDOG_OK ||
+                             r2_pass_rc == VDOG_ERR_PRUNER_BUDGET,
+                             "the parked pass answers BUDGET or OK");
+    {
+        vdog_pruner_report_t rp2;
+        char id0[VDOG_SEG_ID_CHARS + 1u];
+        char media[VDOG_SD_PATH_MAX + 1u];
+        const int rc2 = vdog_pruner_run(&p, &rp2);
+
+        TEST_ASSERT_TRUE_MESSAGE(rc2 == VDOG_OK ||
+                                 rc2 == VDOG_ERR_PRUNER_BUDGET ||
+                                 rc2 == VDOG_ERR_PRUNER_NO_EVICTABLE,
+                                 "a legal verdict after the release");
+        pru_clip_id(id0, 0u);
+        pru_clip_path(media, sizeof(media), id0, "video.mjpg");
+        TEST_ASSERT_NULL_MESSAGE(ffs_find(media),
+                                 "the clip the parked pass was working on "
+                                 "left the card once the gate opened");
+    }
+    {
+        char hm[160];
+        snprintf(hm, sizeof(hm),
+                 "the pass really reached the driver (bits=%u stat=%u rc=%d)",
+                 __atomic_load_n(&r2_diag_bits, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&r2_stats_seen, __ATOMIC_ACQUIRE),
+                 (int)__atomic_load_n(&r2_pass_rc, __ATOMIC_ACQUIRE));
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                       __atomic_load_n(&FFS_stat_gate_hit,
+                                                       __ATOMIC_ACQUIRE), hm);
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, r2_witness,
+                                   "the pass really ran while every door was "
+                                   "refused [R2-F4]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc_grant,
+                                  "a lease may not be granted while a pass "
+                                  "holds the instance [R1-F5]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc_check,
+                                  "and not even CHECKED: answering from the "
+                                  "map an authoritative pass is consulting is "
+                                  "not a read-only act [R2-F4]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc_pin,
+                                  "pin asks the latch too [R1-F5]");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_STATE, rc_unpin);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, lease_used_at_probe,
+                                   "no lease slipped in behind the pass");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, pins_at_probe,
+                                   "no claim folded in behind the pass");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, active_at_probe,
+                                   "no active id was written behind it");
+
+    /* and the very same doors answer the moment the pass is out: the refusals
+     * are the latch, not a broken door. (The card is roomy again: the pass
+     * may have taken the clip, and a FULL card would refuse the lease for a
+     * different, honest reason - this leg is about the latch.)              */
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    /* The pass really did its job - clip 0 left the card (the card-truth pin
+     * above is the witness) - so this leg leases a clip the driver still
+     * vouches for. A lease of a pruned clip is GONE, and that answer is
+     * true but not what this leg is about.                                  */
+    pru_publish(&cat, 1u, 72ull);
+    pru_clip_id(id, 1u);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_grant(&p, id, 60u,
+                                                           500ull, &lease));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_pruner_lease_check(&p, lease, 500ull),
+                                  "the door answers now the latch is free");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_release(&p, lease));
+#else
+    TEST_ASSERT_EQUAL_INT(1, 1);
+#endif /* !ESP_PLATFORM */
+}
+
+/* [R2-F7] The residue sweep DELETES files, and the driver refuses to remove
+ * one under a directory this instance still has open for enumeration (the 1.7
+ * live-ancestor rule), so the sweep goes with the listing DOWN. Round 1
+ * (void)-ed the close's answer: a card that would not release the listing
+ * still let the sweep delete - the walk reported residue it had not taken,
+ * and the handle stayed open in the driver's ledger for the rest of the
+ * mount, where every later remove under that directory is the driver's to
+ * refuse. The close's verdict is part of the sweep now.                     */
+void test_pru_evicting_a_file_the_card_denies_refuses_the_eviction(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_report_t rp;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char json[VDOG_SD_PATH_MAX + 1u];
+    char tmp[VDOG_SD_PATH_MAX + 1u];
+    uint64_t prot = 999ull;
+    size_t jl;
+    unsigned snap[FFS_OP_COUNT];
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    {
+        char pm[128];
+        snprintf(pm, sizeof(pm),
+                 "the driver starts this case with nothing open (dirs=%u "
+                 "state=%d)",
+                 (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                 (int)vdog_sd_state(seg_sd()));
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
+                                       pm);
+    }
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(a, 0u);
+    one[0] = a;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st); /* the §5.4 walk ran: new claims are admissible
+                           * [F2] - a pin before the first completed walk is
+                           * a claim about a tree nobody has read            */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    /* our own interrupted write: <digest>.json.tmp beside the record */
+    pru_pin_path(json, sizeof(json), PRU_EVENT_A);
+    jl = strlen(json);
+    TEST_ASSERT_TRUE_MESSAGE(jl > 5u, "a record path carries its suffix");
+    memcpy(tmp, json, jl - 5u);
+    memcpy(tmp + (jl - 5u), ".json.tmp", 10u);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(tmp, (const uint8_t *)"{}", 2u));
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(tmp), "the residue is on the card");
+
+    /* the sweep's listing never comes down */
+    FFS_fail_from[FFS_OP_DIR_CLOSE] = 1;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = -1;
+    ffs_counters_snapshot(snap);
+    rc = vdog_pruner_run(&p, &rp);
+    FFS_fail_from[FFS_OP_DIR_CLOSE] = 0;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   FFS_calls[FFS_OP_REMOVE] -
+                                       snap[FFS_OP_REMOVE],
+                                   "the module never asked the card to delete "
+                                   "under a listing it still held: the close "
+                                   "is checked BEFORE any remove [R2-F7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, p.pins_refused,
+                                   "and the refused close is recorded, not "
+                                   "swallowed [R2-F7]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CARD, rc,
+                                  "a sweep whose listing the card will not "
+                                  "release deletes nothing [R2-F7]");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(tmp),
+                                 "the residue is STILL on the card");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, rp.clips_evicted,
+                                   "and no eviction was signed for it");
+    FFS_fail_from[FFS_OP_DIR_CLOSE] = 0;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = 0;
+    /* [R2-F7] And the flag tells the truth: a close the card refused buys the
+     * module no amnesia. The listing is still THIS instance's to put down, so
+     * the next door re-asks the card instead of proceeding over a handle it
+     * never released - which is what makes the [R2-lifecycle] re-init face
+     * (it closes the parked listing and REFUSES while the card keeps it) the
+     * same rule seen from the other side.                                    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, p.pin_dir_open,
+                                   "a refused close does not buy amnesia: the "
+                                   "listing is still this instance's to answer "
+                                   "for [R2-F7]");
+    /* The card left, so the handle is moot - and putting it down is still an
+     * ANSWERED act: card_removed closes the parked listing and clears the
+     * flag only when the card released it. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_card_removed(&p));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p.pin_dir_open,
+                                   "the instance no longer claims a listing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
+                                   "and the driver's own ledger is back to "
+                                   "zero");
+    /* The leg this case CANNOT pose, disclosed rather than faked: with the
+     * handle released, "ask the sweep again and the residue goes" is not
+     * measurable on this card, because vdog_sd_dir_close() frees the core's
+     * slot even when the driver refuses the close (firmware/core/vdog_sd.c,
+     * "The slot ALWAYS frees"), so the driver keeps a handle nobody can close
+     * again and its live-ancestor rule denies every later remove under that
+     * directory for the rest of the mount. Disclosed to the Lead. The claim
+     * that the sweep DOES complete when the close answers belongs to
+     * test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real, which
+     * measures it on a card that answered every close.                      */
+}
+
+/* [R2-lifecycle] A pass that parked its listing inside the §5.4 walk owns a
+ * driver handle. Zeroing the instance does NOT close it: the driver keeps the
+ * open dir for the rest of the mount, and its live-ancestor rule then refuses
+ * every remove under <root>/protection/events/ - a leak the NEW instance can
+ * never reach, because it never opened the handle and so cannot name it.
+ * Re-initialising therefore puts the listing down first.                     */
+void test_pru_re_initialising_a_pruner_with_a_parked_walk_releases_it(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t prot = 999ull;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    one[0] = id;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    ASSERT_U64(PRU_CLIP_PRICE, prot);
+
+    /* park the refresh mid-listing: one driver entry per call */
+    p.cfg.dir_entry_budget = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, vdog_pruner_eval(&p, &st));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, p.pin_dir_open,
+                                   "the walk really parked a handle");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, vdog_sd_dir_open_count(seg_sd()),
+                                   "and the DRIVER agrees it is open - the "
+                                   "fact memset() would have orphaned");
+
+    /* [L1] cfg may not be NULL (the budgets are the caller's policy, never a
+     * defaulting guess), so a re-init hands back the policy this instance has
+     * been running - the parked listing is what the case is about, not the
+     * numbers. */
+    {
+        vdog_pruner_cfg_t cfg = p.cfg;
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_pruner_init(&p, seg_sd(), &cat, &cfg));
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p.pin_dir_open,
+                                   "the re-init put the listing down [R2-F7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
+                                   "in the DRIVER's ledger too, not just in "
+                                   "the instance's flag");
+    ASSERT_U64(0ull, p.protected_bytes); /* clean, not a belief               */
+
+    /* and the same instance reads the card honestly again: had the handle
+     * survived, the driver's own ancestor rule would poison every later
+     * remove under the events directory for the rest of the mount.         */
+    p.cfg.dir_entry_budget = 64u;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    ASSERT_U64_M(PRU_CLIP_PRICE, st.protected_bytes,
+                 "the record is back, read from the card");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p.pin_dir_open,
+                                   "and no handle is left behind");
+}
+
+/* [R2-F9] Round-2 finding 8: the journal scanner has three ways to stop -
+ * its grant ran out, it reached the end, and the DRIVER refused it - and only
+ * the first is a pause. The line-count walk used to launder a refused close
+ * into "parked, call again", and eval() fell through every other scan error
+ * into the same BUDGET verdict at its tail: a card that refuses a seek, a
+ * read or a close then looked like transient progress, the writer kept
+ * retrying a refusal that never ends, and the FULL/pin/lease doors never saw
+ * the fact. Posed BOTH ways, because a case that expects only one answer
+ * cannot tell a verdict from a pause: (a) the same walk with its line grant
+ * spent answers BUDGET - that is the pause shape, and this leg is what keeps
+ * (b) from being vacuous; (b) the same walk with the driver refusing the read
+ * answers the driver's verdict, and the accounting claim goes with it.      */
+void test_pru_a_scanner_io_failure_is_a_verdict_not_a_pause(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+
+    /* (a) the honest pause: one line per call cannot finish the journal, and
+     * the answer is "progress made, call again". No driver is refused here,
+     * so this is the shape a real budget breach wears.                      */
+    p.cfg.scan_lines_budget = 1u;
+    (void)vdog_pruner_set_active(&p, NULL, 9ull); /* a public re-scan ask    */
+    rc = vdog_pruner_eval(&p, &st);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "a walk whose GRANT ran out really is a "
+                                  "pause: the contrast that keeps (b) honest");
+
+    /* (b) the same walk with the card refusing the read: a fact about the
+     * card, and it travels unchanged.                                       */
+    p.cfg.scan_lines_budget = VDOG_PRUNER_DEFAULT_SCAN_LINES; /* the default */
+    (void)vdog_pruner_set_active(&p, NULL, 10ull);
+    FFS_fail_from[FFS_OP_READ] = 1u;
+    FFS_fail_rc[FFS_OP_READ] = -1;
+    rc = vdog_pruner_eval(&p, &st);
+    FFS_fail_from[FFS_OP_READ] = 0;
+    FFS_fail_rc[FFS_OP_READ] = 0;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_DRIVER, rc,
+                                  "a scan the driver refused answers with the "
+                                  "driver's verdict, never with the shape of "
+                                  "progress [R2-F9]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, st.accounting_valid,
+                                   "and no accounting figure survives a read "
+                                   "nobody answered for [R2-F9]");
 }
 
 /* [R1-F7] The walk sweeps its OWN residue (<digest>.json.tmp from an

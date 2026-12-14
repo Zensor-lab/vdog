@@ -107,6 +107,15 @@ extern "C" {
 #define VDOG_PRUNER_DEFAULT_MAX_DELETIONS 4u
 #define VDOG_PRUNER_DEFAULT_SCAN_LINES    64u
 #define VDOG_PRUNER_DEFAULT_STAT_BUDGET   256u
+
+/* [R1-F6][R2-F6] The smallest per-CALL stat grant in which ONE deletion can
+ * complete, counted on the DRIVER (FFS_calls[FFS_OP_STAT] in the regression
+ * case): T0's proof, the manifest probe's own stat, T1's three guards and
+ * the post-delete re-look. vdog_pruner_init REFUSES a cfg.stat_budget below
+ * this: a caller that cannot fund the smallest act it is asking for has a
+ * configuration bug, not a budget, and a grant that parks in T1 forces the
+ * next call to re-pay T0 for the same candidate forever.                    */
+#define VDOG_PRUNER_DELETE_MIN_STATS      10u
 #define VDOG_PRUNER_DEFAULT_DIR_ENTRIES   256u
 
 /* The pin cache (§5.4): a fixed-capacity array, NOT an unbounded map. The
@@ -168,6 +177,14 @@ typedef struct {
     uint32_t gen;
     char     digest[VDOG_PRUNER_DIGEST_CHARS + 1u];
     uint32_t n_clips;
+    /* [R2-F1] which pclip[] entries THIS record paid for, by slot index. A
+     * refresh sweep must be able to let go of a record the card no longer
+     * holds WITHOUT re-reading it (its bytes may be gone), and the exact
+     * figure to give back is the one this record brought - the same [T-6]
+     * rule unpin follows. A slot cannot be reused under a live bit: a clip
+     * leaves the map only at refcount 0, and this record's bit is what keeps
+     * that refcount above zero.                                              */
+    uint32_t clip_bits;
 } vdog_pruner_pin_ev_t;
 
 typedef struct {
@@ -305,17 +322,30 @@ typedef struct {
     uint64_t active_generation;
     uint64_t active_clip_bytes;
     uint8_t  have_active;
+    /* [R2-F3] set_active is the ratified void door, so a request that arrives
+     * while a pass holds the section can neither be dropped nor written
+     * through it: it is remembered here and applied by the next door that
+     * takes the latch (pru_enter applies it before that section reads
+     * anything). Every door applies it at its own entry, so no caller can
+     * observe a status, a marked page, an admission or a pass while the
+     * writer's newest clip is unaccounted for. id[0] == '\0' means the
+     * request was "no active clip".                                          */
+    uint8_t  pending_active_set;
+    char     pending_active_id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t pending_active_gen;
 
     /* Phase A state: the resumable walk plus the bounded oldest-K register */
     uint64_t scan_offset;
     uint8_t  scan_complete;
     uint8_t  pass_open;      /* 1 while a pass is accumulating its buckets   */
-    uint8_t  scan_overflow;  /* the last COMPLETED walk walled its oldest-K
-                              * register: a proven candidate stood BEHIND the
-                              * K set. It is what separates "the register
+    uint8_t  scan_overflow;  /* the last COMPLETED walk could not HOLD what
+                              * it proved: a proven candidate stood BEHIND the
+                              * oldest-K set [R1-F4], or an incumbent was
+                              * DISPLACED out of it by an older arrival
+                              * [R2-F2]. It is what separates "the register
                               * happened to be full of answered entries" from
                               * an honest FULL when a pass advances past an
-                              * answered batch [R1-F4].                      */
+                              * answered batch [B4][T-13].                    */
     uint32_t scanned_lines;
     uint32_t register_next;  /* next eviction position, NOT a count  */
     uint32_t register_live;  /* entries that remain evictable        */
@@ -340,6 +370,12 @@ typedef struct {
      * one failure [M3] forbids. */
     vdog_sd_dir_t pin_dir;
     uint8_t  pin_dir_open;
+    /* [R2-F7] The card refused to release the parked listing: the handle is
+     * STILL open in the driver's ledger, so the next walk may not resume it
+     * (the cursor stands behind whatever entry tripped the pass, and skipping
+     * it would let a live record go un-answered into the EOF sweep). The
+     * retry closes, re-opens and re-reads the tree from its first name.    */
+    uint8_t  pin_walk_restart;
     /* [R1-F1] the ONE record whose pricing the budget interrupted. The dir
      * cursor is already past it when pru_prove_clip parks, so without this
      * checkpoint a resume would read the NEXT entry, reach EOF, call the
@@ -375,6 +411,25 @@ typedef struct {
      * only when the card (the authority) goes away - a repair-time reset
      * of the view keeps the fact that the tree WAS read.                    */
     uint8_t  protection_walk_ever;
+    /* [R2-F1] the refresh's seen-set over pins[]: armed when a walk starts on
+     * a map that had already completed once, folded records mark their slot,
+     * and the walk's EOF lets go of the unmarked ones. A refresh therefore
+     * NEVER hands a door a partial cache - between its start and its EOF the
+     * live map is the old one PLUS what it has folded, an over-estimate that
+     * only ever refuses too much - and the ONLY figures a door may judge a
+     * quota against stop being an under-estimate. A parked walk keeps both,
+     * exactly like the parked handle: the sweep belongs to the walk it was
+     * armed for, and a fresh start re-arms it.                               */
+    uint32_t sweep_bits;
+    uint8_t  sweep_armed;
+    /* [R2-F6] the per-CALL stat ledger. One grant covers the WHOLE call -
+     * every candidate the delete loop asks, both phases and the manifest
+     * probe inside pru_prove_clip - so the figure the caller configured is
+     * the figure the driver sees. pru_enter() takes the lease (cfg.
+     * stat_budget) and the matching pru_leave() settles it to 0 = "no door
+     * open", which bounds a helper by its own section budget alone.        */
+    uint32_t stats_lease;
+    uint32_t stats_spent;
     uint8_t  figures_derived;  /* the last derive completed: a ceiling
                             * and a bar nobody measured answer nothing [M2]  */
     uint32_t pins_loaded;       /* records folded by the COMPLETED walk       */
