@@ -360,6 +360,17 @@ typedef struct {
      * answered over three grants cannot end in a FULL nobody asked for.
      * Cleared only where a pass closes over the whole journal.              */
     uint8_t  rescan_owed;
+    /* [R5-#5] a clip's tree REALLY came down since the last completed walk.
+     * rescan_owed answers "a row was answered on a card fact"; this answers
+     * "the card has strictly less on it than the books were built from",
+     * which is the fact a FULL verdict has to be re-checked against: seven
+     * deletions paid for by earlier grants, a final grant that loses its
+     * last candidate to a lease, and nothing left to delete THIS call would
+     * otherwise report NO_EVICTABLE over a clean clip no walk has visited
+     * since those bytes came back. Set by the ONE act that really takes a
+     * clip's tree down; cleared only where a pass closes over the whole
+     * journal, so it cannot rescan for ever [B4][T-13].                    */
+    uint8_t  deleted_since_scan;
     uint8_t  scan_overflow;  /* the last COMPLETED walk could not HOLD what
                               * it proved: a proven candidate stood BEHIND the
                               * oldest-K set [R1-F4], or an incumbent was

@@ -2803,6 +2803,43 @@ int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)
     return VDOG_OK;
 }
 
+/* [R5-#4] ONE question every holder of a directory handle must ask before it
+ * decides what a refused close MEANS, so that the core, the IDF adapter, the
+ * salvage pass and the pruner all answer it the same way:
+ *
+ *   VDOG_OK                 the listing is down: clear the claim;
+ *   retryable (this says 1) the card kept the listing OPEN, so the ledger
+ *                           slot, its generation and the CALLER'S claim all
+ *                           stay: "put this down" is an instruction with an
+ *                           effect only while the same handle can be handed
+ *                           back and asked again [R3-F4][R4-F3];
+ *   anything else (0)       the close is NOT retryable. Either the handle was
+ *                           never ours to close (validate_dir refused a
+ *                           forged, already-freed or earlier-session handle
+ *                           before any driver call) or the session that owned
+ *                           it has been torn down - every fatal driver verdict
+ *                           runs teardown_resources(), which invalidates every
+ *                           ledger slot. A claim kept past that point names a
+ *                           handle no call can ever close, and after a remount
+ *                           it is a stale name for a slot that may belong to
+ *                           somebody else, so the holder must FORGET it and let
+ *                           the next mount enumerate fresh.
+ *
+ * The test is the session's STATE, not the number: a bounded refusal leaves
+ * the card QUALIFIED and every fatal face takes that away, which is exactly
+ * when the ledger stops existing. */
+int vdog_sd_close_is_retryable(const vdog_sd_t *sd, int rc)
+{
+    if (rc == VDOG_OK || sd == NULL) {
+        return 0; /* released, or nobody to ask                              */
+    }
+    if (rc == VDOG_ERR_SD_HANDLE || rc == VDOG_ERR_INVALID_ARG ||
+        rc == VDOG_ERR_SD_NO_ENTRY) {
+        return 0; /* never ours to close, or no session to close it in       */
+    }
+    return (vdog_sd_state(sd) == VDOG_SD_QUALIFIED) ? 1 : 0;
+}
+
 int vdog_sd_stat(vdog_sd_t *sd, const char *path, vdog_sd_stat_t *out)
 {
     vdog_sd_stat_t st;

@@ -6313,13 +6313,17 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void)
     char id0[VDOG_SEG_ID_CHARS + 1u];
     char other[VDOG_SEG_ID_CHARS + 1u];
     char media[VDOG_SD_PATH_MAX + 1u];
+    char tomb[VDOG_SD_PATH_MAX + 1u]; /* [R5-#6] the candidate's own intent  */
     unsigned spin;
     unsigned bits;
     unsigned have_at_probe;
+    unsigned mkdirs_at_arm;
+    unsigned mkdirs_at_park;
     uint64_t gen_at_probe;
     uint64_t bytes_at_probe;
     unsigned closes_at_probe;
     int rc_probe;
+    int rc_cand;
     int rc_join;
     pthread_t th;
 
@@ -6328,6 +6332,7 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void)
     pru_clip_id(id0, 0u);
     pru_clip_id(other, 1u); /* a DIFFERENT id: a write-through is then visible
                              * on the witness, not merely on a like-for-like  */
+    (void)snprintf(tomb, sizeof(tomb), "%s.json", id0);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
     pru_eval_ok(&p, &st);
     p.have_active = 0u;
@@ -6336,10 +6341,21 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void)
     p.active_clip_bytes = 424343ull;
 
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull); /* go get bytes     */
+    /* [R5-#6] WHICH stat is the boundary, and how the claim is PROVEN. T0's
+     * proof, T1's guard and the intent writer all stat the very same name
+     * (<root>tombstones/<clip>.json), so "the first stat whose path contains
+     * tombstones/" - round 4's gate - stops at T0's probe, where a writer door
+     * is not yet refused and a pass is nowhere near a deletion. The
+     * candidate's own name pins WHICH clip, the ordinal pins WHICH ask (T0's
+     * probe and T1's guard run free), and the writer's mkdir - the only
+     * directory creation a pass performs, and the one thing neither T0 nor T1
+     * ever does - is the independent witness that the park really is the
+     * deletion's.                                                          */
     FFS_stat_gate_is_target = r2_is_worker;
-    FFS_stat_gate_substr = "tombstones/"; /* T2's destination stat, and ONLY
-                                           * that one: the pass must be past
-                                           * T0, T1 and both lease asks      */
+    FFS_stat_gate_substr = tomb;
+    FFS_stat_gate_skip = 2u;
+    mkdirs_at_arm = FFS_calls[FFS_OP_MKDIR];
+    __atomic_store_n(&FFS_stat_gate_seen, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&FFS_stat_gate_arm, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&FFS_stat_gate_hit, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&r2_witness, 0u, __ATOMIC_RELEASE);
@@ -6354,12 +6370,18 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void)
     }
     /* Everything below runs with the pass PROVABLY inside T2 and the latch in
      * its hand. Probe only - a failed assert longjmps past the join.       */
+    mkdirs_at_park = FFS_calls[FFS_OP_MKDIR]; /* the worker is parked in the
+                                                * writer's own stat: what the
+                                                * pass has created so far is a
+                                                * stable, complete figure     */
     rc_probe = vdog_pruner_set_active(&p, other, 7ull);
+    rc_cand = vdog_pruner_set_active(&p, id0, 8ull); /* [R5-#6] THE candidate */
     have_at_probe = (unsigned)p.have_active;
     gen_at_probe = p.active_generation;
     bytes_at_probe = p.active_clip_bytes;
     closes_at_probe = FFS_calls[FFS_OP_DIR_CLOSE];
     FFS_stat_gate_substr = NULL; /* the pass's remaining stats run free     */
+    FFS_stat_gate_skip = 0u;
     r2_gate_open();
     TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
 
@@ -6377,6 +6399,15 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void)
                                                        __ATOMIC_ACQUIRE),
                                        dm); /* the pass really reached T2     */
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUSY, rc_probe, dm);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUSY, rc_cand,
+                                      "and the same door knocked on THE EXACT "
+                                      "clip being deleted answers BUSY too "
+                                      "[R5-#6]");
+        TEST_ASSERT_TRUE_MESSAGE(
+            mkdirs_at_park == mkdirs_at_arm + 1u,
+            "the parked stat is the intent writer's own probe, past its "
+            "mkdir: the pass stood at the DELETION, not at T0's proof or "
+            "T1's guard [R5-#6]");
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, have_at_probe,
                                        "a door that was refused bound no "
                                        "active clip [R4-F1]");
@@ -6445,9 +6476,12 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void)
     char id0[VDOG_SEG_ID_CHARS + 1u];
     char other[VDOG_SEG_ID_CHARS + 1u];
     char media[VDOG_SD_PATH_MAX + 1u];
+    char tomb[VDOG_SD_PATH_MAX + 1u]; /* [R5-#6] the candidate's own intent  */
     unsigned spin;
     unsigned bits;
     unsigned have_at_probe;
+    unsigned mkdirs_at_arm;
+    unsigned mkdirs_at_park;
     uint64_t gen_at_probe;
     uint64_t bytes_at_probe;
     unsigned closes_at_probe;
@@ -6459,6 +6493,7 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void)
     pru_clip_id(id0, 0u);
     pru_clip_id(other, 1u); /* a DIFFERENT id: a write-through is then visible
                              * on the witness, not merely on a like-for-like  */
+    (void)snprintf(tomb, sizeof(tomb), "%s.json", id0);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
     pru_eval_ok(&p, &st);
     p.have_active = 0u;
@@ -6467,10 +6502,21 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void)
     p.active_clip_bytes = 424343ull;
 
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull); /* go get bytes     */
+    /* [R5-#6] WHICH stat is the boundary, and how the claim is PROVEN. T0's
+     * proof, T1's guard and the intent writer all stat the very same name
+     * (<root>tombstones/<clip>.json), so "the first stat whose path contains
+     * tombstones/" - round 4's gate - stops at T0's probe, where a writer door
+     * is not yet refused and a pass is nowhere near a deletion. The
+     * candidate's own name pins WHICH clip, the ordinal pins WHICH ask (T0's
+     * probe and T1's guard run free), and the writer's mkdir - the only
+     * directory creation a pass performs, and the one thing neither T0 nor T1
+     * ever does - is the independent witness that the park really is the
+     * deletion's.                                                          */
     FFS_stat_gate_is_target = r2_is_worker;
-    FFS_stat_gate_substr = "tombstones/"; /* T2's destination stat, and ONLY
-                                           * that one: the pass must be past
-                                           * T0, T1 and both lease asks      */
+    FFS_stat_gate_substr = tomb;
+    FFS_stat_gate_skip = 2u;
+    mkdirs_at_arm = FFS_calls[FFS_OP_MKDIR];
+    __atomic_store_n(&FFS_stat_gate_seen, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&FFS_stat_gate_arm, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&FFS_stat_gate_hit, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&r2_witness, 0u, __ATOMIC_RELEASE);
@@ -6488,12 +6534,17 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void)
     /* Statement form on purpose: the baseline's door returns void, and
      * what this case pins is the EFFECT, which both trees must answer.
      * The return code itself is the sibling case's prong.             */
+    mkdirs_at_park = FFS_calls[FFS_OP_MKDIR]; /* [R5-#6] snapshot at the park */
     (void)vdog_pruner_set_active(&p, other, 7ull);
+    /* [R5-#6] and on the very clip the pass is deleting: the effect a refused
+     * door owes is the same whatever id the caller names.                  */
+    (void)vdog_pruner_set_active(&p, id0, 8ull);
     have_at_probe = (unsigned)p.have_active;
     gen_at_probe = p.active_generation;
     bytes_at_probe = p.active_clip_bytes;
     closes_at_probe = FFS_calls[FFS_OP_DIR_CLOSE];
     FFS_stat_gate_substr = NULL; /* the pass's remaining stats run free     */
+    FFS_stat_gate_skip = 0u;
     r2_gate_open();
     TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
 
@@ -6513,6 +6564,12 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void)
                                        "the writer's word never reached the "
                                        "witness through a "
                                        "running pass [R4-F1]");
+        TEST_ASSERT_TRUE_MESSAGE(
+            mkdirs_at_park == mkdirs_at_arm + 1u,
+            "the parked stat is the intent writer's own probe, past its "
+            "mkdir: the pass stood at the DELETION, not at T0's proof or "
+            "T1's guard [R5-#6]");
+
         TEST_ASSERT_EQUAL_UINT64_MESSAGE(424242ull, gen_at_probe,
                                          "and wrote no figure of its own "
                                          "[R4-F1]");
@@ -6561,6 +6618,12 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void)
  * bytes and tried to release whatever it found there.                       */
 void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void)
 {
+
+#ifndef ESP_PLATFORM /* [R5-#8] the fixtures this case needs are
+                     * file-scope BSS, and plan §8 forbids them in an
+                     * embedded build (§12's stack-or-host rule); the
+                     * embedded test app only links, so the case runs
+                     * where it is posed.                            */
     vdog_pruner_t p;
     vdog_catalog_t cat;
     static vdog_pruner_t fresh; /* never written by any bring-up: BSS bytes   */
@@ -6597,6 +6660,9 @@ void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(seg_sd(), &live_dir));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&fresh));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&p));
+#else
+    TEST_ASSERT_EQUAL_INT(1, 1); /* embedded: no fixture room [R5-#8] */
+#endif /* !ESP_PLATFORM */
 }
 
 /* [R4-F2] HIGH, second face. Rebinding an instance to a DIFFERENT card must
@@ -6606,6 +6672,12 @@ void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void)
  * asked to close a handle it never opened.                                   */
 void test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed(void)
 {
+
+#ifndef ESP_PLATFORM /* [R5-#8] the fixtures this case needs are
+                     * file-scope BSS, and plan §8 forbids them in an
+                     * embedded build (§12's stack-or-host rule); the
+                     * embedded test app only links, so the case runs
+                     * where it is posed.                            */
     vdog_pruner_t p;
     vdog_catalog_t cat;
     static vdog_sd_t card_b;
@@ -6668,6 +6740,9 @@ void test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed(void)
     TEST_ASSERT_EQUAL_UINT8(0u, vdog_sd_dir_open_count(&card_b));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&p));
     (void)vdog_sd_shutdown(&card_b);
+#else
+    TEST_ASSERT_EQUAL_INT(1, 1); /* embedded: no fixture room [R5-#8] */
+#endif /* !ESP_PLATFORM */
 }
 
 /* [R4-F2] HIGH, third face. The module's record of a live instance is
@@ -6680,6 +6755,12 @@ void test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed(void)
  * as a lock: the flag, the magic and the module's record all survive.       */
 void test_pru_retiring_one_instance_never_forgets_another_s_debt(void)
 {
+
+#ifndef ESP_PLATFORM /* [R5-#8] the fixtures this case needs are
+                     * file-scope BSS, and plan §8 forbids them in an
+                     * embedded build (§12's stack-or-host rule); the
+                     * embedded test app only links, so the case runs
+                     * where it is posed.                            */
     vdog_pruner_t a;
     vdog_pruner_t b;
     vdog_catalog_t cat;
@@ -6768,6 +6849,9 @@ void test_pru_retiring_one_instance_never_forgets_another_s_debt(void)
     TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
                                    "and it read nothing of it either: no "
                                    "driver ask [R4-F2]");
+#else
+    TEST_ASSERT_EQUAL_INT(1, 1); /* embedded: no fixture room [R5-#8] */
+#endif /* !ESP_PLATFORM */
 }
 
 /* [R4-F4] HIGH, first face. The selection floor records what the card has
@@ -7038,22 +7122,49 @@ void test_pru_a_damaged_record_can_still_give_its_name_back(void)
     vdog_pruner_t p;
     vdog_catalog_t cat;
     vdog_pruner_status_t st;
+    vdog_sd_stat_t probe;
+    vdog_pruner_cfg_t cfg;
     const char *one[1];
     char a[VDOG_SEG_ID_CHARS + 1u];
+    char b[VDOG_SEG_ID_CHARS + 1u];
+    char c[VDOG_SEG_ID_CHARS + 1u];
     char rec[VDOG_SD_PATH_MAX + 1u];
     char text[384];
     uint64_t prot = 0ull;
+    uint64_t prot_b = 0ull;
+    uint64_t want = 0ull;
+    unsigned asks;
     int rc;
 
-    prune_up(&p, &cat, NULL);
+    /* The ceiling is posed at exactly TWO claims' price, which is what makes
+     * the repair a QUOTA question rather than a freebie: after the damaged
+     * record gives its name back the re-file must land, and one claim more
+     * than that must be refused [R5-#7].                                   */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 2ull * PRU_CLIP_PRICE;
+    pru_up_cfg(&p, &cat, 8u, &cfg);
     pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_publish(&cat, 2u, 73ull);
     pru_clip_id(a, 0u);
+    pru_clip_id(b, 1u);
+    pru_clip_id(c, 2u);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
     pru_eval_ok(&p, &st);
 
     one[0] = a;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
                                                    &prot));
+    one[0] = b;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_pruner_pin(&p, PRU_EVENT_B, one, 1u,
+                                                  &prot_b),
+                                  "the second claim fits exactly at the posed "
+                                  "ceiling [R5-#7]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(2ull * PRU_CLIP_PRICE, p.protected_bytes,
+                                     "and the ceiling really is where the case "
+                                     "posed it [R5-#7]");
+
     pru_pin_path(rec, sizeof(rec), PRU_EVENT_A);
     TEST_ASSERT_TRUE_MESSAGE(pru_read_text(rec, text, sizeof(text)) == 1,
                              "the record is there to be damaged");
@@ -7079,17 +7190,72 @@ void test_pru_a_damaged_record_can_still_give_its_name_back(void)
                                   "a damaged record can still give its name "
                                   "back: repair must not need the bytes that "
                                   "cannot vouch for themselves [R4-F6]");
-    rc = vdog_sd_stat(seg_sd(), rec, NULL);
-    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
-                                  "and the name really is gone from the card "
-                                  "[R4-F6]");
+    /* [R5-#7] The claim is that the NAME is gone, so it is checked the way a
+     * name is checked: a real vdog_sd_stat_t and the card's own exists
+     * verdict. Round 4 passed NULL, and vdog_sd_stat() refuses a null output
+     * with VDOG_ERR_INVALID_ARG before it ever reaches the driver - the
+     * assert was green for the wrong reason and would have stayed green with
+     * the record still on the card.                                         */
+    rc = vdog_sd_stat(seg_sd(), rec, &probe);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "asking the card about the name is itself a "
+                                  "successful question [R5-#7]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, probe.exists,
+                                    "and the damaged record really is gone "
+                                    "from the card [R5-#7]");
+    /* Proof the stat can answer "there" too, so "gone" above is not the shape
+     * of a probe that never sees anything: the surviving sibling's record,
+     * same door, same card, answers exists == 1.                           */
+    pru_pin_path(rec, sizeof(rec), PRU_EVENT_B);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stat(seg_sd(), rec, &probe));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, probe.exists,
+                                    "the sibling claim is still on the card, "
+                                    "so the door sees records [R5-#7]");
 
     pru_reowe_walk(&p);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
     pru_eval_ok(&p, &st); /* the view completes once the damage is gone: the
                            * repair is what was holding it open             */
     TEST_ASSERT_EQUAL_UINT8(1u, st.accounting_valid);
-    TEST_ASSERT_EQUAL_UINT(0u, p.pins_loaded);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, p.pins_loaded,
+                                   "and exactly the one claim that was never "
+                                   "damaged is folded [R5-#7]");
+
+    /* ---- the repair re-FILES, and the ceiling still means it ------------ */
+    one[0] = a;
+    rc = vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u, &prot);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the name the damaged record gave back is "
+                                  "re-filable, and at the posed ceiling that "
+                                  "is the room the repair needed [R5-#7]");
+    TEST_ASSERT_EQUAL_UINT64(2ull * PRU_CLIP_PRICE, p.protected_bytes);
+    pru_pin_path(rec, sizeof(rec), PRU_EVENT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stat(seg_sd(), rec, &probe));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, probe.exists,
+                                    "re-filed on the card, not just in the "
+                                    "cache [R5-#7]");
+
+    /* One claim more than the ceiling: refused, and a refusal that moves
+     * nothing - no bytes, no record. That is the half round 4 never asked.  */
+    asks = FFS_calls[FFS_OP_WRITE];
+    one[0] = c;
+    rc = vdog_pruner_pin(&p, PRU_EVENT_C, one, 1u, &want);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_QUOTA, rc,
+                                  "over the ceiling the door refuses - the "
+                                  "repair did not spend the ceiling open "
+                                  "[R5-#7]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(2ull * PRU_CLIP_PRICE, p.protected_bytes,
+                                     "a refusal moves the protected total by "
+                                     "zero [M3]");
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(2ull * PRU_CLIP_PRICE, want,
+                                     "and it answers the caller's figure "
+                                     "unmoved [M3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(asks, FFS_calls[FFS_OP_WRITE],
+                                   "a refused claim writes no record to the "
+                                   "card [R5-#7]");
+    pru_pin_path(rec, sizeof(rec), PRU_EVENT_C);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stat(seg_sd(), rec, &probe));
+    TEST_ASSERT_EQUAL_UINT8(0u, probe.exists);
 }
 
 /* [R4-F7] MEDIUM. The lease question must be asked, and answered, at the
@@ -7140,11 +7306,14 @@ void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void)
     vdog_pruner_status_t st;
     vdog_pruner_lease_t lease;
     char id[VDOG_SEG_ID_CHARS + 1u];
+    char tomb[VDOG_SD_PATH_MAX + 1u]; /* [R5-#6] the candidate's own intent  */
     char media[VDOG_SD_PATH_MAX + 1u];
     vdog_pruner_report_t rp;
     pthread_t th;
     unsigned spin;
     unsigned hit_prong1;
+    unsigned mkdirs_at_arm;
+    unsigned mkdirs_at_park;
     unsigned nodes_before;
     int rc_grant;
     int rc_lease;
@@ -7160,12 +7329,22 @@ void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void)
      * yes here and can no longer be what refuses the knock.               */
     pru_publish(&cat, 1u, 72ull);
     pru_clip_id(id, 0u);
+    (void)snprintf(tomb, sizeof(tomb), "%s.json", id);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
     pru_eval_ok(&p, &st);
     pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
 
+    /* [R5-#6] Same proof as the writer-door pair above: T0's probe, T1's
+     * guard and the intent writer stat ONE AND THE SAME name, so only the
+     * candidate's own path plus the ordinal says WHICH ask was parked - and
+     * the writer's mkdir (which neither T0 nor T1 performs, and which no other
+     * step of a pass does either) witnesses independently that this really is
+     * the deletion the pass committed to.                                  */
     FFS_stat_gate_is_target = r2_is_worker;
-    FFS_stat_gate_substr = "tombstones/"; /* T2's destination stat only     */
+    FFS_stat_gate_substr = tomb;
+    FFS_stat_gate_skip = 2u;
+    mkdirs_at_arm = FFS_calls[FFS_OP_MKDIR];
+    __atomic_store_n(&FFS_stat_gate_seen, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&FFS_stat_gate_arm, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&FFS_stat_gate_hit, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&r2_witness, 0u, __ATOMIC_RELEASE);
@@ -7180,9 +7359,15 @@ void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void)
     }
     hit_prong1 = (unsigned)__atomic_load_n(&FFS_stat_gate_hit,
                                            __ATOMIC_ACQUIRE);
+    mkdirs_at_park = FFS_calls[FFS_OP_MKDIR]; /* [R5-#6] snapshot at the park:
+                                               * the pass goes on to delete a
+                                               * SECOND candidate afterwards,
+                                               * so the figure is only honest
+                                               * taken while it stands still */
     rc_grant = vdog_pruner_lease_grant(&p, id, 60u, 500ull, &lease);
     rc_lease = vdog_pruner_lease_check(&p, lease, 500ull);
     FFS_stat_gate_substr = NULL;
+    FFS_stat_gate_skip = 0u;
     r2_gate_open();
     TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
 
@@ -7195,6 +7380,11 @@ void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void)
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, hit_prong1,
                                        "the pass really stood at T2's own "
                                        "destination stat [R4-F7]");
+        TEST_ASSERT_TRUE_MESSAGE(
+            mkdirs_at_park == mkdirs_at_arm + 1u,
+            "the parked stat is the intent writer's own probe, past its "
+            "mkdir: the pass stood at the DELETION, not at T0's proof or "
+            "T1's guard [R5-#6]");
         if (rc_grant == VDOG_OK) {
             /* The hazard itself, and the reason the pair is one contract: a
              * tree that let this grant through has a clip a caller holds
@@ -7361,4 +7551,467 @@ void test_pru_a_hostile_listing_pays_for_what_the_card_examined(void)
                                   "still completes [R4-F8]");
     TEST_ASSERT_EQUAL_UINT8(1u, st.accounting_valid);
     TEST_ASSERT_EQUAL_UINT8(0u, p.pin_dir_open); /* closed at the true EOF   */
+}
+
+/* ==========================================================================
+ * [S1.8 R5] Reviewer Round 5 on PR #17 at 12e3de2b (8 findings: 5 HIGH,
+ * 3 MEDIUM). Each case below names the finding it closes in its message and
+ * says, in its own comment, whether it is RED at 12e3de2b or a DISCLOSED
+ * regression lock whose teeth are a named mutation. Nothing here re-numbers a
+ * shipped claim and no shipped case is deleted.
+ * ========================================================================== */
+
+/* [R5-#1] HIGH. Which instances the module owes a teardown for is a SET, never
+ * a newest-wins pointer. The Reviewer named the sequence the round-4
+ * multiple-instance case did not pose: init A, park A's listing, init B, then
+ * RE-INIT A. The single recorded pointer had been overwritten by B, so the
+ * re-init reached its memset without closing A's listing - and a listing the
+ * driver still counts under <root> is a live ancestor, so the live-ancestor
+ * rule refused every protection remove and rename for the rest of that mount.
+ * Round 4's case retired A AFTER B; this one brings A BACK.
+ *
+ * TIER, MEASURED: RED at 12e3de2b (both asserts below fire; the first one to
+ * fire is named in the report).                                   */
+void test_pru_reinitialising_an_older_live_instance_closes_what_it_owed(void)
+{
+    vdog_pruner_t a;
+    vdog_pruner_t b;
+    vdog_catalog_t cat;
+    vdog_sd_dir_t live_dir;
+    vdog_pruner_cfg_t cfg;
+    unsigned closes;
+    int rc;
+
+    prune_up(&a, &cat, NULL); /* A: the instance this module published       */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(),
+                                           PUB_ROOT_PREFIX "clips",
+                                           &live_dir));
+    a.pin_dir = live_dir; /* as the §5.4 walk leaves it when its grant runs
+                           * out inside the driver - [R4-F8]'s own pose       */
+    a.pin_dir_open = 1u;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "the card holds the listing A parked");
+
+    /* B on top of A. Legal, and it owes A nothing.                          */
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(&b, seg_sd(), &cat, &cfg));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "B's init closes nothing it never opened");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        "and A's listing is still this module's debt while A lives [R5-#1]");
+
+    /* Round 5's shape: A comes back.                                        */
+    rc = vdog_pruner_init(&a, seg_sd(), &cat, &cfg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "re-initialising an instance this module "
+                                  "published is a legal reuse");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes + 1u, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "the re-init closes the listing A still "
+                                   "owed [R5-#1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        "and leaves no ancestor the driver still counts [R5-#1]");
+    TEST_ASSERT_EQUAL_UINT8(0u, a.pin_dir_open);
+
+    /* Neither instance was lost on the way: both give back cleanly.         */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&b));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&a));
+}
+
+/* [R5-#2] HIGH. A lifecycle call is a door: the latch comes FIRST and every
+ * read of the caller's object happens inside it. Round 4 tested the magic (and
+ * so decided "there is nothing to retire") BEFORE the take in deinit(), and
+ * pru_enter() used the instance without re-checking it, so a thread could be
+ * told "live", lose its thread while another retirement completed, and walk
+ * into the section on an object that had already been given back.
+ *
+ * What is poseable, and what is not: the interleaving itself (magic read,
+ * deschedule, another thread's deinit) needs a production seam this stage does
+ * not have - nothing between the check and the exchange can be held - so the
+ * re-check inside pru_enter() is DISCLOSED as code-without-teeth. What IS
+ * observable, and what this case measures: while a pass PROVABLY holds the
+ * section (parked inside the driver at the deletion intent's own stat, pinned
+ * by ordinal and by the writer's mkdir), a lifecycle call reads nothing,
+ * clears nothing and asks the card nothing, and the pass that owns the section
+ * finishes its own decision.
+ *
+ * TIER, MEASURED: GREEN at 12e3de2b - round 4's init also takes the latch
+ * before it settles, so its answers here match. It is a DISCLOSED lock; its
+ * teeth are MUT-R5-2a (init/deinit sample the destination and settle or clear
+ * BEFORE taking the latch, which is what deinit() did at the parent for the
+ * magic): with the pass parked inside the deletion, its instance is then
+ * memset/retired under it and BOTH the "no word cleared" asserts and "the pass
+ * finishes its own decision" redden.                                       */
+void test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing(
+    void)
+{
+#ifndef ESP_PLATFORM /* host-only: parks a pass inside the driver on a thread */
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_cfg_t cfg;
+    char tomb[VDOG_SD_PATH_MAX + 1u];
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char media[VDOG_SD_PATH_MAX + 1u];
+    unsigned closes;
+    unsigned mkdirs;
+    unsigned mkdirs_at_park;
+    unsigned spins;
+    unsigned hit;
+    uint32_t magic_after_init;
+    uint32_t magic_after_deinit;
+    int rc_init;
+    int rc_deinit;
+    int rc_pass;
+    pthread_t th;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull); /* the one candidate this card holds      */
+    pru_clip_id(id, 0u);
+    (void)snprintf(tomb, sizeof(tomb), "%s.json", id);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+
+    mkdirs = FFS_calls[FFS_OP_MKDIR];
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    /* T0's proof, T1's guard and the intent writer all stat the SAME name
+     * (<root>tombstones/<clip>.json), so the candidate's own name plus the
+     * ordinal is what makes "provably at the deletion" a measurement, and the
+     * writer's mkdir - the only directory creation a pass performs - is what
+     * proves the ordinal means what it says [R5-#6].                       */
+    FFS_stat_gate_is_target = r2_is_worker;
+    FFS_stat_gate_substr = tomb;
+    FFS_stat_gate_skip = 2u; /* T0's probe, then T1's guard                  */
+    __atomic_store_n(&FFS_stat_gate_seen, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&FFS_stat_gate_arm, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&FFS_stat_gate_hit, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r2_pass_rc, 0, __ATOMIC_RELEASE);
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&th, NULL, r2_run_worker, &p));
+    for (spins = 0u; spins < 200000000u; spins++) {
+        if (__atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+    }
+    hit = (unsigned)__atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE);
+    mkdirs_at_park = FFS_calls[FFS_OP_MKDIR]; /* [R5-#6] snapshot at the park */
+    /* Every call below runs with the pass holding the module latch.        */
+    rc_init = vdog_pruner_init(&p, seg_sd(), &cat, &cfg);
+    magic_after_init = p.magic;
+    rc_deinit = vdog_pruner_deinit(&p);
+    magic_after_deinit = p.magic;
+    FFS_stat_gate_substr = NULL;
+    FFS_stat_gate_skip = 0u;
+    r2_gate_open();
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
+    rc_pass = (int)__atomic_load_n(&r2_pass_rc, __ATOMIC_ACQUIRE);
+
+    {
+        char dm[224];
+
+        (void)snprintf(dm, sizeof(dm),
+                       "hit=%u init=%d deinit=%d m1=%u m2=%u rc=%d", hit,
+                       rc_init, rc_deinit, magic_after_init,
+                       magic_after_deinit, rc_pass);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, hit, dm);
+        TEST_ASSERT_TRUE_MESSAGE(
+            mkdirs_at_park == mkdirs + 1u,
+            "the parked stat is the intent writer's own probe, past its "
+            "mkdir: the pass stood at the DELETION, not at T0's proof or "
+            "T1's guard [R5-#6]");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc_init, dm);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc_deinit, dm);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNER_MAGIC, magic_after_init,
+                                       "a refused init cleared no word of the "
+                                       "instance a pass is using [R5-#2]");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNER_MAGIC, magic_after_deinit,
+                                       "and a refused deinit retired nothing "
+                                       "another thread owns [R5-#2]");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                       "neither door opened or closed a "
+                                       "listing [R5-#2]");
+        TEST_ASSERT_TRUE_MESSAGE(rc_pass == VDOG_OK ||
+                                     rc_pass == VDOG_ERR_PRUNER_BUDGET,
+                                 "the pass that held the section finishes its "
+                                 "own decision [R5-#2]");
+    }
+    pru_clip_path(media, sizeof(media), id, "video.mjpg");
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(media),
+                             "and nothing interrupted the deletion it had "
+                             "committed to [R5-#2]");
+#else
+    TEST_ASSERT_EQUAL_INT(1, 1); /* the parked-pass rig is host-only          */
+#endif /* !ESP_PLATFORM */
+}
+
+/* [R5-#4] HIGH. Not every refused close means "ask me again", and no holder may
+ * invent its own rule: vdog_sd_close_is_retryable() is the core's answer, asked
+ * through ONE face by the pruner, the salvage pass and the IDF adapter.
+ *   A BOUNDED refusal (the card kept the enumeration) is the retry the module
+ *   must keep reachable - the shipped [R3-F4] contract, restated here as this
+ *   pair's control half.
+ *   A NON-retryable one is different in kind: every fatal driver verdict runs
+ *   teardown_resources(), which invalidates every ledger slot, so the claim
+ *   names a handle NO call can ever close, and after a remount that slot number
+ *   may belong to somebody else. Round 4 returned the refusal and kept the
+ *   claim, which made the instance permanently unrecoverable - neither deinit()
+ *   nor init() could ever finish - and the module kept refusing protection
+ *   mutations for a listing that no longer existed.
+ *
+ * TIER, MEASURED: RED at 12e3de2b on the fatal leg ("a close the session can
+ * never honour is forgotten, not owed for ever").                            */
+void test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_sd_dir_t live_dir;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char edir[VDOG_SD_PATH_MAX + 1u];
+    uint64_t prot = 0ull;
+    unsigned closes;
+    unsigned refusals_at;
+    int rc;
+
+    /* ---- leg 1: the BOUNDED refusal keeps everything (the control) ------ */
+    prune_up(&p, &cat, NULL);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(),
+                                           PUB_ROOT_PREFIX "clips",
+                                           &live_dir));
+    p.pin_dir = live_dir;
+    p.pin_dir_open = 1u;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "the card holds the listing");
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = VDOG_SD_DRV_DENIED; /* bounded          */
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = (int)(FFS_calls[FFS_OP_DIR_CLOSE] + 1u);
+    rc = vdog_pruner_deinit(&p);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a bounded refusal is the card's own answer, "
+                                  "verbatim [R5-#4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.pin_dir_open,
+                                    "and the claim stays: the retry is an "
+                                    "instruction with an effect [R5-#4]");
+    TEST_ASSERT_EQUAL_UINT8(VDOG_PRUNER_MAGIC, p.magic);
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = 0;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&p));
+    TEST_ASSERT_EQUAL_UINT8(0u, p.pin_dir_open);
+
+    /* ---- leg 2: the FATAL refusal (the finding) ------------------------- */
+    prune_up(&p, &cat, NULL);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(),
+                                           PUB_ROOT_PREFIX "clips",
+                                           &live_dir));
+    p.pin_dir = live_dir;
+    p.pin_dir_open = 1u;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = VDOG_SD_DRV_IO; /* fatal: the session is
+                                                     * torn down by it       */
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = (int)(FFS_calls[FFS_OP_DIR_CLOSE] + 1u);
+    rc = vdog_pruner_deinit(&p);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a close the session can never honour is "
+                                  "forgotten, not owed for ever [R5-#4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, p.pin_dir_open,
+                                    "the claim goes with the session that "
+                                    "owned it [R5-#4]");
+    TEST_ASSERT_EQUAL_UINT8(0u, p.magic); /* retired, as deinit() promised   */
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&p));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "and a retired instance asks the card "
+                                   "nothing further [R5-#4]");
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = 0;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = 0;
+
+    /* ---- leg 3: the OTHER holder, asked the same face ------------------
+     * The pin door puts a parked section 5.4 listing down before it writes,
+     * because a live enumeration under <root>protection/events/ makes the
+     * driver's live-ancestor rule refuse the create it is about to make.
+     * Round 4 kept a refused close as that door's debt, so ONE fatal close
+     * - whose own driver verdict had already torn every ledger slot down -
+     * wedged it for the rest of the mount: every later claim was refused
+     * over a handle no call could ever close, and after a remount that slot
+     * number is somebody else's.
+     * TIER, MEASURED: these two pins are MUT-R5-4W (pru_pin_dir_close keeps
+     * a non-retryable refusal): with it the claim stays set and pins_refused
+     * rises, and they are the only thing in the suite that asks the door.  */
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB); /* not FULL: the pin door
+                                                    * is open to be asked    */
+    pru_eval_ok(&p, &st);
+    one[0] = id;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, p.pin_dir_open,
+                                    "the pose's own precondition: a door that "
+                                    "finished owes the card no listing");
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_rel_path(&cat, "protection/events",
+                                                   edir, sizeof(edir)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_sd_dir_open(seg_sd(), edir, &live_dir));
+    p.pin_dir = live_dir;
+    p.pin_dir_open = 1u; /* the state a budget-parked walk really leaves    */
+    refusals_at = (unsigned)p.pins_refused;
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = VDOG_SD_DRV_IO; /* fatal: the session is
+                                                     * torn down by it       */
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = (int)(FFS_calls[FFS_OP_DIR_CLOSE] + 1u);
+    one[0] = id;
+    (void)vdog_pruner_pin(&p, PRU_EVENT_B, one, 1u, &prot);
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = 0;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = 0;
+    TEST_ASSERT_TRUE_MESSAGE(
+        (unsigned)FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+        "the door asked the card and did not invent the answer [R5-#4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, p.pin_dir_open,
+                                    "a close the session can never honour is "
+                                    "not the pin door's debt either [R5-#4]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.pin_walk_restart,
+                                    "the walk that follows re-reads every "
+                                    "name from the first [R5-#4]");
+    /* The card's verdict still travels: a torn-down session is a card fact,
+     * so the door reports the refusal and counts it - what it may NOT do is
+     * keep the debt of a handle nobody holds, which is what the pin above
+     * separates (MUT-R5-4W leaves pin_dir_open set).                       */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(refusals_at + 1u,
+                                   (unsigned)p.pins_refused,
+                                   "the card's own refusal is still told "
+                                   "[R5-#4]");
+    /* And the door is not wedged: with the listing gone, the next deinit has
+     * nothing left to ask the card for this instance.                      */
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&p));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "no second close for a claim already "
+                                   "given back [R5-#4]");
+}
+
+/* [R5-#5] HIGH. deletions is a CALL's figure; the debt a FULL verdict must be
+ * checked against belongs to the BATCH. The Reviewer's shape: nine proven
+ * clips, one deletion per grant, and a byte-short bar that is never met. The
+ * register holds K of the nine, so the ninth is exactly the clip no walk has
+ * visited; grants 1..7 bring one clip's bytes back each; the eighth is leased
+ * AFTER Phase A (legal - excluding it, the card still holds the ninth's bytes
+ * to free), so the eighth grant finds nothing left to delete with the register
+ * empty. The parent's guard then sees zero deletions and zero rescan debt and
+ * publishes FULL - NO_EVICTABLE_SPACE, which shuts the pin door and refuses
+ * the writer - over a clean clip the card still holds.
+ *
+ * TIER, MEASURED: RED at 12e3de2b on the eighth grant's verdict. The debt is
+ * the batch's and clears at ONE place only (a walk that reaches EOF), so this
+ * cannot rescan for ever [B4][T-13]: MUT-R5-5 (clear deleted_since_scan with
+ * the call-local deletions) reproduces the parent's answer.                  */
+void test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    vdog_pruner_lease_t lease;
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char ninth_id[VDOG_SEG_ID_CHARS + 1u];
+    char media[VDOG_SD_PATH_MAX + 1u];
+    char ninth[VDOG_SD_PATH_MAX + 1u];
+    unsigned i;
+    unsigned evicted = 0u;
+    unsigned gave_up = 0u;
+    unsigned ninth_live = 0u;
+    int rc = VDOG_OK;
+
+    prune_up(&p, &cat, NULL);
+    for (i = 0u; i < VDOG_PRUNER_REGISTER_K + 1u; ++i) { /* nine clips     */
+        pru_publish(&cat, i, 100ull + (uint64_t)i);
+    }
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNER_REGISTER_K,
+                                   (unsigned)p.register_live,
+                                   "the pose's own precondition: the register "
+                                   "is full of proven rows");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.scan_overflow,
+                                    "and the ninth clip is the one the "
+                                    "register could not hold [R5-#5]");
+
+    /* The lease lands AFTER that walk, on the eighth clip - the last row the
+     * register kept. It is legal: excluding it the register still holds seven
+     * proven clips' bytes to free, and the bar is one byte short. The volume
+     * pose is the STATIC one, so a delete never moves the card's figure and
+     * the bar stays short for the whole batch - the shape the finding names.
+     * Nothing invalidates the scan between the calls, so the ninth is never
+     * re-registered: the batch runs down the rows it has and stops.        */
+    pru_clip_id(id, VDOG_PRUNER_REGISTER_K - 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_grant(&p, id, 60u,
+                                                           1000ull, &lease));
+    pru_clip_id(ninth_id, VDOG_PRUNER_REGISTER_K);
+    pru_clip_path(ninth, sizeof(ninth), ninth_id, "video.mjpg");
+    pru_clip_path(media, sizeof(media), id, "video.mjpg");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(ninth),
+                                 "the clean ninth is on the card, unseen by "
+                                 "the walk that walled");
+    p.cfg.max_deletions = 1u;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull); /* never met      */
+
+    /* Grants 1..7 each bring one clip's bytes back; the eighth retires the
+     * leased row and finds the register empty. That last call deletes NOTHING
+     * and it is the one that must not give up: the batch really did free
+     * bytes, and a clip nobody has asked for since is still on the card.   */
+    for (i = 0u; i < VDOG_PRUNER_REGISTER_K + 2u; ++i) {
+        memset(&rp, 0, sizeof(rp));
+        rc = vdog_pruner_run(&p, &rp);
+        evicted += rp.clips_evicted;
+        if (rc == VDOG_ERR_PRUNER_NO_EVICTABLE ||
+            rp.state == VDOG_PRUNER_FULL) {
+            gave_up = 1u;
+            ninth_live = (ffs_find(ninth) != NULL) ? 1u : 0u;
+            break;
+        }
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break; /* any other answer is its own verdict: pin it below     */
+        }
+    }
+    {
+        char dm[192];
+
+        (void)snprintf(dm, sizeof(dm), "calls=%u rc=%d ev_total=%u gave_up=%u"
+                       " ninth_live=%u", i, rc, evicted, gave_up, ninth_live);
+        TEST_ASSERT_TRUE_MESSAGE(evicted >= (VDOG_PRUNER_REGISTER_K - 1u),
+                                 dm); /* the batch really did work          */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, gave_up & ninth_live,
+                                       "a batch that really freed bytes owes a "
+                                       "walk before it says nobody is "
+                                       "evictable [R5-#5]");
+    }
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(media),
+                                 "the leased clip is still there, as a lease "
+                                 "promises");
+
+    /* The debt is not a wall: with the lease given back the owed walk runs
+     * and reaches the clip the give-up answer would have buried. This leg is
+     * GREEN at 12e3de2b as well (a later call re-walks there too): it is here
+     * to pin that OWING the re-walk costs convergence, which is what [B4]'s
+     * "a batch that answered everything cannot rescan for ever" is worth.  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_lease_release(&p, lease));
+    for (i = 0u; i < 30u; ++i) {
+        (void)vdog_pruner_run(&p, &rp);
+        if (ffs_find(ninth) == NULL) {
+            break;
+        }
+    }
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(ninth),
+                             "the owed walk reaches the clip the false FULL "
+                             "gave up on [R5-#5]");
 }

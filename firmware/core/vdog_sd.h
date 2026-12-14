@@ -757,6 +757,13 @@ int vdog_sd_dir_read_bounded(vdog_sd_t *sd, const vdog_sd_dir_t *d,
                              vdog_sd_dirent_t *out_entry, uint8_t *out_found,
                              uint32_t max_raw_reads, uint8_t *out_capped);
 int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d);
+
+/* [R5-#4] Is a refused vdog_sd_dir_close() still RETRYABLE? 1 = the card kept
+ * the listing open: keep the handle AND your own claim on it and ask again.
+ * 0 = released, or the handle was never yours, or the session that owned it is
+ * gone: forget the claim. Every holder of a parked listing asks THIS instead of
+ * inventing its own rule (core, IDF adapter, salvage, pruner). */
+int vdog_sd_close_is_retryable(const vdog_sd_t *sd, int rc);
 int vdog_sd_stat(vdog_sd_t *sd, const char *path, vdog_sd_stat_t *out);
 /* Live open-dir count (a value query; never touches the driver). */
 uint8_t vdog_sd_dir_open_count(const vdog_sd_t *sd);

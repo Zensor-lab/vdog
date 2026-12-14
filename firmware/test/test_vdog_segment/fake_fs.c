@@ -1430,6 +1430,9 @@ unsigned (*FFS_stat_gate_is_target)(void);
  * first stat instead - and a lease or writer probe taken at T0 answers for
  * the wrong moment, which is the gap Round 4 named. NULL keeps [R2-F4].    */
 const char *FFS_stat_gate_substr;
+/* [R5-#6] See the header: N matching stats run free, the next one parks. */
+volatile unsigned FFS_stat_gate_skip;
+volatile unsigned FFS_stat_gate_seen;
 
 static int f_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
 {
@@ -1441,10 +1444,21 @@ static int f_file_stat(void *ctx, const char *path, vdog_sd_stat_t *out)
         __atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) == 0u &&
         (FFS_stat_gate_is_target == NULL || FFS_stat_gate_is_target()) &&
         (FFS_stat_gate_substr == NULL ||
-         strstr(path, FFS_stat_gate_substr) != NULL)) {
+         strstr(path, FFS_stat_gate_substr) != NULL) &&
+        (__atomic_load_n(&FFS_stat_gate_seen, __ATOMIC_RELAXED) >=
+         __atomic_load_n(&FFS_stat_gate_skip, __ATOMIC_RELAXED))) {
         __atomic_store_n(&FFS_stat_gate_hit, 1u, __ATOMIC_RELEASE);
         while (__atomic_load_n(&FFS_stat_gate_arm, __ATOMIC_ACQUIRE) != 0u) {
         }
+    } else if (__atomic_load_n(&FFS_stat_gate_arm, __ATOMIC_ACQUIRE) != 0u &&
+               __atomic_load_n(&FFS_stat_gate_hit, __ATOMIC_ACQUIRE) == 0u &&
+               (FFS_stat_gate_is_target == NULL ||
+                FFS_stat_gate_is_target()) &&
+               (FFS_stat_gate_substr == NULL ||
+                strstr(path, FFS_stat_gate_substr) != NULL)) {
+        /* [R5-#6] A matching stat that the case chose to let through: counted,
+         * not parked, so the ordinal the case pinned means what it says.   */
+        (void)__atomic_add_fetch(&FFS_stat_gate_seen, 1u, __ATOMIC_RELAXED);
     }
     rc = scripted(FFS_OP_STAT);
     log_rec(FFS_OP_STAT, path);
@@ -1696,6 +1710,8 @@ void ffs_reset(void)
     FFS_stat_gate_hit = 0u; /* case: the gate belongs to the arming case    */
     FFS_stat_gate_is_target = NULL;
     FFS_stat_gate_substr = NULL; /* [R4-F7] belongs to the arming case       */
+    FFS_stat_gate_skip = 0u;     /* [R5-#6] and its ordinal with it          */
+    FFS_stat_gate_seen = 0u;
     FFS_dir_mutate_violations = 0u;
     FFS_final_truncate_violations = 0u;
     FFS_max_write_len = 0u;

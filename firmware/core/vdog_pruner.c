@@ -41,19 +41,33 @@
  * AND taken with one __atomic_exchange below: the pair is what makes the
  * critical section a critical section. */
 static volatile uint32_t s_pru_busy;
-static uint32_t s_pru_owner;
 static uint32_t s_pru_stamp;
-/* [R4-F2] The module's OWN record of WHICH instance it initialised - a
- * pointer, not a bit. Round 3 kept `s_pru_live`: a single bit could not tell
+/* [R4-F2][R5-#1] The module's OWN record of WHICH instances it published -
+ * pointers, not a bit. Round 3 kept `s_pru_live`: a single bit could not tell
  * one instance from another, so init over a FRESH B while A was live read B's
  * uninitialised pin_dir_open (a verdict invented out of indeterminable
  * bytes), and deinit(&A) cleared the bit and made B's parked listing
- * invisible to every lifecycle door. The pointer answers all three questions
- * a door actually asks - is anything live, is the instance in my hand THE
- * live one, and through which binding does its parked listing close - and
- * still fits the plan's 16 B file-scope budget (§8 H1) beside the three
- * latch words. NULL means the module owes no teardown.                      */
-static vdog_pruner_t *s_pru_instance;
+ * invisible to every lifecycle door.
+ *
+ * [R5-#1] ONE pointer was not enough either, and round 5 named the shape:
+ * init A, park A's listing, init B (which overwrote the single record) and
+ * re-init A reached the memset WITHOUT closing A's listing - a handle the
+ * driver still held, so the live-ancestor rule refused every protection
+ * remove and rename under <root>/protection/events/ for the rest of the
+ * mount. A lifecycle door must be able to answer "is the instance in my hand
+ * one that THIS MODULE published?" for more than the newest one, so the
+ * record is a two-entry set of the most recently published instances.
+ *
+ * Two, not three: the plan's file-scope budget is 16 B (§8 [H1]) and this is
+ * it, so the round-4 owner-claim word is gone (production read it nowhere;
+ * the latch answer is the exchange's own) and the set is capped. A THIRD
+ * concurrently live instance is not a failure - every ordinary door still
+ * works, they consult the instance's own magic - but a lifecycle door on an
+ * instance it cannot account for READS NOTHING of it and refuses
+ * (init: VDOG_ERR_PRUNER_STATE; deinit: VDOG_OK having done nothing), because
+ * guessing from copied bytes is the round-3 bug in a new costume. Callers
+ * retire an instance before they lose track of it.                          */
+static vdog_pruner_t *s_pru_published[2];
 
 /* ---- capacity arithmetic lives here and only here (§4.1) -------------- */
 
@@ -216,12 +230,41 @@ static int pru_unit_is_legal(uint32_t c)
  * that window: a grant could slip in after the pass had already asked the
  * protection witnesses. The builtins are the same ones the 1.3 capture
  * module uses for its ticket/serial: compiler primitives, no OS, no IDF.  */
+static int pru_live(const vdog_pruner_t *p)
+{
+    return (p != NULL && p->magic == VDOG_PRUNER_MAGIC) ? 1 : 0;
+}
+
+/* [R5-#2] The latch, released. One spelling so the give-back cannot drift
+ * from the take, and so pru_enter()'s dead-instance path returns EXACTLY the
+ * latch it took - nothing else. */
+static void pru_release_latch(void)
+{
+    __atomic_store_n(&s_pru_busy, 0u, __ATOMIC_RELEASE);
+}
+
+/* 0 = the section is yours, -1 = somebody else holds it, -2 = the instance
+ * died. [R5-#2] The liveness answer is taken AFTER the exchange, never
+ * before it: round 4 checked the magic in the door and then went looking for
+ * the latch, so a caller could be told "live", lose its thread while
+ * deinit() completed (which clears the magic), and then walk into the section
+ * on an instance that had been given back - reading fields a retired object
+ * no longer stands behind. Inside the latch is also the ONLY place that
+ * answer is stable, because deinit() holds this same latch across its close
+ * and its magic clear. The doors' own early pru_live() stays as a cheap fast
+ * path; this is the answer that counts.                                     */
 static int pru_enter(vdog_pruner_t *p)
 {
     if (__atomic_exchange_n(&s_pru_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
-        return -1; /* nested, whatever the owner claim says                  */
+        return -1; /* nested, or another door: nothing of p was read          */
     }
-    s_pru_owner = p->stamp;
+    if (!pru_live(p)) {
+        /* [R5-#2] The instance went away while this call was on its way in.
+         * The latch is given back untouched: a dead instance must never be
+         * able to strand the module's one critical section.                  */
+        pru_release_latch();
+        return -2;
+    }
     /* [R4-F1] No deferred writer-word to settle any more: set_active() is
      * serialized on THIS latch, so a door entering here already sees the last
      * accepted word. The round-2/3 mailbox apply died with the mailbox.    */
@@ -239,8 +282,7 @@ static void pru_leave(vdog_pruner_t *p)
 {
     p->stats_lease = 0u;
     p->stats_spent = 0u;
-    s_pru_owner = 0u;
-    __atomic_store_n(&s_pru_busy, 0u, __ATOMIC_RELEASE);
+    pru_release_latch();
 }
 
 /* [R2-F6] does the call's ledger still have room for n driver stats? */
@@ -250,11 +292,6 @@ static int pru_lease_allows(const vdog_pruner_t *p, uint32_t n)
         return 1; /* no door is open: only the section's own bound applies   */
     }
     return (p->stats_spent + n <= p->stats_lease) ? 1 : 0;
-}
-
-static int pru_live(const vdog_pruner_t *p)
-{
-    return (p != NULL && p->magic == VDOG_PRUNER_MAGIC) ? 1 : 0;
 }
 
 /* [R3-F8] The latch TAKEN, not sampled, by a lifecycle door. pru_enter() is a
@@ -270,14 +307,12 @@ static int pru_take(void)
     if (__atomic_exchange_n(&s_pru_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return -1;
     }
-    s_pru_owner = s_pru_stamp;
     return 0;
 }
 
 static void pru_drop(void)
 {
-    s_pru_owner = 0u;
-    __atomic_store_n(&s_pru_busy, 0u, __ATOMIC_RELEASE);
+    pru_release_latch();
 }
 
 /* [R3-F9] Which answers are a FACT ABOUT THE CARD rather than a pause? The
@@ -1034,6 +1069,7 @@ static int pru_pass(vdog_pruner_t *p, pru_budget_t *b, uint8_t *eof)
      * ONE place the debt clears, which is what stops an all-refused card
      * rescanning for ever.                                                   */
     p->rescan_owed = 0u;
+    p->deleted_since_scan = 0u; /* [R5-#5] the same single clearing point   */
     /* A closed pass leaves no parked offset behind: the next pass starts at
      * the beginning of the journal, and a status read never shows a byte
      * position for a pass that has finished. */
@@ -1210,6 +1246,63 @@ static void pru_fill_status(const vdog_pruner_t *p, vdog_pruner_status_t *out)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* [R5-#1] Did THIS module publish that instance? Pointer identity plus the
+ * nonzero stamp only init() hands out: a caller's byte-for-byte duplicate
+ * (memcpy of a live instance, the round-4 alias pose) is not in the set, so
+ * its copied pin_dir_open can never decide whether a close is owed, and an
+ * instance the module never built is never retired by anyone. */
+static int pru_accounted(const vdog_pruner_t *p)
+{
+    unsigned i;
+
+    for (i = 0u; i < (unsigned)(sizeof(s_pru_published) /
+                                sizeof(s_pru_published[0])); ++i) {
+        if (s_pru_published[i] == p && p->stamp != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* [R5-#1] Publication is FIFO over the two slots: the OLDEST entry goes,
+ * which keeps the newest two - the pair a card swap actually involves. */
+static void pru_publish(vdog_pruner_t *p)
+{
+    unsigned n = (unsigned)(sizeof(s_pru_published) /
+                            sizeof(s_pru_published[0]));
+    unsigned i;
+
+    for (i = 0u; i < n; ++i) {
+        if (s_pru_published[i] == p) {
+            return; /* already the module's                                 */
+        }
+    }
+    for (i = 0u; i < n; ++i) {
+        if (s_pru_published[i] == NULL ||
+            !pru_live(s_pru_published[i])) {
+            s_pru_published[i] = p; /* a dead slot is free storage            */
+            return;
+        }
+    }
+    for (i = 1u; i < n; ++i) {
+        s_pru_published[i - 1u] = s_pru_published[i];
+    }
+    s_pru_published[n - 1u] = p;
+}
+
+static void pru_unpublish(const vdog_pruner_t *p)
+{
+    unsigned n = (unsigned)(sizeof(s_pru_published) /
+                            sizeof(s_pru_published[0]));
+    unsigned i;
+
+    for (i = 0u; i < n; ++i) {
+        if (s_pru_published[i] == p) {
+            s_pru_published[i] = NULL;
+        }
+    }
+}
+
 /* [R4-F2] The ONE retirement act, latch HELD, on an instance the CALLER owns
  * and has proved to us: a parked §5.4 listing goes back through the binding
  * THAT instance was published with, and only then does the magic go. The close
@@ -1223,7 +1316,22 @@ static int pru_lifecycle_retire(vdog_pruner_t *q)
         const int rc = vdog_sd_dir_close(q->sd, &q->pin_dir);
 
         if (rc != VDOG_OK) {
-            return rc; /* the card's own answer, verbatim: nothing cleared   */
+            if (!vdog_sd_close_is_retryable(q->sd, rc)) {
+                /* [R5-#4] Not every refusal means "ask me again". When the
+                 * session that owned the listing is gone - a fatal driver
+                 * verdict tore the whole ledger down - the claim names a
+                 * handle NO call can ever close, and after a remount that
+                 * slot number may belong to somebody else. Refusing here
+                 * would make the instance permanently unrecoverable: neither
+                 * deinit() nor init() could ever finish. Forget the claim and
+                 * let the retirement complete; a bounded refusal still keeps
+                 * everything, so that retry stays an instruction with an
+                 * effect [R3-F4].                                            */
+                q->pin_dir_open = 0u;
+            } else {
+                return rc; /* the card's answer, verbatim: nothing
+                            * cleared: the retry stays an instruction    */
+            }
         }
         q->pin_dir_open = 0u;
     }
@@ -1236,6 +1344,7 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
                      const vdog_pruner_cfg_t *cfg)
 {
     char probe[VDOG_SD_PATH_MAX + 1u];
+    int rc;
 
     if (p == NULL) {
         return VDOG_ERR_INVALID_ARG;
@@ -1321,9 +1430,24 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
         return VDOG_ERR_PRUNER_STATE; /* a door is inside: nothing read,
                                        * nothing cleared, nothing published   */
     }
-    if (s_pru_instance == p && p->magic == VDOG_PRUNER_MAGIC &&
-        p->stamp == s_pru_stamp) {
-        const int rc = pru_lifecycle_retire(p);
+    /* [R5-#1][R5-#2] Every decision below is taken WITH THE LATCH HELD, and
+     * the destination's bytes are read on ONE condition only: that THIS
+     * MODULE published that very storage (pru_accounted(), which also demands
+     * the nonzero stamp only init hands out). Round 5 named what one recorded
+     * pointer could not answer - init A, park A's listing, init B, re-init A
+     * reached the memset WITHOUT closing A's listing - and the two-entry set
+     * is the answer: A is still the module's debt when B is live on top of
+     * it, so the re-init settles it through A's OWN binding.
+     *
+     * Anything else - fresh storage, a byte-for-byte copy of a live instance,
+     * a third instance beyond the two accounted ones - is READ BY NOTHING and
+     * simply memset. That is deliberate: the alternative, believing a magic
+     * word found in the caller's bytes, is round 3's bug in a new costume (a
+     * reused stack frame carries a stale magic, and no observable fact tells
+     * stale bytes from a real object), and this module has never owed a
+     * verdict to a word it did not write.                                   */
+    if (pru_accounted(p)) {
+        rc = pru_lifecycle_retire(p);
 
         if (rc != VDOG_OK) {
             /* [R3-F4][R3-F8] The card kept the listing. Nothing is cleared -
@@ -1373,8 +1497,10 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
         s_pru_stamp++;
     } while (s_pru_stamp == 0u);
     p->stamp = s_pru_stamp;
-    s_pru_instance = p; /* [R4-F2] the module now owes THIS instance's
-                         * teardown; only deinit(p) gives it back            */
+    pru_publish(p); /* [R4-F2][R5-#1] the module now owes THIS instance's
+                     * teardown; only deinit(p) - or a re-init - gives it
+                     * back, and it stays owed even when a second instance is
+                     * published on top of it                                 */
     pru_drop(); /* [R4-F2] the publication is complete: release the latch   */
     /* ZERO card ops [T-15]: a healthy boot must not pay for the pruner's
      * existence, so nothing above has touched the driver. */
@@ -1407,13 +1533,29 @@ int vdog_pruner_deinit(vdog_pruner_t *p)
     if (p == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (!pru_live(p)) {
-        return VDOG_OK; /* never initialised, or already given back: nothing
-                         * is held here, so there is nothing to refuse       */
-    }
+    /* [R5-#2] The latch FIRST, then every read of the caller's object. With
+     * the liveness test outside the take (round 4) a thread could be told
+     * "live", lose its thread while another deinit() completed, and then
+     * reach the retirement of an instance that had already been given back -
+     * and a door entering in the same window used the dead instance's fields.
+     * Holding the latch across the close AND the magic clear is what makes
+     * "this instance is retired" and "no door is inside" one fact.          */
     if (pru_take() != 0) {
         return VDOG_ERR_PRUNER_STATE; /* a door is inside: its handle and its
                                        * ledger are not mine to retire       */
+    }
+    if (!pru_live(p)) {
+        pru_drop();
+        return VDOG_OK; /* never initialised, or already given back: nothing
+                         * is held here, so there is nothing to refuse       */
+    }
+    if (!pru_accounted(p)) {
+        pru_drop();
+        return VDOG_OK; /* [R5-#1] an object this module never published (a
+                         * copy, a stranger, or a third instance beyond the
+                         * two accounted ones) is not ours to retire: we do
+                         * not read its copied claim and we do not clear its
+                         * magic. It is the caller's object to forget.       */
     }
     /* [R4-F2] Retirement is per instance, from the bytes of the instance the
      * CALLER holds - never from a global "something is live" bit. Round 3's
@@ -1428,9 +1570,7 @@ int vdog_pruner_deinit(vdog_pruner_t *p)
         pru_drop();
         return rc; /* [R3-F4] the card kept it: flag, magic and record intact */
     }
-    if (s_pru_instance == p) {
-        s_pru_instance = NULL; /* nothing owed any more                     */
-    }
+    pru_unpublish(p); /* [R5-#1] one less instance the module owes            */
     pru_drop();
     return VDOG_OK;
 }
@@ -1677,9 +1817,18 @@ int vdog_pruner_set_active(vdog_pruner_t *p, const char *clip_id,
     if (clip_id != NULL && vdog_catalog_id_ok(clip_id) != 1) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (pru_enter(p) != 0) {
-        return VDOG_ERR_PRUNER_BUSY; /* a pass or another door is inside:
-                                      * NOTHING moved, ask again later        */
+    {
+        const int e = pru_enter(p);
+
+        if (e == -2) {
+            return VDOG_ERR_PRUNER_STATE; /* [R5-#2] the instance died on the
+                                           * way in: retrying a retired object
+                                           * is not a wait, it is a bug       */
+        }
+        if (e != 0) {
+            return VDOG_ERR_PRUNER_BUSY; /* a pass or another door is inside:
+                                          * NOTHING moved, ask again later    */
+        }
     }
     pru_apply_active(p, clip_id, generation);
     pru_leave(p);
@@ -2124,6 +2273,17 @@ static int pru_pin_dir_close(vdog_pruner_t *p)
         rc = vdog_sd_dir_close(p->sd, &p->pin_dir);
         if (rc == VDOG_OK) {
             p->pin_dir_open = 0u;
+        } else if (!vdog_sd_close_is_retryable(p->sd, rc)) {
+            /* [R5-#4] The session that owned this listing has been torn down
+             * (or the handle was never ours): there is no close left to ask,
+             * so the claim goes with the session. A claim kept past that
+             * point is a lie about a live ancestor that would refuse every
+             * protection remove for the rest of the mount AND strand the
+             * slot the next mount hands somebody else. pin_walk_restart stays
+             * set: the walk that follows re-opens and re-reads every name
+             * rather than trusting a cursor the card never answered.        */
+            p->pin_dir_open = 0u;
+            p->pin_walk_restart = 1u;
         } else {
             /* [R2-F7] The card kept the handle open. The flag must tell the
              * truth (the handle is still ours to release) and mark the walk
@@ -4558,6 +4718,18 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
          * records are not T5's to touch - and never were.                   */
         pru_retire(p, (uint32_t)idx);
         deletions++;
+        /* [R5-#5] The bytes came back, so the books the next call judges are
+         * already a picture of a card that no longer exists. deletions is
+         * THIS call's figure and dies with it; the debt is the batch's, and
+         * round 5 named the shape it was hiding - grants 1..7 retire seven
+         * clips, the eighth's own call loses its last candidate to a lease
+         * and deletes nothing, and that call would answer NO_EVICTABLE over
+         * a clean ninth clip. ONE field carries it: rescan_owed means "a
+         * row was answered on a card fact" and the pass sets it where that
+         * is true, and overloading it here would have two names for one
+         * fact, free to drift. Only a walk that reaches EOF clears this
+         * [B4], so a batch cannot owe its way out of convergence.          */
+        p->deleted_since_scan = 1u;
     }
 
     /* A card this pass deleted from has not been seen since: unless the
@@ -4572,7 +4744,7 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
      * verdict can only mean "ASKED, and the walk found nobody" - never "the
      * register happened to be full of answered entries".                   */
     if (p->headroom_bytes < p->need_bytes && pru_oldest_pending(p) < 0 &&
-        (deletions > 0u ||
+        (p->deleted_since_scan != 0u ||
          ((advances > 0u || p->rescan_owed != 0u) &&
           p->scan_overflow != 0u))) {
         /* [R3-F5] advances is THIS call's figure; rescan_owed is the

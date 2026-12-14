@@ -146,6 +146,18 @@ extern unsigned (*FFS_stat_gate_is_target)(void);
  * containing these bytes does, so a case that means to freeze the pass at T2's
  * destination stat is not frozen at T0's first stat. NULL = [R2-F4] as-is.  */
 extern const char *FFS_stat_gate_substr;
+/* [R5-#6] WHICH of the matching stats takes the park. T0's proof, T1's guard
+ * and T2's deletion intent all stat the SAME name (<root>tombstones/<clip>.
+ * json: the first two ask whether an intent stands over the clip, the writer
+ * asks whether it may create one), so a substring alone cannot tell the three
+ * apart and a case that says "the pass is provably inside T2" would be frozen
+ * at T0. Set this to N and the first N matching stats of the armed pass run
+ * FREE; the (N+1)th takes the park. 0 = [R4-F7] as shipped. The counter is
+ * the case's own to clear (FFS_stat_gate_seen = 0 before arming), because a
+ * hidden counter surviving from the previous case is how a park lands in the
+ * wrong phase. */
+extern volatile unsigned FFS_stat_gate_skip;
+extern volatile unsigned FFS_stat_gate_seen;
 
 extern const char *FFS_fail_path;
 extern int FFS_fail_at_path[FFS_OP_COUNT];
