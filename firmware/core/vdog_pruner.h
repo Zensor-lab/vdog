@@ -330,6 +330,12 @@ typedef struct {
      * observe a status, a marked page, an admission or a pass while the
      * writer's newest clip is unaccounted for. id[0] == '\0' means the
      * request was "no active clip".                                          */
+    /* [R3-F3] the mailbox's own critical section: the writer publishes three
+     * fields here while a door reads them under the section latch, so the
+     * copy is serialised by THIS (never by the section, which the writer can
+     * never take). Its critical section is stores only, so a door holding
+     * the latch can wait for it without inverting against a writer.         */
+    uint32_t pending_lock;
     uint8_t  pending_active_set;
     char     pending_active_id[VDOG_SEG_ID_CHARS + 1u];
     uint64_t pending_active_gen;
@@ -338,6 +344,12 @@ typedef struct {
     uint64_t scan_offset;
     uint8_t  scan_complete;
     uint8_t  pass_open;      /* 1 while a pass is accumulating its buckets   */
+    /* [R3-F5] a candidate was retired on a CARD answer and the journal has
+     * not been walked to its end since: the empty register is not yet a
+     * verdict, and this survives across budget-separated calls so a batch
+     * answered over three grants cannot end in a FULL nobody asked for.
+     * Cleared only where a pass closes over the whole journal.              */
+    uint8_t  rescan_owed;
     uint8_t  scan_overflow;  /* the last COMPLETED walk could not HOLD what
                               * it proved: a proven candidate stood BEHIND the
                               * oldest-K set [R1-F4], or an incumbent was
@@ -410,6 +422,16 @@ typedef struct {
      * a quota judged against it is a quota nobody measured. It is cleared
      * only when the card (the authority) goes away - a repair-time reset
      * of the view keeps the fact that the tree WAS read.                    */
+    /* [R3-F2] the cache was DISCARDED by an error (a read the card refused,
+     * a write that failed, a delete that would not land), not by the card
+     * answering for the tree. While it stands, protected_bytes is an empty
+     * figure nobody has reloaded, so a claim that would MOVE it is refused:
+     * quota admission against a cache nobody read is how durable claims get
+     * charged for nothing. Only a walk that reaches the listing's EOF
+     * (protection_walk_complete) clears it. A refresh that merely STARTS does
+     * not - the held map is still the card's last answer, and re-filing a
+     * claim the walk could not read is how a damaged tree gets repaired.    */
+    uint8_t  protection_stale;
     uint8_t  protection_walk_ever;
     /* [R2-F1] the refresh's seen-set over pins[]: armed when a walk starts on
      * a map that had already completed once, folded records mark their slot,
@@ -453,6 +475,20 @@ typedef struct {
  * (T-15). */
 int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
                      const vdog_pruner_cfg_t *cfg);
+
+/* Gives an instance back [R3-F8]. It is the ONLY way to release a parked §5.4
+ * directory handle without a fresh policy in hand: deinit() reads nothing but
+ * the instance, asks the section latch (VDOG_ERR_PRUNER_STATE while a door is
+ * inside), and puts the listing down. A close the card refused leaves the
+ * instance EXACTLY as it was and the verdict travels back, so calling this
+ * again is an instruction with an effect, not a re-lease of a slot nobody
+ * owns. Success clears the instance: every door then answers
+ * VDOG_ERR_PRUNER_STATE until vdog_pruner_init() runs again. Calling it on an
+ * instance that was never initialised, or is already given back, answers
+ * VDOG_OK and changes nothing. Lifecycle: init -> doors -> deinit; init over a
+ * live instance re-answers the same two questions (busy, parked listing)
+ * BEFORE it reads the caller's cfg or catalog. */
+int vdog_pruner_deinit(vdog_pruner_t *p);
 
 /* The accounting answer: cheap when it can be, full when it must be. One
  * capacity read always; a catalog walk only when one is needed. On a FULL

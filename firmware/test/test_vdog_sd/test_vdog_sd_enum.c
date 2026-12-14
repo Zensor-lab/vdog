@@ -515,11 +515,21 @@ void test_enum_scripted_driver_faces(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED,
                           vdog_sd_dir_read(&E_SD, &d, &e, &found));
     FAKE_SD.dir_read_rc = 0;
-    /* the driver grumbles at close: the slot STILL frees (no dir leak)    */
+    /* [R3-F4] The driver grumbles at close: the slot is NOT taken back.
+     * The handle is still open in the driver, so the ledger that says zero
+     * is a lie, and a lie here is permanent - no door could ever put that
+     * listing down again, and the live-ancestor rule would then refuse every
+     * remove under it for the rest of the mount. RE-PINNED: this case's old
+     * line pinned the opposite (freed anyway) and the Lead authorised that
+     * face as part of finding 4. The retry, unrefused, is what frees it.   */
     FAKE_SD.dir_close_rc = VDOG_SD_DRV_DENIED;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED, vdog_sd_dir_close(&E_SD, &d));
-    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&E_SD));
+    TEST_ASSERT_EQUAL_UINT(1u, vdog_sd_dir_open_count(&E_SD));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_DENIED, vdog_sd_dir_close(&E_SD, &d));
+    TEST_ASSERT_EQUAL_UINT(1u, vdog_sd_dir_open_count(&E_SD));
     FAKE_SD.dir_close_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&E_SD, &d));
+    TEST_ASSERT_EQUAL_UINT(0u, vdog_sd_dir_open_count(&E_SD));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_open(&E_SD, E_CLIPS, &d));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_dir_close(&E_SD, &d));
     /* a FATAL stat face faults the session (driver_failure_is_fatal)      */

@@ -4118,9 +4118,14 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
              * [R2-F9] "Parked, call again" is only honest if the reader came
              * down when asked: a close the driver refused means this scan
              * neither finished nor provably paused, so its answer is the
-             * driver's verdict, never the shape of progress.                 */
+             * driver's verdict, never the shape of progress.
+             * [R3-F9] And the answer is the DRIVER'S OWN code, exactly as the
+             * exhaustion exit below returns it. Laundering every close
+             * refusal into VDOG_ERR_DRIVER threw away which card trouble it
+             * was (a stall, an unknown write, a denial), and a caller cannot
+             * classify a fault on a code it never got.                       */
             crc = cs_close(&st);
-            return (crc != VDOG_OK) ? VDOG_ERR_DRIVER : VDOG_OK;
+            return (crc != VDOG_OK) ? crc : VDOG_OK;
         }
         before = st.total;
         rc = cat_line_next(&st, line, (uint32_t)sizeof(line), &found, &torn,

@@ -2781,10 +2781,14 @@ int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)
         return VDOG_ERR_SD_NO_ENTRY;
     }
     did = sd->dirs[d->slot].did;
-    /* The slot ALWAYS frees — no dir leak even when the driver grumbles.  */
-    sd->dirs[d->slot].used = 0u;
-    sd->dirs[d->slot].gen += 1u;
-    sd->dirs[d->slot].path[0] = '\0';
+    /* [R3-F4] The driver ANSWERS FIRST, and the ledger only follows a YES.
+     * Freeing the slot BEFORE asking made every refused close permanent: the
+     * handle stayed live in the driver, this module's own count said zero, so
+     * no door could ever put the listing down again - and the live-ancestor
+     * rule then refused every remove under that directory for the rest of the
+     * mount. Keeping the slot AND its generation on refusal is what makes
+     * "close it again" an instruction with an effect; the pool being bounded
+     * is honest, because the handle really is still open.                   */
     drc = sd->cfg.drv->dir_close(sd->cfg.drv->ctx, did);
     if (drc != VDOG_SD_DRV_OK) {
         sd->last_error = (uint8_t)drc;
@@ -2793,6 +2797,9 @@ int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)
         }
         return bounded_drv_err(sd, drc);
     }
+    sd->dirs[d->slot].used = 0u;
+    sd->dirs[d->slot].gen += 1u;
+    sd->dirs[d->slot].path[0] = '\0';
     return VDOG_OK;
 }
 

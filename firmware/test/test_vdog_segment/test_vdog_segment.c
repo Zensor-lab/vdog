@@ -880,6 +880,15 @@ void test_pru_a_scanner_io_failure_is_a_verdict_not_a_pause(void);
 void test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real(void);
 void test_pru_a_handle_from_a_previous_instance_frees_nothing(void);
 void test_pru_a_line_that_never_ends_refuses_inside_its_grant(void);
+void test_pru_a_repaired_record_reprices_the_clips_it_names(void);
+void test_pru_an_error_reset_shuts_the_quota_door_until_the_walk_answers(void);
+void test_pru_a_card_answered_batch_still_owes_the_unasked_clip(void);
+void test_pru_a_call_crossing_both_phases_pays_for_its_tombstone_stat(void);
+void test_pru_a_scanner_at_its_line_cap_answers_what_the_card_said(void);
+void test_pru_a_listing_the_card_keeps_is_not_forgotten(void);
+void test_pru_a_refused_listing_close_is_answered_not_recorded(void);
+void test_pru_a_lifecycle_door_never_forgets_a_listing_the_card_kept(void);
+void test_pru_a_active_update_just_before_the_delete_stops_the_pass(void);
 void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -1276,6 +1285,15 @@ void test_pru_cpp_smoke(void);
     X(test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real) \
     X(test_pru_a_handle_from_a_previous_instance_frees_nothing) \
     X(test_pru_a_line_that_never_ends_refuses_inside_its_grant) \
+    X(test_pru_a_repaired_record_reprices_the_clips_it_names) \
+    X(test_pru_an_error_reset_shuts_the_quota_door_until_the_walk_answers) \
+    X(test_pru_a_card_answered_batch_still_owes_the_unasked_clip) \
+    X(test_pru_a_call_crossing_both_phases_pays_for_its_tombstone_stat) \
+    X(test_pru_a_scanner_at_its_line_cap_answers_what_the_card_said) \
+    X(test_pru_a_listing_the_card_keeps_is_not_forgotten) \
+    X(test_pru_a_refused_listing_close_is_answered_not_recorded) \
+    X(test_pru_a_lifecycle_door_never_forgets_a_listing_the_card_kept) \
+    X(test_pru_a_active_update_just_before_the_delete_stops_the_pass) \
     X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in
