@@ -304,7 +304,11 @@ static int sal_bill_dir_read(sal_t *S, vdog_sd_dir_t *d,
 
 /* [R6-7] Retire the sweep's open dir cursor: ANY directory mutation (or
  * phase reset) invalidates the position it holds.                        */
-static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner);
+static void sal_park_clear_exact(unsigned slot, const vdog_salvage_t *owner,
+                                vdog_sd_t *sd, const vdog_sd_dir_t *d);
+static int sal_park_reserve(sal_t *S, unsigned slot, vdog_salvage_t *owner);
+static void sal_park_unreserve(sal_t *S, unsigned slot,
+                              vdog_salvage_t *owner);
 static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d);
 static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
                             vdog_salvage_t *owner); /* [R6-#4] */
@@ -353,14 +357,20 @@ static int sal_listing_put_down(sal_t *S, unsigned slot,
         if (open_flag != NULL) {
             *open_flag = 0u;
         }
-        sal_park_clear(slot, S->sal);
+        sal_park_clear_exact(slot, S->sal, S->sd, held);
+        /* [R7-#5] Nothing is open behind this handle any more: the
+         * registration naming it is gone, and so is the claim this listing
+         * reserved for it before the open (either shape, and only either
+         * when it names THIS call's binding).                              */
+        sal_park_unreserve(S, slot, S->sal);
         return VDOG_OK;
     }
     if (!vdog_sd_close_is_retryable(S->sd, rc)) {
         if (open_flag != NULL) {
             *open_flag = 0u;
         }
-        sal_park_clear(slot, S->sal);
+        sal_park_clear_exact(slot, S->sal, S->sd, held);
+        sal_park_unreserve(S, slot, S->sal); /* no close is left to ask     */
         return rc;
     }
     /* [R6-#1] A handle the card would not take down is CLOSE-ONLY, whether
@@ -527,11 +537,25 @@ static int sal_list(sal_t *S, const char *path, sal_ent_t *ents,
     if (rc != VDOG_OK) {
         return rc;
     }
+    /* [R7-#5] Claim the registry cell BEFORE the handle exists. Everything
+     * this function can leave behind - budget pause, read error, EOF - goes
+     * through sal_local_close(), and a close the card refused must be able to
+     * register the handle it could not put down. That registration used to be
+     * the handle's FIRST claim on a cell another listing might still occupy,
+     * and a refused claim meant the enumeration lived only in `d`, which this
+     * frame is about to lose.                                               */
+    rc = sal_park_reserve(S, SAL_PARK_LOCAL, S->sal);
+    if (rc != VDOG_OK) {
+        return rc; /* the cell is somebody else's live listing: enumerate
+                    * nothing until it is settled [R7-#5]                    */
+    }
     rc = vdog_sd_dir_open(sd, path, &d);
     if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
+        sal_park_unreserve(S, SAL_PARK_LOCAL, S->sal); /* never opened       */
         return VDOG_OK; /* no such dir / no enumeration face: empty answer  */
     }
     if (rc != VDOG_OK) {
+        sal_park_unreserve(S, SAL_PARK_LOCAL, S->sal); /* nothing was opened */
         return rc;
     }
     for (;;) {
@@ -2077,11 +2101,20 @@ static int sal_count_dirs(sal_t *S, const char *dir, uint32_t *count)
     if (rc != VDOG_OK) {
         return rc;
     }
+    /* [R7-#5] claim the cell before the open, for the same reason and by the
+     * same helper as sal_list(): a census whose close the card refused must
+     * still be able to name the enumeration it left open.                  */
+    rc = sal_park_reserve(S, SAL_PARK_LOCAL, S->sal);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
     rc = vdog_sd_dir_open(S->sd, dir, &d);
     if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
+        sal_park_unreserve(S, SAL_PARK_LOCAL, S->sal); /* never opened       */
         return VDOG_OK; /* nothing archived yet                              */
     }
     if (rc != VDOG_OK) {
+        sal_park_unreserve(S, SAL_PARK_LOCAL, S->sal);
         return rc;
     }
     for (;;) {
@@ -2776,11 +2809,22 @@ static sal_ent_t g_ents[SAL_LIST_MAX * 4u]; /* [R3-11] sweep window; the
  * (sal->rp_d). A stale mirror (double release) is harmless: vdog_sd
  * validates every handle id/generation against its stamped open-dir
  * ledger and refuses closes it does not recognise.                         */
+/* [R7-#5] `reserved` separates the two things a cell can be, and the
+ * difference is what closes the leak this round names. A REGISTRATION names
+ * an OPEN handle: closing it is a driver op and a refusal keeps it. A
+ * RESERVATION names a claim on the slot only - the handle it stands for has
+ * not been opened yet - so it closes nothing, steals nothing, and is the
+ * reason a refused close can never be the FIRST attempt to register a
+ * listing that has nowhere to go. Without it, "the cell is free when I open"
+ * was an argument (the local gate) and never a fact the close could rely on:
+ * a fresh handle whose close was refused, in a slot a foreign orphan still
+ * occupied, was registered nowhere at all.                                  */
 static struct {
     vdog_sd_dir_t d;
     vdog_sd_t *sd;
     vdog_salvage_t *owner;
     uint8_t open;
+    uint8_t reserved; /* [R7-#5] 1 = a claim, NOT an open handle            */
 } g_sal_park[SAL_PARK_N]; /* slots named by SAL_PARK_* [R9-4][R6-#4]     */
 
 /* [R11-2] A registration is a LEASE, never a silent theft. These cells are
@@ -2817,32 +2861,62 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot);
 static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
                             vdog_salvage_t *owner)
 {
-    if (g_sal_park[slot].open != 0u &&
-        (g_sal_park[slot].owner != owner || slot == SAL_PARK_LOCAL)) {
-        vdog_salvage_t *lost = g_sal_park[slot].owner;
-        const int crc = vdog_sd_dir_close(g_sal_park[slot].sd,
-                                          &g_sal_park[slot].d);
-
-        if (crc != VDOG_OK) {
-            /* [R5-#3] The displaced listing is STILL OPEN, so this slot is
-             * not free to hand over: taking it would forget the only
-             * registration that handle has, which is the leak this whole
-             * contract exists to prevent. It stays exactly where it is - an
-             * ORPHAN if its own session is gone - and the caller parks
-             * nowhere, delivers what it has, and asks again.               */
-            if (vdog_sd_close_is_retryable(g_sal_park[slot].sd, crc)) {
-                if (g_sal_park[slot].owner != NULL) {
-                    g_sal_park[slot].owner = NULL; /* orphan: askable      */
-                    sal_park_forget(lost, slot);
-                }
-                return crc;
-            }
-            /* [R5-#4] Not retryable: that session is gone and the ledger
-             * with it. Forget it and take the slot.                        */
+    if (g_sal_park[slot].open != 0u) {
+        /* [R7-#5] OUR OWN reservation is not an occupant. It names no open
+         * handle, so filling it in place closes nothing, displaces nobody and
+         * can never be refused - which is exactly the guarantee the caller
+         * needed BEFORE it opened: the handle that a refused close leaves
+         * behind already has a registered home.                             */
+        if (g_sal_park[slot].reserved != 0u &&
+            g_sal_park[slot].sd == S->sd &&
+            g_sal_park[slot].owner == owner) {
+            g_sal_park[slot].d = *d;
+            g_sal_park[slot].reserved = 0u;
+            return VDOG_OK;
         }
-        g_sal_park[slot].open = 0u;
-        g_sal_park[slot].owner = NULL;
-        sal_park_forget(lost, slot); /* [R11-2] it may not resume on it    */
+        if (g_sal_park[slot].owner != owner || slot == SAL_PARK_LOCAL) {
+            vdog_salvage_t *lost = g_sal_park[slot].owner;
+            int crc;
+
+            if (g_sal_park[slot].reserved != 0u) {
+                /* [R7-#5] Somebody else's CLAIM, not their handle: there is
+                 * nothing open behind it to close, so asking the driver to
+                 * close a zeroed handle would be an invented verdict. Take
+                 * the slot without a card op. The salvage latch makes a
+                 * reservation's lifetime exactly one listing call in this
+                 * thread, so no live enumeration can be stolen this way.   */
+                g_sal_park[slot].open = 0u;
+                g_sal_park[slot].reserved = 0u;
+                g_sal_park[slot].owner = NULL;
+                sal_park_forget(lost, slot);
+            } else {
+                crc = vdog_sd_dir_close(g_sal_park[slot].sd,
+                                        &g_sal_park[slot].d);
+                if (crc != VDOG_OK) {
+                    /* [R5-#3] The displaced listing is STILL OPEN, so this
+                     * slot is not free to hand over: taking it would forget
+                     * the only registration that handle has, which is the
+                     * leak this whole contract exists to prevent. It stays
+                     * exactly where it is - an ORPHAN if its own session is
+                     * gone - and the caller parks nowhere, delivers what it
+                     * has, and asks again.                                  */
+                    if (vdog_sd_close_is_retryable(g_sal_park[slot].sd,
+                                                   crc)) {
+                        if (g_sal_park[slot].owner != NULL) {
+                            g_sal_park[slot].owner = NULL; /* askable      */
+                            sal_park_forget(lost, slot);
+                        }
+                        return crc;
+                    }
+                    /* [R5-#4] Not retryable: that session is gone and the
+                     * ledger with it. Forget it and take the slot.         */
+                }
+            }
+            g_sal_park[slot].open = 0u;
+            g_sal_park[slot].reserved = 0u; /* [R7-#5] it is a registration */
+            g_sal_park[slot].owner = NULL;
+            sal_park_forget(lost, slot); /* [R11-2] may not resume on it    */
+        }
     }
     g_sal_park[slot].d = *d;
     g_sal_park[slot].sd = S->sd;
@@ -2857,18 +2931,80 @@ static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
                             (S != NULL) ? S->sal : (vdog_salvage_t *)NULL);
 }
 
-static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner)
+static void sal_park_clear_exact(unsigned slot, const vdog_salvage_t *owner,
+                                vdog_sd_t *sd, const vdog_sd_dir_t *d)
 {
-    /* [R4-F3] A registration with NO owner is an orphan left by a release the
-     * card refused: it has no session to protect, and the only caller that
-     * reaches this line has just put the handle down, so clearing it is the
-     * truth. Any other mismatch stays nobody's to touch.                   */
+    /* [R7-#5] A registration is cleared by IDENTITY or not at all. Rounds 3
+     * through 6 asked "does an owner of this slot exist that I may not
+     * disturb", and answered NO for every ORPHAN - so closing the listing in
+     * front of me emptied the cell that named somebody else's still-open
+     * enumeration, and that handle was nameless from then on: no release, no
+     * startup and no retry could ever ask the card about it again, while the
+     * live-ancestor rule kept refusing every remove and rename under its
+     * directory. The cell may only be emptied by the call that is putting
+     * THIS handle down, which means the cell has to name THIS handle: same
+     * binding, same handle, and not a reservation (a claim is not a handle
+     * and is cleared by sal_park_unreserve, which is the only thing allowed
+     * to touch one). Anything else in the slot stays exactly where it is.  */
+    if (g_sal_park[slot].open == 0u || g_sal_park[slot].reserved != 0u ||
+        g_sal_park[slot].sd != sd ||
+        memcmp(&g_sal_park[slot].d, d, sizeof(g_sal_park[slot].d)) != 0) {
+        return; /* not my listing's registration: nobody's to clear       */
+    }
     if (owner != NULL && g_sal_park[slot].owner != owner &&
         g_sal_park[slot].owner != NULL) {
-        return; /* not this session's registration: leave it alone        */
+        return; /* not this session's registration either: leave it alone   */
     }
     g_sal_park[slot].open = 0u;
     g_sal_park[slot].owner = NULL;
+}
+
+/* [R7-#5] Claim the cell a listing is ABOUT to occupy, before the driver is
+ * asked for the handle. That ordering is the whole fix for the second half of
+ * the finding: a refused close used to be the FIRST attempt to register a
+ * fresh handle, in a slot that could already be held by a foreign orphan whose
+ * own close had been refused - so the note was refused, the close was refused,
+ * and the new handle ended up named nowhere but a caller's stack. A claim
+ * costs no card op, cannot be refused by another session's open handle (it is
+ * not competing with one), and gives `sal_park_note_as` an in-place home for
+ * the handle if the card will not take it down.
+ *
+ * The claim is held for exactly one listing call in this thread (the salvage
+ * latch [R11-2b] makes two enumerations impossible at once), so it can never
+ * strand a slot: every exit of a reserving function either fills the claim
+ * with a real handle, or empties it with sal_park_unreserve(). */
+static int sal_park_reserve(sal_t *S, unsigned slot, vdog_salvage_t *owner)
+{
+    if (g_sal_park[slot].open == 0u) {
+        memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));
+        g_sal_park[slot].sd = S->sd;
+        g_sal_park[slot].owner = owner;
+        g_sal_park[slot].open = 1u;
+        g_sal_park[slot].reserved = 1u;
+        return VDOG_OK;
+    }
+    if (g_sal_park[slot].reserved != 0u && g_sal_park[slot].sd == S->sd &&
+        g_sal_park[slot].owner == owner) {
+        return VDOG_OK; /* THIS call already holds it: asking twice is free  */
+    }
+    /* Somebody else's open listing owns this slot. Failing closed is the
+     * honest answer - the same rule sal_local_gate() has always run for the
+     * LOCAL cell - and reaching it at all means the startup release was
+     * refused, which refuses this pass before it ever enumerates [R5-#4].   */
+    return VDOG_ERR_SALVAGE_BUDGET;
+}
+
+/* Give back a claim this call made and never filled. Identity-matched like
+ * the clear, so a foreign claim is never emptied by the wrong hands.       */
+static void sal_park_unreserve(sal_t *S, unsigned slot,
+                              vdog_salvage_t *owner)
+{
+    if (g_sal_park[slot].open != 0u && g_sal_park[slot].reserved != 0u &&
+        g_sal_park[slot].sd == S->sd && g_sal_park[slot].owner == owner) {
+        g_sal_park[slot].open = 0u;
+        g_sal_park[slot].reserved = 0u;
+        g_sal_park[slot].owner = NULL;
+    }
 }
 
 /* [R11-2] The resume state that DEPENDS on ONE parked handle. When a
@@ -2940,15 +3076,30 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
 static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held)
 {
     const int rc = vdog_sd_dir_close(S->sd, held);
+    const vdog_salvage_t *me = (S != NULL) ? S->sal : (vdog_salvage_t *)NULL;
 
     if (rc == VDOG_OK) {
+        /* [R7-#5] Nothing is open any more, so both shapes of this call's
+         * record go: the CLAIM this listing reserved, and - if an earlier
+         * refusal had already filled it - the registration naming exactly
+         * this handle. Neither is ever taken from another listing's hands.  */
+        sal_park_clear_exact(SAL_PARK_LOCAL, me, S->sd, held);
+        sal_park_unreserve(S, SAL_PARK_LOCAL, S->sal);
         return VDOG_OK;
     }
     if (!vdog_sd_close_is_retryable(S->sd, rc)) {
+        sal_park_clear_exact(SAL_PARK_LOCAL, me, S->sd, held);
+        sal_park_unreserve(S, SAL_PARK_LOCAL, S->sal);
         return rc; /* [R5-#4] that session is gone and its ledger with it:
                     * the claim names a slot no call can close, so nothing of
                     * ours is kept                                          */
     }
+    /* [R7-#5] The card kept it: the claim this listing reserved BECOMES the
+     * registration in place (sal_park_note_as recognises our own claim and
+     * fills it without competing with anyone), so the handle the driver is
+     * still holding is named by the registry from this instant on. Before
+     * this round the note could be REFUSED by a foreign orphan already in the
+     * cell, and the fresh handle then existed only in a caller's stack.    */
     (void)sal_park_note(S, SAL_PARK_LOCAL, held);
     /* sal_local_gate() guaranteed the cell was free, so the park cannot be
      * refused here; if it ever is, the card's answer still travels back and
@@ -2978,6 +3129,19 @@ static int sal_park_release(const vdog_salvage_t *owner)
     unsigned i;
 
     for (i = 0u; i < SAL_PARK_N; ++i) {
+        if (g_sal_park[i].open != 0u && g_sal_park[i].reserved != 0u) {
+            /* [R7-#5] A CLAIM is not a listing: no handle has been opened
+             * behind it, so there is nothing to ask the card about and
+             * nothing an ancestor rule can be guarding. Dropping the claim
+             * costs a caller its slot, never a driver its enumeration - and
+             * a reservation cannot be mid-listing while this runs, because
+             * the salvage latch admits one pass at a time and a claim lives
+             * exactly as long as the listing call that made it.            */
+            g_sal_park[i].open = 0u;
+            g_sal_park[i].reserved = 0u;
+            g_sal_park[i].owner = NULL;
+            continue;
+        }
         /* A live session's registration belongs to that session and to
          * nobody else [R12-1]. An ORPHAN - a listing the card refused to
          * take down when its own session released it - has no session left
@@ -3255,15 +3419,28 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
                 return qrc;
             }
         }
+        /* [R7-#5] The claim comes BEFORE the open. Every exit this listing
+         * can take either parks the handle (sal_park_note, which fills OUR
+         * claim in place) or puts it down through the contract - and a close
+         * the card refused must land its handle in the registry, which used
+         * to be an act this function could lose: with a foreign orphan in the
+         * cell the note was refused, and `freshd` - a local - was the only
+         * place the driver's live enumeration was named.                   */
+        rc = sal_park_reserve(S, SAL_PARK_PG, S->sal);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
         memset(&freshd, 0, sizeof(freshd));
         rc = vdog_sd_dir_open(S->sd, dir, &freshd);
         if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
+            sal_park_unreserve(S, SAL_PARK_PG, S->sal); /* never opened      */
             if (ended != NULL && have == 0u) {
                 *ended = 1u; /* nothing there at all: fully seen            */
             }
             return VDOG_OK;
         }
         if (rc != VDOG_OK) {
+            sal_park_unreserve(S, SAL_PARK_PG, S->sal); /* nothing was opened */
             return rc;
         }
         d = &freshd;
@@ -3470,7 +3647,7 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
             S->sal->pg_open = 0u;
             S->sal->pg_inpage = 0u;
             S->sal->pg_kept = 0u;
-            sal_park_clear(SAL_PARK_PG, S->sal);
+            sal_park_clear_exact(SAL_PARK_PG, S->sal, S->sd, d);
         }
     }
     *missed = (past == 0u) ? 1u : 0u;
@@ -5801,11 +5978,20 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
         }
     }
     if (resume == 0u) {
+        /* [R7-#5] claim the RP cell before the handle exists, so the park in
+         * sal_rp_park() and the close on every other exit both have a home
+         * for a listing the card will not put down.                        */
+        rc = sal_park_reserve(S, SAL_PARK_RP, S->sal);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
         rc = vdog_sd_dir_open(S->sd, dir, &d);
         if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
+            sal_park_unreserve(S, SAL_PARK_RP, S->sal); /* never opened      */
             return VDOG_OK;
         }
         if (rc != VDOG_OK) {
+            sal_park_unreserve(S, SAL_PARK_RP, S->sal); /* nothing was opened */
             return rc;
         }
     }
@@ -8537,36 +8723,53 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
      * foreign interleaving pays the honest re-walk. Dry-run sessions
      * stamp and are stamped the same way.                                 */
     if (g_sal_data != sal) {
-        g_sal_data = sal;
-        sal->census_valid = 0u;
-        sal->census_n = 0u;
-        sal->sel_have = 0u;
-        sal->sel_skip = 0u;
-        sal->sel_k = 0u;
-        sal->sel_i = 0u;
-        sal->rb_tomb_pg_ok = 0u; /* [R17-2] and so did the fold's page  */
-        sal->rb_tomb_pg_n = 0u;
-        sal->rb_tomb_pg_total = 0u;
-        sal->rb_tomb_pg_i = 0u;
-        sal->rb_tomb_pg_rk_ok = 0u;
-        sal->rb_tomb_pg_rk[0] = '\0';
-        sal->sel_pg_ok = 0u;   /* [R9-2] the cached page held THEIR rows    */
-        sal->sel_pg_n = 0u;
-        sal->sel_pg_total = 0u;
-        sal->sw_pg_valid = 0u; /* [R9-2] and so did the cached sweep page   */
-        sal->sw_pg_n = 0u;
-        sal->sw_pg_total = 0u;
-        sal->sweep_ei = 0u;
-        sal->sweep_rk_valid = 0u;
         /* [R9-4] release EVERY parked real handle through the registry —
          * including one whose owning session's storage is already gone
          * (a dead owner could never be reached through its flags, and the
          * reviewer pinned exactly that: a foreign live handle blocking
-         * this session's repairs). My own flags are cleared below.        */
+         * this session's repairs).
+         *
+         * [R7-#4] AND THE RELEASE IS ASKED FIRST. Round 6 published THIS
+         * pass as the buffer owner on the line that used to stand here, and
+         * asked the card afterwards - which was right for the fresh pass (its
+         * `started` flag stayed 0, so the retry re-entered the whole fresh
+         * block) and wrong for the one that was already running. The shape
+         * the finding names: A pauses, B starts and parks a listing, A comes
+         * back and this handover is REFUSED - but A had already stamped
+         * itself owner, so A's next retry found `g_sal_data == sal`, skipped
+         * BOTH release paths and ran a pass against a card still holding B's
+         * enumeration, under which every remove, disposal and rotation the
+         * ancestor rule guards is refused. Ownership is now the reward for a
+         * clean handover: nothing is stamped, no cache is dropped and no flag
+         * is cleared until the card has put every foreign listing down, so a
+         * refused handover is still a handover somebody else owns and the
+         * retry walks into this same call again [R6-#5]'s promise, this time
+         * of the buffers and not only of `started`.                          */
         prc = sal_park_release(NULL);
-        sal->pg_inpage = 0u;
-        sal->pg_kept = 0u;
         if (prc == VDOG_OK) { /* [R4-F3] a listing the card kept is not gone */
+            g_sal_data = sal;
+            sal->census_valid = 0u;
+            sal->census_n = 0u;
+            sal->sel_have = 0u;
+            sal->sel_skip = 0u;
+            sal->sel_k = 0u;
+            sal->sel_i = 0u;
+            sal->rb_tomb_pg_ok = 0u; /* [R17-2] and so did the fold's page  */
+            sal->rb_tomb_pg_n = 0u;
+            sal->rb_tomb_pg_total = 0u;
+            sal->rb_tomb_pg_i = 0u;
+            sal->rb_tomb_pg_rk_ok = 0u;
+            sal->rb_tomb_pg_rk[0] = '\0';
+            sal->sel_pg_ok = 0u;   /* [R9-2] the cached page held THEIR rows */
+            sal->sel_pg_n = 0u;
+            sal->sel_pg_total = 0u;
+            sal->sw_pg_valid = 0u; /* [R9-2] and so did the cached sweep page */
+            sal->sw_pg_n = 0u;
+            sal->sw_pg_total = 0u;
+            sal->sweep_ei = 0u;
+            sal->sweep_rk_valid = 0u;
+            sal->pg_inpage = 0u;
+            sal->pg_kept = 0u;
             sal->pg_open = 0u;
             sal->rp_open = 0u;
         } else if (open_close == VDOG_OK) {
@@ -8576,7 +8779,9 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
              * refuses every quarantine remove, disposal and rotation under
              * that directory - so a pass started now could only fail to
              * converge while claiming it tried. The verdict is carried to the
-             * refusal below instead.                                        */
+             * refusal below instead, and THIS pass claims nothing: the
+             * buffers still belong to the session whose listing is open, and
+             * my parked state survives so the retry can settle it [R7-#4].  */
             open_close = prc;
         }
     }

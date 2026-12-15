@@ -18,7 +18,9 @@
  * the vdog_sd vtable, no clock read anywhere in the eviction path (§5.1), and
  * no thread or timer. The instance is CALLER-OWNED and O(1)-sized: it holds
  * every buffer, and the only file-scope state in vdog_pruner.c is the
- * re-entrancy latch plus a stamp word (<= 16 B of .bss, §8 [H1]).
+ * re-entrancy latch, the instance stamp counter and the ONE live-authority
+ * pointer (three words, 12 B of .bss, §8 [H1] as this stage now holds itself
+ * to [R7-#1]).
  *
  * Nothing here is registered in the application: no boot hook, no socket, no
  * route, no settings store, no contracts or specs field. The figures the
@@ -84,19 +86,23 @@ extern "C" {
                                                 * 409                        */
 #define VDOG_ERR_PRUNER_NOT_FOUND      (-155) /* no live lease for that
                                                 * handle (NOT_FOUND)         */
-#define VDOG_ERR_PRUNER_CAPACITY       (-157) /* [R6-#2] no publication
-                                                * record is spare: both are
-                                                * held and one of them still
-                                                * owes a §5.4 listing this
-                                                * module opened. A THIRD
+#define VDOG_ERR_PRUNER_CAPACITY       (-157) /* [R7-#1] another instance is
+                                                * the module's live authority
+                                                * already: ONE pruner per
+                                                * device is what keeps §5.5's
+                                                * lease promise true, because
+                                                * a second one deletes with a
+                                                * state that cannot see the
+                                                * first one's leases, pins or
+                                                * active clip. The refused
                                                 * init read nothing, wrote
                                                 * nothing and displaced
-                                                * nothing - retire one and
-                                                * ask again. NOT BUSY: a
-                                                * BUSY caller may retry the
-                                                * same call; a CAPACITY
-                                                * caller must first give an
-                                                * instance back            */
+                                                * nothing. NOT BUSY: a BUSY
+                                                * caller may retry the same
+                                                * call; a CAPACITY caller
+                                                * must first give the live
+                                                * instance back with
+                                                * vdog_pruner_deinit()      */
 #define VDOG_ERR_PRUNER_BUSY           (-156) /* a pass or another door
                                                 * holds the section: THIS call
                                                 * changed nothing - retry
@@ -108,9 +114,11 @@ extern "C" {
  * face only when this is defined, exactly as the 1.7 battery gated on
  * VDOG_SALVAGE_FOLD_CKPT. Nothing in the product reads it.                   */
 #define VDOG_PRUNER_HAS_BUSY 1u
-/* Feature marker for the third-instance capacity refusal [R6-#2]: a battery
- * that poses it against a baseline without the verdict (the parent-overlay
- * measurement) gates the pose on this, exactly as the BUSY face above does. */
+/* Feature marker for the second-live-instance capacity refusal [R7-#1] (in
+ * rounds 3-6 the same code refused a THIRD instance and accepted a second): a
+ * battery that poses it against a baseline without the verdict (the
+ * parent-overlay measurement) gates the pose on this, exactly as the BUSY
+ * face above does.                                                          */
 #define VDOG_PRUNER_HAS_CAPACITY 1u
 
 /* ---- Frozen bounds and declared engineering constants (§4.2, §5.5) ----- */
@@ -510,31 +518,64 @@ typedef struct {
  * `cfg` may not be NULL: the budgets and the protected ceiling are the
  * caller's policy and are never defaulted. Zeroes the accounting and performs
  * ZERO card ops: a healthy boot must not pay for the pruner's existence
- * (T-15). */
+ * (T-15).
+ *
+ * ONE live pruner [R7-#1]. A pruner that has been initialised and not given
+ * back is the module's single live authority: its leases, pins, writer's
+ * active id and parked §5.4 listing are the only ones this module will act
+ * on, and a second instance is not a second opinion on the same card - it is
+ * a deleter that cannot see the first one's promises. So while an instance is
+ * live, init() on any OTHER pointer answers VDOG_ERR_PRUNER_CAPACITY having
+ * read nothing at all (not the destination, not the live instance), wrote
+ * nothing and displaced nothing. Re-initialising THE live pointer is the legal
+ * reuse: it settles that instance's parked listing through its own binding
+ * first, and a close the card refused leaves everything intact and retryable.
+ *
+ * CALLER'S LIFETIME CONTRACT (the same one vdog_pruner_deinit() states): a
+ * live pruner's storage must not go out of scope, be freed or be reused
+ * before vdog_pruner_deinit() has taken it back, and no other instance is
+ * initialised while it is live. After that contract, "is this pointer the
+ * pruner?" is a question the module can answer from its OWN word, which is
+ * what lets every door refuse a stranger, a copy or an expired frame without
+ * reading a byte of it [R7-#3]. */
 int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
                      const vdog_pruner_cfg_t *cfg);
 
-/* Gives an instance back [R3-F8]. It is the ONLY way to release a parked §5.4
- * directory handle without a fresh policy in hand: deinit() reads nothing but
- * the instance, asks the section latch (VDOG_ERR_PRUNER_STATE while a door is
- * inside), and puts the listing down. A close the card refused leaves the
- * instance EXACTLY as it was and the verdict travels back, so calling this
+/* Gives the instance back [R3-F8][R7-#1]. It is the ONLY way to release a
+ * parked §5.4 directory handle without a fresh policy in hand, and the ONLY
+ * thing that makes the module's authority pointer empty again - so it is also
+ * the only way past a VDOG_ERR_PRUNER_CAPACITY refusal from init(). It asks
+ * the section latch (VDOG_ERR_PRUNER_STATE while a door is inside), checks
+ * the pointer against the module's own authority word BEFORE reading the
+ * object [R7-#3], and puts the listing down through that instance's own
+ * binding. A close the card refused leaves the instance EXACTLY as it was -
+ * authority, magic and flag - and the verdict travels back, so calling this
  * again is an instruction with an effect, not a re-lease of a slot nobody
- * owns. Success clears the instance: every door then answers
- * VDOG_ERR_PRUNER_STATE until vdog_pruner_init() runs again. Calling it on an
- * instance that was never initialised or is already given back answers VDOG_OK
- * and changes nothing. Retirement is PER INSTANCE: giving one instance back
- * closes ITS parked listing through ITS own binding and leaves every other
- * instance's bytes alone - a global liveness bit made someone else's parked
- * handle invisible to this door [R4-F2].
+ * owns. Success clears the magic and empties the authority: every door aimed
+ * at that pointer then answers VDOG_ERR_INVALID_ARG, having read it, until
+ * vdog_pruner_init() publishes it again. Calling it on a pointer the module
+ * does not publish - never initialised, a copy, one already given back -
+ * answers VDOG_OK and changes nothing: nothing is held for it, so there is
+ * nothing to refuse, and the door stays idempotent.
+ *
+ * CALLER'S LIFETIME CONTRACT: THIS CALL IS MANDATORY BEFORE THE STORAGE DIES.
+ * A live pruner must be deinitialised before its memory goes out of scope, is
+ * freed or reused, and before any other instance is initialised. The module
+ * cannot detect a violation - that is precisely why it must not try [R7-#3]:
+ * no word inside expired storage can say "expired", so the ONLY identity a
+ * door trusts is the pointer this module published, and deinit() is what hands
+ * it back. A caller that loses an instance without this call leaves the module
+ * holding a pointer to dead storage, and every later init() on a different
+ * pointer answers CAPACITY until the machine reboots. That cost is deliberate:
+ * the alternative - accepting a second pruner - loses §5.5's lease guarantee.
+ *
  * Lifecycle: init -> doors -> deinit. init keeps the section latch from its
  * first decision to its last store, and reads the destination ONLY when that
- * storage is the instance this module published and still carries the magic
- * and the stamp it was given; a fresh, zeroed or poisoned destination is read
- * by nothing at all. When the proof holds, the parked listing goes back
- * through the instance's OLD binding (never the incoming sd, which on a
- * rebind names a different card) BEFORE the caller's cfg is validated
- * [R4-F2]. */
+ * storage IS the instance this module published; a fresh, zeroed, copied or
+ * poisoned destination is read by nothing at all. When the proof holds, the
+ * parked listing goes back through the instance's OLD binding (never the
+ * incoming sd, which on a rebind names a different card) BEFORE the memset
+ * [R4-F2][R7-#6]. */
 int vdog_pruner_deinit(vdog_pruner_t *p);
 
 /* The accounting answer: cheap when it can be, full when it must be. One
@@ -619,12 +660,22 @@ int vdog_pruner_unpin(vdog_pruner_t *p, const char *event_id,
 
 /* Is this clip protected by ANY of the three sources — the writer's active
  * clip, a live pin refcount, a live lease? Pure RAM: zero card ops, so the page
- * emitter and the route can ask per row without paying the card. */
+ * emitter and the route can ask per row without paying the card.
+ *
+ * It is a VERDICT about what may be deleted, so it is formed UNDER the same
+ * section latch a pass takes [R7-#2]: while a pass or another door is inside,
+ * this answers VDOG_ERR_PRUNER_BUSY and writes nothing, rather than assembling
+ * an answer from a pin map and lease table another thread is rewriting. A
+ * pointer the module does not publish answers VDOG_ERR_INVALID_ARG having read
+ * nothing [R7-#3]. Retry after the pass. */
 int vdog_pruner_protected(const vdog_pruner_t *p, const char *clip_id,
                           uint8_t *out);
 
 /* The 1.6 [Q4] hook: fills entry[i].protected_ for n entries from the same
- * three-source answer. Zero card ops. */
+ * three-source answer. Zero card ops, and the same latch discipline as
+ * vdog_pruner_protected(): VDOG_ERR_PRUNER_BUSY while a pass is inside,
+ * VDOG_ERR_INVALID_ARG for a pointer this module does not publish, and the
+ * entries are written under the section or not at all [R7-#2][R7-#3]. */
 int vdog_pruner_mark_page(vdog_pruner_t *p, vdog_catalog_entry_t *entries,
                           uint32_t n);
 

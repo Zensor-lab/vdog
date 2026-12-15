@@ -211,6 +211,19 @@ extern const char *FFS_dir_tail_bad_dir;
  * refusing, which is how a case poses a card that will not take the listing
  * down at all. Both belong to the arming case.                            */
 extern char FFS_close_fail_dir[];
+/* [S1.8 R7-#5] THE SECOND REFUSED DIRECTORY. One slot could pose "the card
+ * will not take THIS listing down"; a registration contract about TWO handles
+ * with INDEPENDENT close outcomes - each one's retry record surviving the
+ * other's - needs two directories refusing at once, and a single path can
+ * only ever arm one of them. Same exact-path strcmp semantics, same _once
+ * discipline, cleared by ffs_reset() with its sibling.                     */
+extern char FFS_close_fail_dir2[];
+/* How many times EACH armed directory was asked to close and said no. A
+ * case that poses two independent refused enumerations has to be able to
+ * show that BOTH refusals really happened, and one shared counter cannot
+ * tell them apart. Cleared by ffs_reset() with their directories.          */
+extern unsigned FFS_close_refusals_a;
+extern unsigned FFS_close_refusals_b;
 extern uint8_t FFS_close_fail_once;
 extern unsigned FFS_close_refusals;
 extern unsigned FFS_close_calls_on_fail;

@@ -715,6 +715,9 @@ static struct ffs_dir_slot s_ffs_dirs[4];
  * grumbled about: an ordinal arm cannot, and a pose that refuses an
  * arbitrary close measures whatever happened to be closed first.        */
 char FFS_close_fail_dir[FFS_PATH_MAX];
+char FFS_close_fail_dir2[FFS_PATH_MAX]; /* [S1.8 R7-#5] the second refusal  */
+unsigned FFS_close_refusals_a; /* [S1.8 R7-#5] per-armed-dir refusal counts  */
+unsigned FFS_close_refusals_b; /* [S1.8 R7-#5] ... for the two of them       */
 uint8_t FFS_close_fail_once = 1u; /* 1 = refuse the first, 0 = keep refusing */
 unsigned FFS_close_refusals;      /* how many closes this case was refused  */
 unsigned FFS_close_calls_on_fail; /* close calls aimed at the armed path    */
@@ -1398,11 +1401,27 @@ static int f_dir_close(void *ctx, vdog_sd_dir_id_t id)
         s_ffs_dirs[slot].gen != FFS_DIR_ID_GEN(id)) {
         return VDOG_SD_DRV_STATE;
     }
-    if (FFS_close_fail_dir[0] != '\0' &&
-        strcmp(s_ffs_dirs[slot].path, FFS_close_fail_dir) == 0) {
+    if ((FFS_close_fail_dir[0] != '\0' &&
+         strcmp(s_ffs_dirs[slot].path, FFS_close_fail_dir) == 0) ||
+        (FFS_close_fail_dir2[0] != '\0' &&
+         strcmp(s_ffs_dirs[slot].path, FFS_close_fail_dir2) == 0)) {
+        /* [S1.8 R7-#5] either armed directory answers the refusal; the one
+         * that matched is the one a _once arming retires.                   */
         FFS_close_calls_on_fail++;
+        if (FFS_close_fail_dir[0] != '\0' &&
+            strcmp(s_ffs_dirs[slot].path, FFS_close_fail_dir) == 0) {
+            FFS_close_refusals_a++; /* which armed dir said no: the case has
+                                     * to be able to show both of them did   */
+        } else {
+            FFS_close_refusals_b++;
+        }
         if (FFS_close_fail_once != 0u) {
-            FFS_close_fail_dir[0] = '\0'; /* the retry is a clean ask      */
+            if (FFS_close_fail_dir[0] != '\0' &&
+                strcmp(s_ffs_dirs[slot].path, FFS_close_fail_dir) == 0) {
+                FFS_close_fail_dir[0] = '\0'; /* the retry is a clean ask   */
+            } else {
+                FFS_close_fail_dir2[0] = '\0'; /* the retry is a clean ask  */
+            }
         }
         FFS_close_refusals++;
         return VDOG_SD_DRV_DENIED; /* the slot, its generation and its read
@@ -1727,6 +1746,9 @@ void ffs_reset(void)
     FFS_dir_tail_bad = 0u;
     FFS_dir_tail_bad_dir = NULL;
     FFS_close_fail_dir[0] = '\0'; /* [R4-F3] belongs to the arming case     */
+    FFS_close_fail_dir2[0] = '\0'; /* [S1.8 R7-#5] its sibling, likewise     */
+    FFS_close_refusals_a = 0u; /* [S1.8 R7-#5] the two counts, likewise      */
+    FFS_close_refusals_b = 0u; /* [S1.8 R7-#5] ... belong to the arming case */
     FFS_close_fail_once = 1u;
     FFS_close_refusals = 0u;
     FFS_close_calls_on_fail = 0u;

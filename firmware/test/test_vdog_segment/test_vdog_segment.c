@@ -117,8 +117,20 @@ void setUp(void)
     ffs_reset();
 }
 
+/* [R7-#1] vdog_pruner.c keeps ONE live-authority pointer for the whole
+ * program, and only vdog_pruner_init()/vdog_pruner_deinit() move it. A case
+ * that takes that seat and walks away leaves every later case's bring-up
+ * answering VDOG_ERR_PRUNER_CAPACITY for a reason that has nothing to do with
+ * the card - and the module cannot rescue itself, because the pointer may name
+ * a case's stack frame that is already gone. The pruner suite therefore hands
+ * the seat back at each case boundary; see pru_case_teardown() in
+ * test_vdog_pruner.c for what it retires and why doing it unconditionally is
+ * safe (deinit of a non-authority answers VDOG_OK with zero driver asks).   */
+extern void pru_case_teardown(void);
+
 void tearDown(void)
 {
+    pru_case_teardown();
 }
 
 /* Configure + mount the REAL sd core over fake_fs, then bind the writer
@@ -900,7 +912,12 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void);
 void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void);
 void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void);
 void test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up(void);
-void test_pru_a_third_live_instance_is_refused_and_owes_nothing(void);
+void test_pru_a_second_live_instance_is_refused_and_owes_nothing(void);
+void test_sal_a_refused_handover_leaves_the_buffers_with_their_owner(void);
+void test_sal_two_refused_closes_keep_their_own_registration(void);
+void test_pru_a_second_pruner_never_deletes_what_the_live_one_leased(void);
+void test_pru_a_reader_never_answers_while_a_pass_is_inside(void);
+void test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt(void);
 void test_pru_a_copied_instance_is_refused_and_marks_nothing(void);
 void test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered(void);
 void test_pru_reinitialising_an_older_live_instance_closes_what_it_owed(void);
@@ -1337,7 +1354,12 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_damaged_record_can_still_give_its_name_back) \
     X(test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip) \
     X(test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up) \
-    X(test_pru_a_third_live_instance_is_refused_and_owes_nothing) \
+    X(test_pru_a_second_live_instance_is_refused_and_owes_nothing) \
+    X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
+    X(test_sal_two_refused_closes_keep_their_own_registration) \
+    X(test_pru_a_second_pruner_never_deletes_what_the_live_one_leased) \
+    X(test_pru_a_reader_never_answers_while_a_pass_is_inside) \
+    X(test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt) \
     X(test_pru_a_copied_instance_is_refused_and_marks_nothing) \
     X(test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered) \
     X(test_pru_reinitialising_an_older_live_instance_closes_what_it_owed) \
