@@ -64,7 +64,11 @@ extern "C" int vdog_pruner_cpp_smoke(void)
     if (vdog_pruner_eval(&pruner, &st) != VDOG_ERR_INVALID_ARG) {
         return 9;
     }
-    if (vdog_pruner_headroom_cb(nullptr) != VDOG_ERR_PRUNER_STATE) {
+    /* [R6-#3] DISCLOSED RE-PIN: a NULL context is an argument error, which
+     * is what the face this adapter wraps (vdog_pruner_admit_segment) has
+     * always answered for the same argument. STATE now means only "a pruner,
+     * but not answerable right now". */
+    if (vdog_pruner_headroom_cb(nullptr) != VDOG_ERR_INVALID_ARG) {
         return 10;
     }
     return 0;

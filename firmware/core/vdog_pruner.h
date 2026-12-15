@@ -39,7 +39,7 @@ extern "C" {
 #endif
 
 /* ---- Disjoint Stage 1.8 error block (§4.6) -----------------------------
- * -140 .. -156. -131..-139 and -157..-159 stay reserved for later stages.
+ * -140 .. -157. -131..-139 and -158..-159 stay reserved for later stages.
  * The block joins the pairwise-distinctness case in
  * test_vdog_segment_contract.c, which must keep listing every earlier code
  * INCLUDING -130 VDOG_ERR_SALVAGE_DEFER_FULL, so the block is proven distinct
@@ -84,6 +84,19 @@ extern "C" {
                                                 * 409                        */
 #define VDOG_ERR_PRUNER_NOT_FOUND      (-155) /* no live lease for that
                                                 * handle (NOT_FOUND)         */
+#define VDOG_ERR_PRUNER_CAPACITY       (-157) /* [R6-#2] no publication
+                                                * record is spare: both are
+                                                * held and one of them still
+                                                * owes a §5.4 listing this
+                                                * module opened. A THIRD
+                                                * init read nothing, wrote
+                                                * nothing and displaced
+                                                * nothing - retire one and
+                                                * ask again. NOT BUSY: a
+                                                * BUSY caller may retry the
+                                                * same call; a CAPACITY
+                                                * caller must first give an
+                                                * instance back            */
 #define VDOG_ERR_PRUNER_BUSY           (-156) /* a pass or another door
                                                 * holds the section: THIS call
                                                 * changed nothing - retry
@@ -95,6 +108,10 @@ extern "C" {
  * face only when this is defined, exactly as the 1.7 battery gated on
  * VDOG_SALVAGE_FOLD_CKPT. Nothing in the product reads it.                   */
 #define VDOG_PRUNER_HAS_BUSY 1u
+/* Feature marker for the third-instance capacity refusal [R6-#2]: a battery
+ * that poses it against a baseline without the verdict (the parent-overlay
+ * measurement) gates the pose on this, exactly as the BUSY face above does. */
+#define VDOG_PRUNER_HAS_CAPACITY 1u
 
 /* ---- Frozen bounds and declared engineering constants (§4.2, §5.5) ----- */
 

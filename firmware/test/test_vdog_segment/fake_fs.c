@@ -85,8 +85,14 @@ static int ffs_path_gate(int op, const char *path)
     }
     if (FFS_fail_path != NULL && strstr(path, FFS_fail_path) != NULL) {
         FFS_path_seen[op]++;
-        if (FFS_fail_at_path[op] >= 0 &&
-            FFS_path_seen[op] == FFS_fail_at_path[op]) {
+        if (FFS_fail_at_path[op] == FFS_PATH_FAIL_ALL ||
+            (FFS_fail_at_path[op] >= 0 &&
+             FFS_path_seen[op] == FFS_fail_at_path[op])) {
+            /* [S1.8 R6] FFS_PATH_FAIL_ALL: the card will not do this op on
+             * this path AT ALL, which is a different question from "the Nth
+             * one came back refused" - and the only way to refuse every
+             * remove of a clip's tree while its deletion intent, under a
+             * different path, still lands.                                  */
             return 1;
         }
     }

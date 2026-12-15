@@ -160,6 +160,11 @@ extern volatile unsigned FFS_stat_gate_skip;
 extern volatile unsigned FFS_stat_gate_seen;
 
 extern const char *FFS_fail_path;
+/* Ordinal of the matching call an armed op refuses; -1 (what ffs_path_arm
+ * leaves) is off. [S1.8 R6] FFS_PATH_FAIL_ALL instead refuses EVERY matching
+ * call: a card that will not perform an op on a path at all, as opposed to
+ * one that grumbled on its Nth. Host-only, like the rest of the ruler.    */
+#define FFS_PATH_FAIL_ALL (-2)
 extern int FFS_fail_at_path[FFS_OP_COUNT];
 extern const char *FFS_count_path;
 extern unsigned FFS_count_hits[FFS_OP_COUNT];

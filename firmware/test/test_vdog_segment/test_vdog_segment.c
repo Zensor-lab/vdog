@@ -709,6 +709,9 @@ void test_sal_a_refused_dir_close_is_answered_and_the_park_survives(void);
 void test_sal_a_refused_close_of_a_listing_it_never_parked_still_owns_it(void);
 void test_sal_a_refused_close_of_the_rebuild_listing_keeps_it_askable(void);
 void test_sal_a_refused_close_at_the_boot_boundary_is_the_boot_s_answer(void);
+void test_sal_a_refused_eof_close_of_a_parked_page_kills_its_cursor(void);
+void test_sal_a_local_listing_the_card_refuses_to_put_down_stays_askable(void);
+void test_sal_a_refused_startup_re_asks_the_release_it_refused(void);
 void test_sal_r4_listing_and_stat_are_charged(void);
 void test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor(void);
 void test_sal_r4_rejected_init_is_the_pass_error(void);
@@ -897,6 +900,9 @@ void test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost(void);
 void test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted(void);
 void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void);
 void test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up(void);
+void test_pru_a_third_live_instance_is_refused_and_owes_nothing(void);
+void test_pru_a_copied_instance_is_refused_and_marks_nothing(void);
+void test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered(void);
 void test_pru_reinitialising_an_older_live_instance_closes_what_it_owed(void);
 void test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing(void);
 void test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept(void);
@@ -1140,6 +1146,9 @@ void test_pru_cpp_smoke(void);
     X(test_sal_a_refused_close_of_a_listing_it_never_parked_still_owns_it) \
     X(test_sal_a_refused_close_of_the_rebuild_listing_keeps_it_askable) \
     X(test_sal_a_refused_close_at_the_boot_boundary_is_the_boot_s_answer) \
+    X(test_sal_a_refused_eof_close_of_a_parked_page_kills_its_cursor) \
+    X(test_sal_a_local_listing_the_card_refuses_to_put_down_stays_askable) \
+    X(test_sal_a_refused_startup_re_asks_the_release_it_refused) \
     X(test_sal_r4_listing_and_stat_are_charged)                                                                          \
     X(test_sal_r4_dry_run_refuses_mount_and_freezes_the_cursor)                                                                          \
     X(test_sal_r4_rejected_init_is_the_pass_error)                                                                          \
@@ -1328,6 +1337,9 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_damaged_record_can_still_give_its_name_back) \
     X(test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip) \
     X(test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up) \
+    X(test_pru_a_third_live_instance_is_refused_and_owes_nothing) \
+    X(test_pru_a_copied_instance_is_refused_and_marks_nothing) \
+    X(test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered) \
     X(test_pru_reinitialising_an_older_live_instance_closes_what_it_owed) \
     X(test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing) \
     X(test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept) \

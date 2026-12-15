@@ -221,6 +221,8 @@ static int sal_remove_ok(vdog_sd_t *sd, const char *path)
 #define SAL_RAW_RESERVE 16u
 #define SAL_PARK_PG 0u /* [R9-4] registry slots: sweep page cursor and    */
 #define SAL_PARK_RP 1u /* the selection listing (see sal_park_release)    */
+#define SAL_PARK_LOCAL 2u /* [R6-#4] the ONE local-listing cell: a census  */
+#define SAL_PARK_N 3u     /* handle the card refused to take down          */
 static int sal_bill_dir_read(sal_t *S, vdog_sd_dir_t *d,
                              vdog_sd_dirent_t *de, uint8_t *found)
 {
@@ -304,6 +306,11 @@ static int sal_bill_dir_read(sal_t *S, vdog_sd_dir_t *d,
  * phase reset) invalidates the position it holds.                        */
 static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner);
 static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d);
+static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
+                            vdog_salvage_t *owner); /* [R6-#4] */
+static int sal_park_release(const vdog_salvage_t *owner); /* [R6-#4] */
+static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held);
+static int sal_local_gate(sal_t *S); /* [R6-#4] */
 
 /* [R5-#3] THE way a salvage pass puts a listing down, and the answer it gets
  * back is the point of the call. Three verdicts, and the module may not
@@ -356,28 +363,58 @@ static int sal_listing_put_down(sal_t *S, unsigned slot,
         sal_park_clear(slot, S->sal);
         return rc;
     }
-    if (open_flag != NULL && *open_flag == 0u && S->sal != NULL) {
+    /* [R6-#1] A handle the card would not take down is CLOSE-ONLY, whether
+     * this call was its first close or its fifth. Round 5 cleared the resumed
+     * cursor fields only when the handle had NEVER been parked (open_flag ==
+     * 0), so the one shape that kept a live cursor was precisely the one the
+     * caller could not retry: a parked page read on to EOF, its EOF close
+     * refused, the terminal cleanup refused too. The driver then sits at EOF
+     * while the instance still describes the OLDER partial page, so the next
+     * call's resume guard passes (same mode, same dir, same key), the cached
+     * page answers ZERO entries, and the pass CERTIFIES EOF: tombstone replay
+     * reported the tree drained after replaying only the prefix it buffered
+     * before the pause, and every intent in the discarded suffix was skipped
+     * for the whole boot. The entries between the parked count and EOF went
+     * into local figures the refused call threw away, so the only honest
+     * answer is "I have not seen this listing" - which is what killing the
+     * cursor says. The caller's own KEY cursor survives, so the price is one
+     * fresh listing from that key, never a whole re-walk [R11-2].          */
+    if (S->sal == NULL) {
+        /* [R6-#4] No instance can hold a claim for this handle: the registry
+         * is the only thing that could ever name it again, so it goes in as
+         * an ORPHAN (no owner) that every later release asks about. Closing
+         * it raw and dropping the verdict - what three of these faces used to
+         * do - leaves the driver holding an enumeration nobody can name, and
+         * the live-ancestor rule then refuses every remove and rename under
+         * that directory for the rest of the mount.                        */
+        (void)sal_park_note_as(S, slot, held, (vdog_salvage_t *)NULL);
+        return rc;
+    }
+    if (inst_field != NULL) {
         *inst_field = *held; /* reachable through the owner's own field ...  */
-        if (sal_park_note(S, slot, inst_field) == VDOG_OK) {
-            *open_flag = 1u; /* ... and through the registry, for any later
-                              * release the owner cannot reach [R9-4]        */
+        (void)sal_park_note(S, slot, inst_field); /* ... and through the
+                                                   * registry [R9-4]         */
+        if (open_flag != NULL) {
+            *open_flag = 1u;
         }
-        /* Parked-but-not-resumable: the mode token and the directory name
-         * both fail every resume guard, so this handle answers a close and
-         * nothing else [R8-7]/[R11-2].                                     */
-        if (slot == SAL_PARK_PG) {
-            S->sal->pg_mode = 0u;
-            S->sal->pg_inpage = 0u;
-            S->sal->pg_kept = 0u;
-            S->sal->pg_past = 0u;
-            S->sal->pg_dir[0] = '\0';
-        } else {
-            S->sal->rp_skip = 0u;
-            S->sal->rp_seen = 0u;
-            S->sal->rp_kept = 0u;
-            S->sal->rp_total = 0u;
-            S->sal->rp_dir[0] = '\0';
-        }
+    }
+    /* Parked-but-not-resumable, NOW FOR EVERY REFUSAL: the mode token and the
+     * directory name both fail every resume guard, so this handle answers a
+     * close and nothing else [R8-7]/[R11-2]/[R6-#1].                       */
+    if (slot == SAL_PARK_PG) {
+        S->sal->pg_mode = 0u;
+        S->sal->pg_inpage = 0u;
+        S->sal->pg_kept = 0u;
+        S->sal->pg_past = 0u;
+        S->sal->pg_total = 0u;
+        S->sal->pg_after = 0u;
+        S->sal->pg_dir[0] = '\0';
+    } else if (slot == SAL_PARK_RP) {
+        S->sal->rp_skip = 0u;
+        S->sal->rp_seen = 0u;
+        S->sal->rp_kept = 0u;
+        S->sal->rp_total = 0u;
+        S->sal->rp_dir[0] = '\0';
     }
     return rc;
 }
@@ -484,6 +521,12 @@ static int sal_list(sal_t *S, const char *path, sal_ent_t *ents,
     *n_out = 0u;
     *total_out = 0u;
     memset(&d, 0, sizeof(d));
+    rc = sal_local_gate(S); /* [R6-#4] at most one local listing at a time,
+                             * and a refusal to settle the last one is a
+                             * refusal to enumerate                        */
+    if (rc != VDOG_OK) {
+        return rc;
+    }
     rc = vdog_sd_dir_open(sd, path, &d);
     if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
         return VDOG_OK; /* no such dir / no enumeration face: empty answer  */
@@ -499,11 +542,11 @@ static int sal_list(sal_t *S, const char *path, sal_ent_t *ents,
          * call — is reserved from the grant BEFORE the driver runs.      */
         rc = sal_bill_dir_read(S, &d, &de, &found);
         if (rc == VDOG_ERR_SALVAGE_BUDGET) {
-            (void)vdog_sd_dir_close(sd, &d);
+            (void)sal_local_close(S, &d);
             return VDOG_ERR_SALVAGE_BUDGET;
         }
         if (rc != VDOG_OK) {
-            (void)vdog_sd_dir_close(sd, &d);
+            (void)sal_local_close(S, &d);
             return rc;
         }
         if (found == 0u) {
@@ -520,7 +563,8 @@ static int sal_list(sal_t *S, const char *path, sal_ent_t *ents,
             ++n;
         }
     }
-    rc = vdog_sd_dir_close(sd, &d);
+    rc = sal_local_close(S, &d); /* [R6-#4] a refusal is the pass's verdict,
+                                  * and the handle stays askable            */
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -2029,6 +2073,10 @@ static int sal_count_dirs(sal_t *S, const char *dir, uint32_t *count)
 
     *count = 0u;
     memset(&d, 0, sizeof(d));
+    rc = sal_local_gate(S); /* [R6-#4] one local listing at a time          */
+    if (rc != VDOG_OK) {
+        return rc;
+    }
     rc = vdog_sd_dir_open(S->sd, dir, &d);
     if (rc == VDOG_ERR_SD_NO_ENTRY || rc == VDOG_ERR_SD_NOT_FOUND) {
         return VDOG_OK; /* nothing archived yet                              */
@@ -2047,11 +2095,11 @@ static int sal_count_dirs(sal_t *S, const char *dir, uint32_t *count)
          * let a hostile archive buy 8192 raw reads per grant unit.      */
         rc = sal_bill_dir_read(S, &d, &de, &found);
         if (rc == VDOG_ERR_SALVAGE_BUDGET) {
-            (void)vdog_sd_dir_close(S->sd, &d);
+            (void)sal_local_close(S, &d);
             return VDOG_ERR_SALVAGE_BUDGET;
         }
         if (rc != VDOG_OK) {
-            (void)vdog_sd_dir_close(S->sd, &d);
+            (void)sal_local_close(S, &d);
             return rc;
         }
         if (found == 0u) {
@@ -2065,12 +2113,13 @@ static int sal_count_dirs(sal_t *S, const char *dir, uint32_t *count)
             ++dirs;
         }
         if (++seen >= SAL_QUAR_SCAN_MAX) {
-            (void)vdog_sd_dir_close(S->sd, &d);
+            (void)sal_local_close(S, &d);
             *count = VDOG_SALVAGE_QUARANTINE_MAX; /* uncountable: refuse     */
             return VDOG_OK;
         }
     }
-    rc = vdog_sd_dir_close(S->sd, &d);
+    rc = sal_local_close(S, &d); /* [R6-#4] refusal = still held, and the
+                                  * census says so                          */
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -2732,7 +2781,7 @@ static struct {
     vdog_sd_t *sd;
     vdog_salvage_t *owner;
     uint8_t open;
-} g_sal_park[2]; /* slots named by SAL_PARK_PG/SAL_PARK_RP [R9-4]         */
+} g_sal_park[SAL_PARK_N]; /* slots named by SAL_PARK_* [R9-4][R6-#4]     */
 
 /* [R11-2] A registration is a LEASE, never a silent theft. These cells are
  * the RELEASE ledger for parked REAL dir handles (0 = the sweep page,
@@ -2753,10 +2802,23 @@ static struct {
  * no resume on a closed handle.                                            */
 static void sal_park_forget(vdog_salvage_t *owner, unsigned slot);
 
-static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
+/* [R6-#4] The owner is a PARAMETER, not a read of S->sal: a face that has no
+ * session record for this pass (S->sal == NULL) still has to be able to
+ * register what it is holding, and a registration nobody can name is the leak
+ * this whole contract exists to prevent. `owner == NULL` therefore means
+ * ORPHAN from the moment of registration - askable by every later release.
+ *
+ * The LOCAL cell overrides the foreign-claim rule: a local enumeration has no
+ * resumable state for ANYONE (no cursor field, no buffered page, no key), so
+ * an occupant of that cell is anybody's to put down, whoever parked it. The
+ * rule round 5 shipped (a live session's registration is untouchable) protects
+ * a session's ability to RESUME; there is nothing here to resume, and
+ * honouring a foreign live claim would strand the handle this call holds.   */
+static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
+                            vdog_salvage_t *owner)
 {
     if (g_sal_park[slot].open != 0u &&
-        g_sal_park[slot].owner != S->sal) {
+        (g_sal_park[slot].owner != owner || slot == SAL_PARK_LOCAL)) {
         vdog_salvage_t *lost = g_sal_park[slot].owner;
         const int crc = vdog_sd_dir_close(g_sal_park[slot].sd,
                                           &g_sal_park[slot].d);
@@ -2784,9 +2846,15 @@ static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
     }
     g_sal_park[slot].d = *d;
     g_sal_park[slot].sd = S->sd;
-    g_sal_park[slot].owner = S->sal;
+    g_sal_park[slot].owner = owner;
     g_sal_park[slot].open = 1u;
     return VDOG_OK;
+}
+
+static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d)
+{
+    return sal_park_note_as(S, slot, d,
+                            (S != NULL) ? S->sal : (vdog_salvage_t *)NULL);
 }
 
 static void sal_park_clear(unsigned slot, const vdog_salvage_t *owner)
@@ -2822,6 +2890,10 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
     if (owner == NULL) {
         return;
     }
+    if (slot == SAL_PARK_LOCAL) {
+        return; /* [R6-#4] a local listing owns no resume state to forget:
+                 * its handle is the whole of its registration             */
+    }
     if (slot == SAL_PARK_PG) {
         owner->pg_open = 0u;
         owner->pg_inpage = 0u;
@@ -2849,20 +2921,75 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
  * later boot's release-ALL asks again, and that nobody may settle state for,
  * because the session that owned it is gone. VDOG_OK means every handle this
  * call was asked to put down IS down.                                      */
+/* [R6-#4] A LOCAL enumeration - the one a census opens into a function-scope
+ * variable and closes on its way out - has no owner field, no park cell of
+ * its own and no cursor. Round 5 gave the TRACKED handles a close whose
+ * refusal stays askable and left the local ones raw, so a bounded refusal
+ * there left the driver holding an enumeration whose only copy had just gone
+ * out of scope. Nothing could ever name it again: the live-ancestor rule then
+ * refuses every remove and rename under that directory for the rest of the
+ * mount (quarantine, disposal and rotation all decline to claim a mutation
+ * they could not perform) - and a census is exactly what runs before all
+ * three.
+ *
+ * What makes the leak impossible rather than unlikely: a LOCAL cell that is
+ * OCCUPied blocks every new local open (sal_local_gate), so at most ONE
+ * un-closed local listing exists at a time, and its close stays askable by
+ * any later release - the next census's, the next startup's, the next
+ * boot's.                                                                  */
+static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held)
+{
+    const int rc = vdog_sd_dir_close(S->sd, held);
+
+    if (rc == VDOG_OK) {
+        return VDOG_OK;
+    }
+    if (!vdog_sd_close_is_retryable(S->sd, rc)) {
+        return rc; /* [R5-#4] that session is gone and its ledger with it:
+                    * the claim names a slot no call can close, so nothing of
+                    * ours is kept                                          */
+    }
+    (void)sal_park_note(S, SAL_PARK_LOCAL, held);
+    /* sal_local_gate() guaranteed the cell was free, so the park cannot be
+     * refused here; if it ever is, the card's answer still travels back and
+     * this census fails - a refusal is never reported as a close.          */
+    return rc;
+}
+
+/* [R6-#4] Ask for the right to open a LOCAL listing: if the card still holds
+ * one it refused earlier, that close is asked again HERE - so the retry has
+ * an effect - and the census is refused until the tree is quiet. Failing
+ * closed is the honest direction: a pass that cannot name its own open
+ * handles claims nothing.                                                  */
+static int sal_local_gate(sal_t *S)
+{
+    (void)S; /* the LOCAL cell has NO owner by construction (sal_park_note_as
+              * files it orphan), so settling it is anybody's call [R6-#4]  */
+    if (g_sal_park[SAL_PARK_LOCAL].open == 0u) {
+        return VDOG_OK;
+    }
+    return sal_park_release(NULL); /* ANY owner: the LOCAL cell is anybody's
+                                    * to settle [R6-#4]                     */
+}
+
 static int sal_park_release(const vdog_salvage_t *owner)
 {
     int rc = VDOG_OK;
     unsigned i;
 
-    for (i = 0u; i < 2u; ++i) {
+    for (i = 0u; i < SAL_PARK_N; ++i) {
         /* A live session's registration belongs to that session and to
          * nobody else [R12-1]. An ORPHAN - a listing the card refused to
          * take down when its own session released it - has no session left
          * to protect, and the only thing that can still happen to it is
          * being put down: every release therefore asks the card again about
-         * one, whoever calls.                                              */
+         * one, whoever calls.                                              *
+         * [R6-#4] The LOCAL cell is in that class even while its owner is
+         * live: a local listing is never resumed, so putting it down strands
+         * nothing its owner still needs.                                   */
         if (g_sal_park[i].open != 0u &&
-            (owner == NULL || g_sal_park[i].owner == owner ||
+            (owner == NULL || i == SAL_PARK_LOCAL ||
+             g_sal_park[i].owner == owner ||
              g_sal_park[i].owner == NULL)) {
             vdog_salvage_t *lost = g_sal_park[i].owner;
             const int crc = vdog_sd_dir_close(g_sal_park[i].sd,
@@ -3196,7 +3323,14 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
                 S->sal->pg_after = after;
                 S->sal->pg_open = 1u;
             } else {
-                (void)vdog_sd_dir_close(S->sd, d);
+                /* [R6-#4] With no session record there is no field that
+                 * could ever name this handle again, so the registry is its
+                 * only possible owner: put it down THROUGH the contract,
+                 * which registers it as an orphan when the card says no.
+                 * Round 5 closed it raw and dropped the verdict.           */
+                (void)sal_listing_put_down(S, SAL_PARK_PG,
+                                           (vdog_sd_dir_t *)NULL,
+                                           (uint8_t *)NULL, d);
             }
             return VDOG_ERR_SALVAGE_BUDGET;
         }
@@ -3316,7 +3450,18 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
          * and the retry this refusal exists to allow had nothing to retry.
          * The books now follow the answer: put them down only when the card
          * says the listing is down.                                         */
-        rc = vdog_sd_dir_close(S->sd, d);
+        /* [R6-#4] One face for both outcomes. When this call resumed on the
+         * instance's own handle (keep), a refusal must keep pg_open and the
+         * registration exactly as round 5 said; when the handle came from a
+         * FRESH open in a local variable, a refusal used to drop the only
+         * copy of it while the driver kept the enumeration alive. The
+         * contract registers both shapes - the instance's field when there is
+         * one, the registry as an orphan when there is not.                */
+        rc = sal_listing_put_down(S, SAL_PARK_PG,
+                                  (S->sal != NULL) ? &S->sal->pg_d
+                                                   : (vdog_sd_dir_t *)NULL,
+                                  (S->sal != NULL) ? &S->sal->pg_open
+                                                   : (uint8_t *)NULL, d);
         if (rc != VDOG_OK) {
             return rc; /* still live: pg_open, its cursor and its park cell
                         * all stay, so the next call can close this listing  */
@@ -5583,12 +5728,17 @@ static void sal_rp_park(sal_t *S, const vdog_sd_dir_t *d, const char *dir,
                         uint32_t total)
 {
     if (S->sal == NULL) {
-        /* [R5-#3] nowhere to park: ask the card to retire it. With no
-         * session record there is nothing that could ever name this handle
-         * again, so a refusal is answered by the pass itself (the ancestor
-         * rule refuses the mutation) rather than remembered by a module with
-         * no state to remember it in.                                      */
-        (void)vdog_sd_dir_close(S->sd, d);
+        /* [R6-#4] [R5-#3] "nowhere to park" was true of the INSTANCE and
+         * false of the module: the registry is the owner that has no session
+         * behind it. Closing raw here meant a bounded refusal left an
+         * enumeration the driver still held with nothing on any book naming
+         * it, and the ancestor rule then refused every remove and rename
+         * under the enumerated directory for the rest of the mount - while
+         * this selection pass reported its own work as merely incomplete.
+         * Going through the contract registers the orphan, so the next
+         * release asks the card again and the mutation becomes possible.   */
+        (void)sal_listing_put_down(S, SAL_PARK_RP, (vdog_sd_dir_t *)NULL,
+                                   (uint8_t *)NULL, d);
         return;
     }
     if (sal_park_note(S, SAL_PARK_RP, d) != VDOG_OK) {
@@ -8363,7 +8513,16 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
         sal->rb_fold_have = 0u;
         sal->jprobe_left = SAL_JROW_PROBE_MAX; /* [R6-7] fresh probe budget  */
         sal->reconcile_left = SAL_RECONCILE_MAX;
-        sal->started = 1u;
+        /* [R6-#5] NOT here. This line used to publish ownership of the
+         * session the moment the fresh block ran, BEFORE either release had
+         * answered - so the startup the card refused (the inherited orphan
+         * this block exists to settle) left `started` at 1 and the retry took
+         * the resume branch, which skips the whole fresh block: the release
+         * that had failed was never asked again, pg_open/rp_open stayed set,
+         * and the pass ran against a card that still held the enumeration
+         * whose directory every later remove sits under. [R7-1]'s own promise
+         * - "a startup that stopped early must stay retryable" - is now true
+         * of the claim itself, not just of the report.                     */
         fresh = 1u;
         memset(report, 0, sizeof(*report));
     }
@@ -8457,8 +8616,15 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
          * (that is what sal_park_release does on a refusal), so asking again
          * is an instruction with an effect.                                */
         sal_finish_report(&S, report, open_close);
-        return open_close;
+        return open_close; /* [R6-#5] started STAYS 0: the next call is the
+                            * same fresh startup and re-asks the card about
+                            * the orphan, so the retry is an instruction with
+                            * an effect rather than a resume that forgets it  */
     }
+    /* [R6-#5] Ownership is published only now, with the tree quiet and both
+     * releases answered: from here the instance owns a pass that has begun,
+     * which is the only state the resume branch is allowed to resume.      */
+    sal->started = 1u;
     if (fresh != 0u || sal->probe_done == 0u) {
         /* [R8-1]/[R7-6] the probe is NOT a fresh-only phase: until it has
          * run COMPLETE, EVERY resume re-enters it (phases already paid are

@@ -1279,7 +1279,20 @@ void test_pru_init_refuses_what_it_cannot_honour(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_pruner_admit_segment(&p, &admit));
     TEST_ASSERT_EQUAL_UINT8(0u, admit);
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_STATE, vdog_pruner_headroom_cb(&p));
+    /* [R6-#3] DISCLOSED RE-PIN, and the reason THIS case is red at
+     * ad89581d (measured there: "Expected -1 Was -140" at this line). The
+     * case was green under the parent's -140, so it is NOT counted as one of
+     * round 6's discriminators - the [R6-#3] teeth are
+     * test_pru_a_copied_instance_is_refused_and_marks_nothing under the
+     * r6doorpeek, r6nomember and r6noreadmember arms. What moved: the plan
+     * calls this face
+     * "a thin wrapper over vdog_pruner_admit_segment()" (plan §6.4), and
+     * that callee has always answered a zeroed instance INVALID_ARG; the two
+     * faces of one decision now answer it the same way. INVALID_ARG means
+     * "that is not a pruner"; STATE now means only "a pruner, but not one I
+     * published" or "a pass is already inside" - which is what the
+     * parent's latch-first `admit_segment` answered for this same object.  */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_pruner_headroom_cb(&p));
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_pruner_init(NULL, seg_sd(), &cat, &cfg));
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
@@ -8014,4 +8027,361 @@ void test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up(void)
     TEST_ASSERT_NULL_MESSAGE(ffs_find(ninth),
                              "the owed walk reaches the clip the false FULL "
                              "gave up on [R5-#5]");
+}
+
+/* ==========================================================================
+ * [S1.8 R6] Reviewer Round 6 on PR #17 at ad89581d: the pruner halves of
+ * findings 2, 3 and 6. Each case says in its own comment whether it is RED at
+ * ad89581d or a DISCLOSED lock.
+ * ========================================================================== */
+
+/* [R6-#2] BLOCKER. Two live publications is this module's whole capacity, and
+ * round 5 enforced it by DISPLACING the oldest record - which silently ended
+ * the module's ownership of a live instance's teardown. A, B and C below are
+ * the Reviewer's shape: A parks a §5.4 listing, B and C are initialised, and
+ * at the parent C's init evicted A's record, so deinit(A) answered VDOG_OK
+ * without ever asking the card. The driver keeps the enumeration, its
+ * live-ancestor rule refuses every remove under <root>/protection/events/ for
+ * the rest of the mount, and A's re-init then memsets the only handle that
+ * could have released it - while nothing on the module's books says so.
+ *
+ * The contract now: a record is spare only when nobody holds it, when its
+ * instance is no longer a pruner, or when it holds no §5.4 listing this
+ * module recorded opening for itself. A third instance is then refused BEFORE
+ * a byte of the destination is read or this module's books move, and the
+ * oldest record's teardown stays owned. The pose parks a listing on BOTH
+ * records, because "is a third LIVE instance asking?" is not a question this
+ * module can answer: the only face of liveness is a word in the caller's
+ * storage, and a record left aimed at storage whose lifetime has ended makes
+ * that word unknowable. TIER, MEASURED: RED at ad89581d on the refusal
+ * itself (the parent answers VDOG_OK and displaces A); with those two leading
+ * asserts neutralised on the same overlay it is RED again at the harm -
+ * deinit(A) leaves A's listing open (count=2, pinA=1, pinB=1). Teeth: the
+ * gate gone (r6nocapacity) and the debt never recorded (r6noowe).
+ */
+void test_pru_a_third_live_instance_is_refused_and_owes_nothing(void)
+{
+    vdog_pruner_t p;
+    vdog_pruner_t q;
+    vdog_pruner_t r;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_cfg_t cfg;
+    const char *one[1];
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t prot = 999ull;
+    char m[256];
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    one[0] = id;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(&p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    p.cfg.dir_entry_budget = 1u; /* one driver entry per call: it parks     */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, vdog_pruner_eval(&p, &st));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.pin_dir_open,
+                                    "the pose's own precondition: A really "
+                                    "parked a §5.4 listing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "and the DRIVER agrees it is open");
+
+    /* A second live instance is legal. Both records now name a live
+     * instance AND both hold a §5.4 listing this module opened, so no record
+     * is spare: the module would lose a teardown it owes. That is the
+     * condition the third init must refuse - and it is refuse, not the
+     * parent's silent displacement of the oldest record.                   */
+    cfg = p.cfg; /* dir_entry_budget 1 comes along: B parks too            */
+    memset(&q, 0xA5, sizeof(q));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(&q, seg_sd(), &cat, &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, vdog_pruner_eval(&q, &st));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, q.pin_dir_open,
+                                    "the pose's second precondition: B "
+                                    "really parked its own listing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "two listings open at the driver, one per "
+                                   "published record");
+
+    memset(&r, 0xA5, sizeof(r));
+    rc = vdog_pruner_init(&r, seg_sd(), &cat, &cfg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CAPACITY, rc,
+                                  "a third instance is refused while both "
+                                  "records owe a teardown, and the verdict is "
+                                  "not BUSY: only giving one back moves this "
+                                  "[R6-#2]");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_PRUNER_MAGIC, r.magic,
+                                  "the refusal read NOTHING of the "
+                                  "destination it refused to publish");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "and it asked the card for NOTHING");
+
+    /* A still owns what A parked - that is the whole finding.             */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.pin_dir_open,
+                                    "the oldest record keeps its claim");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, q.pin_dir_open,
+                                    "and so does the newest");
+
+    /* Giving back the record that OWES is what moves the condition.       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&p));
+    (void)snprintf(m, sizeof(m), "count=%u pinA=%u pinB=%u",
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   (unsigned)p.pin_dir_open, (unsigned)q.pin_dir_open);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   m); /* deinit of the instance that PARKED
+                                        * a listing asked the card [R6-#2]   */
+
+    /* One record left, the third instance is welcome - and A, whose listing
+     * came down, is no longer a record the module cannot spare.           */
+    memset(&r, 0xA5, sizeof(r));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(&r, seg_sd(), &cat, &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&q));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   "every listing this module opened came "
+                                   "down through its own instance");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&r));
+}
+
+/* [R6-#3] HIGH. One observation of the caller's object, inside the section.
+ * Round 5 checked p->magic in the DOOR and again inside pru_enter(), and
+ * answered the two protection doors from the pin cache with NO section at all.
+ * A byte-for-byte copy of a live instance therefore carried the magic a door
+ * trusted: it ran a real pass, and the protection answer it handed out came
+ * from the very map the pass that owns deletions is reading to decide what it
+ * may delete. A copy is not a live instance, and a verdict read out of the
+ * evidence while the evidence is being moved is a verdict.
+ *
+ * POSE. q is a copy of the live, published p: same bytes, same magic, NOT one
+ * of the two records this module published. Every door refuses it, the mark
+ * door writes NOTHING into the caller's page, and the card sees no driver op.
+ * Then p is asked the SAME two questions and answers them - which is what
+ * keeps "refuse everything" from passing.
+ * TIER, MEASURED: RED at ad89581d on the copy's answers and on the untouched
+ * page. What carries the teeth is WHERE the questions are asked - one
+ * observation, with the section ours - and the copy dies on the published
+ * set. Which of the two questions is asked FIRST carries none: this case
+ * pins both answers (a pruner-shaped stranger is STATE, storage that is not
+ * a pruner at all keeps the parent's INVALID_ARG) but it cannot tell a
+ * reader which order the module used, and no behaviour depends on it.
+ */
+void test_pru_a_copied_instance_is_refused_and_marks_nothing(void)
+{
+    vdog_pruner_t p;
+    vdog_pruner_t q;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_catalog_entry_t ents[2];
+    uint8_t is_prot = 99u;
+    unsigned i;
+    unsigned closes;
+    unsigned writes;
+    unsigned opens;
+    int rc;
+
+    prune_up(&p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(&p, &st);
+
+    q = p; /* the copy: valid magic, valid fields, never published         */
+    for (i = 0u; i < 2u; ++i) {
+        (void)memset(&ents[i], 0, sizeof(ents[i]));
+        pru_clip_id(ents[i].clip_id, i);
+        ents[i].protected_ = 7u; /* poison: a refusal must leave this      */
+    }
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    writes = FFS_calls[FFS_OP_WRITE];
+    opens = FFS_calls[FFS_OP_DIR_OPEN];
+
+    rc = vdog_pruner_protected(&q, ents[0].clip_id, &is_prot);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc,
+                                  "a copy of a live instance is not a live "
+                                  "instance [R6-#3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(99u, is_prot,
+                                   "and the refusal invented no answer");
+    rc = vdog_pruner_mark_page(&q, ents, 2u);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc,
+                                  "the mark door asks for the section too: a "
+                                  "protection verdict taken while the pass is "
+                                  "consulting its evidence is a verdict "
+                                  "[R6-#3]");
+    for (i = 0u; i < 2u; ++i) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(7u, ents[i].protected_,
+                                       "and it wrote NOTHING into the page");
+    }
+    rc = vdog_pruner_eval(&q, &st);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE, rc,
+                                  "a copy runs no pass");
+
+    /* The two refusals are DISTINCT facts, and a caller told them apart
+     * would act differently: storage that was never a pruner is an argument
+     * error (the verdict every door gave for it before this round too), not
+     * a state refusal to retry.                                             */
+    memset(&q, 0, sizeof(q));
+    is_prot = 99u;
+    rc = vdog_pruner_protected(&q, ents[0].clip_id, &is_prot);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_INVALID_ARG, rc,
+                                  "zeroed storage is not a pruner at all: the "
+                                  "refusal is about the argument [R6-#3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(99u, is_prot,
+                                   "and it still invented no answer");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(&q));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "forgetting a stranger asks the card for "
+                                   "NOTHING [R6-#3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(writes, FFS_calls[FFS_OP_WRITE],
+                                   "no write either");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(opens, FFS_calls[FFS_OP_DIR_OPEN],
+                                   "and no listing");
+
+    /* the contrast that keeps the refusals honest: the REAL instance, the
+     * same two questions, answers.                                        */
+    is_prot = 99u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(&p, ents[0].clip_id,
+                                                         &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, is_prot,
+                                   "nobody protects that clip, and the door "
+                                   "says so for the instance that is real");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_mark_page(&p, ents, 2u));
+    for (i = 0u; i < 2u; ++i) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, ents[i].protected_,
+                                       "and the marks land [R6-#3]");
+    }
+}
+
+/* [R6-#6] LOW. A T3 refusal after the intent is durable leaves the tree
+ * partly down, the intent still owed to the boot replay, and a register entry
+ * retired. Round 5 retired it WITHOUT the scan debt, and with the oldest-K
+ * register OVERFLOWED - the pose below, nine proven clips for a register of
+ * K - the ninth clip never entered the register, `advances` stayed 0,
+ * `deleted_since_scan` stayed 0, and the gate below called "nobody is
+ * evictable" over a clip no walk has visited since: FULL, NO_EVICTABLE_SPACE,
+ * which shuts the pin door, refuses the writer and asks for the safe close, on
+ * a card that still holds a provable clip.
+ *
+ * POSE. Nine proven clips (K of them registered, the ninth overflowed), a bar
+ * that is never met, and the card refusing EVERY remove it is asked for - so
+ * nothing is ever deleted, no row is answered as stale, and the only fact the
+ * batch leaves behind is its own refusals.
+ * TIER, MEASURED: RED at ad89581d on BOTH pins below - (a) the batch that
+ * answered every row with a refusal leaves no scan debt behind, and (b) the
+ * call that first gives up does so while the last walk still had a clip it
+ * could not hold. MUT-R6-6 (delete the rescan_owed set) reproduces the parent.
+ */
+void test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered(void)
+{
+    vdog_pruner_t p;
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    vdog_pruner_report_t rp;
+    char ninth_id[VDOG_SEG_ID_CHARS + 1u];
+    char ninth[VDOG_SD_PATH_MAX + 1u];
+    char m[224];
+    unsigned i;
+    unsigned gave_up = 0u;
+    unsigned full_saw_overflow = 9u;
+    unsigned incomplete = 0u;
+    int rc = VDOG_OK;
+
+    prune_up(&p, &cat, NULL);
+    for (i = 0u; i < VDOG_PRUNER_REGISTER_K + 1u; ++i) { /* nine clips     */
+        pru_publish(&cat, i, 100ull + (uint64_t)i);
+    }
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB);
+    pru_eval_ok(&p, &st);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNER_REGISTER_K,
+                                   (unsigned)p.register_live,
+                                   "the pose's own precondition: the register "
+                                   "is full of proven rows");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.scan_overflow,
+                                    "and the ninth clip is the one the "
+                                    "register could not hold");
+    pru_clip_id(ninth_id, VDOG_PRUNER_REGISTER_K);
+    pru_clip_path(ninth, sizeof(ninth), ninth_id, "video.mjpg");
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(ninth),
+                                 "the clean ninth is on the card, unseen by "
+                                 "the walk that walled");
+
+    /* every remove the card is asked for comes back refused, and the bar is
+     * one byte short for the whole batch (the volume pose is the static one,
+     * so a refusal never moves the card's figure).                        */
+    p.cfg.max_deletions = 1u;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    /* EVERY remove of a clip's tree comes back refused - and ONLY those:
+     * the deletion intent under <root>tombstones/ must still LAND, because
+     * the finding is about the state a pass is left in when the tree outlives
+     * an intent it durably wrote. A global FFS_fail_from[REMOVE] would refuse
+     * the intent writer's own remove too, and the pass would stop at T2
+     * without ever reaching the step under test.                           */
+    ffs_path_arm("clips/", 0, NULL);
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP]     */
+    FFS_fail_at_path[FFS_OP_REMOVE] = FFS_PATH_FAIL_ALL;
+#endif
+    FFS_fail_rc[FFS_OP_REMOVE] = 0; /* the driver's own I/O answer          */
+    for (i = 0u; i < (VDOG_PRUNER_REGISTER_K + 4u); ++i) {
+        memset(&rp, 0, sizeof(rp));
+        rc = vdog_pruner_run(&p, &rp);
+        incomplete += rp.prune_incomplete;
+        if (rp.prune_incomplete != 0u) {
+            /* (a) THE FIX: a row answered by a card refusal is a fact about
+             * the card, and the books the next verdict reads are stale from
+             * that moment. The debt is the BATCH's, so it lives in the field
+             * that survives the call.                                      */
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p.rescan_owed,
+                                            "a T3 refusal owes the walk the "
+                                            "batch answered [R6-#6]");
+        }
+        if (rc == VDOG_ERR_PRUNER_NO_EVICTABLE ||
+            rp.state == VDOG_PRUNER_FULL) {
+            /* (b) FULL may only mean ASKED and found nobody: a walk that
+             * overflowed never asked what it could not hold.               */
+            gave_up = 1u;
+            full_saw_overflow = (unsigned)p.scan_overflow;
+            break;
+        }
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+    }
+    (void)snprintf(m, sizeof(m), "calls=%u rc=%d incomplete=%u gave_up=%u "
+                   "overflow_at_full=%u ninth=%u", i, rc, incomplete, gave_up,
+                   full_saw_overflow, (ffs_find(ninth) != NULL) ? 1u : 0u);
+    TEST_ASSERT_TRUE_MESSAGE(gave_up != 0u, m);
+    TEST_ASSERT_TRUE_MESSAGE(incomplete >= VDOG_PRUNER_REGISTER_K,
+                             m); /* the pose really was refused K+ removes */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, full_saw_overflow,
+                                   "the walk that gave up had seen every clip "
+                                   "the card holds: an overflowed register is "
+                                   "not an answer [R6-#6]");
+
+    /* The debt is not a wall: once the card answers again the pruner reaches
+     * a terminal verdict in bounded calls. [B4]'s "a batch that answered
+     * everything cannot rescan for ever" is what this leg is worth; it is
+     * GREEN at ad89581d as well and is DISCLOSED as a lock.               */
+    ffs_path_arm(NULL, 0, NULL); /* the card relents: nothing is refused   */
+    FFS_fail_rc[FFS_OP_REMOVE] = 0;
+    gave_up = 0u;
+    for (i = 0u; i < (VDOG_PRUNER_REGISTER_K + 4u); ++i) {
+        memset(&rp, 0, sizeof(rp));
+        rc = vdog_pruner_run(&p, &rp);
+        if (rc == VDOG_ERR_PRUNER_NO_EVICTABLE ||
+            rp.state == VDOG_PRUNER_FULL) {
+            gave_up = 1u;
+            break;
+        }
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+    }
+    (void)snprintf(m, sizeof(m), "calls=%u rc=%d gave_up=%u", i, rc, gave_up);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, gave_up,
+                                   m); /* owing a walk costs convergence, not
+                                        * a livelock [B4][T-13]              */
 }

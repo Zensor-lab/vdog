@@ -451,7 +451,7 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_SALVAGE_JOURNAL, VDOG_ERR_SALVAGE_NOT_READY,
     };
     /* [S1.8A] the storage-policy block claims its OWN reserved range
-     * -140..-156 and must stay pairwise distinct from every code that
+     * -140..-157 and must stay pairwise distinct from every code that
      * landed before it, INCLUDING -130 VDOG_ERR_SALVAGE_DEFER_FULL, so it
      * is proven distinct from the whole prior set and not merely from its
      * neighbour [H2]. */
@@ -465,6 +465,7 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_PRUNER_CARD, VDOG_ERR_PRUNER_LEASE_EXPIRED,
         VDOG_ERR_PRUNER_CONFLICT, VDOG_ERR_PRUNER_NOT_FOUND,
         VDOG_ERR_PRUNER_BUSY, /* [R4-F1] the writer's door          */
+        VDOG_ERR_PRUNER_CAPACITY, /* [R6-#2] the third instance    */
     };
     static const int owed = VDOG_ERR_SALVAGE_DEFER_FULL; /* -130, listed    */
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
@@ -479,7 +480,7 @@ void test_p_error_code_pairwise_distinct(void)
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nf);
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nc);
     TEST_ASSERT_EQUAL_UINT(10u, (unsigned)nv); /* the ten codes in use       */
-    TEST_ASSERT_EQUAL_UINT(17u, (unsigned)npr); /* -140..-156, all seventeen */
+    TEST_ASSERT_EQUAL_UINT(18u, (unsigned)npr); /* -140..-157, all eighteen  */
     for (i = 0u; i < ns; ++i) {
         TEST_ASSERT_TRUE(seg[i] <= -84);
         TEST_ASSERT_TRUE(seg[i] >= -97);
@@ -538,7 +539,7 @@ void test_p_error_code_pairwise_distinct(void)
     }
     for (i = 0u; i < npr; ++i) {
         TEST_ASSERT_TRUE(pru[i] <= -140);
-        TEST_ASSERT_TRUE(pru[i] >= -156);
+        TEST_ASSERT_TRUE(pru[i] >= -157);
         for (j = i + 1u; j < npr; ++j) {
             TEST_ASSERT_NOT_EQUAL(pru[i], pru[j]);
         }
@@ -598,6 +599,13 @@ void test_p_error_code_pairwise_distinct(void)
     TEST_ASSERT_EQUAL_INT(-154, VDOG_ERR_PRUNER_CONFLICT);
     TEST_ASSERT_EQUAL_INT(-155, VDOG_ERR_PRUNER_NOT_FOUND);
     TEST_ASSERT_EQUAL_INT(-156, VDOG_ERR_PRUNER_BUSY);
+    TEST_ASSERT_EQUAL_INT(-157, VDOG_ERR_PRUNER_CAPACITY); /* [R6-#2]: a
+                                                             * distinct verdict
+                                                             * from BUSY, whose
+                                                             * caller must give
+                                                             * an instance back
+                                                             * before it asks
+                                                             * again          */
     /* the frozen spellings of the [M1] block (a renumber is a contract
      * break: the backend maps these codes)                                 */
     TEST_ASSERT_EQUAL_INT(-100, VDOG_ERR_FIN_NO_DIR);
