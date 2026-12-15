@@ -916,10 +916,13 @@ void test_pru_a_second_live_instance_is_refused_and_owes_nothing(void);
 void test_sal_a_refused_handover_leaves_the_buffers_with_their_owner(void);
 void test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it(void);
 void test_sal_an_orphaned_listing_tells_the_session_that_parked_it(void);
+void test_sal_a_pass_that_parked_an_orphan_drains_it_on_its_own_retry(void);
+void test_sal_a_foreign_release_never_touches_the_parked_session(void);
 void test_pru_a_second_pruner_never_deletes_what_the_live_one_leased(void);
 void test_pru_a_reader_never_answers_while_a_pass_is_inside(void);
 void test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt(void);
 void test_pru_a_lifecycle_call_never_forgets_a_live_lease_or_active_clip(void);
+void test_pru_a_claim_made_before_the_first_capacity_read_refuses_both(void);
 void test_pru_a_copied_instance_is_refused_and_marks_nothing(void);
 void test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered(void);
 void test_pru_reinitialising_an_older_live_instance_closes_what_it_owed(void);
@@ -937,6 +940,122 @@ void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
 
+
+/* [R9-#4] The Stage 1.8A pruner battery drives the HOST pruner pool
+ * (pru_slot() in test_vdog_pruner.c), and under ESP_PLATFORM that pool
+ * is deliberately NO storage at all: the seat is a null pointer,
+ * because four 3,496-byte instances overflowed dram0_0_seg. The
+ * embedded environment is a COMPILE-AND-LINK qualification - app_main()
+ * is never run in this stage (no card, no pins, no storage I/O) - so
+ * registering those ninety-five cases there is registering ninety-five
+ * ways to dereference null the day anybody does run that binary. They
+ * are HOST registrations only: the same names and the same host count,
+ * and no latent null deref waiting in app_main(). SEG_HOST_PRUNER_TAIL
+ * is an empty entry so the macro body never ends on an X() line that a
+ * subset runner might comment out. test_pru_cpp_smoke STAYS registered:
+ * it compiles vdog_pruner.h as C++ and touches no instance.           */
+#ifdef ESP_PLATFORM
+#define SEG_HOST_PRUNER_TEST_LIST(X)
+#else
+#define SEG_HOST_PRUNER_TEST_LIST(X) \
+    X(test_pru_pool_is_the_frozen_85_percent_floor) \
+    X(test_pru_need_is_two_full_bundles_at_the_cards_own_unit) \
+    X(test_pru_admission_is_headroom_against_the_two_bundles) \
+    X(test_pru_the_margin_above_the_pool_is_never_usable) \
+    X(test_pru_the_volume_is_always_reread_and_the_walk_only_when_owed) \
+    X(test_pru_a_capacity_lie_is_refused_and_never_believed) \
+    X(test_pru_a_driver_refusal_faults_the_pass_and_stays_faulted) \
+    X(test_pru_only_a_row_the_card_agrees_to_prices_anything) \
+    X(test_pru_a_stray_active_record_is_priced_too) \
+    X(test_pru_a_rollback_is_priced_against_free_not_total) \
+    X(test_pru_an_over_committed_book_is_named_not_clamped) \
+    X(test_pru_a_grant_parks_and_the_resumed_pass_prices_once) \
+    X(test_pru_the_register_is_the_oldest_k_and_the_active_never) \
+    X(test_pru_no_protection_walk_has_run_so_nothing_is_evictable) \
+    X(test_pru_short_without_a_walk_never_claims_full) \
+    X(test_pru_init_refuses_what_it_cannot_honour) \
+    X(test_pru_a_record_copied_under_another_name_binds_nothing) \
+    X(test_pru_a_refused_record_write_leaves_nothing_behind) \
+    X(test_pru_a_claim_before_the_card_is_measured_is_refused) \
+    X(test_pru_a_stale_lease_handle_answers_for_nothing) \
+    X(test_pru_a_record_that_is_not_the_canonical_rendering_is_refused) \
+    X(test_pru_a_claim_the_card_does_not_agree_to_is_refused) \
+    X(test_pru_nothing_is_deleted_before_the_journal_has_been_fully_seen) \
+    X(test_pru_the_oldest_clip_goes_first_and_a_tie_breaks_on_the_id) \
+    X(test_pru_a_refused_intent_deletes_nothing) \
+    X(test_pru_a_removal_that_did_not_finish_keeps_its_intent) \
+    X(test_pru_full_asks_for_the_safe_close_and_refuses_new_claims) \
+    X(test_pru_the_intent_the_pruner_writes_is_the_grammars_own_bytes) \
+    X(test_pru_a_run_that_could_not_finish_keeps_its_place) \
+    X(test_pru_no_deletion_past_any_intent_boundary) \
+    X(test_pru_a_pruned_card_boots_clean) \
+    X(test_pru_an_interrupted_prune_converges_on_boot) \
+    X(test_pru_the_grant_not_the_card_sets_the_price) \
+    X(test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing) \
+    X(test_pru_after_a_deletion_the_pass_asks_the_journal_again) \
+    X(test_pru_two_events_naming_one_clip_protect_it_once) \
+    X(test_pru_a_record_that_is_not_a_record_protects_nothing) \
+    X(test_pru_the_walk_parks_its_listing_and_keeps_its_place) \
+    X(test_pru_a_claim_past_the_ceiling_leaves_no_record_behind) \
+    X(test_pru_the_same_set_is_a_noop_and_another_set_conflicts) \
+    X(test_pru_a_lease_is_refused_when_nothing_else_is_freeable) \
+    X(test_pru_a_lease_protects_only_while_it_is_live) \
+    X(test_pru_page_marks_answer_all_three_sources) \
+    X(test_pru_a_removed_card_takes_every_lease_and_claim_with_it) \
+    X(test_pru_a_walk_that_ran_out_mid_record_finishes_that_record) \
+    X(test_pru_a_fresh_instance_files_no_claim_before_the_walk_ran) \
+    X(test_pru_the_books_let_go_of_every_clip_the_card_gave_back) \
+    X(test_pru_an_answered_batch_never_becomes_the_whole_card) \
+    X(test_pru_two_pin_doors_never_stand_inside_the_pruner_together) \
+    X(test_pru_a_pass_and_the_lease_door_never_read_the_pruner_apart) \
+    X(test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion) \
+    X(test_pru_one_stat_grant_covers_the_whole_call) \
+    X(test_pru_a_refresh_folded_into_a_parked_walk_keeps_the_quota) \
+    X(test_pru_a_displaced_candidate_is_not_the_whole_card) \
+    X(test_pru_a_record_the_card_no_longer_holds_stops_protecting) \
+    X(test_pru_set_active_does_not_write_through_a_running_pass) \
+    X(test_pru_the_doors_refuse_while_a_pass_is_inside_the_driver) \
+    X(test_pru_evicting_a_file_the_card_denies_refuses_the_eviction) \
+    X(test_pru_re_initialising_a_pruner_with_a_parked_walk_releases_it) \
+    X(test_pru_a_scanner_io_failure_is_a_verdict_not_a_pause) \
+    X(test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real) \
+    X(test_pru_a_handle_from_a_previous_instance_frees_nothing) \
+    X(test_pru_a_line_that_never_ends_refuses_inside_its_grant) \
+    X(test_pru_a_repaired_record_reprices_the_clips_it_names) \
+    X(test_pru_an_error_reset_shuts_the_quota_door_until_the_walk_answers) \
+    X(test_pru_a_card_answered_batch_still_owes_the_unasked_clip) \
+    X(test_pru_a_call_crossing_both_phases_pays_for_its_tombstone_stat) \
+    X(test_pru_a_scanner_at_its_line_cap_answers_what_the_card_said) \
+    X(test_pru_a_listing_the_card_keeps_is_not_forgotten) \
+    X(test_pru_a_refused_listing_close_is_answered_not_recorded) \
+    X(test_pru_a_lifecycle_door_never_forgets_a_listing_the_card_kept) \
+    X(test_pru_a_active_update_just_before_the_delete_stops_the_pass) \
+    X(test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost) \
+    X(test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted) \
+    X(test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given) \
+    X(test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed) \
+    X(test_pru_retiring_one_instance_never_forgets_another_s_debt) \
+    X(test_pru_the_selection_floor_records_the_newest_refusal) \
+    X(test_pru_a_row_that_aged_out_owes_the_rewalk_that_finds_a_clean_clip) \
+    X(test_pru_unpin_releases_the_receipt_not_the_cards_latest_word) \
+    X(test_pru_a_damaged_record_can_still_give_its_name_back) \
+    X(test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip) \
+    X(test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up) \
+    X(test_pru_a_second_live_instance_is_refused_and_owes_nothing) \
+    X(test_pru_a_second_pruner_never_deletes_what_the_live_one_leased) \
+    X(test_pru_a_reader_never_answers_while_a_pass_is_inside) \
+    X(test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt) \
+    X(test_pru_a_lifecycle_call_never_forgets_a_live_lease_or_active_clip) \
+    X(test_pru_a_claim_made_before_the_first_capacity_read_refuses_both) \
+    X(test_pru_a_copied_instance_is_refused_and_marks_nothing) \
+    X(test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered) \
+    X(test_pru_reinitialising_an_older_live_instance_closes_what_it_owed) \
+    X(test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing) \
+    X(test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept) \
+    X(test_pru_a_hostile_listing_pays_for_what_the_card_examined) \
+    SEG_HOST_PRUNER_TAIL(X)
+#define SEG_HOST_PRUNER_TAIL(X)
+#endif /* ESP_PLATFORM */
 
 #define SEG_TEST_LIST(X)                                                      \
     X(test_seg_begin_writes_zero_bytes)                                       \
@@ -1273,103 +1392,12 @@ void test_pru_cpp_smoke(void);
     X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke) \
-    X(test_pru_pool_is_the_frozen_85_percent_floor) \
-    X(test_pru_need_is_two_full_bundles_at_the_cards_own_unit) \
-    X(test_pru_admission_is_headroom_against_the_two_bundles) \
-    X(test_pru_the_margin_above_the_pool_is_never_usable) \
-    X(test_pru_the_volume_is_always_reread_and_the_walk_only_when_owed) \
-    X(test_pru_a_capacity_lie_is_refused_and_never_believed) \
-    X(test_pru_a_driver_refusal_faults_the_pass_and_stays_faulted) \
-    X(test_pru_only_a_row_the_card_agrees_to_prices_anything) \
-    X(test_pru_a_stray_active_record_is_priced_too) \
-    X(test_pru_a_rollback_is_priced_against_free_not_total) \
-    X(test_pru_an_over_committed_book_is_named_not_clamped) \
-    X(test_pru_a_grant_parks_and_the_resumed_pass_prices_once) \
-    X(test_pru_the_register_is_the_oldest_k_and_the_active_never) \
-    X(test_pru_no_protection_walk_has_run_so_nothing_is_evictable) \
-    X(test_pru_short_without_a_walk_never_claims_full) \
-    X(test_pru_init_refuses_what_it_cannot_honour) \
-    X(test_pru_a_record_copied_under_another_name_binds_nothing) \
-    X(test_pru_a_refused_record_write_leaves_nothing_behind) \
-    X(test_pru_a_claim_before_the_card_is_measured_is_refused) \
-    X(test_pru_a_stale_lease_handle_answers_for_nothing) \
-    X(test_pru_a_record_that_is_not_the_canonical_rendering_is_refused) \
-    X(test_pru_a_claim_the_card_does_not_agree_to_is_refused) \
-    X(test_pru_nothing_is_deleted_before_the_journal_has_been_fully_seen) \
-    X(test_pru_the_oldest_clip_goes_first_and_a_tie_breaks_on_the_id) \
-    X(test_pru_a_refused_intent_deletes_nothing) \
-    X(test_pru_a_removal_that_did_not_finish_keeps_its_intent) \
-    X(test_pru_full_asks_for_the_safe_close_and_refuses_new_claims) \
-    X(test_pru_the_intent_the_pruner_writes_is_the_grammars_own_bytes) \
-    X(test_pru_a_run_that_could_not_finish_keeps_its_place) \
-    X(test_pru_no_deletion_past_any_intent_boundary) \
-    X(test_pru_a_pruned_card_boots_clean) \
-    X(test_pru_an_interrupted_prune_converges_on_boot) \
-    X(test_pru_the_grant_not_the_card_sets_the_price) \
-    X(test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing) \
-    X(test_pru_after_a_deletion_the_pass_asks_the_journal_again) \
-    X(test_pru_two_events_naming_one_clip_protect_it_once) \
-    X(test_pru_a_record_that_is_not_a_record_protects_nothing) \
-    X(test_pru_the_walk_parks_its_listing_and_keeps_its_place) \
-    X(test_pru_a_claim_past_the_ceiling_leaves_no_record_behind) \
-    X(test_pru_the_same_set_is_a_noop_and_another_set_conflicts) \
-    X(test_pru_a_lease_is_refused_when_nothing_else_is_freeable) \
-    X(test_pru_a_lease_protects_only_while_it_is_live) \
-    X(test_pru_page_marks_answer_all_three_sources) \
-    X(test_pru_a_removed_card_takes_every_lease_and_claim_with_it) \
-    X(test_pru_a_walk_that_ran_out_mid_record_finishes_that_record) \
-    X(test_pru_a_fresh_instance_files_no_claim_before_the_walk_ran) \
-    X(test_pru_the_books_let_go_of_every_clip_the_card_gave_back) \
-    X(test_pru_an_answered_batch_never_becomes_the_whole_card) \
-    X(test_pru_two_pin_doors_never_stand_inside_the_pruner_together) \
-    X(test_pru_a_pass_and_the_lease_door_never_read_the_pruner_apart) \
-    X(test_pru_init_refuses_a_grant_that_cannot_finish_a_deletion) \
-    X(test_pru_one_stat_grant_covers_the_whole_call) \
-    X(test_pru_a_refresh_folded_into_a_parked_walk_keeps_the_quota) \
-    X(test_pru_a_displaced_candidate_is_not_the_whole_card) \
-    X(test_pru_a_record_the_card_no_longer_holds_stops_protecting) \
-    X(test_pru_set_active_does_not_write_through_a_running_pass) \
-    X(test_pru_the_doors_refuse_while_a_pass_is_inside_the_driver) \
-    X(test_pru_evicting_a_file_the_card_denies_refuses_the_eviction) \
-    X(test_pru_re_initialising_a_pruner_with_a_parked_walk_releases_it) \
-    X(test_pru_a_scanner_io_failure_is_a_verdict_not_a_pause) \
-    X(test_pru_the_sweep_of_its_own_residue_asks_the_card_for_real) \
-    X(test_pru_a_handle_from_a_previous_instance_frees_nothing) \
-    X(test_pru_a_line_that_never_ends_refuses_inside_its_grant) \
-    X(test_pru_a_repaired_record_reprices_the_clips_it_names) \
-    X(test_pru_an_error_reset_shuts_the_quota_door_until_the_walk_answers) \
-    X(test_pru_a_card_answered_batch_still_owes_the_unasked_clip) \
-    X(test_pru_a_call_crossing_both_phases_pays_for_its_tombstone_stat) \
-    X(test_pru_a_scanner_at_its_line_cap_answers_what_the_card_said) \
-    X(test_pru_a_listing_the_card_keeps_is_not_forgotten) \
-    X(test_pru_a_refused_listing_close_is_answered_not_recorded) \
-    X(test_pru_a_lifecycle_door_never_forgets_a_listing_the_card_kept) \
-    X(test_pru_a_active_update_just_before_the_delete_stops_the_pass) \
-    X(test_pru_a_writer_word_at_the_deletion_boundary_is_answered_not_lost) \
-    X(test_pru_a_writer_word_at_the_deletion_boundary_is_never_adopted) \
-    X(test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given) \
-    X(test_pru_a_rebind_to_a_new_card_closes_what_the_old_card_owed) \
-    X(test_pru_retiring_one_instance_never_forgets_another_s_debt) \
-    X(test_pru_the_selection_floor_records_the_newest_refusal) \
-    X(test_pru_a_row_that_aged_out_owes_the_rewalk_that_finds_a_clean_clip) \
-    X(test_pru_unpin_releases_the_receipt_not_the_cards_latest_word) \
-    X(test_pru_a_damaged_record_can_still_give_its_name_back) \
-    X(test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip) \
-    X(test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up) \
-    X(test_pru_a_second_live_instance_is_refused_and_owes_nothing) \
+    SEG_HOST_PRUNER_TEST_LIST(X) \
     X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
     X(test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it) \
     X(test_sal_an_orphaned_listing_tells_the_session_that_parked_it) \
-    X(test_pru_a_second_pruner_never_deletes_what_the_live_one_leased) \
-    X(test_pru_a_reader_never_answers_while_a_pass_is_inside) \
-    X(test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt) \
-    X(test_pru_a_lifecycle_call_never_forgets_a_live_lease_or_active_clip) \
-    X(test_pru_a_copied_instance_is_refused_and_marks_nothing) \
-    X(test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered) \
-    X(test_pru_reinitialising_an_older_live_instance_closes_what_it_owed) \
-    X(test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing) \
-    X(test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept) \
-    X(test_pru_a_hostile_listing_pays_for_what_the_card_examined) \
+    X(test_sal_a_pass_that_parked_an_orphan_drains_it_on_its_own_retry) \
+    X(test_sal_a_foreign_release_never_touches_the_parked_session) \
     X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

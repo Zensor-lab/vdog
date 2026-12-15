@@ -17821,18 +17821,25 @@ void test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it(
 }
 
 /* ==========================================================================
- * [R8-#2] HIGH. An ORPHAN is a listing whose owner has been TOLD it no longer
- * holds it - and until this round one of the three branches that create one
+ * [R8-#2][R9-#2] HIGH. An ORPHAN is a listing whose owner has been TOLD it no
+ * longer holds it - and until round 8 one of the three branches that create one
  * orphaned in silence. sal_park_release() asks the card to put an enumeration
  * down; when the card REFUSES a close that is askable again, the registration
  * is kept with its owner cleared, so every later bring-up can retry it (that
  * half has been pinned since round 5, and it is what makes a refusal stay an
  * instruction with an effect). The two branches that give a cell up - the
  * refusal that can never be asked again, and the close that ANSWERED - both
- * call sal_park_forget() on the session that held it, and sal_park_note_as()
- * has told a displaced owner since round 5. The retryable branch was the odd
+ * told the session that held it, and sal_park_note_as() has told a displaced
+ * owner since round 5. The retryable branch was the odd
  * one out: it erased the name FIRST, so by the time the card relented and the
  * handle was finally put down there was nobody left to tell.
+ *
+ * [R9-#2] moved the telling from the registry to the SESSION, because round 8
+ * delivered it by writing through `cell->owner` - an address this module has no
+ * way to verify. An orphan now means "the cell's token moved on", and the
+ * session that parked the listing discovers that for itself the next time it
+ * looks (sal_park_self_check), which is the only place that can legally clear
+ * its flags.
  *
  * The cost of not telling is not cosmetic. The session that parked the listing
  * still holds the cursor that matches it, and the resume guard at sal_page_at()
@@ -17847,9 +17854,14 @@ void test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it(
  *      the card keeps refusing THAT listing's close, and the registration
  *      becomes an orphan. (2) pins the moment from both sides: the card really
  *      refused (the per-directory counter fake_fs arms for exactly this), B ran
- *      no pass, the driver still counts the enumeration - and A was TOLD, which
- *      is what the parent does not do, while the sweep cursor it still owns
- *      survives the telling [R11-2];
+ *      no pass, and the driver still counts the enumeration. [R9-#2] RE-PINNED
+ *      this leg: round 8 also demanded "and A was TOLD", which it delivered by
+ *      storing zeros through the pointer in the cell - a store into storage
+ *      this module cannot verify ([R9-4] exists because that session may be
+ *      gone). So (2) now pins the OPPOSITE - A's claim survives this instant,
+ *      untouched - and (2b) pins the fact that replaced it: A's own next look
+ *      retires a claim it can no longer prove, and the sweep cursor it owns
+ *      survives that look [R11-2];
  *  (3) the card relents and a later bring-up puts the orphan down: the retry
  *      asked the card about it (a close call happened that would not have been
  *      possible if the cell had been emptied) and the ledger comes to ZERO;
@@ -17858,27 +17870,29 @@ void test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it(
  *  (5) the case hands its own session back with a zero ledger, which is what
  *      the next case's bring-up demands [R7-#5].
  *
- * TIER, MEASURED (isolated per case at 1fad33cd): leg (2)'s "A was told" pin
- * and leg (4)'s handle-reject pin are the DISCRIMINATORS - the parent leaves
- * pg_open set over an orphan, so (2) dies there naming [R8-#2]; and once (2)
- * is allowed to lie, (4) resumes a closed handle and dies on
- * VDOG_ERR_SD_HANDLE. Legs (1), (3) and (5) are the pose's own preconditions
- * (5) are the pose's own preconditions and the ledger end. MEASURED
- * TIER: only (2) is the discriminator at the parent - the case dies
- * there on its [R8-#2] pin before the later legs can be reached, so
- * legs (1) and (3)-(5) are the pose holding itself up, not claims about
- * the parent. Teeth, MEASURED on THIS tree: r8noforget (the notify
- * removed, restoring the parent's branch) reddens (2); r8noretry (a
- * bounded refusal remembered as a claim that is never asked again)
- * reddens (3) on its counter pin; (4) is the consequence the finding
- * names, and the reason the telling matters. The own-listing EXCLUSION
- * is DISCLOSED INERT: r8forgetall (every notify condition loses its
- * `lost != owner` half, so a session settling its OWN listing is told
- * too) left this case and the round-7 neighbour GREEN on a clean archive
- * of this tree - its own put-down path has already made that handle
- * close-only [R6-#1], so no resume is left for the telling to
- * invalidate. The call is kept for the symmetry the other two branches
- * have, and reported rather than claimed away.                      */
+ * TIER, MEASURED (isolated per case at the parent 8a71511e, this test tree on
+ * the parent core): DISCRIMINATOR. The case dies at the parent on exactly the
+ * new pin - `Expected 1 Was 0. the module did NOT reach into A's storage` -
+ * because the parent's `sal_park_forget()` stored zeros into A there; the
+ * three later legs are then never reached, so (1) and (3)-(5) are the pose
+ * holding itself up, not claims about the parent. Round 8's teeth
+ * `r8noforget`/`r8noretry` are SUPERSEDED: `sal_park_forget()` no longer
+ * exists, so an arm cannot remove it; the shipped behaviour now IS what
+ * `r8noforget` restored, and
+ * test_sal_a_foreign_release_never_touches_the_parked_session is the witness
+ * of what that write cost. The own-listing EXCLUSION is DISCLOSED INERT for
+ * the same reason (round 8's `r8forgetall` cannot be re-cut): a session
+ * settling its OWN listing had already made that handle close-only
+ * [R6-#1], so no resume is left for a telling to invalidate.
+ *
+ * TEETH, MEASURED on THIS tree (clean copies, one weakening each):
+ * `r9noself` - `sal_park_self_check()` returns without ever looking at the
+ * registry, which is the parent's behaviour plus the missing mechanism -
+ * reddens (2b): the claim A could no longer prove is still set when A looks,
+ * the very state the finding names. `r9nostamp` - a claim raised without its
+ * token, so an honest check must distrust it - reddens (1)'s pose. Legs (3)
+ * and (5) are the pose's own preconditions and the ledger end; (4) is the
+ * consequence (4) exists to show the telling is worth.                      */
 void test_sal_an_orphaned_listing_tells_the_session_that_parked_it(void)
 {
     vdog_catalog_t cat;
@@ -17941,10 +17955,22 @@ void test_sal_an_orphaned_listing_tells_the_session_that_parked_it(void)
                                   * enumeration: the leg's own witness        */
     TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
                                   "a handover the card refused runs no pass");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.pg_open,
-                                    "the session whose listing just became "
-                                    "nobody's was TOLD to stop resuming on it "
-                                    "[R8-#2]");
+    /* [R9-#2][R9-#3] RE-PINNED, and the pin is now the OPPOSITE one.
+     * Round 8 delivered "A was told" by having THIS call - B's - store
+     * zeros through the name in the cell (`cell->owner`), which is a
+     * pointer this module has no way to verify: [R9-4] exists precisely
+     * because the session behind a parked listing may already be gone.
+     * Round 9 took that write away, so the honest fact at THIS instant is
+     * that A still believes it holds the listing: the registry has taken
+     * its name off the cell and bumped its token, and it is A's OWN next
+     * look (leg 2b) that retires a claim it can no longer prove. Pinning
+     * 0 here would be pinning the defect back in - and the new case
+     * test_sal_a_foreign_release_never_touches_the_parked_session is the
+     * witness of what that write cost.                                    */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, sal.pg_open,
+                                    "the module did NOT reach into A's "
+                                    "storage: A's claim survives until A "
+                                    "validates it for itself [R9-#2]");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
                                    (unsigned)vdog_sd_dir_open_count(seg_sd()),
                                    m); /* told, not forgotten: still askable  */
@@ -17955,6 +17981,26 @@ void test_sal_an_orphaned_listing_tells_the_session_that_parked_it(void)
     TEST_ASSERT_EQUAL_UINT_MESSAGE(rkv_before, (unsigned)sal.sweep_rk_valid,
                                    "and the page key it belongs to survived");
     TEST_ASSERT_EQUAL_STRING(rk_before, sal.sweep_rk);
+
+    /* ---- (2b) A looks for itself, and its OWN hand clears the claim. ---- */
+    for (i = 0u; i < 20u && sal.pg_open != 0u; ++i) {
+        memset(&R, 0, sizeof(R));
+        (void)r6_boot_b(&cat, 4000ull); /* a direct retry on the SAME pass:
+                                         * it asks the card about the orphan
+                                         * and finds its cursor is no longer
+                                         * backed by a handle                */
+    }
+    (void)snprintf(m, sizeof(m), "tries=%u pg_open=%u ei=%u rk_valid=%u", i,
+                   (unsigned)sal.pg_open, (unsigned)sal.sweep_ei,
+                   (unsigned)sal.sweep_rk_valid);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.pg_open,
+                                    "the session validates its OWN parked "
+                                    "cursor at its own next look - nobody "
+                                    "writes it for it [R9-#2]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(ei_before, sal.sweep_ei,
+                                   "and the look cost A its handle only: the "
+                                   "sweep cursor is still a position it owns "
+                                   "[R11-2]");
 
     /* ---- (3) the card relents; a later bring-up settles the orphan. ------ */
     FFS_close_fail_dir[0] = '\0';
@@ -18023,4 +18069,318 @@ void test_sal_an_orphaned_listing_tells_the_session_that_parked_it(void)
     FFS_close_refusals = 0u;
     FFS_close_refusals_a = 0u;
     FFS_close_refusals_b = 0u;
+}
+
+/* [R9-#2] HIGH. The pass that parked an orphan drains it on its OWN retry.
+ *
+ * WHAT THE PARENT DID. A pauses with its sweep listing parked; B starts,
+ * needs that cell, asks the card to take A's listing down and is REFUSED, so
+ * the listing stays open and the cell goes ownerless (an orphan, askable by
+ * anybody). The card then relents. A comes back through its own pass face -
+ * and the parent's `sal_park_reserve()` had exactly two answers for a cell it
+ * did not own: the caller's own claim, or VDOG_ERR_SALVAGE_BUDGET. An orphan
+ * is neither. So A's retry paused, and paused, and paused: the only face that
+ * could ask the card about the orphan was `sal_park_release()`, which a
+ * RESUMING pass never reaches (`sal->started` is already 1, so the fresh
+ * block at the head of `sal_start()` is skipped). The card held A's own
+ * enumeration for the rest of the boot, the live-ancestor rule refused every
+ * remove, disposal and rotation under that directory, and A converged only
+ * when somebody ran a FRESH boot - an `init()` it did not owe anybody.
+ *
+ * POSE. The one sequence the finding names, with NOTHING between the refusal
+ * and the retry: no `vdog_salvage_init()` of A, no second session, no fresh
+ * boot. The pins are the three facts that distinguish "drained by its own
+ * retry" from "waited for a stranger": the card was ASKED about that
+ * enumeration by A's own call, the driver's count came down to ZERO, and A
+ * completed. The cursor pin is taken at the instant the count drops - the
+ * settle runs BEFORE the fresh open, so what A resumes on is the position it
+ * had paused at, not a re-walk from entry zero.
+ *
+ * TIER, MEASURED (isolated at 8a71511e, THIS test tree on the parent core):
+ * DISCRIMINATOR. The case dies at the parent on `the retry ASKED the card
+ * about the orphan it parked - no other face can [R9-#2]`, which is the
+ * finding: the parent's `sal_park_reserve()` had no answer for a cell it did
+ * not own, so A's own retry neither asked the card nor brought the ledger
+ * down. Legs (1)-(2) are the pose's own preconditions; the convergence and
+ * zero-count pins after it are not reached there.
+ *
+ * TEETH, MEASURED on THIS tree (one weakening at a time, clean copies):
+ * `r9noorphan` - `sal_park_reserve()`'s new ownerless-settle branch refuses to
+ * act, exactly the parent's behaviour - reddens THIS case on that same pin;
+ * `r9nostamp` - a claim raised without its token - reddens its zero-count pin
+ * too, because the re-parked listing cannot prove itself and the pass never
+ * gets to ask the card again.                                             */
+static unsigned r9d_park_a_sweep_listing(vdog_catalog_t *cat, char *parked,
+                                         size_t parked_sz, uint32_t *ei_out,
+                                         unsigned *rkv_out, char *rk_out,
+                                         size_t rk_sz)
+{
+    unsigned dr = 0u;
+    int rc;
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 0u;
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    FFS_dir_mutate_violations = 0u;
+    r9_seed_starve_card(cat, 600u, SAL_S_EMPTY);
+    rc = r9s_boot(cat, 600ull, &dr);
+    (void)rc;
+    if (sal.pg_open == 0u ||
+        (unsigned)vdog_sd_dir_open_count(seg_sd()) != 1u) {
+        return 0u; /* the pose did not happen: the case says so            */
+    }
+    (void)strncpy(parked, r9s_parked_dir(), parked_sz - 1u);
+    parked[parked_sz - 1u] = '\0';
+    *ei_out = sal.sweep_ei;
+    *rkv_out = (unsigned)sal.sweep_rk_valid;
+    (void)strncpy(rk_out, sal.sweep_rk, rk_sz - 1u);
+    rk_out[rk_sz - 1u] = '\0';
+    return 1u;
+}
+
+void test_sal_a_pass_that_parked_an_orphan_drains_it_on_its_own_retry(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_report_t rb;
+    char parked[FFS_PATH_MAX];
+    char rk_before[VDOG_SD_NAME_MAX];
+    char m[320];
+    uint32_t ei_before = 0u;
+    unsigned rkv_before = 0u;
+    unsigned closes;
+    unsigned i;
+    int rc;
+
+    /* ---- (1) A parks a REAL sweep listing and pauses on its grant. ------ */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, r9d_park_a_sweep_listing(&cat, parked, sizeof(parked),
+                                     &ei_before, &rkv_before, rk_before,
+                                     sizeof(rk_before)),
+        "the pose: A is paused with one enumeration open on the card");
+    TEST_ASSERT_TRUE_MESSAGE(parked[0] != '\0',
+                             "and the parked directory is knowable [R7-#5]");
+
+    /* ---- (2) B's handover of that cell is REFUSED: the orphan is born. -- */
+    (void)strncpy(FFS_close_fail_dir, parked, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* sticky: this card will not take it down     */
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    vdog_salvage_init(r11_spare1);
+    rc = r11_boot_with(r11_spare1, &cat, &rb, 700ull);
+    (void)snprintf(m, sizeof(m), "B rc=%d refusA=%u count=%u", rc,
+                   FFS_close_refusals_a,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals_a >= 1u,
+                             m); /* the orphan really was a REFUSAL of THAT
+                                  * enumeration: the leg's own witness        */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a handover the card refused runs no pass");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* and the card is still holding it                             */
+
+    /* ---- (3) the card relents. NOTHING else is arranged. ---------------- */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+
+    /* ---- (4) A retries DIRECTLY: no init(), no stranger, no fresh boot. - */
+    for (i = 0u; i < 20u; ++i) {
+        memset(&R, 0, sizeof(R));
+        (void)r6_boot_b(&cat, 4000ull);
+        if ((unsigned)vdog_sd_dir_open_count(seg_sd()) == 0u) {
+            break;
+        }
+    }
+    (void)snprintf(m, sizeof(m),
+                   "tries=%u closes=%u->%u count=%u rk=%s/%u ei=%u", i, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()), rk_before,
+                   (unsigned)sal.sweep_rk_valid, (unsigned)sal.sweep_ei);
+    TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                             "the retry ASKED the card about the orphan it "
+                             "parked - no other face can [R9-#2]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* and its OWN retry brought it down: the parent waits here for
+             * an init() it never asked for [R9-#2]                          */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(rkv_before, (unsigned)sal.sweep_rk_valid,
+                                   "settling cost A nothing of its position: "
+                                   "the key it paused on is the key it resumes "
+                                   "on [R11-2]");
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(rk_before, sal.sweep_rk, m);
+
+    /* ---- (5) and the pass that parked the orphan now CONVERGES. --------- */
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (i = 0u; i < 40u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = r6_boot_b(&cat, 4000ull);
+    }
+    (void)snprintf(m, sizeof(m), "rc=%d boots=%u count=%u viol=%u mount=%u",
+                   rc, i, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   FFS_dir_mutate_violations, (unsigned)R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the pass that parked the orphan drains it "
+                                  "on its own retry and completes [R9-#2]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()), m);
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 0u;
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    vdog_salvage_init(&sal);
+}
+
+/* [R9-#3] HIGH. The registry never writes through a session it did not
+ * verify - not on a REFUSED foreign close, not on a SUCCESSFUL one.
+ *
+ * WHAT THE PARENT DID. Every change of hands of a park cell ended with
+ * `sal_park_forget(lost, i)`, and `lost` was whatever pointer the cell
+ * happened to carry: three sites in `sal_park_release()` and three in
+ * `sal_park_note_as()`. The module never asked whether that address was
+ * still anybody's - it had no way to. [R9-4] exists for exactly that
+ * reason: the storage behind a parked listing is the caller's, and a pass
+ * that has been retired, a harness that freed its struct, or a stack frame
+ * that has already unwound leaves the name in the cell pointing at memory
+ * the salvage module does not own. Writing "kindly" into it - which is what
+ * telling the displaced session to stop resuming was - is a store into
+ * somebody else's memory, and the only reason it ever looked harmless is
+ * that in the poses on test the address still belonged to a live session.
+ *
+ * POSE. A parks a real listing; the test then makes A's storage
+ * somebody-else's by filling every byte of it (a poison pattern), which is
+ * what a session that has been left behind LOOKS like from here. A foreign
+ * session then runs the two faces that used to do the writing - the
+ * handover release (`sal_park_release(NULL)` from `sal_start()`'s buffer
+ * handover) with the close REFUSED, and the same face with the close
+ * SUCCEEDING - and the pin after each is that not one byte of A's storage
+ * moved, while the card was genuinely asked (so the case cannot be satisfied
+ * by doing nothing). Round 9 replaced the write with a token: the cell bumps
+ * its number, and the session that cares asks for itself.
+ *
+ * TIER, MEASURED (isolated at 8a71511e, THIS test tree on the parent core):
+ * DISCRIMINATOR. The case dies at the parent on its FIRST poison pin -
+ * `Expected 0 Was 8. the refused foreign close wrote NOT ONE BYTE of the
+ * session that parked the listing [R9-#3]` - eight bytes of the pattern
+ * overwritten by the parent's `sal_park_forget()`. The close-witness and
+ * ledger pins before it are the pose proving it asked; leg (2)'s pin is not
+ * reached there.
+ *
+ * TEETH, MEASURED on THIS tree (clean copies, one weakening each):
+ * `r9writeagain` restores a write through the compared pointer in
+ * `sal_park_release()`'s orphan branch and reddens BOTH poison pins of this
+ * case (leg (1): `Expected 0 Was 9`; leg (2)'s sibling in
+ * test_sal_an_orphaned_listing_tells_the_session_that_parked_it: `Expected 1
+ * Was 0`), so the pins bite on the write itself and not on the pose.
+ * DISCLOSED INERT: `r9notoken` (the self-check loses only its `gen ==` term)
+ * leaves every case GREEN - no reachable pose changes a cell's number while
+ * leaving open, reserved, owner, sd and the handle bytes all matching, so the
+ * token is defence in depth, not a second authority. The stamp side of the
+ * same token IS measured: `r9nostamp` (a claim raised without its token)
+ * reddens three cases, including this case's sibling poses.                */
+static unsigned r9e_poison_moves(const vdog_salvage_t *s)
+{
+    const unsigned char *b = (const unsigned char *)(const void *)s;
+    unsigned moved = 0u;
+    size_t i;
+
+    for (i = 0u; i < sizeof(*s); ++i) {
+        if (b[i] != 0xA5u) {
+            ++moved;
+        }
+    }
+    return moved;
+}
+
+void test_sal_a_foreign_release_never_touches_the_parked_session(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_report_t rb;
+    char parked[FFS_PATH_MAX];
+    char rk[VDOG_SD_NAME_MAX];
+    char m[320];
+    uint32_t ei = 0u;
+    unsigned rkv = 0u;
+    unsigned closes;
+    unsigned i;
+    int rc;
+
+    /* ---- (1) the close is REFUSED: the release's orphan branch. --------- */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, r9d_park_a_sweep_listing(&cat, parked, sizeof(parked), &ei, &rkv,
+                                     rk, sizeof(rk)),
+        "the pose: A is paused with one enumeration open on the card");
+    (void)strncpy(FFS_close_fail_dir, parked, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u;
+    /* A's storage is now somebody else's. Nothing may write into it.       */
+    memset(&sal, 0xA5, sizeof(sal));
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    vdog_salvage_init(r11_spare1);
+    rc = r11_boot_with(r11_spare1, &cat, &rb, 700ull);
+    (void)snprintf(m, sizeof(m), "B rc=%d refusA=%u asks=%u->%u count=%u", rc,
+                   FFS_close_refusals_a, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                             m); /* the pose really put the question          */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r9e_poison_moves(&sal),
+                                   "the refused foreign close wrote NOT ONE "
+                                   "BYTE of the session that parked the "
+                                   "listing: a name in a cell is not a right "
+                                   "to store there [R9-#3]");
+    /* the card still holds A's listing: the handover was refused           */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    vdog_salvage_init(&sal); /* A is gone; forget what the poison left      */
+    for (i = 0u; i < 10u; ++i) {
+        vdog_salvage_init(r11_spare2); /* any later bring-up may settle an   */
+        if ((unsigned)vdog_sd_dir_open_count(seg_sd()) == 0u) {
+            break;                      /* orphan: that is its only end      */
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        "and the refused listing was never forgotten: it came down");
+
+    /* ---- (2) the close SUCCEEDS: the release's success branch. ---------- */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, r9d_park_a_sweep_listing(&cat, parked, sizeof(parked), &ei, &rkv,
+                                     rk, sizeof(rk)),
+        "the pose again: A paused, one enumeration open");
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    memset(&sal, 0xA5, sizeof(sal));
+    vdog_salvage_init(r11_spare1);
+    rc = r11_boot_with(r11_spare1, &cat, &rb, 700ull);
+    (void)snprintf(m, sizeof(m), "B rc=%d asks=%u->%u count=%u", rc, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                             m); /* it put the listing down for real          */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, r9e_poison_moves(&sal),
+                                   "a SUCCESSFUL foreign close writes there "
+                                   "either: the displaced session finds out by "
+                                   "reading the cell, not by being written to "
+                                   "[R9-#3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* and the card is quiet: B really did settle it                 */
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 0u;
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    vdog_salvage_init(&sal);
 }

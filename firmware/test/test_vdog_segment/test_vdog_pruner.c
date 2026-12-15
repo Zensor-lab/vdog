@@ -9754,3 +9754,166 @@ void test_pru_a_lifecycle_call_never_forgets_a_live_lease_or_active_clip(void)
                                   "which is why nothing may be deleted before "
                                   "a completed walk");
 }
+
+/* [R9-#1] The claim is made BEFORE this module has ever read the card.
+ *
+ * Round 8 shipped its guard on the mounted authority: "ask pru_holds_claims()
+ * while the card is mounted". The premise was wrong in a way that made the
+ * guard exactly the hole it was written to close. vdog_pruner_set_active()
+ * takes the writer's id and stores it asking the card for NOTHING - no stat,
+ * no capacity, no listing - while `mounted` turns 1 only inside
+ * pru_ask_volume(), after a capacity read has ANSWERED. So the ordinary
+ * bring-up shape - init the pruner, tell it what the writer is recording, and
+ * then have the caller retire it before the first pass - walked past the
+ * guard into the memset, and the next pass derived protected_bytes from an
+ * EMPTY register. That is round 8's finding, unchanged, on the one sequence
+ * the writer actually uses at boot.
+ *
+ * Both retirement doors are therefore asked with NO eval() and NO capacity
+ * read in between: the answer is VDOG_ERR_PRUNER_STATE from each, the claim
+ * stands, and the card is asked for nothing. And because the guard no longer
+ * lets a quiet card excuse it, the exit has to be real: firmware.md section 2
+ * is what retires these claims, so vdog_pruner_card_removed() clears the
+ * active clip exactly as it has always cleared every lease - which is the
+ * third leg here, and the leg that was FALSE at the parent.
+ *
+ * TIER, MEASURED (isolated at the parent 8a71511e, THIS test tree on the
+ * parent core): DISCRIMINATOR. The case dies at the parent on its first
+ * claim-pin - `Expected -140 Was 0. an active clip the writer is still
+ * recording into refuses a retirement before the first capacity read too
+ * [R9-#1]` - which is the finding itself. Legs (b) and (c) are never reached
+ * there, so they are the pose's own claims at this commit, pinned honestly:
+ * (c) in particular records a fact the parent never had (`card_removed()` did
+ * not clear the active clip), and the shipped tree keeps it true.
+ *
+ * TEETH, MEASURED on THIS tree (clean copies, one weakening each):
+ * `r9guard` restores round 8's `mounted &&` gate and reddens leg (a) with the
+ * parent's message (`Expected -140 Was 0`); `r9noclear` keeps the active claim
+ * in `vdog_pruner_card_removed()` and reddens leg (c)
+ * (`Expected 0 Was 1. the claim named a clip on THAT card, so it left with
+ * it`) - and as a collateral every salvage case in the same binary then dies
+ * on the fixture's own [R8-#3] teardown guard, which is that guard doing its
+ * job: a case that ends on an active clip may not hand its pruner back.     */
+void test_pru_a_claim_made_before_the_first_capacity_read_refuses_both(void)
+{
+    vdog_pruner_t *const p = pru_slot();
+    vdog_pruner_t *const q = pru_slot();
+    vdog_pruner_t *const r = pru_slot();
+    vdog_catalog_t cat;
+    vdog_pruner_cfg_t cfg;
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    uint8_t is_prot = 9u;
+    unsigned closes;
+    unsigned opens;
+    unsigned removes;
+    unsigned stats;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+
+    /* ---- (a) vdog_pruner_deinit() over an un-mounted claim. -------------- */
+    prune_up(p, &cat, NULL); /* init only: this instance has read NO size    */
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, p->mounted,
+                                    "the pose's own premise: no capacity read "
+                                    "has ever answered for this instance");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_set_active(p, id, 1ull));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, p->mounted,
+                                    "and the claim this case just made asked "
+                                    "the card for nothing");
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    opens = FFS_calls[FFS_OP_DIR_OPEN];
+    removes = FFS_calls[FFS_OP_REMOVE];
+    stats = FFS_calls[FFS_OP_STAT];
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE,
+                                  vdog_pruner_deinit(p),
+                                  "an active clip the writer is still "
+                                  "recording into refuses a retirement before "
+                                  "the first capacity read too [R9-#1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "a refusal closes NOTHING");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(opens, FFS_calls[FFS_OP_DIR_OPEN],
+                                   "and opens nothing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(removes, FFS_calls[FFS_OP_REMOVE],
+                                   "and deletes nothing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(stats, FFS_calls[FFS_OP_STAT],
+                                   "and asks the card for nothing");
+    is_prot = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(p, id, &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, is_prot,
+                                   "the claim survived the refusal: this clip "
+                                   "is still protected");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, p->have_active,
+                                    "in the book, not just in the answer");
+    /* the caller's own door, and the retirement goes through [R8-#1].       */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_set_active(p, NULL, 2ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(p));
+
+    /* ---- (b) the same-pointer reuse over the very same claim. ------------ */
+    prune_up(q, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_set_active(q, id, 3ull));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, q->mounted,
+                                    "no capacity read here either: the reuse "
+                                    "sees the claim, not the card");
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    opens = FFS_calls[FFS_OP_DIR_OPEN];
+    removes = FFS_calls[FFS_OP_REMOVE];
+    stats = FFS_calls[FFS_OP_STAT];
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE,
+                                  vdog_pruner_init(q, seg_sd(), &cat, &cfg),
+                                  "a re-init over a claim made before any "
+                                  "capacity read is refused too [R9-#1]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "it closes NOTHING");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(opens, FFS_calls[FFS_OP_DIR_OPEN],
+                                   "opens nothing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(removes, FFS_calls[FFS_OP_REMOVE],
+                                   "deletes nothing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(stats, FFS_calls[FFS_OP_STAT],
+                                   "and reads nothing");
+    is_prot = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(q, id, &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, is_prot,
+                                   "the memset did not happen: the reuse "
+                                   "changed nothing at all");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_set_active(q, NULL, 4ull));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(q, seg_sd(), &cat, &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(q));
+
+    /* ---- (c) the card's way out clears THIS claim as well. --------------- */
+    prune_up(r, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(id, 0u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_set_active(r, id, 5ull));
+    closes = FFS_calls[FFS_OP_DIR_CLOSE];
+    opens = FFS_calls[FFS_OP_DIR_OPEN];
+    removes = FFS_calls[FFS_OP_REMOVE];
+    stats = FFS_calls[FFS_OP_STAT];
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_card_removed(r));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(closes, FFS_calls[FFS_OP_DIR_CLOSE],
+                                   "saying the card is gone asks it for "
+                                   "nothing [firmware.md section 2]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(opens, FFS_calls[FFS_OP_DIR_OPEN],
+                                   "no open,");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(removes, FFS_calls[FFS_OP_REMOVE],
+                                   "no delete,");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(stats, FFS_calls[FFS_OP_STAT], "no ask");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, r->have_active,
+                                    "the claim named a clip on THAT card, so "
+                                    "it left with it [R9-#1]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)'\0',
+                                    (uint8_t)r->active_clip_id[0],
+                                    "and its id is gone with it, not left "
+                                    "behind to protect nothing");
+    is_prot = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_protected(r, id, &is_prot));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, is_prot,
+                                   "so a pass on the next card cannot price it "
+                                   "as protected");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_pruner_deinit(r),
+                                  "which is what makes the unconditional guard "
+                                  "an exit and not a dead end [R9-#1]");
+}

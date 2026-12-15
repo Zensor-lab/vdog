@@ -313,6 +313,16 @@ static int sal_park_note(sal_t *S, unsigned slot, const vdog_sd_dir_t *d);
 static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
                             vdog_salvage_t *owner); /* [R6-#4] */
 static int sal_park_release(const vdog_salvage_t *owner); /* [R6-#4] */
+/* [R9-#2][R9-#3] the ONLY way a parked cursor is retired by "the registry
+ * said so": the session asks for itself and clears ITSELF. It replaces
+ * round 8's sal_park_forget(), which wrote through an unverified pointer. */
+static void sal_park_self_check(vdog_salvage_t *me, vdog_sd_t *sd,
+                                unsigned slot);
+/* [R9-#2] the token travels WITH the claim: every site that raises a
+ * session's parked-open flag stamps the number the cell is at, so
+ * `flag == 1` always means "I hold the listing the registry named at THIS
+ * number" and a bare look at the cell can tell me whether it still does.  */
+static void sal_park_stamp(vdog_salvage_t *me, unsigned slot);
 static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held);
 static int sal_local_gate(sal_t *S); /* [R6-#4] */
 
@@ -406,6 +416,12 @@ static int sal_listing_put_down(sal_t *S, unsigned slot,
                                                    * registry [R9-4]         */
         if (open_flag != NULL) {
             *open_flag = 1u;
+            /* [R9-#2] This flag is raised by a THIRD face (the park sites
+             * and here), and a claim without its token is a claim that can
+             * never be validated: the pass would either resume a handle the
+             * card has taken down or distrust one it still holds. Stamp it
+             * at the same instant the claim is made.                        */
+            sal_park_stamp(S->sal, slot);
         }
     }
     /* Parked-but-not-resumable, NOW FOR EVERY REFUSAL: the mode token and the
@@ -477,6 +493,13 @@ static int sal_page_close(sal_t *S)
         S->sal->rb_tomb_pg_rk_ok = 0u;
         S->sal->rb_tomb_pg_rk[0] = '\0';
     }
+    /* [R9-#2] Validate before asking the card to close what I think I hold.
+     * A listing that foreign hands already put down is not mine to close a
+     * second time: the driver would refuse a handle it no longer recognises,
+     * this helper would report the refusal, and every mutation under that
+     * directory would be refused for a listing that is already gone.      */
+    sal_park_self_check(S->sal, S->sd, SAL_PARK_PG);
+    sal_park_self_check(S->sal, S->sd, SAL_PARK_RP);
     if (S->sal != NULL && S->sal->pg_open != 0u) {
         const int crc = sal_listing_put_down(S, SAL_PARK_PG, &S->sal->pg_d,
                                             &S->sal->pg_open, &S->sal->pg_d);
@@ -2825,6 +2848,16 @@ static struct {
     vdog_salvage_t *owner;
     uint8_t open;
     uint8_t reserved; /* [R7-#5] 1 = a claim, NOT an open handle            */
+    /* [R9-#2][R9-#3] the occupancy TOKEN. Every change of hands of this cell
+     * - a foreign release, an orphaning, a displacement - bumps it, and a
+     * session that parked a listing here remembers the number it got. That
+     * is how a displaced owner finds out it no longer holds its handle
+     * WITHOUT anyone writing through its pointer: the pointer in `owner` may
+     * name storage that has already gone out of scope (a stack session left
+     * behind at [R9-4], a harness that freed a struct), so round 8's
+     * sal_park_forget(lost, slot) was a write to an unverified address. It
+     * is gone; a session asks the registry and clears itself.               */
+    uint32_t gen;
 } g_sal_park[SAL_PARK_N]; /* slots named by SAL_PARK_* [R9-4][R6-#4]     */
 
 /* [R11-2] A registration is a LEASE, never a silent theft. These cells are
@@ -2840,11 +2873,17 @@ static struct {
  * from entry zero on every boot (the pinned convergence contracts stop
  * converging). The rule shipped here: the cell belongs to its SLOT, a
  * session refreshes its own cell in place, and a foreign occupant's cell
- * changes hands ONLY with its handle closed and its owner told to stop
- * claiming it. The displaced session loses the buffered page and re-opens
- * from the key cursor it still owns: one fresh listing, no leaked handle,
- * no resume on a closed handle.                                            */
-static void sal_park_forget(vdog_salvage_t *owner, unsigned slot);
+ * changes hands ONLY with its handle closed and its occupancy TOKEN bumped.
+ * [R9-#3] The bump is how the displaced session finds out. Round 8 told it
+ * by writing through `cell->owner` - a pointer this module has no way to
+ * verify: [R9-4] exists precisely because that storage may already be gone
+ * (a stack session left behind, a harness that freed its struct), so the
+ * "kindness" was an unverified write into somebody's memory. Now the
+ * registry touches ONLY its own cells and the session asks for itself at
+ * sal_park_self_check(), where the pointer being cleared is one the caller
+ * demonstrably owns. The displaced session loses the buffered page and
+ * re-opens from the key cursor it still owns: one fresh listing, no leaked
+ * handle, no resume on a closed handle.                                     */
 
 /* [R6-#4] The owner is a PARAMETER, not a read of S->sal: a face that has no
  * session record for this pass (S->sal == NULL) still has to be able to
@@ -2875,7 +2914,6 @@ static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
             return VDOG_OK;
         }
         if (g_sal_park[slot].owner != owner || slot == SAL_PARK_LOCAL) {
-            vdog_salvage_t *lost = g_sal_park[slot].owner;
             int crc;
 
             if (g_sal_park[slot].reserved != 0u) {
@@ -2888,7 +2926,7 @@ static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
                 g_sal_park[slot].open = 0u;
                 g_sal_park[slot].reserved = 0u;
                 g_sal_park[slot].owner = NULL;
-                sal_park_forget(lost, slot);
+                ++g_sal_park[slot].gen; /* [R9-#3] the claimant reads THIS   */
             } else {
                 crc = vdog_sd_dir_close(g_sal_park[slot].sd,
                                         &g_sal_park[slot].d);
@@ -2902,10 +2940,10 @@ static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
                      * has, and asks again.                                  */
                     if (vdog_sd_close_is_retryable(g_sal_park[slot].sd,
                                                    crc)) {
-                        if (g_sal_park[slot].owner != NULL) {
-                            g_sal_park[slot].owner = NULL; /* askable      */
-                            sal_park_forget(lost, slot);
-                        }
+                        g_sal_park[slot].owner = NULL; /* askable           */
+                        ++g_sal_park[slot].gen; /* [R9-#2][R9-#3] and its
+                                                 * token moved on: the session
+                                                 * that parked it reads THAT */
                         return crc;
                     }
                     /* [R5-#4] Not retryable: that session is gone and the
@@ -2915,13 +2953,14 @@ static int sal_park_note_as(sal_t *S, unsigned slot, const vdog_sd_dir_t *d,
             g_sal_park[slot].open = 0u;
             g_sal_park[slot].reserved = 0u; /* [R7-#5] it is a registration */
             g_sal_park[slot].owner = NULL;
-            sal_park_forget(lost, slot); /* [R11-2] may not resume on it    */
+            ++g_sal_park[slot].gen; /* [R9-#3] displaced: nobody resumes     */
         }
     }
     g_sal_park[slot].d = *d;
     g_sal_park[slot].sd = S->sd;
     g_sal_park[slot].owner = owner;
     g_sal_park[slot].open = 1u;
+    ++g_sal_park[slot].gen; /* [R9-#2] a NEW occupancy deserves a NEW token  */
     return VDOG_OK;
 }
 
@@ -2975,17 +3014,65 @@ static void sal_park_clear_exact(unsigned slot, const vdog_salvage_t *owner,
  * with a real handle, or empties it with sal_park_unreserve(). */
 static int sal_park_reserve(sal_t *S, unsigned slot, vdog_salvage_t *owner)
 {
+    int crc;
+
+    /* [R9-#2] Ask the registry about MY OWN cursor before anything else. A
+     * pass whose parked listing was taken by foreign hands still has its
+     * pg_open/rp_open standing (the registry no longer writes there), so
+     * without this look it would either resume a handle the driver has
+     * closed or compete for a cell it no longer owns - and the answer to
+     * this function is BUDGET, which is exactly the stall round 9 names:
+     * the pass that parked the listing could never get back to it.       */
+    sal_park_self_check(owner, S->sd, slot);
     if (g_sal_park[slot].open == 0u) {
         memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));
         g_sal_park[slot].sd = S->sd;
         g_sal_park[slot].owner = owner;
         g_sal_park[slot].open = 1u;
         g_sal_park[slot].reserved = 1u;
+        ++g_sal_park[slot].gen; /* [R9-#2] a fresh occupancy                */
         return VDOG_OK;
     }
     if (g_sal_park[slot].reserved != 0u && g_sal_park[slot].sd == S->sd &&
         g_sal_park[slot].owner == owner) {
         return VDOG_OK; /* THIS call already holds it: asking twice is free  */
+    }
+    /* [R9-#2] An ORPHAN - open, nobody's - is not a reason to stall. It is a
+     * listing some close was once refused, and the ONLY thing that can still
+     * happen to it is being put down. Round 8 made the caller wait for a
+     * FOREIGN release: A parked a listing, B's handover close was refused,
+     * and A's own retry then met BUDGET from its own cell and could not
+     * converge until some later boot happened to run a release-ALL. The
+     * pass that owns the listing asks the card HERE - its own retry, no
+     * unrelated init(), no dependence on another session showing up. A
+     * refusal still keeps the registration (close-only and askable) and
+     * pauses this pass; a success or a verdict that cannot be retried frees
+     * the cell, and this call continues into a fresh listing from the key
+     * cursor the pass still holds.                                        */
+    if (g_sal_park[slot].owner == NULL) {
+        if (g_sal_park[slot].reserved != 0u) {
+            g_sal_park[slot].open = 0u; /* a claim names no handle          */
+            g_sal_park[slot].reserved = 0u;
+            ++g_sal_park[slot].gen;
+        } else {
+            crc = vdog_sd_dir_close(g_sal_park[slot].sd,
+                                    &g_sal_park[slot].d);
+            if (crc == VDOG_OK ||
+                !vdog_sd_close_is_retryable(g_sal_park[slot].sd, crc)) {
+                g_sal_park[slot].open = 0u;
+                g_sal_park[slot].reserved = 0u;
+                ++g_sal_park[slot].gen;
+            } else {
+                return VDOG_ERR_SALVAGE_BUDGET; /* still open: pause, ask on */
+            }
+        }
+        memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));
+        g_sal_park[slot].sd = S->sd;
+        g_sal_park[slot].owner = owner;
+        g_sal_park[slot].open = 1u;
+        g_sal_park[slot].reserved = 1u;
+        ++g_sal_park[slot].gen; /* [R9-#2] and it is MINE from here on       */
+        return VDOG_OK;
     }
     /* Somebody else's open listing owns this slot. Failing closed is the
      * honest answer - the same rule sal_local_gate() has always run for the
@@ -3007,38 +3094,85 @@ static void sal_park_unreserve(sal_t *S, unsigned slot,
     }
 }
 
-/* [R11-2] The resume state that DEPENDS on ONE parked handle. When a
- * registration is closed by anyone other than its owner - the hand-over
- * above, the abandonment path (vdog_salvage_init() of another session),
- * or a one-shot boot - the displaced session must stop resuming on the
- * handle that no longer exists. ONLY the state that embeds the handle is
- * cleared, and only for the slot that was closed: the name/key cursors
- * (cursor, cursor_key, sel_*, sweep_*) deliberately SURVIVE, because they
- * are positions in a listing, not handles. Wiping them is what made a
- * pass re-list its prefix from entry zero on every boot, and the
- * convergence contracts then never converged. Losing a buffered page
- * costs one fresh listing from a cursor the pass still owns; it never
- * costs an entry (already-acted entries answer from the candidate table,
- * [R2-4]). The resume guards at both parks re-check dir/mode/skip before
- * consuming a buffer, so clearing the open flag is sufficient.           */
-static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
+/* [R9-#2] A claim and its token are ONE fact: every face that raises a
+ * session's parked-open flag calls this in the same breath, so a flag of 1
+ * always means "I hold the listing the registry named at THIS number". The
+ * LOCAL cell carries no cursor and is never resumed, so it has nothing to
+ * stamp and no look to make [R6-#4].                                        */
+static void sal_park_stamp(vdog_salvage_t *me, unsigned slot)
 {
-    if (owner == NULL) {
-        return;
-    }
-    if (slot == SAL_PARK_LOCAL) {
-        return; /* [R6-#4] a local listing owns no resume state to forget:
-                 * its handle is the whole of its registration             */
+    if (me == NULL) {
+        return; /* no record: the registry alone names this handle [R6-#4]  */
     }
     if (slot == SAL_PARK_PG) {
-        owner->pg_open = 0u;
-        owner->pg_inpage = 0u;
-        owner->pg_kept = 0u;
-        owner->pg_past = 0u;
-        owner->pg_mode = 0u;
-    } else {
-        owner->rp_open = 0u;
+        me->pg_gen = g_sal_park[SAL_PARK_PG].gen;
+    } else if (slot == SAL_PARK_RP) {
+        me->rp_gen = g_sal_park[SAL_PARK_RP].gen;
     }
+}
+
+/* [R9-#2][R9-#3] The displaced session asks the registry for ITSELF - the
+ * replacement for round 8's sal_park_forget(lost, slot), which wrote through
+ * a pointer this module cannot verify. `owner` in a cell is a NAME, and a
+ * name is not a right to write: [R9-4] exists because that storage may be
+ * somebody's stack that has already unwound, or a harness's struct that has
+ * already been freed. So the release side now only bumps the cell's token,
+ * and the ONLY code that ever clears a session's parked cursor is code that
+ * was handed that session by its own owner.
+ *
+ * What a match means: the cell is open, it is a REGISTRATION (a claim names
+ * no handle), it still names ME, on the card I am talking to, and at the
+ * token I parked at. Anything else - a foreign release, an orphaning, a
+ * displacement, a remount - and I have no listing: my flags go, and the
+ * name/key cursors deliberately SURVIVE, because they are positions in a
+ * listing and not handles. Wiping those is what made a pass re-list its
+ * prefix from entry zero on every boot, and the convergence contracts then
+ * never converged. Losing a buffered page costs one fresh listing from a
+ * cursor the pass still owns; it never costs an entry (already-acted entries
+ * answer from the candidate table, [R2-4]).
+ *
+ * WHY THE TOKEN AND NOT THE BYTES. The handle is not an identity, it is a
+ * POSITION: the driver advances the copy it was handed on every read, so a
+ * parked cursor's bytes stop matching the cell's the first time the pass
+ * consumes an entry. Comparing them would distrust a listing the card still
+ * holds behind me - and the price of that is not a wrong answer, it is the
+ * whole page re-walked on every resume, which is the quadratic census [R6-7]
+ * exists to prevent (MEASURED: with the comparison in, one pinned rebuild
+ * pose goes from 17.9 s to 519 s for the same verdict). Identity is the
+ * token's job, and the token is bumped by every face that changes the
+ * cell's hands.                                                              */
+static void sal_park_self_check(vdog_salvage_t *me, vdog_sd_t *sd,
+                                unsigned slot)
+{
+    if (me == NULL || sd == NULL || slot == SAL_PARK_LOCAL) {
+        return; /* [R6-#4] a local listing owns no resume state to check:
+                 * its handle is the whole of its registration              */
+    }
+    if (slot == SAL_PARK_PG) {
+        if (me->pg_open == 0u) {
+            return;
+        }
+        if (g_sal_park[slot].open != 0u && g_sal_park[slot].reserved == 0u &&
+            g_sal_park[slot].owner == me && g_sal_park[slot].sd == sd &&
+            g_sal_park[slot].gen == me->pg_gen) {
+            return; /* still MY listing at MY token: the resume may run     */
+        }
+        me->pg_open = 0u;
+        me->pg_inpage = 0u;
+        me->pg_kept = 0u;
+        me->pg_past = 0u;
+        me->pg_mode = 0u;
+        return;
+    }
+    if (me->rp_open == 0u) {
+        return;
+    }
+    if (g_sal_park[slot].open != 0u && g_sal_park[slot].reserved == 0u &&
+        g_sal_park[slot].owner == me && g_sal_park[slot].sd == sd &&
+        g_sal_park[slot].gen == me->rp_gen) {
+        return;
+    }
+    me->rp_open = 0u;
 }
 
 /* Explicit release path [R9-4]: close every parked handle still open for
@@ -3054,12 +3188,15 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
  * under that directory for the rest of the mount (quarantine, disposal and
  * rotation all decline to claim a mutation they could not perform). So a
  * refusal keeps the registration, with its owner cleared: an ORPHAN that
- * every later boot's release-ALL asks again. Cleared - and ANSWERED FOR
- * [R8-#2]: the session that held it is told to stop resuming on it at the
- * instant it becomes nobody's, because the name in this cell is the only
- * thing that could ever tell it, and an owner still holding a matching cursor
- * resumes a handle the driver has already closed. VDOG_OK means every handle
- * this call was asked to put down IS down.                                */
+ * every later bring-up asks again - including the pass that parked it, whose
+ * own reserve now settles an ownerless cell ([R9-#2]; the parent had no such
+ * branch, so a pass that had been refused its close paused until somebody
+ * else ran a fresh boot it did not owe). And the cell's TOKEN moves on
+ * [R9-#2][R9-#3]: this function never touches the session's storage, because
+ * `owner` here is only a NAME, and a name is not a right to write - the
+ * session that parked the listing reads the cell for itself and clears its
+ * own cursor (sal_park_self_check). VDOG_OK means every handle this call was
+ * asked to put down IS down.                                              */
 /* [R6-#4] A LOCAL enumeration - the one a census opens into a function-scope
  * variable and closes on its way out - has no owner field, no park cell of
  * its own and no cursor. Round 5 gave the TRACKED handles a close whose
@@ -3143,6 +3280,8 @@ static int sal_park_release(const vdog_salvage_t *owner)
             g_sal_park[i].open = 0u;
             g_sal_park[i].reserved = 0u;
             g_sal_park[i].owner = NULL;
+            ++g_sal_park[i].gen; /* [R9-#3] its claimant reads THIS, not a
+                                  * write through a pointer it never gave    */
             continue;
         }
         /* A live session's registration belongs to that session and to
@@ -3153,12 +3292,20 @@ static int sal_park_release(const vdog_salvage_t *owner)
          * one, whoever calls.                                              *
          * [R6-#4] The LOCAL cell is in that class even while its owner is
          * live: a local listing is never resumed, so putting it down strands
-         * nothing its owner still needs.                                   */
+         * nothing its owner still needs.                                   *
+         * [R9-#3] `owner` is COMPARED here and NEVER DEREFERENCED. Every
+         * branch below changes only the cell, and each one bumps its token:
+         * that is how the session that parked the listing learns it no
+         * longer holds it, at its own next look (sal_park_self_check).
+         * Round 8 did the same telling by writing through the name in the
+         * cell - three sites here and three in sal_park_note_as() - which
+         * was a store to an address this module cannot check: the whole
+         * reason the registry carries an `sd` and an `owner` at all [R9-4]
+         * is that the session behind a parked listing may already be gone. */
         if (g_sal_park[i].open != 0u &&
             (owner == NULL || i == SAL_PARK_LOCAL ||
              g_sal_park[i].owner == owner ||
              g_sal_park[i].owner == NULL)) {
-            vdog_salvage_t *lost = g_sal_park[i].owner;
             const int crc = vdog_sd_dir_close(g_sal_park[i].sd,
                                               &g_sal_park[i].d);
 
@@ -3172,35 +3319,21 @@ static int sal_park_release(const vdog_salvage_t *owner)
                      * the orphan: that close is askable.                   */
                     g_sal_park[i].open = 0u;
                     g_sal_park[i].owner = NULL;
-                    if (lost != NULL && lost != owner) {
-                        sal_park_forget(lost, i);
-                    }
                 } else {
-                    /* [R8-#2] An ORPHAN is a listing whose owner has been
-                     * TOLD it no longer holds it, and this was the one branch
-                     * that orphaned in silence. The two others - the refusal
-                     * that cannot be asked again, and the close that
-                     * ANSWERED - both call sal_park_forget(), and
-                     * sal_park_note_as() has told the displaced owner since
-                     * round 5. Here the name was erased FIRST, so when the
-                     * card later relented and any session put the listing
-                     * down, `lost` was already NULL: there was nobody left to
-                     * tell. The pass that had parked it still held a matching
-                     * cursor, and the resume guard at sal_page_at() only
-                     * checks mode, dir and key - so it resumed a handle the
-                     * driver had closed, and the pass died on
-                     * VDOG_ERR_SD_HANDLE. Telling it now costs that session
-                     * one fresh listing from the key cursor it still owns
-                     * [R11-2]; not telling it costs the pass. A session
-                     * settling its OWN listing is excluded exactly as the two
-                     * other branches exclude it: its handle is still open and
-                     * its own put-down path made it close-only under [R6-#1],
-                     * so there is no resume left for anyone to invalidate.  */
+                    /* [R8-#2][R9-#2] An ORPHAN must never be made in
+                     * silence. Round 8's answer was to write to the parked
+                     * session; the finding here is that the parked session's
+                     * storage is exactly what this module may not touch. The
+                     * token is the same telling with no address involved.
+                     * Without EITHER telling the displaced pass keeps a
+                     * matching cursor, the resume guard at sal_page_at()
+                     * only checks mode, dir and key - and the pass dies on
+                     * VDOG_ERR_SD_HANDLE resuming a handle the driver has
+                     * already closed. With the bump it re-lists once from
+                     * the key cursor it still owns [R11-2].               */
                     g_sal_park[i].owner = NULL; /* orphan: open, retryable */
-                    if (lost != NULL && lost != owner) {
-                        sal_park_forget(lost, i);
-                    }
                 }
+                ++g_sal_park[i].gen; /* [R9-#2] whoever the owner was       */
                 if (rc == VDOG_OK) {
                     rc = crc; /* the card's own answer, verbatim            */
                 }
@@ -3208,11 +3341,8 @@ static int sal_park_release(const vdog_salvage_t *owner)
             }
             g_sal_park[i].open = 0u;
             g_sal_park[i].owner = NULL;
-            if (lost != NULL && lost != owner) {
-                sal_park_forget(lost, i); /* [R11-2] the displaced owner
-                                           * must not resume on a closed
-                                           * handle                          */
-            }
+            ++g_sal_park[i].gen; /* [R9-#2] the handle is DOWN: whoever was
+                                  * holding it must not resume on it         */
         }
     }
     return rc;
@@ -3404,6 +3534,14 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
     if (ended != NULL) {
         *ended = 0u;
     }
+    /* [R9-#2] Ask the registry whether the listing I believe I parked is
+     * STILL mine before a byte of it is consumed. A foreign release, an
+     * orphaning or a displacement bumps the cell's token, and this is the
+     * one place that can act on the answer without touching anybody else's
+     * storage: the cursor being cleared here belongs to the pass that is
+     * asking. A pass that no longer holds its handle loses the buffered
+     * page and re-lists once from the key cursor it still owns.           */
+    sal_park_self_check(S->sal, S->sd, SAL_PARK_PG);
     /* [R6-7] A resumable sweep CONTINUES its parked dir handle: walking
      * the previous prefix again on every page made the healthy census
      * quadratic (Plan §6 wants ONE listing pass). The cursor is retired
@@ -3525,6 +3663,9 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
                 S->sal->pg_total = total;
                 S->sal->pg_after = after;
                 S->sal->pg_open = 1u;
+                /* [R9-#2] my resume is worth exactly as much as the number
+                 * this occupancy was parked at still says.                  */
+                sal_park_stamp(S->sal, SAL_PARK_PG);
             } else {
                 /* [R6-#4] With no session record there is no field that
                  * could ever name this handle again, so the registry is its
@@ -3618,6 +3759,8 @@ static int sal_page_at(sal_t *S, const char *dir, sal_ent_t *ents,
                 park_ok = 0u;
             } else {
                 S->sal->pg_open = 1u;
+                sal_park_stamp(S->sal, SAL_PARK_PG); /* [R9-#2] parked at THIS
+                                                      * occupancy's token     */
                 (void)strncpy(S->sal->pg_dir, dir,
                               sizeof(S->sal->pg_dir) - 1u);
                 S->sal->pg_dir[sizeof(S->sal->pg_dir) - 1u] = '\0';
@@ -5964,6 +6107,8 @@ static void sal_rp_park(sal_t *S, const vdog_sd_dir_t *d, const char *dir,
     }
     S->sal->rp_d = *d;
     S->sal->rp_open = 1u;
+    sal_park_stamp(S->sal, SAL_PARK_RP); /* [R9-#2] the same rule pg_gen
+                                          * carries                          */
     (void)strncpy(S->sal->rp_dir, dir, sizeof(S->sal->rp_dir) - 1u);
     S->sal->rp_dir[sizeof(S->sal->rp_dir) - 1u] = '\0';
     S->sal->rp_skip = skip;
@@ -5984,6 +6129,9 @@ static int sal_page(sal_t *S, const char *dir, uint32_t skip, sal_ent_t *ents,
     *n_out = 0u;
     *total_out = 0u;
     memset(&d, 0, sizeof(d));
+    /* [R9-#2] the same look the sweep cursor gets: my selection listing is
+     * mine only while the cell still names it at my token.                */
+    sal_park_self_check(S->sal, S->sd, SAL_PARK_RP);
     if (S->sal != NULL && S->sal->rp_open != 0u) {
         if (strcmp(S->sal->rp_dir, dir) == 0 && S->sal->rp_skip == skip) {
             resume = 1u; /* [R8-3] continue the listing where it paused    */
@@ -8683,6 +8831,12 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
                                       * registration is an orphan, and over-
                                       * claiming a handle this instance still
                                       * owes is the only honest direction.   */
+        /* [R9-#2] The release no longer tells me anything (it may not write
+         * through a session pointer), so I ask the registry for myself: a
+         * cursor the card no longer stands behind is cleared by MY hand, and
+         * one it still honours at my token survives to resume.            */
+        sal_park_self_check(sal, sd, SAL_PARK_PG);
+        sal_park_self_check(sal, sd, SAL_PARK_RP);
         if (prc != VDOG_OK) {
             /* [R5-#4] Remembered, not swallowed: open_close carries the
              * verdict to the decision below, where the pass either gets a
@@ -8772,6 +8926,13 @@ static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,
          * retry walks into this same call again [R6-#5]'s promise, this time
          * of the buffers and not only of `started`.                          */
         prc = sal_park_release(NULL);
+        /* [R9-#2] NO self-check here on purpose: [R7-#4] pins that a REFUSED
+         * handover drops no cache and clears no flag, so the retry walks
+         * back into this call owing what it still owes. The validation that
+         * matters runs where the harm was - at the resume heads
+         * (sal_page_at, sal_page) and at sal_park_reserve() - so a cursor
+         * foreign hands closed can never be resumed, and the pass that
+         * parked it settles the orphan itself.                             */
         if (prc == VDOG_OK) { /* [R4-F3] a listing the card kept is not gone */
             g_sal_data = sal;
             sal->census_valid = 0u;

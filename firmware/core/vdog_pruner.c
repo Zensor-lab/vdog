@@ -1397,8 +1397,23 @@ static int pru_lifecycle_retire(vdog_pruner_t *q)
      * promises the same call will succeed a moment on by itself, and nothing
      * that happens on its own ends a lease (this module owns no clock), so
      * only the caller's own lease_release / set_active(NULL) / card_removed
-     * moves it. vdog_pruner.h states the contract.                        */
-    if (q->mounted != 0u && pru_holds_claims(q) != 0u) {
+     * moves it. vdog_pruner.h states the contract.
+     *
+     * [R9-#1] ASKED UNCONDITIONALLY. Round 8 gated this on `q->mounted`, and
+     * that gate WAS the bug it was written to guard: `mounted` turns 1 only
+     * inside a capacity read that has already ANSWERED, while
+     * vdog_pruner_set_active() accepts and stores the writer's id asking the
+     * card for nothing at all. So a bring-up or a deinit on an instance that
+     * had been handed an active clip but had not yet read the card's size
+     * walked straight past the guard and erased the very claim [R8-#1]
+     * exists to keep - the next pass derived protected_bytes from an empty
+     * register exactly as it did before round 8. The mounted test bought
+     * nothing on the other side either: the one door that may end these
+     * claims without a door apiece is vdog_pruner_card_removed(), and it now
+     * clears them itself (see below), so a retirement stays refused over a
+     * live claim and still completes when the card they were made against
+     * has genuinely gone.                                                   */
+    if (pru_holds_claims(q) != 0u) {
         return VDOG_ERR_PRUNER_STATE;
     }
     if (q->pin_dir_open != 0u) {
@@ -4352,6 +4367,19 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
         }
     }
     p->downloaders = 0u;
+    /* [R9-#1] And the writer's active clip goes with the card. The claim
+     * names a clip being recorded ON THIS CARD: when the card leaves, the
+     * clip leaves with it, so on whatever is mounted next the claim protects
+     * nothing - and it must not be the thing that keeps this instance from
+     * ever being retired. pru_holds_claims() counts that claim, and
+     * pru_lifecycle_retire() now refuses over it unconditionally, so this
+     * face is the honest way out for it exactly as it has always been for
+     * every lease: firmware.md §2, every claim to that card dies with it, at
+     * zero card ops. The writer re-announces through
+     * vdog_pruner_set_active() against the next card.                      */
+    p->have_active = 0u;
+    p->active_clip_id[0] = '\0';
+    p->active_clip_bytes = 0ull;
     pru_protection_reset(p); /* the protection authorities lived on that card */
     p->protection_walk_ever = 0u; /* a NEW card owes a walk [R4-F2]          */
     pru_scan_invalidate(p);  /* so do the accounting figures [M2]             */

@@ -532,18 +532,25 @@ typedef struct {
  * first, and a close the card refused leaves everything intact and retryable.
  *
  * A reuse is refused while the live instance still OWES a protection the card
- * cannot re-derive [R8-#1]: while the card is mounted, init() on the live
- * pointer answers VDOG_ERR_PRUNER_STATE if the writer still names an active
- * clip or any lease row is still marked used, having changed nothing at all -
- * not the authority, not the magic, not the parked listing. The reason is the
+ * cannot re-derive [R8-#1][R9-#1]: init() on the live pointer answers
+ * VDOG_ERR_PRUNER_STATE if the writer still names an active clip or any lease
+ * row is still marked used, having changed nothing at all -
+ * not the authority, not the magic, not the parked listing. The question is
+ * asked UNCONDITIONALLY, with no `mounted` test: set_active() stores the
+ * writer's id asking the card for nothing, so an instance that was handed a
+ * clip before its first capacity read still owes exactly the same promise
+ * [R9-#1]. The reason is the
  * same one that makes a second pruner impossible: the writer's active id and
  * the §5.5 download leases live ONLY in this instance's RAM, so a memset over
  * a live one hands the next pass a clip a consumer is downloading. This
  * module owns no clock (run(), eval() and every lease door take now_us as an
  * ARGUMENT), so an unreaped lease counts as live; release it with
- * vdog_pruner_lease_release() (which asks no clock) or declare the card gone
- * with vdog_pruner_card_removed() - firmware.md §2 kills every lease with the
- * card - and the reuse proceeds.
+ * vdog_pruner_lease_release() (which asks no clock), put the writer away with
+ * vdog_pruner_set_active(p, NULL, gen), or declare the card gone with
+ * vdog_pruner_card_removed() - firmware.md §2 kills every lease AND the
+ * active-clip claim with the card, which is what makes that door the way out
+ * of a refusal rather than a second way to lose the claim - and the reuse
+ * proceeds.
  *
  * CALLER'S LIFETIME CONTRACT (the same one vdog_pruner_deinit() states): a
  * live pruner's storage must not go out of scope, be freed or be reused
@@ -572,10 +579,12 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
  * answers VDOG_OK and changes nothing: nothing is held for it, so there is
  * nothing to refuse, and the door stays idempotent.
  *
- * [R8-#1] A pruner that still OWES a protection the card cannot re-derive
- * cannot be given back over it. While the card is mounted, deinit() answers
+ * [R8-#1][R9-#1] A pruner that still OWES a protection the card cannot
+ * re-derive cannot be given back over it. deinit() answers
  * VDOG_ERR_PRUNER_STATE when the writer still names an active clip or any
- * lease row is still marked used - and it changes NOTHING: the authority, the
+ * lease row is still marked used - asked UNCONDITIONALLY, with no `mounted`
+ * test, because set_active() makes that claim before this module has ever
+ * read the card - and it changes NOTHING: the authority, the
  * magic and the parked listing all stay, so the retry is an instruction with
  * an effect once the claims are gone. STATE and not BUSY, because nothing
  * that happens on its own ends a lease: this module owns no clock, so an
@@ -583,7 +592,8 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
  * three honest doors, none of which needs a clock -
  * vdog_pruner_lease_release(), vdog_pruner_set_active(p, NULL, gen), and
  * vdog_pruner_card_removed() for the case where the card itself is gone
- * (firmware.md §2: every lease dies with it). After any of them deinit()
+ * (firmware.md §2: every lease, and the active-clip claim, dies with it).
+ * After any of them deinit()
  * completes; a refused one keeps the instance intact, so protected() goes on
  * answering for it.
  *

@@ -276,6 +276,14 @@ typedef struct {
      * is a DELIVERED page (then pg_key is the last PROCESSED name).      */
     uint32_t pg_kept;     /* [R9-1] g_ents slots already filled            */
     uint8_t  pg_inpage;   /* [R9-1] 1 = partial-page park (in progress)    */
+    /* [R9-#2] the registry generation this cursor was parked AT. A parked
+     * handle is mine ONLY while the release ledger still names it at THIS
+     * number: a foreign release bumps the cell, and I discover that myself
+     * at my next look (sal_park_self_check) instead of being written to by
+     * a session that has no right to my storage - and may not even exist
+     * any more. Bytes I own, cleared by me, never by the holder of the
+     * cell.                                                                */
+    uint32_t pg_gen;      /* [R9-#2] sweep-page listing's token            */
     uint8_t  jprobe_left; /* [R6-7] targeted census probes left this pass */
     uint8_t  rb_ready;    /* [R7-1] .tmp COMPLETE+synced: only the swap
                            * remains; a retry skips ALL append work        */
@@ -307,6 +315,8 @@ typedef struct {
     uint32_t rp_seen;     /* raw entries already consumed in this window   */
     uint32_t rp_kept;     /* ents[] slots already filled                    */
     uint32_t rp_total;    /* running total for the caller                   */
+    uint32_t rp_gen;      /* [R9-#2] the selection listing's registry token
+                           * (the same rule pg_gen carries)                 */
     /* [R8-1] the journal probe is RESUMABLE: each paid phase records its
      * completion; until probe_done stands, every resume re-enters the
      * probe so a first-call BUDGET stop can never skip the archive scan,
