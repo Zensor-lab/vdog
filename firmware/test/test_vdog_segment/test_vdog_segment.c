@@ -914,10 +914,12 @@ void test_pru_init_of_a_fresh_instance_reads_no_word_it_was_never_given(void);
 void test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up(void);
 void test_pru_a_second_live_instance_is_refused_and_owes_nothing(void);
 void test_sal_a_refused_handover_leaves_the_buffers_with_their_owner(void);
-void test_sal_two_refused_closes_keep_their_own_registration(void);
+void test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it(void);
+void test_sal_an_orphaned_listing_tells_the_session_that_parked_it(void);
 void test_pru_a_second_pruner_never_deletes_what_the_live_one_leased(void);
 void test_pru_a_reader_never_answers_while_a_pass_is_inside(void);
 void test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt(void);
+void test_pru_a_lifecycle_call_never_forgets_a_live_lease_or_active_clip(void);
 void test_pru_a_copied_instance_is_refused_and_marks_nothing(void);
 void test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered(void);
 void test_pru_reinitialising_an_older_live_instance_closes_what_it_owed(void);
@@ -1356,10 +1358,12 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_batch_that_freed_bytes_owes_a_walk_before_it_gives_up) \
     X(test_pru_a_second_live_instance_is_refused_and_owes_nothing) \
     X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
-    X(test_sal_two_refused_closes_keep_their_own_registration) \
+    X(test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it) \
+    X(test_sal_an_orphaned_listing_tells_the_session_that_parked_it) \
     X(test_pru_a_second_pruner_never_deletes_what_the_live_one_leased) \
     X(test_pru_a_reader_never_answers_while_a_pass_is_inside) \
     X(test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt) \
+    X(test_pru_a_lifecycle_call_never_forgets_a_live_lease_or_active_clip) \
     X(test_pru_a_copied_instance_is_refused_and_marks_nothing) \
     X(test_pru_a_refused_dir_remove_owes_the_walk_the_batch_answered) \
     X(test_pru_reinitialising_an_older_live_instance_closes_what_it_owed) \

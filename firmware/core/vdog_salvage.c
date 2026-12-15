@@ -3053,10 +3053,13 @@ static void sal_park_forget(vdog_salvage_t *owner, unsigned slot)
  * name the handle, and the live-ancestor guard refused every remove and rename
  * under that directory for the rest of the mount (quarantine, disposal and
  * rotation all decline to claim a mutation they could not perform). So a
- * refusal keeps the registration, with its owner cleared: an ORPHAN that every
- * later boot's release-ALL asks again, and that nobody may settle state for,
- * because the session that owned it is gone. VDOG_OK means every handle this
- * call was asked to put down IS down.                                      */
+ * refusal keeps the registration, with its owner cleared: an ORPHAN that
+ * every later boot's release-ALL asks again. Cleared - and ANSWERED FOR
+ * [R8-#2]: the session that held it is told to stop resuming on it at the
+ * instant it becomes nobody's, because the name in this cell is the only
+ * thing that could ever tell it, and an owner still holding a matching cursor
+ * resumes a handle the driver has already closed. VDOG_OK means every handle
+ * this call was asked to put down IS down.                                */
 /* [R6-#4] A LOCAL enumeration - the one a census opens into a function-scope
  * variable and closes on its way out - has no owner field, no park cell of
  * its own and no cursor. Round 5 gave the TRACKED handles a close whose
@@ -3173,7 +3176,30 @@ static int sal_park_release(const vdog_salvage_t *owner)
                         sal_park_forget(lost, i);
                     }
                 } else {
+                    /* [R8-#2] An ORPHAN is a listing whose owner has been
+                     * TOLD it no longer holds it, and this was the one branch
+                     * that orphaned in silence. The two others - the refusal
+                     * that cannot be asked again, and the close that
+                     * ANSWERED - both call sal_park_forget(), and
+                     * sal_park_note_as() has told the displaced owner since
+                     * round 5. Here the name was erased FIRST, so when the
+                     * card later relented and any session put the listing
+                     * down, `lost` was already NULL: there was nobody left to
+                     * tell. The pass that had parked it still held a matching
+                     * cursor, and the resume guard at sal_page_at() only
+                     * checks mode, dir and key - so it resumed a handle the
+                     * driver had closed, and the pass died on
+                     * VDOG_ERR_SD_HANDLE. Telling it now costs that session
+                     * one fresh listing from the key cursor it still owns
+                     * [R11-2]; not telling it costs the pass. A session
+                     * settling its OWN listing is excluded exactly as the two
+                     * other branches exclude it: its handle is still open and
+                     * its own put-down path made it close-only under [R6-#1],
+                     * so there is no resume left for anyone to invalidate.  */
                     g_sal_park[i].owner = NULL; /* orphan: open, retryable */
+                    if (lost != NULL && lost != owner) {
+                        sal_park_forget(lost, i);
+                    }
                 }
                 if (rc == VDOG_OK) {
                     rc = crc; /* the card's own answer, verbatim            */

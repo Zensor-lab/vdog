@@ -1339,6 +1339,40 @@ static void pru_fill_status(const vdog_pruner_t *p, vdog_pruner_status_t *out)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* [R8-#1] Does the mounted authority still hold a promise the card's own
+ * record does not? A durable pin lives in the protection file, and a
+ * refused retirement re-asks for it, so a pin is NOT what this asks
+ * about. What dies silently under a memset is the writer's active clip
+ * and the §5.5 download leases: both live ONLY in this instance's RAM,
+ * and the card has never seen either. A lease row still marked used is a
+ * consumer holding a clip, and so is the downloader counter - the same
+ * promise the section's reader door counts. "That lease is over" is a
+ * verdict only a clock-armed face may render: run(), eval() and every
+ * lease door take now_us as an ARGUMENT, so this module owns no clock
+ * and an expired-but-unreaped row keeps the seat shut exactly as a live
+ * one does. That is the fail-closed direction, and the caller has THREE
+ * honest doors that make it false without one -
+ * vdog_pruner_lease_release(), vdog_pruner_set_active(p, NULL, gen), and
+ * vdog_pruner_card_removed() for the card itself (firmware.md §2: every
+ * lease dies with it, at zero card ops).                            */
+static uint8_t pru_holds_claims(const vdog_pruner_t *q)
+{
+    uint32_t i;
+
+    if (q->have_active != 0u || q->active_clip_id[0] != '\0') {
+        return 1u; /* the writer is still recording into these books      */
+    }
+    if (q->downloaders != 0u) {
+        return 1u;
+    }
+    for (i = 0u; i < VDOG_PRUNER_LEASE_SLOTS; ++i) {
+        if (q->lease[i].used != 0u) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
 /* [R4-F2][R7-#1] The ONE retirement act, latch HELD, and called on ONE
  * condition: the module's authority pointer names this instance, so every byte
  * read below is a byte this module wrote. A parked §5.4 listing goes back
@@ -1349,6 +1383,24 @@ static void pru_fill_status(const vdog_pruner_t *p, vdog_pruner_status_t *out)
  * hand over a clean slate over a handle the card holds [R3-F4][R3-F8].      */
 static int pru_lifecycle_retire(vdog_pruner_t *q)
 {
+    /* [R8-#1] A lifecycle call is not a licence to forget what the card is
+     * still being asked to protect. init() on the live pointer and deinit()
+     * both end here, and both used to reach the memset / the authority clear
+     * over a live lease and a live active clip: the next pass then priced a
+     * card whose unprotected bytes had just been re-derived from an EMPTY
+     * register and deleted a clip a consumer was downloading, because the
+     * only thing that had protected it lived in the bytes this call was
+     * about to erase. Asked BEFORE the parked listing is put down, so a
+     * refusal changes NOTHING - not the flag, not the magic, not the
+     * authority, not the card - and the caller's retry is an instruction with
+     * an effect once the claims are gone. The code is STATE, not BUSY: BUSY
+     * promises the same call will succeed a moment on by itself, and nothing
+     * that happens on its own ends a lease (this module owns no clock), so
+     * only the caller's own lease_release / set_active(NULL) / card_removed
+     * moves it. vdog_pruner.h states the contract.                        */
+    if (q->mounted != 0u && pru_holds_claims(q) != 0u) {
+        return VDOG_ERR_PRUNER_STATE;
+    }
     if (q->pin_dir_open != 0u) {
         const int rc = vdog_sd_dir_close(q->sd, &q->pin_dir);
 

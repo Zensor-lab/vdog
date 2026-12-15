@@ -531,6 +531,20 @@ typedef struct {
  * reuse: it settles that instance's parked listing through its own binding
  * first, and a close the card refused leaves everything intact and retryable.
  *
+ * A reuse is refused while the live instance still OWES a protection the card
+ * cannot re-derive [R8-#1]: while the card is mounted, init() on the live
+ * pointer answers VDOG_ERR_PRUNER_STATE if the writer still names an active
+ * clip or any lease row is still marked used, having changed nothing at all -
+ * not the authority, not the magic, not the parked listing. The reason is the
+ * same one that makes a second pruner impossible: the writer's active id and
+ * the §5.5 download leases live ONLY in this instance's RAM, so a memset over
+ * a live one hands the next pass a clip a consumer is downloading. This
+ * module owns no clock (run(), eval() and every lease door take now_us as an
+ * ARGUMENT), so an unreaped lease counts as live; release it with
+ * vdog_pruner_lease_release() (which asks no clock) or declare the card gone
+ * with vdog_pruner_card_removed() - firmware.md §2 kills every lease with the
+ * card - and the reuse proceeds.
+ *
  * CALLER'S LIFETIME CONTRACT (the same one vdog_pruner_deinit() states): a
  * live pruner's storage must not go out of scope, be freed or be reused
  * before vdog_pruner_deinit() has taken it back, and no other instance is
@@ -557,6 +571,21 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
  * does not publish - never initialised, a copy, one already given back -
  * answers VDOG_OK and changes nothing: nothing is held for it, so there is
  * nothing to refuse, and the door stays idempotent.
+ *
+ * [R8-#1] A pruner that still OWES a protection the card cannot re-derive
+ * cannot be given back over it. While the card is mounted, deinit() answers
+ * VDOG_ERR_PRUNER_STATE when the writer still names an active clip or any
+ * lease row is still marked used - and it changes NOTHING: the authority, the
+ * magic and the parked listing all stay, so the retry is an instruction with
+ * an effect once the claims are gone. STATE and not BUSY, because nothing
+ * that happens on its own ends a lease: this module owns no clock, so an
+ * expired-but-unreaped row is a claim exactly like a live one. The caller has
+ * three honest doors, none of which needs a clock -
+ * vdog_pruner_lease_release(), vdog_pruner_set_active(p, NULL, gen), and
+ * vdog_pruner_card_removed() for the case where the card itself is gone
+ * (firmware.md §2: every lease dies with it). After any of them deinit()
+ * completes; a refused one keeps the instance intact, so protected() goes on
+ * answering for it.
  *
  * CALLER'S LIFETIME CONTRACT: THIS CALL IS MANDATORY BEFORE THE STORAGE DIES.
  * A live pruner must be deinitialised before its memory goes out of scope, is
