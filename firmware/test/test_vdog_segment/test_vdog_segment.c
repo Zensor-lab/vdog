@@ -921,6 +921,9 @@ void test_sal_a_foreign_release_never_touches_the_parked_session(void);
 void test_sal_r10_a_faulted_orphan_close_is_the_pass_s_own_error(void);
 void test_sal_r10_a_quiesce_put_the_orphan_down_before_the_archive_ran(void);
 void test_sal_r10_a_local_orphan_is_asked_before_the_mutation_behind_it(void);
+void test_sal_r11_a_fatal_close_after_a_pause_answers_the_same_report(void);
+void test_sal_r11_a_refused_orphan_close_pauses_the_pass(void);
+void test_sal_r11_a_a_gated_mutation_waits_for_the_orphan(void);
 void test_pru_a_second_pruner_never_deletes_what_the_live_one_leased(void);
 void test_pru_a_reader_never_answers_while_a_pass_is_inside(void);
 void test_pru_a_reinit_after_a_parked_listing_owes_no_phantom_debt(void);
@@ -1404,6 +1407,9 @@ void test_pru_cpp_smoke(void);
     X(test_sal_r10_a_faulted_orphan_close_is_the_pass_s_own_error) \
     X(test_sal_r10_a_quiesce_put_the_orphan_down_before_the_archive_ran) \
     X(test_sal_r10_a_local_orphan_is_asked_before_the_mutation_behind_it) \
+    X(test_sal_r11_a_fatal_close_after_a_pause_answers_the_same_report) \
+    X(test_sal_r11_a_refused_orphan_close_pauses_the_pass) \
+    X(test_sal_r11_a_a_gated_mutation_waits_for_the_orphan) \
     X(test_pru_cpp_smoke)
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

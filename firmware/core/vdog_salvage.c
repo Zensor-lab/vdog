@@ -329,6 +329,11 @@ static void sal_park_stamp(vdog_salvage_t *me, unsigned slot);
  * module holds exactly one opinion about what a refused close means.        */
 static int sal_park_orphan_settle(vdog_sd_t *sd, unsigned slot,
                                   uint8_t any_owner);
+/* [R11-#1] The ONE translation of that face's answer into what a CALLER must
+ * return: a close the card only REFUSED is a pause (ask again), a close that
+ * FAULTED the binding is the news itself. Both doors use it - the reserve
+ * door and the pre-mutation quiesce - so they cannot drift.                */
+static int sal_park_orphan_pause(unsigned slot, int orc);
 static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held);
 static int sal_local_gate(sal_t *S); /* [R6-#4] */
 
@@ -517,14 +522,20 @@ static int sal_page_close(sal_t *S)
      * `sal_page_at()` nor `sal_park_reserve()`, so an orphan that neither of
      * those sees is an orphan nobody asks about.                           */
     {
-        const int orc = sal_park_orphan_settle(S->sd, SAL_PARK_PG, 0u);
+        const int orc = sal_park_orphan_pause(
+            SAL_PARK_PG, sal_park_orphan_settle(S->sd, SAL_PARK_PG, 0u));
 
         if (orc != VDOG_OK) {
-            return orc; /* the tree is NOT quiet: the caller asks again     */
+            return orc; /* [R11-#1] a close the card only REFUSED is the same
+                         * pause a grant stop is: the tree is NOT quiet, so
+                         * the caller asks again - and the pass finisher is
+                         * never handed a raw driver refusal to read as a
+                         * storage fault on a card that is merely grumbling  */
         }
     }
     {
-        const int orc = sal_park_orphan_settle(S->sd, SAL_PARK_RP, 0u);
+        const int orc = sal_park_orphan_pause(
+            SAL_PARK_RP, sal_park_orphan_settle(S->sd, SAL_PARK_RP, 0u));
 
         if (orc != VDOG_OK) {
             return orc; /* same: a listing is live and its close was refused */
@@ -538,7 +549,8 @@ static int sal_page_close(sal_t *S)
      * open (sal_local_gate); this is the ask before a MUTATION, which has no
      * gate of its own.                                                      */
     {
-        const int orc = sal_park_orphan_settle(S->sd, SAL_PARK_LOCAL, 1u);
+        const int orc = sal_park_orphan_pause(
+            SAL_PARK_LOCAL, sal_park_orphan_settle(S->sd, SAL_PARK_LOCAL, 1u));
 
         if (orc != VDOG_OK) {
             return orc; /* a census is still live under the tree            */
@@ -3059,9 +3071,12 @@ static void sal_park_clear_exact(unsigned slot, const vdog_salvage_t *owner,
  *                            the card took it down, or the name in it was
  *                            already dead (below) - the caller may go on;
  *   the card's own refusal   the listing is STILL open and still askable, so
- *                            the caller must NOT go on: reserve() reads the
- *                            cell and turns this into BUDGET, a mutation
- *                            quiesce returns it verbatim;
+ *                            the caller must NOT go on - but what it RETURNS
+ *                            is not this raw code. Both doors put it through
+ *                            the ONE translation below ([R11-#1]): a refusal
+ *                            is a PAUSE, never a storage fault, because the
+ *                            card is still qualified and asking again is an
+ *                            instruction with an effect;
  *   the card's PRIMARY error the close FAULTED the binding - every fatal
  *                            driver verdict runs teardown_resources() - so
  *                            the cell is dead as a name and goes, AND the
@@ -3115,6 +3130,36 @@ static int sal_park_orphan_settle(vdog_sd_t *sd, unsigned slot,
     memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));
     ++g_sal_park[slot].gen;
     return (vdog_sd_state(sd) == VDOG_SD_QUALIFIED) ? VDOG_OK : crc;
+}
+
+/* [R11-#1] The ONE translation of an orphan-settle answer into what a CALLER
+ * returns, and both doors read it: `sal_park_reserve()` (round 9 gave the
+ * reserve door this shape) and the pre-mutation quiesce `sal_page_close()`
+ * (round 10 gave the door, round 11 gives it the same answer).
+ *
+ *   cell still open    the card REFUSED, and refused only: the binding is
+ *                      still QUALIFIED, the enumeration is still askable, so
+ *                      this is the SAME pause a grant stop is. A pass that
+ *                      is told "come back later" answers
+ *                      VDOG_ERR_SALVAGE_BUDGET; a pass handed the raw driver
+ *                      code instead is read by sal_finish_report() as
+ *                      VDOG_SALVAGE_VERDICT_STORAGE_FAULT with needs_format
+ *                      set - an operator told to format a card whose only
+ *                      fault was one grumble at one close, on a resume path
+ *                      where a fresh grant genuinely can succeed;
+ *   cell gone, rc != 0 the close FAULTED the binding: that is the news, and
+ *                      it travels verbatim [R10-#2].
+ *
+ * Deciding it off the CELL rather than the code is deliberate: "still open"
+ * is the fact that matters (still askable, so asking again has an effect),
+ * and vdog_sd_close_is_retryable() remains the only opinion about WHY.     */
+static int sal_park_orphan_pause(unsigned slot, int orc)
+{
+    if (orc == VDOG_OK) {
+        return VDOG_OK; /* down, or nothing to ask                            */
+    }
+    return (g_sal_park[slot].open != 0u) ? VDOG_ERR_SALVAGE_BUDGET
+                                        : orc; /* paused / the fault travels */
 }
 
 /* [R7-#5] Claim the cell a listing is ABOUT to occupy, before the driver is
@@ -3180,13 +3225,18 @@ static int sal_park_reserve(sal_t *S, unsigned slot, vdog_salvage_t *owner)
              * would then have answered VDOG_ERR_SD_NOT_QUALIFIED two calls
              * later - so the pass reported the aftermath instead of the
              * fault. The cell is cleared either way; the fault travels.    */
-            const int orc = sal_park_orphan_settle(
-                S->sd, slot, (slot == SAL_PARK_LOCAL) ? 1u : 0u);
+            /* [R11-#1] The same TWO lines the quiesce runs, from the same
+             * function: round 9 grew this door's copy of the rule and round
+             * 10 grew a second copy at the mutation door, and the two drifted
+             * apart in exactly the way copies do. There is now one
+             * translation, and a door cannot have it wrong on its own.     */
+            const int orc = sal_park_orphan_pause(
+                slot, sal_park_orphan_settle(S->sd, slot,
+                                             (slot == SAL_PARK_LOCAL) ? 1u
+                                                                      : 0u));
 
             if (orc != VDOG_OK) {
-                return (g_sal_park[slot].open != 0u)
-                           ? VDOG_ERR_SALVAGE_BUDGET /* still open, ask on  */
-                           : orc; /* the binding faulted: that IS the news   */
+                return orc; /* paused, or the binding's own fault           */
             }
         }
         memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));
@@ -8719,7 +8769,15 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
         rep->mount_allowed = 0u;
         rep->resumed = 0u;
         rep->budget_hit = 0u;
-        if (rep->first_error == VDOG_OK) {
+        /* [R11-#2] Same rule as the fatal branch below, for the same reason:
+         * this verdict is an ENDING with a name of its own (owed fixation),
+         * so the pause marker a resumed report carried cannot stay as the
+         * report's first news. DISCLOSED: no pose on the shipped paths
+         * reaches THIS branch on an inherited paused report - the fatal
+         * branch above is the one with a discriminator; this mirror is the
+         * consistency half of the same one rule, not a measured fix.      */
+        if (rep->first_error == VDOG_OK ||
+            rep->first_error == VDOG_ERR_SALVAGE_BUDGET) {
             rep->first_error = rc;
         }
         if (rep->clips_recovered != 0u || rep->clips_quarantined != 0u ||
@@ -8737,9 +8795,21 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
         rep->verdict = VDOG_SALVAGE_VERDICT_STORAGE_FAULT;
         rep->mount_allowed = 0u;
         rep->needs_format = 1u; /* advisory ONLY: the operator decides      */
-        if (rep->first_error == VDOG_OK) {
+        /* [R11-#2] A fatal verdict ENDS the pause it followed. The documented
+         * same-session resume hands THIS call the very report the paused call
+         * filled, and a paused report says first_error == BUDGET with the two
+         * pause flags up. Filling only an EMPTY first_error there left ONE
+         * report saying two things: the API answered the card's own fault
+         * while the report still claimed the pass was merely waiting on a
+         * grant - and a caller that reads the report, as §5 tells it to, is
+         * told to wait for a pass that is over. Only the pause marker may be
+         * replaced: a fault an earlier phase recorded stays on the report. */
+        if (rep->first_error == VDOG_OK ||
+            rep->first_error == VDOG_ERR_SALVAGE_BUDGET) {
             rep->first_error = rc;
         }
+        rep->resumed = 0u;   /* a fault is an ENDING, not a pause [R11-#2]  */
+        rep->budget_hit = 0u;
         return;
     }
     /* [R13-1] "The torn tail was healed" is a fact about a truncation that

@@ -18847,3 +18847,524 @@ void test_sal_r10_a_local_orphan_is_asked_before_the_mutation_behind_it(void)
     FFS_dir_mutate_violations = 0u;
     vdog_salvage_init(&sal);
 }
+
+/* [R11-#2] One report, two answers: the resume carries the pause it followed.
+ *
+ * THE GAP. `vdog_salvage_boot()` zeroes the report ONLY on a FRESH pass; the
+ * documented same-session resume hands the running pass the very report the
+ * paused call filled. A paused report says `first_error ==
+ * VDOG_ERR_SALVAGE_BUDGET` with `resumed` and `budget_hit` up - that is what
+ * "come back with a bigger grant" looks like on paper. Round 10's fault-travel
+ * made a pre-mutation quiesce whose close FAULTED the binding answer the card's
+ * own `VDOG_ERR_SD_IO`, and the pass finisher records a fatal verdict by
+ * filling `first_error` ONLY when it is empty - so on that documented resume
+ * the API answered -74 while the SAME report still claimed the pass was merely
+ * waiting on a grant. A caller that reads the report, as §5 tells it to, is
+ * told to wait for a pass that is over; `needs_format` was right and the two
+ * pause flags were not.
+ *
+ * POSE. Round 9's proven one, in the order that keeps BOTH trees reaching the
+ * last leg: A parks a real sweep listing on a small grant and stops on the
+ * grant itself (a genuine pause, recorded in R); B's handover of that cell is
+ * REFUSED, so the cell becomes an orphan - open, ownerless, askable; then the
+ * card stops refusing and FAULTS the next close asked of it; and A resumes with
+ * the SAME report, un-zeroed. Nothing else is arranged: same instance, same
+ * pass, same enumeration.
+ *
+ * PINS. The API answers the card's fault, and the report now says so too:
+ * `first_error` is that fault (the pause marker it carried is REPLACED, because
+ * a fatal verdict is an ending and not a pause), `resumed` and `budget_hit` are
+ * both down, `needs_format` is up and the mount is refused. A fault an earlier
+ * phase recorded is NOT overwritten - only the pause marker may be replaced -
+ * and that half is pinned here too, on the same boot.
+ *
+ * TIER, MEASURED: DISCRIMINATOR. RED at 8d081c5 on `first_error`, `resumed`
+ * and `budget_hit` together - the parent's return code is the same -74 this
+ * head answers, and its report is the one that lies. */
+static int r11_boot_keep(vdog_catalog_t *cat, uint64_t g)
+{
+    vdog_salvage_cfg_t cfg;
+
+    sal_cfg(&cfg);
+    cfg.budget_bytes = g;
+    /* NO memset: the finding IS the same-report resume the caller owns.    */
+    return vdog_salvage_boot(&sal, seg_sd(), cat, &cfg, &R);
+}
+
+void test_sal_r11_a_fatal_close_after_a_pause_answers_the_same_report(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_report_t rb;
+    char parked[FFS_PATH_MAX];
+    char rk_before[VDOG_SD_NAME_MAX];
+    char m[320];
+    uint32_t ei_before = 0u;
+    unsigned rkv_before = 0u;
+    int rc;
+
+    /* ---- (1) A pauses on its GRANT, and the report says so. ------------- */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, r9d_park_a_sweep_listing(&cat, parked, sizeof(parked),
+                                     &ei_before, &rkv_before, rk_before,
+                                     sizeof(rk_before)),
+        "the pose: A is paused with one enumeration open on the card");
+    (void)snprintf(m, sizeof(m), "fe=%d resumed=%u budget_hit=%u mount=%u",
+                   R.first_error, (unsigned)R.resumed,
+                   (unsigned)R.budget_hit, (unsigned)R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, R.first_error,
+                                  m); /* the report is a PAUSE report before
+                                       * anything else happens: the finding's
+                                       * precondition, not its claim         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.resumed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.budget_hit, m);
+
+    /* ---- (2) B's handover of that cell is REFUSED: the orphan is born. --- */
+    (void)strncpy(FFS_close_fail_dir, parked, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* sticky: this card will not take it down    */
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    vdog_salvage_init(r11_spare1);
+    rc = r11_boot_with(r11_spare1, &cat, &rb, 700ull);
+    (void)snprintf(m, sizeof(m), "B rc=%d refusA=%u count=%u", rc,
+                   FFS_close_refusals_a,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals_a >= 1u,
+                             m); /* the orphan really was a REFUSAL of THAT
+                                  * enumeration: the pose's own witness      */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a handover the card refused runs no pass");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* and the card is still holding it                             */
+
+    /* ---- (3) the card stops REFUSING and starts FAULTING. ---------------- */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    FFS_fail_at[FFS_OP_DIR_CLOSE] =
+        (int)(ffs_call_count(FFS_OP_DIR_CLOSE) + 1u);
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = VDOG_SD_DRV_IO;
+
+    /* ---- (4) A resumes with the report it already owns: SAME object. ----- */
+    rc = r11_boot_keep(&cat, 4000ull);
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d fe=%d verdict=%d resumed=%u hit=%u fmt=%u mount=%u",
+                   rc, R.first_error, (int)R.verdict, (unsigned)R.resumed,
+                   (unsigned)R.budget_hit, (unsigned)R.needs_format,
+                   (unsigned)R.mount_allowed);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_IO, rc,
+                                  "the pass names the FAULT it was told [R10-"
+                                  "#2], and nothing else reaches "
+                                  "here [R11-#2]");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SD_IO, R.first_error,
+        m); /* and the REPORT names it too: the pause marker this call
+             * inherited is replaced, because a fatal verdict is an ENDING -
+             * one report may not say "waiting on a grant" beside an answer of
+             * -74 [R11-#2]                                                   */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.resumed,
+                                   m); /* [R11-#2]                           */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.budget_hit,
+                                   m); /* [R11-#2]                           */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.needs_format,
+                                   m); /* the fault half was already right    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed,
+                                   m);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        (int)VDOG_SALVAGE_VERDICT_STORAGE_FAULT, (int)R.verdict, m);
+
+    FFS_fail_at[FFS_OP_DIR_CLOSE] = -1;
+    FFS_fail_rc[FFS_OP_DIR_CLOSE] = 0;
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 1u;
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+}
+
+/* [R11-#1] HIGH. A close the card only REFUSED is a pause, not a storage
+ * fault - and the resume path that asks about an orphan must say so.
+ *
+ * WHAT THE PARENT DID. `sal_page_close()` - the pre-mutation quiesce, and the
+ * door the sweep's fresh-open branch stands behind before it reserves its next
+ * listing - asked the card about an ownerless enumeration through round 10's
+ * one orphan face and then returned THAT ANSWER VERBATIM. For a close the card
+ * faulted away, verbatim is right ([R10-#2], the sibling case above). For a
+ * close the card merely REFUSED it is not: `sal_finish_report()` sorts anything
+ * that is neither OK nor BUDGET into VDOG_SALVAGE_VERDICT_STORAGE_FAULT with
+ * `needs_format` set. So on a qualified, healthy card whose only fault was one
+ * grumble at one close, the pass told the operator to FORMAT the card and
+ * refused the mount, on a path where a fresh grant genuinely can succeed - and
+ * the driver's own close counters show the enumeration was never destroyed, so
+ * nothing about the media had gone bad. The reserve door has answered this
+ * since round 9: a cell that is still OPEN is a pause (VDOG_ERR_SALVAGE_BUDGET,
+ * ask again), and only a cell the binding lost is the news. Round 11 gives the
+ * quiesce the same one answer, from the same function.
+ *
+ * POSE. Round 9's proven one, unchanged: A pauses inside a real sweep listing
+ * (one enumeration open on the card, its own registration naming it); B's
+ * handover of that cell is REFUSED, so the cell becomes an ORPHAN - open,
+ * ownerless, still askable. The refusal is STICKY: this card will not take the
+ * enumeration down, and the question this case asks is what the pass ANSWERS
+ * while that stays true.
+ *
+ * PINS, IN ORDER. (a) the card really did refuse THAT close, and the driver is
+ * still counting it; (b) A's retry answers VDOG_ERR_SALVAGE_BUDGET - the same
+ * pause a grant stop is - with `needs_format` DOWN, `first_error` the budget
+ * marker, both pause flags up and the mount refused; (c) it is a pause and not
+ * a forgotten handle: every boot ASKS the card again (the driver's DIR_CLOSE
+ * counter moves) and the enumeration stays askable at 1; (d) when the card
+ * relents, the SAME session converges to VDOG_OK, the driver's ledger comes
+ * down to zero, and real work was done - renames and removes ran, the card was
+ * worked, so (b) was never bought by a pass that refused to act.
+ *
+ * TIER, MEASURED: DISCRIMINATOR. RED at 8d081c5 on (b) - the parent answers
+ * VDOG_ERR_SD_DENIED (-79), reports VDOG_SALVAGE_VERDICT_STORAGE_FAULT and sets
+ * needs_format on a QUALIFIED card. The arm `r11raw` (the quiesce goes back to
+ * returning the orphan face's raw verdict) reddens it again at this head. */
+void test_sal_r11_a_refused_orphan_close_pauses_the_pass(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_report_t rb;
+    char parked[FFS_PATH_MAX];
+    char rk_before[VDOG_SD_NAME_MAX];
+    char m[320];
+    uint32_t ei_before = 0u;
+    unsigned rkv_before = 0u;
+    unsigned closes;
+    unsigned mut0;
+    unsigned i;
+    int rc;
+
+    /* ---- (1) A parks a REAL sweep listing and pauses on its grant. ------ */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, r9d_park_a_sweep_listing(&cat, parked, sizeof(parked),
+                                     &ei_before, &rkv_before, rk_before,
+                                     sizeof(rk_before)),
+        "the pose: A is paused with one enumeration open on the card");
+    TEST_ASSERT_TRUE_MESSAGE(parked[0] != '\0',
+                             "and the parked directory is knowable [R7-#5]");
+
+    /* ---- (2) B's handover of that cell is REFUSED: the orphan is born. --- */
+    (void)strncpy(FFS_close_fail_dir, parked, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* STICKY: the card keeps refusing this close   */
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    vdog_salvage_init(r11_spare1);
+    rc = r11_boot_with(r11_spare1, &cat, &rb, 700ull);
+    (void)snprintf(m, sizeof(m), "B rc=%d refusA=%u count=%u", rc,
+                   FFS_close_refusals_a,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals_a >= 1u,
+                             m); /* (a) the orphan really was a REFUSAL of
+                                  * THAT enumeration: the pose's own witness  */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a handover the card refused runs no pass");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* (a) and the driver is still counting it                       */
+
+    /* ---- (3) A retries while the card KEEPS refusing. What does it say? -- */
+    closes = (unsigned)FFS_calls[FFS_OP_DIR_CLOSE];
+    rc = r6_boot_b(&cat, 4000ull);
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d fe=%d verdict=%d fmt=%u mount=%u resumed=%u hit=%u "
+                   "asks=%u->%u count=%u",
+                   rc, R.first_error, (int)R.verdict,
+                   (unsigned)R.needs_format, (unsigned)R.mount_allowed,
+                   (unsigned)R.resumed, (unsigned)R.budget_hit, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SALVAGE_BUDGET, rc,
+        m); /* (b) the card refused a CLOSE; it did not fail. The pass pauses
+             * like it does on a grant stop and asks again - it does not call
+             * a healthy card a storage fault [R11-#1]                        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format,
+                                   m); /* (b) no operator is told to format a
+                                        * card whose only fault was one
+                                        * refused close [R11-#1]              */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, R.first_error,
+                                  m);
+                               /* (b) the report agrees with the answer */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.resumed, m);   /* (b)     */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.budget_hit, m); /* (b)    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed,
+                                   m); /* (b) a live enumeration still blocks
+                                        * the mount: the pause is fail-safe,
+                                        * not a green light                   */
+    TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                             m); /* (c) a pause that asks: the card was asked
+                                  * about the orphan again this boot          */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* (c) and the debt survived being asked about: still open, still
+             * askable, retired by the card and by nothing else [R4-F3]       */
+
+    /* ---- (4) the same pose, one boot later: still a pause, never a fault. */
+    for (i = 0u; i < 4u; ++i) {
+        closes = (unsigned)FFS_calls[FFS_OP_DIR_CLOSE];
+        rc = r6_boot_b(&cat, 4000ull);
+        (void)snprintf(m, sizeof(m), "boot=%u rc=%d fmt=%u asks=%u->%u "
+                       "count=%u", i, rc, (unsigned)R.needs_format, closes,
+                       (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                       (unsigned)vdog_sd_dir_open_count(seg_sd()));
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                      m); /* (b) repeated: a card that keeps
+                                           * refusing keeps the pass PAUSED -
+                                           * it never graduates to a storage
+                                           * fault [R11-#1]                   */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format, m);
+        TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                                 m); /* (c) every one of those pauses asked   */
+    }
+
+    /* ---- (5) the card relents; the SAME session converges. --------------- */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    mut0 = (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]);
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (i = 0u; i < 60u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        rc = r6_boot_b(&cat, 4000ull); /* the same 4 KiB the pause ran on: a
+                                        * card that relents finishes on the
+                                        * grant it was already being given   */
+    }
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d boots=%u fe=%d fmt=%u count=%u mut=%u quar=%u "
+                   "rec=%u viol=%u", rc, i, R.first_error,
+                   (unsigned)R.needs_format,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   (unsigned)(FFS_calls[FFS_OP_RENAME] +
+                             FFS_calls[FFS_OP_REMOVE]) - mut0,
+                   (unsigned)R.clips_quarantined, (unsigned)R.clips_recovered,
+                   FFS_dir_mutate_violations);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  m); /* (d) the pause was honest: a card that
+                                       * relents finishes the SAME pass       */
+    TEST_ASSERT_TRUE_MESSAGE(
+        (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]) > mut0,
+        m); /* (d) and the pause was not a refusal to act: the card got work
+             * done as soon as it could be asked [R11-#1]                     */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()), m);
+                               /* (d) ledger down */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations, m);
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 1u;
+    FFS_close_refusals = 0u;
+    FFS_close_refusals_a = 0u;
+    FFS_close_refusals_b = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+}
+
+/* [R11-#3] MEDIUM. While an orphan is live, a guarded mutation is NOT
+ * attempted on that boot - and once the card relents it is COMPLETED, by the
+ * same session, with the pass converging.
+ *
+ * WHY A SEPARATE CASE. Round 10's two cases pinned the quiesce's ASK (the
+ * driver's ledger comes down) and its VERDICT (a fault travels). Neither one
+ * pinned the thing the gate exists FOR: that a pass which cannot prove the
+ * tree quiet does not touch the tree. Round 10's local case armed a ONE-SHOT
+ * refusal, so by the time that pass reached its mutation the card had already
+ * relented and the mutation ran in the same boot; its "did the work land?"
+ * pins sit on LATER boots. A weaker gate - one that asked the card, saw the
+ * refusal, and let the remove or rename happen anyway - would leave every one
+ * of those pins GREEN, because the ask happened and the work landed. This case
+ * arms the refusal STICKY and puts the two halves on the boots that own them.
+ *
+ * POSE. The torn `.part` candidate's OWN clip directory is the armed one, so
+ * the enumeration the card will not take down is a function-scope LOCAL
+ * listing - the cell no cursor can name, which is why `sal_local_gate()` (an
+ * ask before a census's OWN open) is not enough and the mutation door needs
+ * its own. The grant is the measured converging one: nothing but this gate can
+ * stop the pass.
+ *
+ * Boot 1 only CREATES the orphan, and its answer is NOT this round's question:
+ * the listing belongs to the running pass, and the shipped [R4-F3] rule
+ * (round 5/6, re-verified every round since) makes a close the card refused of
+ * the PASS'S OWN enumeration a hard failure. That boot's verdict is pinned
+ * here as the pose's precondition, with the reason, so nothing is discarded
+ * and nothing is quietly relied on. Boot 2 is the finding: the listing is now
+ * an ORPHAN - open, ownerless, askable - and the only thing in the way of the
+ * mutation is the quiesce's orphan ask.
+ *
+ * PINS. On the boot under test: (a) the card really does refuse THAT close
+ * again; (b) the pass answers VDOG_ERR_SALVAGE_BUDGET with `needs_format`
+ * DOWN and the mount refused - [R11-#1], a pause and not a fault; (c) the tree
+ * was NOT touched: the driver's rename+remove counters did not move during
+ * that boot, the driver's own ancestor-rule violation counter stayed at zero,
+ * and the candidate this pass came to act on is STILL on the card, unmutated
+ * and unclaimed. Then (d) disarm: the same session asks the card, closes the
+ * orphan (its ledger comes down to zero), the counters DO move, the candidate
+ * is gone, and the pass returns VDOG_OK with the mount allowed.
+ *
+ * TIER, MEASURED: DISCRIMINATOR. RED at 8d081c5 on (b) - the parent hands the
+ * finisher the raw -79 and the pass reports VDOG_SALVAGE_VERDICT_STORAGE_FAULT
+ * with needs_format set on a qualified card. See the round-11 arm notes for
+ * what reddens (c). */
+void test_sal_r11_a_a_gated_mutation_waits_for_the_orphan(void)
+{
+    vdog_catalog_t cat;
+    char m[320];
+    char path[FFS_PATH_MAX + 80u];
+    char part[FFS_PATH_MAX + 80u];
+    char cid[64];
+    uint64_t price = 0ull;
+    uint64_t grant;
+    unsigned mut0 = 0u;
+    unsigned closes = 0u;
+    unsigned rfu0 = 0u;
+    unsigned i;
+    int stg = 0;
+    int rc;
+
+    r9s_price(&cat, &price, &stg); /* priced on a card of the helper's own  */
+    (void)snprintf(m, sizeof(m), "[diag] pricing stg=%d price=%lu", stg,
+                   (unsigned long)price);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, stg, m);
+    TEST_ASSERT_TRUE_MESSAGE(price > 1ull, "[diag] the card has a price");
+    grant = price * 4ull;
+
+    sal_cid(cid, 5150u); /* the torn .part candidate the pass acts on       */
+    (void)snprintf(path, sizeof(path), "%s%s", PUB_CLIPS_PREFIX, cid);
+    (void)snprintf(part, sizeof(part), "%s%s/video.mjpg.part",
+                   PUB_CLIPS_PREFIX, cid);
+    r9_seed_starve_card(&cat, SAL_S_JUNK, SAL_S_EMPTY);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(part),
+                                 "[diag] the torn candidate is on the card");
+    (void)strncpy(FFS_close_fail_dir, path, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* STICKY: the enumeration stays askable       */
+    FFS_close_refusals = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+
+    /* ---- boot 1: the census's OWN listing is refused its close, and the
+     * cell is left behind. NOT the finding: [R4-F3] makes a close the card
+     * refused of the running pass's own enumeration a hard failure, and a
+     * shipped case pins that, as a disclosed pose precondition:
+     * test_sal_a_refused_close_at_the_boot_boundary_is_the_boot_s_answer.
+     * Pinned here, not discarded.                                         */
+    rc = r6_boot_b(&cat, grant);
+    (void)snprintf(m, sizeof(m), "boot1 rc=%d fe=%d count=%u refusals=%u", rc,
+                   R.first_error, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   FFS_close_refusals);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_DENIED, rc,
+                                  m); /* [R4-F3], the shipped rule: the pose's
+                                       * precondition, not this round's claim */
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals >= 1u,
+                             m); /* and THAT listing really was refused     */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* the card is still holding it: the orphan exists             */
+
+    /* ---- boot 2, the boot under test: an ORPHAN is in the way. ---------- */
+    rfu0 = FFS_close_refusals;
+    closes = (unsigned)FFS_calls[FFS_OP_DIR_CLOSE];
+    mut0 = (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]);
+    rc = r6_boot_b(&cat, grant);
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d fe=%d fmt=%u mount=%u refus=%u->%u asks=%u->%u "
+                   "count=%u viol=%u mut=%u",
+                   rc, R.first_error, (unsigned)R.needs_format,
+                   (unsigned)R.mount_allowed, rfu0, FFS_close_refusals, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   FFS_dir_mutate_violations,
+                   (unsigned)(FFS_calls[FFS_OP_RENAME] +
+                             FFS_calls[FFS_OP_REMOVE]) - mut0);
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals > rfu0,
+                             m); /* (a) the boot ASKED the card about the
+                                  * orphan again: the retry has an effect   */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SALVAGE_BUDGET, rc,
+        m); /* (b) the card refused a CLOSE on a QUALIFIED card: the pass
+             * pauses and asks again - the parent answers -79 and says the
+             * card needs formatting [R11-#1]                              */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format,
+                                   m); /* (b) no format is asked of the
+                                        * operator for one grumbled close   */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed,
+                                   m); /* (b) the pause is fail-safe        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]) -
+                  mut0,
+        m); /* (c) NOTHING was attempted at the card while the tree was not
+             * quiet. vdog_sd's ancestor rule is the module's LAST line of
+             * defence, not its gate: the gate is what must keep that rule
+             * unreachable [R11-#3]                                        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations,
+                                   m); /* (c) and the driver agrees         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* (c) the orphan is still there: askable, retired by nobody    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.clips_recovered,
+                                   m); /* (c) and the pass CLAIMED nothing:
+                                         * no recovery, no quarantine, no
+                                         * truncation behind a refusal the
+                                         * card gave it [R11-#3]            */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.clips_quarantined, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.media_truncations, m);
+    TEST_ASSERT_NOT_NULL_MESSAGE(
+        ffs_find(part),
+        "the torn payload this pass came to act on was moved or emptied "
+        "behind the refusal the card gave it [R11-#3]");
+
+    /* ---- (d) the card relents: the gate opens, the mutation lands. ------ */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    closes = (unsigned)FFS_calls[FFS_OP_DIR_CLOSE];
+    mut0 = (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]);
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (i = 0u; i < 24u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        rc = r6_boot_b(&cat, grant);
+    }
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d boots=%u fe=%d fmt=%u count=%u viol=%u asks=%u->%u "
+                   "mut=%u rec=%u qua=%u",
+                   rc, i, R.first_error, (unsigned)R.needs_format,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   FFS_dir_mutate_violations, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)(FFS_calls[FFS_OP_RENAME] +
+                             FFS_calls[FFS_OP_REMOVE]) - mut0,
+                   (unsigned)R.clips_recovered, (unsigned)R.clips_quarantined);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  m); /* (d) the pause was honest: it held,
+                                       * and it opened [R11-#3]              */
+    TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                             m); /* (d) the retry ASKED the card: the only
+                                  * face that can close an orphan           */
+    TEST_ASSERT_TRUE_MESSAGE(
+        (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]) > mut0,
+        m); /* (d) the guarded mutation ran as soon as it could             */
+    TEST_ASSERT_TRUE_MESSAGE(R.clips_recovered >= 1u,
+                             m); /* (d) the neighbour's witness, on the boot
+                                  * that owns it: a clip came all the way to
+                                  * a publication [R11-#3]                  */
+    TEST_ASSERT_NULL_MESSAGE(
+        ffs_find(part),
+        "the gate held, but nothing ever followed through on the mutation it "
+        "refused: the torn payload is still sitting there [R11-#3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        0u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* (d) the driver's ledger is down                              */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations, m);
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 1u;
+    FFS_close_refusals = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+}
