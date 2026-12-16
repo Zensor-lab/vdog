@@ -323,6 +323,12 @@ static void sal_park_self_check(vdog_salvage_t *me, vdog_sd_t *sd,
  * `flag == 1` always means "I hold the listing the registry named at THIS
  * number" and a bare look at the cell can tell me whether it still does.  */
 static void sal_park_stamp(vdog_salvage_t *me, unsigned slot);
+/* [R10-#1][R10-#2] THE one face that asks the card about an ORPHANED listing
+ * in ONE cell. Its three answers are in the definition; a caller that wants
+ * the tree quiet and a caller that wants the slot both go through it, so the
+ * module holds exactly one opinion about what a refused close means.        */
+static int sal_park_orphan_settle(vdog_sd_t *sd, unsigned slot,
+                                  uint8_t any_owner);
 static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held);
 static int sal_local_gate(sal_t *S); /* [R6-#4] */
 
@@ -500,6 +506,44 @@ static int sal_page_close(sal_t *S)
      * directory would be refused for a listing that is already gone.      */
     sal_park_self_check(S->sal, S->sd, SAL_PARK_PG);
     sal_park_self_check(S->sal, S->sd, SAL_PARK_RP);
+    /* [R10-#1] And an ORPHAN in either cell is quiesced HERE. The two puts
+     * below ask only about listings this pass can PROVE it holds, so once
+     * foreign hands have taken a listing and the card refused to take it
+     * down, this helper had nothing left to ask and answered VDOG_OK over an
+     * enumeration the driver was still holding - and the mutation that
+     * followed (the quarantine rename at §5.4 above all) reached the card
+     * under a live directory. The cached-page resume at the sweep's head
+     * comes to a mutation through THIS door and no other: it calls neither
+     * `sal_page_at()` nor `sal_park_reserve()`, so an orphan that neither of
+     * those sees is an orphan nobody asks about.                           */
+    {
+        const int orc = sal_park_orphan_settle(S->sd, SAL_PARK_PG, 0u);
+
+        if (orc != VDOG_OK) {
+            return orc; /* the tree is NOT quiet: the caller asks again     */
+        }
+    }
+    {
+        const int orc = sal_park_orphan_settle(S->sd, SAL_PARK_RP, 0u);
+
+        if (orc != VDOG_OK) {
+            return orc; /* same: a listing is live and its close was refused */
+        }
+    }
+    /* [R10-#1] The LOCAL cell belongs here for the same reason, and it is
+     * asked with [R6-#4]'s standing rule that ANY caller may settle it: a
+     * census listing the card would not take down is every bit as live an
+     * enumeration to the ancestor rule as a sweep one, and unlike the tracked
+     * cells nothing intends to resume on it. `sal_list()` asks before ITS OWN
+     * open (sal_local_gate); this is the ask before a MUTATION, which has no
+     * gate of its own.                                                      */
+    {
+        const int orc = sal_park_orphan_settle(S->sd, SAL_PARK_LOCAL, 1u);
+
+        if (orc != VDOG_OK) {
+            return orc; /* a census is still live under the tree            */
+        }
+    }
     if (S->sal != NULL && S->sal->pg_open != 0u) {
         const int crc = sal_listing_put_down(S, SAL_PARK_PG, &S->sal->pg_d,
                                             &S->sal->pg_open, &S->sal->pg_d);
@@ -2998,6 +3042,81 @@ static void sal_park_clear_exact(unsigned slot, const vdog_salvage_t *owner,
     g_sal_park[slot].owner = NULL;
 }
 
+/* [R10-#1][R10-#2] THE one face that asks the card about an ORPHAN, and it
+ * asks ONE cell. An orphan is a listing whose close was once refused and whose
+ * name has left the cell (owner == NULL): the only thing that can still
+ * happen to it is being put down, and `vdog_sd_dir_close()` is the only door
+ * that tells the card. Round 9 gave that face to `sal_park_reserve()`, which
+ * covers a pass that wants to ENUMERATE. A pass that wants to MUTATE was
+ * still missing it: the cached-page resume at the sweep's head takes neither
+ * `sal_page_at()` nor a reserve, so its pre-mutation quiesce asked the card
+ * about a listing it owned, correctly found that it owned none, and reported
+ * the tree QUIET over an enumeration the driver was still holding. The
+ * quarantine rename then walked into the live-directory rule [R4-F3] exists
+ * to keep unreachable.                                                       *
+ * Three answers, and every caller must honour them:
+ *   VDOG_OK                  nothing is live in this cell: it was no orphan,
+ *                            the card took it down, or the name in it was
+ *                            already dead (below) - the caller may go on;
+ *   the card's own refusal   the listing is STILL open and still askable, so
+ *                            the caller must NOT go on: reserve() reads the
+ *                            cell and turns this into BUDGET, a mutation
+ *                            quiesce returns it verbatim;
+ *   the card's PRIMARY error the close FAULTED the binding - every fatal
+ *                            driver verdict runs teardown_resources() - so
+ *                            the cell is dead as a name and goes, AND the
+ *                            fault travels. Swallowing it here is what let a
+ *                            session torn down by THIS close re-emerge two
+ *                            calls later as VDOG_ERR_SD_NOT_QUALIFIED: a true
+ *                            statement about the wrong fact [R10-#2].
+ *
+ * An already-invalid handle (HANDLE / INVALID_ARG / NO_ENTRY) on a card still
+ * QUALIFIED is its own class: the enumeration died with the session that
+ * minted it, nothing faulted, so the cell is cleared and the answer is
+ * VDOG_OK. Retryable is decided by `vdog_sd_close_is_retryable()`, the ONE
+ * predicate [R5-#4] hands every holder of a handle - no second opinion here.
+ *
+ * `any_owner` carries the LOCAL cell's standing rule [R6-#4] into this face:
+ * a local listing is NEVER resumed, so putting it down strands nothing its
+ * owner still needs, and the cell is anybody's to settle. The tracked PG/RP
+ * cells are the opposite - a session holding a matching cursor intends to
+ * RESUME on its handle - so there this face asks only about a cell that has
+ * already lost its name (owner == NULL), which is what "orphan" means. */
+static int sal_park_orphan_settle(vdog_sd_t *sd, unsigned slot,
+                                  uint8_t any_owner)
+{
+    int crc;
+
+    if (sd == NULL || g_sal_park[slot].open == 0u ||
+        g_sal_park[slot].reserved != 0u ||
+        (!any_owner && g_sal_park[slot].owner != NULL) ||
+        g_sal_park[slot].sd != sd) {
+        return VDOG_OK; /* not an orphan on THIS binding: nothing to ask     */
+    }
+    crc = vdog_sd_dir_close(sd, &g_sal_park[slot].d);
+    if (crc == VDOG_OK) {
+        g_sal_park[slot].open = 0u;
+        g_sal_park[slot].owner = NULL;
+        ++g_sal_park[slot].gen; /* [R9-#2] it is DOWN: nobody resumes on it  */
+        return VDOG_OK;
+    }
+    if (vdog_sd_close_is_retryable(sd, crc)) {
+        return crc; /* STILL open and still askable: the cell is untouched,
+                     * so asking again is an instruction with an effect
+                     * [R3-F4] - which is why this is not a forgotten handle */
+    }
+    /* Not ours to close any more: the handle was freed, or its session was
+     * torn down under us. Keeping the cell would keep a live claim on a name
+     * no call can ever close, so it goes - and its token moves, so a session
+     * still holding a matching cursor distrusts it at its own next look
+     * [R9-#2][R9-#3].                                                        */
+    g_sal_park[slot].open = 0u;
+    g_sal_park[slot].owner = NULL;
+    memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));
+    ++g_sal_park[slot].gen;
+    return (vdog_sd_state(sd) == VDOG_SD_QUALIFIED) ? VDOG_OK : crc;
+}
+
 /* [R7-#5] Claim the cell a listing is ABOUT to occupy, before the driver is
  * asked for the handle. That ordering is the whole fix for the second half of
  * the finding: a refused close used to be the FIRST attempt to register a
@@ -3014,8 +3133,6 @@ static void sal_park_clear_exact(unsigned slot, const vdog_salvage_t *owner,
  * with a real handle, or empties it with sal_park_unreserve(). */
 static int sal_park_reserve(sal_t *S, unsigned slot, vdog_salvage_t *owner)
 {
-    int crc;
-
     /* [R9-#2] Ask the registry about MY OWN cursor before anything else. A
      * pass whose parked listing was taken by foreign hands still has its
      * pg_open/rp_open standing (the registry no longer writes there), so
@@ -3055,15 +3172,21 @@ static int sal_park_reserve(sal_t *S, unsigned slot, vdog_salvage_t *owner)
             g_sal_park[slot].reserved = 0u;
             ++g_sal_park[slot].gen;
         } else {
-            crc = vdog_sd_dir_close(g_sal_park[slot].sd,
-                                    &g_sal_park[slot].d);
-            if (crc == VDOG_OK ||
-                !vdog_sd_close_is_retryable(g_sal_park[slot].sd, crc)) {
-                g_sal_park[slot].open = 0u;
-                g_sal_park[slot].reserved = 0u;
-                ++g_sal_park[slot].gen;
-            } else {
-                return VDOG_ERR_SALVAGE_BUDGET; /* still open: pause, ask on */
+            /* [R9-#2][R10-#2] Ask the card through the ONE orphan face, and
+             * KEEP its answer. Round 9's first draft treated every
+             * non-retryable close as a success, which is right about the
+             * cell and wrong about the card: a close that FAULTED the
+             * binding had just torn the session down, and the open below
+             * would then have answered VDOG_ERR_SD_NOT_QUALIFIED two calls
+             * later - so the pass reported the aftermath instead of the
+             * fault. The cell is cleared either way; the fault travels.    */
+            const int orc = sal_park_orphan_settle(
+                S->sd, slot, (slot == SAL_PARK_LOCAL) ? 1u : 0u);
+
+            if (orc != VDOG_OK) {
+                return (g_sal_park[slot].open != 0u)
+                           ? VDOG_ERR_SALVAGE_BUDGET /* still open, ask on  */
+                           : orc; /* the binding faulted: that IS the news   */
             }
         }
         memset(&g_sal_park[slot].d, 0, sizeof(g_sal_park[slot].d));

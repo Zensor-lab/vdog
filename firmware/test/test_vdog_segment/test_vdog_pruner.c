@@ -248,70 +248,85 @@ void pru_case_teardown(void); /* declared for test_vdog_segment.c's tearDown  */
 
 void pru_case_teardown(void)
 {
-    unsigned i;
-    unsigned unsettled_seat = 0u;
-    unsigned abandoned_listing = 0u;
-
     /* FIRST, before any assert below can longjmp out: a case that died at an
      * assert still owes the pool back, and a counter that leaked into the next
      * case would make an innocent pose answer "the pool is full".          */
     s_pru_store_used = 0u;
 
 #ifndef ESP_PLATFORM
-    unsigned spin;
+    {
+        unsigned i;
+        unsigned unsettled_seat = 0u;
+        unsigned abandoned_listing = 0u;
+        unsigned spin;
 
-    __atomic_store_n(&r7_stop, 1u, __ATOMIC_RELEASE);
-    for (spin = 0u;
-         spin < 8000000u &&
-         __atomic_load_n(&r7_live, __ATOMIC_ACQUIRE) != 0u;
-         ++spin) {
-    }
-#endif /* !ESP_PLATFORM */
-    for (i = 0u; i < PRU_SLOTS + PRU_EXTRA_SEATS; ++i) {
-        /* the pool plus the two named poses: a deinit of an instance
-         * that was never published answers VDOG_OK and asks the card
-         * for nothing [R7-#1].                                          */
-        vdog_pruner_t *const p =
-            (i < PRU_SLOTS) ? &s_pru_store[i]
-                            : ((i == PRU_SLOTS) ? PRU_FRESH
-                                               : PRU_STRANGER);
-        int rc = vdog_pruner_deinit(p);
+        /* [R9-#4][R10-#3] THE HOST FUNNEL ONLY. Under ESP_PLATFORM the pool
+         * is not a pool: [M6] makes s_pru_store the null pointer, because
+         * dram0_0_seg has no room for even one 3,496-byte instance and that
+         * environment is a compile-and-link gate that runs no case - the very
+         * reason the 95 instance-driving registrations became host-only in
+         * round 9. Walking it here was the other half of that defect: the
+         * embedded app's tearDown() ran on EVERY case, so the day anybody
+         * runs that binary it hands vdog_pruner_deinit() a null pruner,
+         * watches it answer anything but VDOG_OK, and then reads
+         * p->pin_dir_open off the null base - a crash contributed by the
+         * harness, not by the module, on a target where no pruner was ever
+         * brought up and no seat was ever published. There is nothing to
+         * retire there, so nothing is asked.                               */
+        __atomic_store_n(&r7_stop, 1u, __ATOMIC_RELEASE);
+        for (spin = 0u;
+             spin < 8000000u &&
+             __atomic_load_n(&r7_live, __ATOMIC_ACQUIRE) != 0u;
+             ++spin) {
+        }
+        for (i = 0u; i < PRU_SLOTS + PRU_EXTRA_SEATS; ++i) {
+            /* the pool plus the two named poses: a deinit of an instance
+             * that was never published answers VDOG_OK and asks the card
+             * for nothing [R7-#1].                                          */
+            vdog_pruner_t *const p =
+                (i < PRU_SLOTS) ? &s_pru_store[i]
+                                : ((i == PRU_SLOTS) ? PRU_FRESH
+                                                   : PRU_STRANGER);
+            int rc = vdog_pruner_deinit(p);
 
-        if (rc != VDOG_OK) {
-            /* The case ended on a promise it never settled: [R8-#1] refuses a
-             * retirement while the mounted authority still names an active
-             * clip or holds a lease row, and it refuses CLEANLY. The suite's
-             * way out is the caller's own honest one - firmware.md §2, the
-             * card is gone and every lease with it, at zero card ops - asked
-             * once, and then the retirement is tried again. BOTH answers are
-             * RECORDED and asserted after the loop, never from inside it: a
-             * Unity assert longjmps, and a funnel that left one seat published
-             * because it was busy failing is how one sloppy case turned into
-             * forty red ones - the next case's bring-up answers CAPACITY for a
-             * pruner nobody can name.                                        */
-            /* card_removed() forgets a listing it cannot close, so a
-             * case that left BOTH a parked listing and an unsettled
-             * claim is this file's own bug: it fails below.          */
-            if (p->pin_dir_open != 0u) {
-                abandoned_listing = 1u;
-            }
-            (void)vdog_pruner_card_removed(p);
-            rc = vdog_pruner_deinit(p);
             if (rc != VDOG_OK) {
-                unsettled_seat = 1u;
+                /* The case ended on a promise it never settled: [R8-#1]
+                 * refuses a retirement while the mounted authority still
+                 * names an active clip or holds a lease row, and it refuses
+                 * CLEANLY. The suite's way out is the caller's own honest
+                 * one - firmware.md §2, the card is gone and every lease
+                 * with it, at zero card ops - asked once, and then the
+                 * retirement is tried again. BOTH answers are RECORDED and
+                 * asserted after the loop, never from inside it: a Unity
+                 * assert longjmps, and a funnel that left one seat published
+                 * because it was busy failing is how one sloppy case turned
+                 * into forty red ones - the next case's bring-up answers
+                 * CAPACITY for a pruner nobody can name.                    */
+                /* card_removed() forgets a listing it cannot close, so a
+                 * case that left BOTH a parked listing and an unsettled
+                 * claim is this file's own bug: it fails below.          */
+                if (p->pin_dir_open != 0u) {
+                    abandoned_listing = 1u;
+                }
+                (void)vdog_pruner_card_removed(p);
+                rc = vdog_pruner_deinit(p);
+                if (rc != VDOG_OK) {
+                    unsettled_seat = 1u;
+                }
             }
         }
+        /* CHECKED, not discarded [R8-#3]. A refusal that survives the honest
+         * way out is a bug in this file's half of the contract.             */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)abandoned_listing,
+                                       "a case left BOTH a parked listing and "
+                                       "an unsettled claim: release the claim "
+                                       "in the case itself [R8-#3]");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)unsettled_seat,
+                                       "teardown could not give a pruner back:"
+                                       " a case ended on a lease or an active "
+                                       "clip it never released [R8-#3]");
     }
-    /* CHECKED, not discarded [R8-#3]. A refusal that survives the honest way
-     * out is a bug in this file's half of the contract.                     */
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)abandoned_listing,
-                                   "a case left BOTH a parked listing and an "
-                                   "unsettled claim: release the claim in the "
-                                   "case itself [R8-#3]");
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)unsettled_seat,
-                                   "teardown could not give a pruner back: a "
-                                   "case ended on a lease or an active clip it "
-                                   "never released [R8-#3]");
+#endif /* !ESP_PLATFORM */
 }
 
 static void pru_up_cfg(vdog_pruner_t *p, vdog_catalog_t *cat,
