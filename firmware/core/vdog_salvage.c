@@ -3424,16 +3424,51 @@ static int sal_local_close(sal_t *S, const vdog_sd_dir_t *held)
  * one it refused earlier, that close is asked again HERE - so the retry has
  * an effect - and the census is refused until the tree is quiet. Failing
  * closed is the honest direction: a pass that cannot name its own open
- * handles claims nothing.                                                  */
+ * handles claims nothing.                                                  *
+ * [R12-#1] WHAT that refusal ANSWERS, now the same in both doors. This very
+ * cell is settled and translated by the pre-mutation quiesce
+ * (sal_page_close -> sal_park_orphan_settle + sal_park_orphan_pause), which
+ * has answered a close the card only REFUSED as VDOG_ERR_SALVAGE_BUDGET -
+ * the same pause a grant stop is, ask again - ever since rounds 9 to 11.
+ * This door returned sal_park_release()'s card code VERBATIM instead, so one
+ * fact about one cell answered two ways inside one module: the mutation
+ * waited politely while the census beside it was sorted by
+ * sal_finish_report() into VDOG_SALVAGE_VERDICT_STORAGE_FAULT with
+ * needs_format set - an operator told to FORMAT a QUALIFIED, healthy card
+ * because it grumbled once at one close, on a path where the very next boot
+ * succeeds. Same question, same face, same answer. A close that FAULTS the
+ * binding still travels verbatim [R10-#2], and a cell this binding does not
+ * own is still answered by the sweep below, as it always has been.
+ *
+ * MEASURED, AND DISCLOSED TO THE LEAD (round 12): on the shipped paths this
+ * ask is never the DECIDING face. A pass that resumes with a refused LOCAL
+ * close meets the pre-mutation quiesce (sal_page_close, which asks this cell
+ * with the same face) or reaches sal_park_reserve(SAL_PARK_LOCAL) one line
+ * later, and both carry the same ONE translation; re-pointing this return at
+ * a unique code left such a resume at VDOG_ERR_SALVAGE_BUDGET, i.e. the door
+ * did not answer. It is kept because a door that opens a listing must fail
+ * closed on ITS OWN facts rather than assume a neighbour will notice, not
+ * because a pose can tell the two doors apart. */
 static int sal_local_gate(sal_t *S)
 {
-    (void)S; /* the LOCAL cell has NO owner by construction (sal_park_note_as
-              * files it orphan), so settling it is anybody's call [R6-#4]  */
+    int rc;
+
+    /* [R6-#4] The door's own standing rule, UNCHANGED: a census with nothing
+     * of its own in the way asks the card nothing and disturbs no tracked
+     * cell. Only when THIS cell holds the refused listing does the door have
+     * a fact to answer - and then it answers it the way the other door does. */
     if (g_sal_park[SAL_PARK_LOCAL].open == 0u) {
         return VDOG_OK;
     }
-    return sal_park_release(NULL); /* ANY owner: the LOCAL cell is anybody's
-                                    * to settle [R6-#4]                     */
+    /* [R6-#4] the LOCAL cell has NO owner by construction (sal_park_note_as
+     * files it orphan), so settling it is anybody's call: any_owner = 1.    */
+    rc = sal_park_orphan_pause(
+        SAL_PARK_LOCAL, sal_park_orphan_settle(S->sd, SAL_PARK_LOCAL, 1u));
+    if (rc != VDOG_OK) {
+        return rc; /* paused, or the fault the close itself caused          */
+    }
+    return sal_park_release(NULL); /* the OTHER cells, exactly as this door
+                                    * has always put them down [R6-#4]      */
 }
 
 static int sal_park_release(const vdog_salvage_t *owner)
@@ -8509,6 +8544,39 @@ static int sal_journal_probe(sal_t *S, sal_wm_t *wm, uint8_t *need)
     return VDOG_OK;
 }
 
+/* [R12-#3] The ONE "record the fault that ENDED this pass" rule, read by
+ * both rebuild returns below and by the two endings of the pass finisher: a
+ * report that says NOTHING may be filled, and so may one whose only news is
+ * the pause marker an earlier call of THIS session left in it - a report may
+ * not END a run saying "waiting on a grant" beside a code that is not a
+ * pause [R11-#2]. A fault an earlier phase recorded is NEVER overwritten:
+ * the first cause is the explanation and a later one cannot improve on it. */
+static void sal_note_primary(vdog_salvage_report_t *rep, int code)
+{
+    if (rep->first_error == VDOG_OK ||
+        rep->first_error == VDOG_ERR_SALVAGE_BUDGET) {
+        rep->first_error = code;
+    }
+}
+
+/* [R12-#2] The ONE "what has THIS pass accomplished" verdict, read by every
+ * ending that names one. A pass that merely PAUSED cannot keep calling
+ * itself a storage fault because an earlier call of the same session ended
+ * in one, and neither can one that COMPLETED: the verdict belongs to what
+ * the card shows, not to the worst moment the session has had.            */
+static vdog_salvage_verdict_t sal_verdict_of(const vdog_salvage_report_t *rep)
+{
+    if (rep->clips_recovered != 0u || rep->clips_quarantined != 0u ||
+        rep->catalog_rebuilt != 0u || rep->tombstones_replayed != 0u ||
+        rep->media_truncations != 0u) {
+        return VDOG_SALVAGE_VERDICT_RECOVERED;
+    }
+    if (rep->candidates_total != 0u) {
+        return VDOG_SALVAGE_VERDICT_UNRECOVERABLE;
+    }
+    return VDOG_SALVAGE_VERDICT_CLEAN;
+}
+
 static int sal_machine(sal_t *S, sal_wm_t *wm)
 {
     for (;;) {
@@ -8560,9 +8628,13 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                     uint8_t rebuilt = 0u;
 
                     if (S->sal->reconcile_left == 0u) {
-                        if (S->rep->first_error == VDOG_OK) {
-                            S->rep->first_error = VDOG_ERR_SALVAGE_JOURNAL;
-                        }
+                        /* [R12-#3] The same rule the return below runs: an
+                         * inherited pause marker is not news this ending
+                         * may reuse. DISCLOSED: no pose on the shipped
+                         * paths reaches THIS return with the marker up
+                         * (every attempt above ends the pass with its own
+                         * code); it is the consistency half of one rule.  */
+                        sal_note_primary(S->rep, VDOG_ERR_SALVAGE_JOURNAL);
                         return VDOG_ERR_SALVAGE_JOURNAL;
                     }
                     rc = sal_rebuild(S, wm, &rebuilt);
@@ -8585,10 +8657,20 @@ static int sal_machine(sal_t *S, sal_wm_t *wm)
                     if (rc != VDOG_OK) {
                         /* [B2-3] the tmp is discarded and the OLD journal
                          * stays authoritative: the pass reports the journal
-                         * failure, card's own answer kept as first_error.  */
-                        if (S->rep->first_error == VDOG_OK) {
-                            S->rep->first_error = rc;
-                        }
+                         * failure, card's own answer kept as first_error.
+                         * [R12-#3] "kept" has to mean KEPT. A boot that
+                         * paused earlier in THIS session recorded that
+                         * pause as first_error (that is what a paused
+                         * report says), and filling only an EMPTY one there
+                         * swallowed the card's answer entirely: the API
+                         * wrapped the rebuild as VDOG_ERR_SALVAGE_JOURNAL,
+                         * the report named no fault at all, and the one
+                         * figure that says whether the MEDIA is sick - a
+                         * -74 from the driver, not a rebuild verdict - never
+                         * reached the operator. The pause marker is the only
+                         * thing this ending may replace [R11-#2]: a fault
+                         * an earlier phase recorded stays the primary.    */
+                        sal_note_primary(S->rep, rc);
                         return VDOG_ERR_SALVAGE_JOURNAL;
                     }
                 }
@@ -8757,6 +8839,28 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
         rep->resumed = 1u;   /* [R1-5] incomplete: the mount stays refused  */
         rep->budget_hit = 1u;
         rep->mount_allowed = 0u;
+        /* [R12-#2] The mirror of [R11-#2] below, for the one rule BOTH
+         * directions of the same bug needed: a report says ONE thing. A
+         * fatal verdict ENDS a pass and clears the pause flags; a PAUSE is
+         * not an ending, so it cannot carry an ending's advice. The
+         * documented same-session resume hands this call the very report an
+         * earlier call of THIS session filled, and nothing on a paused
+         * report may keep saying "this card is sick, format it": §5 sends
+         * the operator to that advisory, and the boot that follows the pause
+         * may well be the one that finishes the work. needs_format is set
+         * ONLY by an ending above and by a startup refusal that returns
+         * without running, so clearing it here cannot erase a live
+         * advisory - and a fresh boot zeroes the report anyway, which is
+         * why this changes nothing at all for a pass that never was ended. */
+        rep->needs_format = 0u;
+        if (rep->verdict == VDOG_SALVAGE_VERDICT_STORAGE_FAULT) {
+            /* the stale ending's verdict, never this pass's: what this pass
+             * has ACTUALLY done is the only honest answer while it runs on */
+            rep->verdict = sal_verdict_of(rep);
+        }
+        /* NOT sal_note_primary(): a pause is news about the GRANT, never
+         * about the card, so it may fill an empty report but may never
+         * displace a fault an earlier phase recorded [R11-#2].            */
         if (rep->first_error == VDOG_OK) {
             rep->first_error = rc;
         }
@@ -8780,15 +8884,14 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
             rep->first_error == VDOG_ERR_SALVAGE_BUDGET) {
             rep->first_error = rc;
         }
-        if (rep->clips_recovered != 0u || rep->clips_quarantined != 0u ||
-            rep->catalog_rebuilt != 0u || rep->tombstones_replayed != 0u ||
-            rep->media_truncations != 0u) {
-            rep->verdict = VDOG_SALVAGE_VERDICT_RECOVERED;
-        } else if (rep->candidates_total != 0u) {
-            rep->verdict = VDOG_SALVAGE_VERDICT_UNRECOVERABLE;
-        } else {
-            rep->verdict = VDOG_SALVAGE_VERDICT_CLEAN;
-        }
+        rep->verdict = sal_verdict_of(rep);
+        /* [R12-#2] The ONE rule this function now runs: needs_format rides
+         * VDOG_SALVAGE_VERDICT_STORAGE_FAULT and NOTHING else. This ending
+         * names its own verdict (owed fixation, never a sick card), so the
+         * advisory an earlier ending stamped cannot ride it into report.json
+         * beside a RECOVERED verdict. DISCLOSED: the consistency half of the
+         * rule above - no pose reaches THIS branch on an inherited report. */
+        rep->needs_format = 0u;
         return;
     }
     if (rc != VDOG_OK) {
@@ -8872,6 +8975,14 @@ static void sal_finish_report(sal_t *S, vdog_salvage_report_t *rep, int rc)
     } else {
         rep->verdict = VDOG_SALVAGE_VERDICT_CLEAN;
     }
+    /* [R12-#2] And the advisory follows it, the same way it follows the
+     * verdict in every branch above. A pass that COMPLETES has just earned
+     * the mount: the report that says so may not also carry the "this card
+     * is sick, format it" advice an earlier ending of THIS session stamped
+     * on it - and this is the one ending that writes the report to
+     * recovery/report.json (see the caller below), so left alone that
+     * advice became DURABLE news about a card that was just mounted.      */
+    rep->needs_format = 0u;
 }
 
 static int sal_start(vdog_salvage_t *sal, vdog_sd_t *sd, vdog_catalog_t *cat,

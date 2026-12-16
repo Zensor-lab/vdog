@@ -19368,3 +19368,627 @@ void test_sal_r11_a_a_gated_mutation_waits_for_the_orphan(void)
     FFS_dir_mutate_violations = 0u;
     vdog_salvage_init(&sal);
 }
+
+/* ====================================================================== *
+ * Stage 1.8A Round 12 - the LOCAL gate pauses, and a report says one
+ * thing in BOTH directions of the same-session resume.
+ * ====================================================================== */
+
+/* [R12-#1] HIGH. One fact, two doors - and now ONE answer.
+ *
+ * THE GAP. A census listing the card would not take down is ONE fact about
+ * ONE cell (g_sal_park[SAL_PARK_LOCAL]: open, ownerless, still askable) and
+ * two doors ask about it. The pre-mutation quiesce (sal_page_close) has
+ * answered it through the shared orphan face and its ONE translation since
+ * rounds 9 to 11: a close the card only REFUSED is VDOG_ERR_SALVAGE_BUDGET,
+ * the same pause a grant stop is, and only a close that FAULTED the binding
+ * is news. The enumerate door - sal_local_gate(), which every sal_list() and
+ * sal_count_dirs() stands behind - handed sal_park_release()'s card code
+ * VERBATIM to the finisher instead. So the SAME refusal answered two ways in
+ * one module: the mutation waited politely while the census beside it was
+ * sorted into VDOG_SALVAGE_VERDICT_STORAGE_FAULT with needs_format set. The
+ * operator is told to FORMAT a QUALIFIED, healthy card because it grumbled
+ * once at one close - on the one path where the next boot demonstrably
+ * succeeds. Same question, same face, same answer.
+ *
+ * POSE. The proven one, at the LOCAL cell instead of the tracked one: the
+ * torn .part candidate's OWN clip directory is armed, so the enumeration the
+ * card will not take down is a function-scope LOCAL listing - the cell no
+ * cursor can name. Boot 1 only CREATES the orphan and its answer is NOT this
+ * round's question: [R4-F3] (rounds 5/6, re-verified every round since)
+ * makes a close the card refused of the RUNNING pass's own enumeration a hard
+ * failure, and a shipped case pins that
+ * (test_sal_a_refused_close_at_the_boot_boundary_is_the_boot_s_answer), so it
+ * is pinned here as the pose's precondition rather than discarded. Boot 2 is
+ * the documented SAME-SESSION resume, and two parts of that shape are
+ * load-bearing, not convenience: (a) NOT re-initialising - init clears the
+ * buffer stamp, so the next boot would run the startup release-ALL, a door
+ * that answers a refused handover verbatim BY RULE [R5-#4]; and (b) the SAME
+ * report pointer, which [R1-5] REQUIRES of a resume - so boot 2 inherits what
+ * boot 1's ending stamped into it, which is what makes leg (b) below the
+ * operator's half of this finding. Nothing is mutated on this boot, and it
+ * opens no listing: the enumeration this pass came for stays unopened behind
+ * the close the card has already refused.
+ *
+ * PINS. On the boot under test: (a) the card was ASKED about THAT close again
+ * (its refusal counter moved) and the driver still holds the enumeration - the
+ * orphan is askable, not a verdict; the resume opened NO new listing and
+ * mutated NOTHING behind a close the card had already refused, so a pass that
+ * cannot put its own enumeration down starts no census and touches no card
+ * under it; (b) it answers VDOG_ERR_SALVAGE_BUDGET with needs_format DOWN, the
+ * mount refused and both pause flags up, and first_error stays the card's own
+ * refusal (a pause fills an empty report, never buries a fault [R11-#2]); (c)
+ * it stayed a pause and not a claim - no recovery, no quarantine, no
+ * truncation, and the torn payload this pass came to act on is still on the
+ * card untouched. (d) Then the card relents: the SAME session converges to
+ * VDOG_OK with the mount allowed, the driver's ledger comes down to zero and
+ * the clip really is published - so (b) was never bought by a pass that
+ * refused to work.
+ *
+ * TIER, MEASURED, AND PARTLY A LOCK: the case is RED at 06b442f0 on (b) -
+ * needs_format and the verdict, the report calling a merely-waiting pass a
+ * sick card - and GREEN here. The figure that reddens at the parent is the one
+ * #2 owns, and that is disclosed rather than dressed up: the two arms that
+ * weaken ONLY this door (r12raw: asks nothing; r12nofix: asks but hands the
+ * card's code back verbatim) are GREEN here, and the reason is measured - a
+ * trace that re-pointed this door's pause at a unique code left the boot
+ * answering VDOG_ERR_SALVAGE_BUDGET anyway, because a resume with a refused
+ * LOCAL close meets the pre-mutation quiesce (which asks this very cell
+ * through the same face since rounds 10/11) before it reaches the door, and
+ * sal_park_reserve(SAL_PARK_LOCAL) follows the door by one line with the same
+ * translation. What this case owns, and what no other case pins, is the
+ * enumerate path's consequence for the operator: the pause, the advice DOWN,
+ * and NO listing opened and NO mutation attempted behind the refusal - which
+ * is the harm the finding named. */
+void test_sal_r12_a_refused_local_close_pauses_the_next_census(void)
+{
+    static const uint32_t SZ[1] = { 220u };
+    uint8_t pay[256];
+    char idx[256];
+    vdog_catalog_t cat;
+    char cid[64];
+    char ldir[VDOG_SD_PATH_MAX + 80u];
+    char part[FFS_PATH_MAX + 80u];
+    char m[320];
+    unsigned rfu0 = 0u;
+    unsigned closes = 0u;
+    unsigned opens = 0u;
+    unsigned mut0 = 0u;
+    unsigned i;
+    int rc;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 5301u);
+    sal_frame_make(pay, SZ[0], 5u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 53ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    (void)snprintf(ldir, sizeof(ldir), "%s%s", PUB_CLIPS_PREFIX, cid);
+    (void)snprintf(part, sizeof(part), "%s%s/video.mjpg.part",
+                   PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(part),
+                                 "[diag] the torn candidate is on the card");
+    (void)strncpy(FFS_close_fail_dir, ldir, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* STICKY: this card will not take it down     */
+    FFS_close_refusals = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+
+    /* ---- boot 1: the pass's OWN census close is refused. NOT the
+     * finding: [R4-F3] makes it a hard failure and a shipped case pins
+     * that; pinned here so the pose is auditable. The cell stays open and
+     * becomes the orphan the next boot has to answer for.                 */
+    rc = r6_boot_b(&cat, 0ull);
+    (void)snprintf(m, sizeof(m), "boot1 rc=%d fe=%d count=%u refus=%u", rc,
+                   R.first_error, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   FFS_close_refusals);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_DENIED, rc, m);
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals >= 1u,
+                             m); /* THAT listing really was refused         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE( /* the card is still holding it        */
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()), m);
+
+    /* ---- boot 2, the boot under test: the SAME session, a report the
+     * caller owns fresh, and the cell in its way is an ORPHAN. The gate is
+     * the only face it meets (see the pose above).                        */
+    rfu0 = FFS_close_refusals;
+    closes = (unsigned)FFS_calls[FFS_OP_DIR_CLOSE];
+    opens = (unsigned)FFS_calls[FFS_OP_DIR_OPEN];
+    mut0 = (unsigned)(FFS_calls[FFS_OP_RENAME] + FFS_calls[FFS_OP_REMOVE]);
+    rc = r11_boot_keep(&cat, 0ull); /* the SAME session on the same session's
+     * report: [R1-5] REQUIRES both, so this is the documented resume (and
+     * boot 2's report therefore also carries boot 1's ending, which leg (b)
+     * below is about).                                                     */
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d fe=%d verdict=%d fmt=%u mount=%u res=%u hit=%u "
+                   "refus=%u->%u asks=%u->%u count=%u mut=%u",
+                   rc, R.first_error, (int)R.verdict,
+                   (unsigned)R.needs_format, (unsigned)R.mount_allowed,
+                   (unsigned)R.resumed, (unsigned)R.budget_hit, rfu0,
+                   FFS_close_refusals, closes,
+                   (unsigned)FFS_calls[FFS_OP_DIR_CLOSE],
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                   (unsigned)(FFS_calls[FFS_OP_RENAME] +
+                             FFS_calls[FFS_OP_REMOVE]) - mut0);
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals > rfu0,
+                             m); /* (a) the retry ASKED that close again -
+                                  * the cell is askable, not a verdict     */
+    TEST_ASSERT_TRUE_MESSAGE((unsigned)FFS_calls[FFS_OP_DIR_CLOSE] > closes,
+                             m); /* (a) and the driver really answered it   */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        opens, (unsigned)FFS_calls[FFS_OP_DIR_OPEN],
+        m); /* (a) THE WITNESS of the enumerate door: the resume stopped
+             * BEFORE opening the listing it came for, so a close the card
+             * has already refused cannot buy a second open behind it. The
+             * parent (and the r12raw/r12nofix arms) runs its census here,
+             * so this is what reddens them [R12-#1]                        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   (unsigned)(FFS_calls[FFS_OP_RENAME] +
+                                              FFS_calls[FFS_OP_REMOVE]) - mut0,
+                                   m); /* (a) and no mutation either: the
+                                        * pause is BEFORE the work, not just
+                                        * in front of its report            */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc,
+                                  m); /* (b) the SAME translation the
+                                       * mutation door has given since round
+                                       * 11, from the door that did not     */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format,
+                                   m); /* (b) no format is asked of the
+                                        * operator for one grumbled close    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed,
+                                   m); /* (b) fail-safe                     */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.resumed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.budget_hit, m);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SD_DENIED, R.first_error,
+        m); /* the card's refusal of THAT close stays the report's first
+             * news: a pause may fill an EMPTY report, never bury a fault
+             * [R11-#2] - and this is the parent's code too, so it is the
+             * pose's own witness, not the finding's                        */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE((int)VDOG_SALVAGE_VERDICT_STORAGE_FAULT,
+                                  (int)R.verdict,
+                                  m); /* (b) and the report does not call a
+                                       * waiting pass a sick card [R12-#1]  */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        1u, (unsigned)vdog_sd_dir_open_count(seg_sd()),
+        m); /* (c) the orphan is still there: askable, retired by nobody    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.clips_recovered, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.clips_quarantined, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.media_truncations, m);
+    TEST_ASSERT_NOT_NULL_MESSAGE(
+        ffs_find(part),
+        "the torn payload this pass came to act on moved or emptied behind a "
+        "refusal the card gave it [R12-#1]");
+
+    /* ---- (d) the card relents: the gate opens and the work lands. ------ */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (i = 0u; i < 24u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        rc = r11_boot_keep(&cat, 0ull);
+    }
+    (void)snprintf(m, sizeof(m), "rc=%d mount=%u fmt=%u rec=%u count=%u i=%u",
+                   rc, (unsigned)R.mount_allowed, (unsigned)R.needs_format,
+                   (unsigned)R.clips_recovered,
+                   (unsigned)vdog_sd_dir_open_count(seg_sd()), i);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  m); /* the pause was real: the next boot
+                                       * finishes the very same pass        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, R.clips_recovered,
+                                   m); /* real work, not a refused pass    */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   (unsigned)vdog_sd_dir_open_count(seg_sd()),
+                                   m); /* the driver's ledger is down        */
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(part),
+                             "the recovered clip's torn payload is gone");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_dir_mutate_violations, m);
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 1u;
+    FFS_close_refusals = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+}
+
+/* [R12-#2] MEDIUM. A report says ONE thing - in BOTH directions.
+ *
+ * THE GAP. Round 11 closed one direction: a FATAL verdict ENDS the pause it
+ * followed, so the finisher replaces the inherited pause marker and drops the
+ * two pause flags. The other direction was still open. The documented
+ * same-session resume hands the next call the SAME report (round 12's own
+ * measurement: [R1-5] refuses a resume that changes it), and the finisher's
+ * PAUSE branch touched nothing but its own three figures. So a report that an
+ * ending of THIS session had stamped VDOG_SALVAGE_VERDICT_STORAGE_FAULT with
+ * needs_format up went on saying exactly that while the API answered
+ * VDOG_ERR_SALVAGE_BUDGET - and a caller that reads the report, as the
+ * interface tells it to, is told to FORMAT a card whose pass is merely
+ * waiting for a grant. The COMPLETION branch below it was worse in kind: it
+ * clears the pause marker and ALLOWS THE MOUNT while leaving that advisory
+ * standing - and that is the one ending that writes the report out, so the
+ * claim about a card that just mounted became DURABLE bytes in
+ * recovery/report.json.
+ *
+ * THE RULE shipped for it: needs_format rides
+ * VDOG_SALVAGE_VERDICT_STORAGE_FAULT and NOTHING else. Every ending that
+ * recomputes the verdict recomputes the advisory with it, and a pause - which
+ * is not an ending at all - may carry neither. (The DEFER_FULL branch follows
+ * the same rule; no pose on the shipped paths reaches it with an inherited
+ * report, so its half is disclosed as the consistency mirror, the way round
+ * 11 disclosed its own.)
+ *
+ * POSE. One session, one report, three boots. The stamping ending is the
+ * shipped [R4-F3] rule doing its job: the torn .part candidate's OWN clip
+ * directory is armed sticky, so the pass's own census close is REFUSED and
+ * that pass ENDS on the card's answer - STORAGE_FAULT with the advice up. A
+ * refusal is not a fault of the binding, which is what makes the two legs
+ * below real: a measured control here is that a driver FAULT (-74) takes the
+ * sd session out of salvage altogether (VDOG_ERR_SALVAGE_NOT_READY), so a
+ * stamping ending that poisoned the card could never be followed by a resume.
+ * Then (2) the same session on the same report with a grant it cannot finish
+ * on: a PAUSE. And (3) the card relents, the grant is roomy: a COMPLETION.
+ *
+ * PINS. (2) needs_format DOWN, and the verdict is what THIS pass has actually
+ * done - computed here from the report's own counters, the ONE rule, never
+ * the stale ending's - while the card's refusal stays the report's first news
+ * (a pause may fill an EMPTY report, never bury a fault [R11-#2]). (3)
+ * VDOG_OK, the mount ALLOWED, needs_format DOWN, first_error still the card's
+ * own answer because [R13-1] clears only the pause marker - and the durable
+ * recovery/report.json this pass just wrote says "needs_format":0.
+ *
+ * TIER, MEASURED: DISCRIMINATOR. RED at 06b442f0 on (2)'s needs_format and
+ * verdict and on (3)'s needs_format and its written report; leg (1) and every
+ * figure of (2)/(3) the finding does not name (the inherited first_error
+ * included) are green there and are the pose's own preconditions. The arms
+ * r12fmt (the pause keeps the advisory) and r12done (the completion keeps it)
+ * redden them in turn. */
+void test_sal_r12_a_resumed_report_loses_the_stale_format_advice(void)
+{
+    static const uint32_t SZ[1] = { 220u };
+    vdog_catalog_t cat;
+    uint8_t pay[256];
+    char idx[256];
+    char cid[64];
+    char ldir[VDOG_SD_PATH_MAX + 80u];
+    char rp[FFS_PATH_MAX + 48u];
+    uint8_t buf[4096]; /* LOCAL on purpose: this TU already carries four
+                     * static 4 KiB read-backs, and a fifth overflowed
+                     * dram0_0_seg by 1,824 B in the embedded (compile-
+                     * and-link) test app. Measured.                   */
+    char m[320];
+    int earned;
+    unsigned i;
+    int rc;
+    int n;
+
+    pub_up_card(&cat);
+    sal_cid(cid, 5302u);
+    sal_frame_make(pay, SZ[0], 6u, 64u, 64u, 0u);
+    (void)sal_index_lines(idx, sizeof(idx), pay, SZ, 1u, 0u);
+    sal_seed_pair(cid, 54ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    (void)snprintf(ldir, sizeof(ldir), "%s%s", PUB_CLIPS_PREFIX, cid);
+    (void)snprintf(rp, sizeof(rp), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_DIR_REL, VDOG_SALVAGE_REPORT_NAME);
+    (void)strncpy(FFS_close_fail_dir, ldir, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* STICKY: this card will not take it down     */
+    FFS_close_refusals = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+
+    /* ---- (1) an ENDING stamps the report it owns: [R4-F3]'s own rule,
+     * green at the parent, and without it legs (2) and (3) prove nothing. */
+    rc = r6_boot_b(&cat, 0ull);
+    (void)snprintf(m, sizeof(m),
+                   "stamp rc=%d fe=%d verdict=%d fmt=%u mount=%u refus=%u",
+                   rc, R.first_error, (int)R.verdict,
+                   (unsigned)R.needs_format, (unsigned)R.mount_allowed,
+                   FFS_close_refusals);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_DENIED, rc, m);
+    TEST_ASSERT_TRUE_MESSAGE(FFS_close_refusals >= 1u,
+                             m); /* THAT close really was refused           */
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)VDOG_SALVAGE_VERDICT_STORAGE_FAULT,
+                                  (int)R.verdict, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.needs_format,
+                                   m); /* the advice IS up: the stale state
+                                        * the legs below must lose           */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_DENIED, R.first_error, m);
+
+    /* ---- (2) the SAME session on the SAME report, a grant it cannot
+     * finish on: a PAUSE may not carry an ending's advice.                */
+    rc = r11_boot_keep(&cat, 64ull);
+    earned = (R.clips_recovered != 0u || R.clips_quarantined != 0u ||
+              R.catalog_rebuilt != 0u || R.tombstones_replayed != 0u ||
+              R.media_truncations != 0u)
+        ? (int)VDOG_SALVAGE_VERDICT_RECOVERED
+        : ((R.candidates_total != 0u) ? (int)VDOG_SALVAGE_VERDICT_UNRECOVERABLE
+                                      : (int)VDOG_SALVAGE_VERDICT_CLEAN);
+    (void)snprintf(m, sizeof(m),
+                   "pause rc=%d fe=%d verdict=%d want=%d fmt=%u mount=%u "
+                   "res=%u hit=%u",
+                   rc, R.first_error, (int)R.verdict, earned,
+                   (unsigned)R.needs_format, (unsigned)R.mount_allowed,
+                   (unsigned)R.resumed, (unsigned)R.budget_hit);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.resumed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.budget_hit, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format,
+                                   m); /* [R12-#2] a pass that is merely
+                                        * waiting for a grant does not tell
+                                        * the operator to format the card    */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(earned, (int)R.verdict,
+                                  m); /* [R12-#2] and the report says what
+                                       * THIS pass has done, never the
+                                       * ending an earlier call left there  */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SD_DENIED, R.first_error,
+        m); /* the card's own answer stays the report's first news: a pause
+             * may fill an EMPTY report, never bury a fault [R11-#2]        */
+
+    /* ---- (3) the card relents and the grant is roomy: it COMPLETES, and
+     * the advice is gone out of the durable artifact too.                 */
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (i = 0u; i < 32u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        rc = r11_boot_keep(&cat, 0ull);
+    }
+    (void)snprintf(m, sizeof(m),
+                   "done rc=%d fe=%d verdict=%d fmt=%u mount=%u rec=%u i=%u",
+                   rc, R.first_error, (int)R.verdict,
+                   (unsigned)R.needs_format, (unsigned)R.mount_allowed,
+                   (unsigned)R.clips_recovered, i);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.mount_allowed,
+                                   m); /* the card is MOUNTABLE...          */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format,
+                                   m); /* ...so nothing may advise a format
+                                        * of it [R12-#2]                    */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE((int)VDOG_SALVAGE_VERDICT_CLEAN,
+                                  (int)R.verdict,
+                                  m); /* it did work, so it wrote its report */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, R.clips_recovered,
+                                   m); /* real work, not a refused pass     */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SD_DENIED, R.first_error,
+        m); /* [R13-1] a finish clears ONLY the pause marker: the fault an
+             * earlier phase met stays on the report                       */
+    n = ffs_read_back(rp, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE_MESSAGE(n > 0, "the completed pass wrote its report");
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr((char *)buf, "\"needs_format\":0"),
+                                 "the DURABLE report on the card must not "
+                                 "tell the operator to format a card the "
+                                 "pass just mounted [R12-#2]");
+
+
+    /* ---- (4)+(5) the OTHER resume the completion branch has to survive:
+     * a FATAL ending followed DIRECTLY by a completion, with no pause in
+     * between to clear anything. This is the leg that gives the completion
+     * branch its own teeth - with only the pause half shipped, (3) would
+     * pass for the wrong reason, because the pause had already cleared the
+     * advice. A fresh session and a fresh card (the fake resets on seeding),
+     * the same armed close, then the card relents on the very next boot.  */
+    pub_up_card(&cat);
+    sal_cid(cid, 5303u);
+    sal_seed_pair(cid, 55ull, 64u, 64u, pay, SZ[0], idx,
+                  (uint32_t)strlen(idx), 0u);
+    (void)snprintf(ldir, sizeof(ldir), "%s%s", PUB_CLIPS_PREFIX, cid);
+    (void)strncpy(FFS_close_fail_dir, ldir, FFS_PATH_MAX - 1u);
+    FFS_close_fail_dir[FFS_PATH_MAX - 1u] = '\0';
+    FFS_close_fail_once = 0u; /* sticky again: the ending is armed          */
+    FFS_close_refusals = 0u;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, 0ull);
+    (void)snprintf(m, sizeof(m), "stamp2 rc=%d fe=%d verdict=%d fmt=%u", rc,
+                   R.first_error, (int)R.verdict, (unsigned)R.needs_format);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_DENIED, rc, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.needs_format,
+                                   m); /* an ending stamped it: the state
+                                        * (5) must lose with nothing else
+                                        * able to clear it                  */
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)VDOG_SALVAGE_VERDICT_STORAGE_FAULT,
+                                  (int)R.verdict, m);
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_once = 1u;
+    rc = VDOG_ERR_SALVAGE_BUDGET;
+    for (i = 0u; i < 32u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        rc = r11_boot_keep(&cat, 0ull);
+    }
+    (void)snprintf(m, sizeof(m),
+                   "done2 rc=%d fe=%d verdict=%d fmt=%u mount=%u rec=%u i=%u",
+                   rc, R.first_error, (int)R.verdict,
+                   (unsigned)R.needs_format, (unsigned)R.mount_allowed,
+                   (unsigned)R.clips_recovered, i);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, R.clips_recovered, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.needs_format,
+                                   m); /* [R12-#2] fatal to completion, no
+                                        * pause in between: the ONE rule
+                                        * still says a mounted card is not a
+                                        * card to format                     */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SD_DENIED, R.first_error,
+        m); /* and the fault it met stays named [R13-1]                    */
+    n = ffs_read_back(rp, buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE_MESSAGE(n > 0, "the completing pass wrote its report");
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr((char *)buf, "\"needs_format\":0"),
+                                 "a fatal stamp may never ride a completing "
+                                 "pass into the durable report [R12-#2]");
+
+    FFS_close_fail_dir[0] = '\0';
+    FFS_close_fail_dir2[0] = '\0';
+    FFS_close_fail_once = 1u;
+    FFS_close_refusals = 0u;
+    FFS_dir_mutate_violations = 0u;
+    vdog_salvage_init(&sal);
+}
+
+/* [R12-#3] MEDIUM. A rebuild that FAULTED names the card, not the wrapper.
+ *
+ * THE GAP. When the ground-truth rebuild comes back with anything that is
+ * neither VDOG_OK nor a grant stop, the machine discards the replacement
+ * ledger, keeps the OLD journal authoritative, records the card's answer as
+ * the report's first_error and wraps the pass as VDOG_ERR_SALVAGE_JOURNAL
+ * ([B2-3], shipped since round 1). "Kept" was written as "fill if EMPTY" -
+ * and the documented same-session resume means the report this call fills
+ * may already be speaking: an earlier boot of THIS pass stopped on its
+ * grant, and the pause branch of the finisher recorded that as
+ * first_error == VDOG_ERR_SALVAGE_BUDGET. Filling only an empty one there
+ * swallowed the card's answer COMPLETELY: the API said "journal trouble",
+ * the report named no fault at all, and the one figure that tells the
+ * operator whether the MEDIA is sick - a -74 from the driver, not a verdict
+ * this module derived - never reached them. Round 11 ruled exactly this for
+ * the pass finisher's own fatal branch: a report may not END a run saying
+ * "waiting for a grant"; the pause marker is the only thing later news may
+ * replace, and a fault an earlier phase recorded stays primary. The
+ * rebuild's returns had not been brought under that rule.
+ *
+ * POSE. Round 11's priced rebuild card (a damaged journal plus three
+ * recoverable clips), on ONE session and ONE report. (1) a grant so small
+ * the pass stops in its first census: that is what makes (2) honest - the
+ * replacement ledger has not been built yet, so the rebuild below is the
+ * resume's own work, not a phase an earlier boot discharged. (2) the same
+ * session, room to run, and a card that will not write the replacement
+ * ledger AT ALL: every write of catalog.jsonl.tmp comes back VDOG_ERR_SD_IO
+ * (the fake's [R6] fail-every-matching-call face), so the rebuild fails on
+ * its first flush however large the grant is.
+ *
+ * PINS. (2) still answers the wrapper VDOG_ERR_SALVAGE_JOURNAL - that half
+ * is a lock, green at the parent - and now REPORTS the card's own -74 where
+ * the parent reports the pause marker it inherited; the verdict is the
+ * storage fault, the mount stays refused, the advisory stays UP (a fatal
+ * ending keeps its advice: round 11's half of the same one rule), nothing
+ * was swapped in - the journal the card holds carries NO clip row, which is
+ * the measured witness here (the shipped torn-tail heal had already emptied
+ * this pose's damaged ledger before the pass ran, so "the old bytes survive"
+ * is not this card's state: that claim stays pinned where it always was, by
+ * test_sal_r2_old_survives_until_rebuild_commit).
+ *
+ * CONTROL, DISCLOSED GREEN AT THE PARENT: (3) a FRESH boot's never-paused
+ * report names the same -74 - the rule is "empty or pause marker may be
+ * filled", not "resume only", and this leg is what keeps the fix from being
+ * a special case for resumed reports.
+ *
+ * TIER, MEASURED: DISCRIMINATOR. RED at 06b442f0 on (2)'s first_error. The
+ * arm r12wrap (that fill goes back to empty-only) reddens it at this head. */
+void test_sal_r12_a_faulted_rebuild_names_the_card_not_the_wrapper(void)
+{
+    vdog_catalog_t cat;
+    char from[FFS_PATH_MAX + 48u];
+    char jp[FFS_PATH_MAX + 48u];
+    char m[320];
+    uint64_t price;
+    const char *body;
+    int rc;
+
+    price = r11_price_card(&cat); /* prices it AND leaves the card freshly
+                                   * seeded with the session initialized */
+    (void)snprintf(from, sizeof(from), "%scatalog.jsonl.tmp",
+                   PUB_ROOT_PREFIX);
+    (void)snprintf(jp, sizeof(jp), "%scatalog.jsonl", PUB_ROOT_PREFIX);
+    (void)snprintf(m, sizeof(m), "[diag] price=%lu", (unsigned long)price);
+    TEST_ASSERT_TRUE_MESSAGE(price > 64ull, m);
+
+    /* ---- (1) a grant that stops the pass in its first census: the report
+     * says PAUSE, and the replacement ledger has not been started. This is
+     * the finding's precondition, not its claim.                          */
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r11_boot_keep(&cat, 64ull);
+    (void)snprintf(m, sizeof(m), "boot1 rc=%d fe=%d res=%u hit=%u rb=%u", rc,
+                   R.first_error, (unsigned)R.resumed,
+                   (unsigned)R.budget_hit, (unsigned)R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, rc, m);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, R.first_error, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.resumed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.catalog_rebuilt, m);
+
+    /* ---- (2) room to run, and a card that will not write the replacement
+     * ledger at all.                                                       */
+    ffs_path_arm(from, -1, NULL);
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP]  */
+    FFS_fail_at_path[FFS_OP_WRITE] = FFS_PATH_FAIL_ALL;
+#endif
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    rc = r11_boot_keep(&cat, price * 8ull);
+    (void)snprintf(m, sizeof(m),
+                   "rc=%d fe=%d verdict=%d fmt=%u mount=%u rb=%u", rc,
+                   R.first_error, (int)R.verdict, (unsigned)R.needs_format,
+                   (unsigned)R.mount_allowed, (unsigned)R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SALVAGE_JOURNAL, rc,
+        m); /* the wrapper: unchanged, and exactly why the report has to
+             * carry the fault - the API answer names a subsystem, not the
+             * card [B2-3]                                                  */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_SD_IO, R.first_error,
+        m); /* [R12-#3] the card's own answer: the parent still names the
+             * pause this report inherited, i.e. NO fault at all          */
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_ERR_SALVAGE_BUDGET, R.first_error,
+                                  m); /* same fact, as it must never be again */
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)VDOG_SALVAGE_VERDICT_STORAGE_FAULT,
+                                  (int)R.verdict, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)R.needs_format,
+                                   m); /* a fatal ENDING keeps its advice:
+                                        * round 11's half of the same rule  */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.mount_allowed, m);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.catalog_rebuilt,
+                                   m); /* nothing was swapped in            */
+    body = r11_body_at(jp);
+    (void)snprintf(m, sizeof(m), "journal=[%s] rb=%u", body,
+                   (unsigned)R.catalog_rebuilt);
+    TEST_ASSERT_TRUE_MESSAGE(body[0] != '{',
+                             m); /* the replacement ledger NEVER landed: what
+                                  * the card holds as its journal is not a
+                                  * clip row. (Measured: the shipped torn-tail
+                                  * heal had already emptied the damaged
+                                  * "nope nope" ledger before this pass, so
+                                  * the witness is "no swap", not "the old
+                                  * bytes" - [B2-3] is pinned byte-exact by
+                                  * test_sal_r2_old_survives_until_rebuild_
+                                  * commit; this pin only says the failed
+                                  * replacement stayed out.)                */
+
+    /* ---- (3) CONTROL (disclosed GREEN at the parent): a FRESH boot's
+     * never-paused report names the card too - the rule is "empty or pause
+     * marker", not "this call is a resume".                                */
+    r11_seed_chain(&cat);
+    r11_seed_rebuild_card();
+    ffs_path_arm(from, -1, NULL); /* re-armed: seeding goes through the fake's
+                                   * reset, which blanks the ruler [diag]   */
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP]  */
+    FFS_fail_at_path[FFS_OP_WRITE] = FFS_PATH_FAIL_ALL;
+#endif
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    vdog_salvage_init(&sal);
+    memset(&R, 0, sizeof(R));
+    rc = r6_boot_b(&cat, price * 8ull);
+    (void)snprintf(m, sizeof(m),
+                   "fresh rc=%d fe=%d verdict=%d mount=%u rb=%u", rc,
+                   R.first_error, (int)R.verdict, (unsigned)R.mount_allowed,
+                   (unsigned)R.catalog_rebuilt);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SALVAGE_JOURNAL, rc, m);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SD_IO, R.first_error,
+                                  m); /* the same fact with nothing inherited
+                                       * - shipped behaviour, pinned        */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)R.catalog_rebuilt, m);
+
+    FFS_fail_rc[FFS_OP_WRITE] = 0;
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP]  */
+    FFS_fail_at_path[FFS_OP_WRITE] = -1;
+#endif
+    ffs_path_arm(NULL, -1, NULL);
+    vdog_salvage_init(&sal);
+}
