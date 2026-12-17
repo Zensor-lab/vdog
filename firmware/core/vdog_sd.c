@@ -258,6 +258,9 @@ static void teardown_resources(vdog_sd_t *sd)
     sd->cap.free_bytes = 0u;
     sd->cap.allocated_bytes = 0u;
     sd->cap.usable_bytes = 0u;
+    /* [1.8] an unmounted handle reports NO geometry either: a stale unit
+     * would let a later reader round a demand to a card it no longer has. */
+    sd->cap.bytes_per_cluster = 0u;
 }
 
 /* Driver said the session is dead: tear everything down (including the
@@ -396,9 +399,17 @@ static int is_exfat_vbr(const uint8_t *sec)
  * partition (0/0 for a superfloppy, where the whole card is the extent),
  * so a BPB claiming more sectors than the partition or the card actually
  * has is CORRUPT, not mountable. */
+/* Stage 1.8 [Q4]: `out_bytes_per_cluster` (may be NULL) receives the
+ * volume's ALLOCATION UNIT the moment the BPB has been ACCEPTED below —
+ * sectors-per-cluster times the 512-byte sector this function already
+ * enforces. Every path that does not return VDOG_OK leaves it at zero, so a
+ * refused classification can never leave a geometry behind for a later reader
+ * to trust. The value is a pure function of an already-validated field (a
+ * power of two in 1..128 times 512), so no NEW verdict lives here. */
 static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
                         uint32_t base_lba, uint32_t part_len,
-                        uint64_t total_sectors, int is_partition)
+                        uint64_t total_sectors, int is_partition,
+                        uint32_t *out_bytes_per_cluster)
 {
     uint32_t byts_per_sec, sec_per_clus, rsvd, num_fats, root_ent;
     uint32_t fatsz16, fatsz32, tot16, tot32, hidd, fat_sz, tot_sec;
@@ -407,6 +418,9 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
     uint64_t used, clusters, vol_first, vol_last;
 
     *detail = VDOG_SD_FS_NONE;
+    if (out_bytes_per_cluster != NULL) {
+        *out_bytes_per_cluster = 0u; /* refused: no geometry survives [1.8] */
+    }
     if (!has_sig55(sec)) {
         return VDOG_ERR_SD_CORRUPT;
     }
@@ -564,6 +578,13 @@ static int classify_bpb(const uint8_t *sec, vdog_sd_fs_detail_t *detail,
         }
     }
     *detail = VDOG_SD_FS_FAT32;
+    /* Accepted: the allocation unit is now a PROVEN fact (512 *
+     * sec_per_clus, and sec_per_clus is a power of two in 1..128 by the
+     * check above), so the caller may use it as the rounding unit for its
+     * own capacity arithmetic [1.8 Q4]. */
+    if (out_bytes_per_cluster != NULL) {
+        *out_bytes_per_cluster = (uint32_t)sec_per_clus * 512u;
+    }
     return VDOG_OK;
 }
 
@@ -595,7 +616,8 @@ static int classify_read(vdog_sd_t *sd, uint64_t lba, uint8_t *sector)
 
 static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
                          vdog_sd_fs_detail_t *detail,
-                         uint64_t *vol_base_out)
+                         uint64_t *vol_base_out,
+                         uint32_t *bytes_per_cluster_out)
 {
     uint8_t sector[512];
     const uint8_t *table;
@@ -605,6 +627,9 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
 
     *detail = VDOG_SD_FS_NONE;
     *vol_base_out = 0ull;
+    if (bytes_per_cluster_out != NULL) {
+        *bytes_per_cluster_out = 0u; /* nothing is proven until accepted    */
+    }
     memset(sector, 0, sizeof(sector));
     if (sd->cfg.drv->read_blocks == NULL) {
         return VDOG_ERR_DRIVER;
@@ -680,7 +705,8 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
             if (rc != VDOG_SD_DRV_OK) {
                 return VDOG_ERR_SD_IO;
             }
-            rc = classify_bpb(vbr, detail, lba, len, total_sectors, 1);
+            rc = classify_bpb(vbr, detail, lba, len, total_sectors, 1,
+                              bytes_per_cluster_out);
             if (rc == VDOG_OK) {
                 /* ff.c find_volume sets volbase to the PARTITION START it
                  * scanned (whatever HiddSec claims): that is the value
@@ -698,7 +724,8 @@ static int classify_card(vdog_sd_t *sd, uint64_t total_sectors,
     }
     /* Superfloppy: BPB (or exFAT VBR) directly at LBA 0; the whole card
      * is the extent the BPB must fit inside. */
-    rc = classify_bpb(sector, detail, 0u, 0u, total_sectors, 0);
+    rc = classify_bpb(sector, detail, 0u, 0u, total_sectors, 0,
+                      bytes_per_cluster_out);
     if (rc == VDOG_OK) {
         *vol_base_out = 0ull; /* FatFs lands on the same LBA 0 it checked */
     }
@@ -1099,6 +1126,7 @@ int vdog_sd_mount(vdog_sd_t *sd)
     vdog_sd_fs_info_t info;
     vdog_sd_fs_detail_t detail = VDOG_SD_FS_NONE;
     vdog_sd_file_id_t qfid = 0u;
+    uint32_t bpc = 0u; /* allocation unit proven by the accepted BPB [1.8]  */
     int crc;
     uint64_t t0 = 0u;
     uint64_t t1 = 0u;
@@ -1157,7 +1185,7 @@ int vdog_sd_mount(vdog_sd_t *sd)
 
     /* 2. MBR/BPB classification from RAW reads — zero writes/opens/mounts
      *    on refusal (the host suite counts every call). */
-    crc = classify_card(sd, card.total_sectors, &detail, &sd->vol_base);
+    crc = classify_card(sd, card.total_sectors, &detail, &sd->vol_base, &bpc);
     if (crc != VDOG_OK) {
         sd->fs_detail = detail;
         if (crc == VDOG_ERR_SD_UNSUPPORTED) {
@@ -1234,6 +1262,11 @@ int vdog_sd_mount(vdog_sd_t *sd)
     sd->cap.free_bytes = info.free_bytes;
     sd->cap.allocated_bytes = info.total_bytes - info.free_bytes;
     sd->cap.usable_bytes = vdog_sd_usable_pool_bytes(info.total_bytes);
+    /* [1.8 Q4] The allocation unit is the BPB's, proven during the
+     * classification that landed us here (bpc is zero on every refused
+     * classification, and this line is only reachable past it). Geometry
+     * from the boot record, never from a volume re-read.                  */
+    sd->cap.bytes_per_cluster = bpc;
     sd->cap.valid = 1u;
 
     /* 5. Bounded read-write qualification on the scratch file. The
@@ -2297,6 +2330,54 @@ int vdog_sd_capacity(const vdog_sd_t *sd, vdog_sd_capacity_t *out)
     return sd->cap.valid != 0u;
 }
 
+/* Stage 1.8 [H5]: the ONLY way a volume figure changes in this project —
+ * ask the driver, believe what it answers, update nothing it did not answer.
+ * The three refusal rows make zero driver calls; a legal-but-impossible
+ * answer makes exactly one and updates nothing (see the header table). */
+int vdog_sd_capacity_refresh(vdog_sd_t *sd)
+{
+    vdog_sd_fs_info_t info;
+    int rc;
+
+    if (sd == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (sd->state != VDOG_SD_QUALIFIED) {
+        sd->stats.refused_prequal += 1u;
+        return VDOG_ERR_SD_NOT_QUALIFIED;
+    }
+    if (sd->cfg.drv->fs_capacity == NULL) {
+        /* Pre-1.8 driver: the core never invents a volume figure. */
+        return VDOG_ERR_SD_NO_ENTRY;
+    }
+    memset(&info, 0, sizeof(info));
+    rc = sd->cfg.drv->fs_capacity(sd->cfg.drv->ctx, &info);
+    if (rc != VDOG_SD_DRV_OK) {
+        sd->last_error = (uint8_t)rc;
+        if (driver_failure_is_fatal(rc)) {
+            return fail_session(sd, rc);
+        }
+        return bounded_drv_err(sd, rc);
+    }
+    /* The same sanity bar qualification applies (step 4 of vdog_sd_mount):
+     * an impossible pair is a capacity lie, refused with the snapshot
+     * EXACTLY as it was — a pruner must never evict against a lie. */
+    if (info.total_bytes == 0u || info.free_bytes > info.total_bytes) {
+        /* Core-computed refusal (like the classification refusals): it
+         * reports no driver verdict, so last_error keeps its meaning.    */
+        return VDOG_ERR_SD_CAPACITY;
+    }
+    sd->cap.total_bytes = info.total_bytes;
+    sd->cap.free_bytes = info.free_bytes;
+    sd->cap.allocated_bytes = info.total_bytes - info.free_bytes;
+    sd->cap.usable_bytes = vdog_sd_usable_pool_bytes(info.total_bytes);
+    /* bytes_per_cluster deliberately UNTOUCHED: geometry is established
+     * from the boot record at qualification, and a free-space change is not
+     * a format change. */
+    sd->cap.valid = 1u;
+    return VDOG_OK;
+}
+
 int vdog_sd_stats(const vdog_sd_t *sd, vdog_sd_stats_t *out)
 {
     if (sd == NULL || out == NULL) {
@@ -2700,10 +2781,14 @@ int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)
         return VDOG_ERR_SD_NO_ENTRY;
     }
     did = sd->dirs[d->slot].did;
-    /* The slot ALWAYS frees — no dir leak even when the driver grumbles.  */
-    sd->dirs[d->slot].used = 0u;
-    sd->dirs[d->slot].gen += 1u;
-    sd->dirs[d->slot].path[0] = '\0';
+    /* [R3-F4] The driver ANSWERS FIRST, and the ledger only follows a YES.
+     * Freeing the slot BEFORE asking made every refused close permanent: the
+     * handle stayed live in the driver, this module's own count said zero, so
+     * no door could ever put the listing down again - and the live-ancestor
+     * rule then refused every remove under that directory for the rest of the
+     * mount. Keeping the slot AND its generation on refusal is what makes
+     * "close it again" an instruction with an effect; the pool being bounded
+     * is honest, because the handle really is still open.                   */
     drc = sd->cfg.drv->dir_close(sd->cfg.drv->ctx, did);
     if (drc != VDOG_SD_DRV_OK) {
         sd->last_error = (uint8_t)drc;
@@ -2712,7 +2797,47 @@ int vdog_sd_dir_close(vdog_sd_t *sd, const vdog_sd_dir_t *d)
         }
         return bounded_drv_err(sd, drc);
     }
+    sd->dirs[d->slot].used = 0u;
+    sd->dirs[d->slot].gen += 1u;
+    sd->dirs[d->slot].path[0] = '\0';
     return VDOG_OK;
+}
+
+/* [R5-#4] ONE question every holder of a directory handle must ask before it
+ * decides what a refused close MEANS, so that the core, the IDF adapter, the
+ * salvage pass and the pruner all answer it the same way:
+ *
+ *   VDOG_OK                 the listing is down: clear the claim;
+ *   retryable (this says 1) the card kept the listing OPEN, so the ledger
+ *                           slot, its generation and the CALLER'S claim all
+ *                           stay: "put this down" is an instruction with an
+ *                           effect only while the same handle can be handed
+ *                           back and asked again [R3-F4][R4-F3];
+ *   anything else (0)       the close is NOT retryable. Either the handle was
+ *                           never ours to close (validate_dir refused a
+ *                           forged, already-freed or earlier-session handle
+ *                           before any driver call) or the session that owned
+ *                           it has been torn down - every fatal driver verdict
+ *                           runs teardown_resources(), which invalidates every
+ *                           ledger slot. A claim kept past that point names a
+ *                           handle no call can ever close, and after a remount
+ *                           it is a stale name for a slot that may belong to
+ *                           somebody else, so the holder must FORGET it and let
+ *                           the next mount enumerate fresh.
+ *
+ * The test is the session's STATE, not the number: a bounded refusal leaves
+ * the card QUALIFIED and every fatal face takes that away, which is exactly
+ * when the ledger stops existing. */
+int vdog_sd_close_is_retryable(const vdog_sd_t *sd, int rc)
+{
+    if (rc == VDOG_OK || sd == NULL) {
+        return 0; /* released, or nobody to ask                              */
+    }
+    if (rc == VDOG_ERR_SD_HANDLE || rc == VDOG_ERR_INVALID_ARG ||
+        rc == VDOG_ERR_SD_NO_ENTRY) {
+        return 0; /* never ours to close, or no session to close it in       */
+    }
+    return (vdog_sd_state(sd) == VDOG_SD_QUALIFIED) ? 1 : 0;
 }
 
 int vdog_sd_stat(vdog_sd_t *sd, const char *path, vdog_sd_stat_t *out)

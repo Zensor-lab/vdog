@@ -47,6 +47,10 @@
 # exactly the same reasons — no boot hook references it yet (integration
 # is a later stage), so the release image extracts zero of its bytes, and
 # a NEW component would perturb the baseline link order.
+# Package 1.8: the storage-policy authority (core/vdog_pruner.c) registers
+# HERE for exactly the same reasons — no boot hook or route references it
+# yet, so the release image extracts zero of its bytes, and a NEW component
+# would perturb the baseline link order.
 idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd_led.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_segment.c"
@@ -54,6 +58,7 @@ idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_finalizer.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_catalog.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_salvage.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_pruner.c"
                             "vdog_sd_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
                        REQUIRES vdog_core vdog_board fatfs sdmmc

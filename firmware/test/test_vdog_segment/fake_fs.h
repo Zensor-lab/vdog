@@ -132,7 +132,39 @@ extern unsigned FFS_open_file_violations; /* rename/remove-of-open hits */
 /* [S1.7] Stage 1.7 salvage contract latches (all reset by FFS_reset). */
 extern unsigned FFS_media_opens; /* opens of video.mjpg or frames.jsonl     */
 /* [R5-6/R5-7] path-scoped fail + census hooks (host test face). */
+/* [R2-F4] Stop the next vdog_sd_stat from THE ARMED PASS'S thread inside the
+ * driver until the test lets it go (see fake_fs.c): the ONE way to ask a
+ * door while a pass provably holds the pruner's latch. Arm, spin on
+ * FFS_stat_gate_hit, probe, then clear arm. The test MUST set
+ * FFS_stat_gate_is_target to answer nonzero only on the armed pass's own
+ * thread - the probing thread is never a target, or its own stat would
+ * consume the park and spin forever with no other thread able to open it. */
+extern volatile unsigned FFS_stat_gate_arm;
+extern volatile unsigned FFS_stat_gate_hit;
+extern unsigned (*FFS_stat_gate_is_target)(void);
+/* [R4-F7] WHICH stat may take the park: when non-NULL only a stat of a path
+ * containing these bytes does, so a case that means to freeze the pass at T2's
+ * destination stat is not frozen at T0's first stat. NULL = [R2-F4] as-is.  */
+extern const char *FFS_stat_gate_substr;
+/* [R5-#6] WHICH of the matching stats takes the park. T0's proof, T1's guard
+ * and T2's deletion intent all stat the SAME name (<root>tombstones/<clip>.
+ * json: the first two ask whether an intent stands over the clip, the writer
+ * asks whether it may create one), so a substring alone cannot tell the three
+ * apart and a case that says "the pass is provably inside T2" would be frozen
+ * at T0. Set this to N and the first N matching stats of the armed pass run
+ * FREE; the (N+1)th takes the park. 0 = [R4-F7] as shipped. The counter is
+ * the case's own to clear (FFS_stat_gate_seen = 0 before arming), because a
+ * hidden counter surviving from the previous case is how a park lands in the
+ * wrong phase. */
+extern volatile unsigned FFS_stat_gate_skip;
+extern volatile unsigned FFS_stat_gate_seen;
+
 extern const char *FFS_fail_path;
+/* Ordinal of the matching call an armed op refuses; -1 (what ffs_path_arm
+ * leaves) is off. [S1.8 R6] FFS_PATH_FAIL_ALL instead refuses EVERY matching
+ * call: a card that will not perform an op on a path at all, as opposed to
+ * one that grumbled on its Nth. Host-only, like the rest of the ruler.    */
+#define FFS_PATH_FAIL_ALL (-2)
 extern int FFS_fail_at_path[FFS_OP_COUNT];
 extern const char *FFS_count_path;
 extern unsigned FFS_count_hits[FFS_OP_COUNT];
@@ -173,6 +205,28 @@ extern unsigned FFS_dir_tail_bad;
  * NAME (last path component) is this string yields the filtered tail
  * (NULL = the first listing to finish).                                  */
 extern const char *FFS_dir_tail_bad_dir;
+/* [R4-F3] refuse f_dir_close for ONE named directory (see fake_fs.c): the
+ * slot, its generation and its read position all stay, exactly as the pinned
+ * IDF 6.1 f_closedir() leaves a DIR it refused. FFS_close_fail_once = 0 keeps
+ * refusing, which is how a case poses a card that will not take the listing
+ * down at all. Both belong to the arming case.                            */
+extern char FFS_close_fail_dir[];
+/* [S1.8 R7-#5] THE SECOND REFUSED DIRECTORY. One slot could pose "the card
+ * will not take THIS listing down"; a registration contract about TWO handles
+ * with INDEPENDENT close outcomes - each one's retry record surviving the
+ * other's - needs two directories refusing at once, and a single path can
+ * only ever arm one of them. Same exact-path strcmp semantics, same _once
+ * discipline, cleared by ffs_reset() with its sibling.                     */
+extern char FFS_close_fail_dir2[];
+/* How many times EACH armed directory was asked to close and said no. A
+ * case that poses two independent refused enumerations has to be able to
+ * show that BOTH refusals really happened, and one shared counter cannot
+ * tell them apart. Cleared by ffs_reset() with their directories.          */
+extern unsigned FFS_close_refusals_a;
+extern unsigned FFS_close_refusals_b;
+extern uint8_t FFS_close_fail_once;
+extern unsigned FFS_close_refusals;
+extern unsigned FFS_close_calls_on_fail;
 
 /* [S1.7 R20-2] THE EXACT-PATH POST-SWAP WATCH.
  *
@@ -248,6 +302,35 @@ int ffs_read_back(const char *path, uint8_t *out, uint32_t cap); /* size or -1 *
  * was mis-counted and the bytes read ran past the inline array.
  * Returns the bytes read (0 for an absent file), -1 if it exceeds cap. */
 int ffs_read_via_driver(const char *path, uint8_t *out, uint32_t cap);
+
+/* ---- Stage 1.8 [H5]: the OPTIONAL volume re-read (fs_capacity) ----------
+ * All OFF by default, so the static figures f_fs_mount reports are what
+ * every existing case sees. With FFS_capacity_model the fake answers
+ * fs_capacity with total - (FFS_base_used_bytes + one allocation per live
+ * node at the card's 4,096-byte cluster); FFS_capacity_lie makes it claim
+ * free > total; FFS_capacity_fail makes the driver itself refuse with the
+ * posed vdog_sd_drv_t; FFS_capacity_total overrides the volume size while
+ * the model is on; FFS_capacity_calls counts every answer. */
+extern uint8_t FFS_capacity_model;
+extern uint8_t FFS_capacity_lie;
+/* Stage 1.8 [H2]: freeze the volume's ANSWER, not the tree. With this on,
+ * f_fs_capacity replays the pair it reported on its last accepted call, so a
+ * case can pose "the card removed my files and reports nothing freed" while
+ * the files really are gone (a delete the pruner must not credit itself).   */
+extern uint8_t FFS_capacity_frozen;
+extern uint8_t FFS_capacity_fail_after_remove; /* [R1-F3] the next SUCCESSFUL
+                                                 * remove makes the driver
+                                                 * refuse the credit read that
+                                                 * follows the delete         */
+extern int FFS_capacity_fail;
+extern uint64_t FFS_capacity_total;
+extern uint64_t FFS_base_used_bytes;
+extern uint32_t FFS_sec_per_clus; /* BPB sectors/cluster the next
+                                   * ffs_scenario_fat32() writes
+                                   * (0 => 8, what every case
+                                   * that exists today uses)   */
+extern unsigned FFS_capacity_calls;
+void ffs_set_capacity(uint64_t total_bytes, uint64_t free_bytes);
 unsigned ffs_node_count(void);              /* every surviving node     */
 unsigned ffs_call_count(ffs_op_t op);
 /* Pin an EXISTING node against [M6] recycling (the soak's static tree:
