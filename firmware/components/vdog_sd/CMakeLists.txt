@@ -59,6 +59,7 @@ idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_catalog.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_salvage.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_pruner.c"
+            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_prune_old.c"
                             "vdog_sd_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
                        REQUIRES vdog_core vdog_board fatfs sdmmc
