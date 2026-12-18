@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "vdog_pruner.h"
+#include "vdog_prune_old.h"
 #include "vdog_sd.h"
 
 extern "C" int vdog_pruner_cpp_smoke(void);
@@ -70,6 +71,36 @@ extern "C" int vdog_pruner_cpp_smoke(void)
      * but not answerable right now". */
     if (vdog_pruner_headroom_cb(nullptr) != VDOG_ERR_INVALID_ARG) {
         return 10;
+    }
+    /* Stage 1.8B: the compaction surface is visible to C++ with the same
+     * frozen names and tunables, and its three doors answer the argument
+     * gate with no card and no latch taken (docs/plans/1.8b-assignment.md
+     * §4.1: the published surface is the whole contract). */
+    if (std::strcmp(VDOG_PRUNE_OLD_JOURNAL_NAME, "catalog.jsonl") != 0 ||
+        std::strcmp(VDOG_PRUNE_OLD_SWAP_NAME, "catalog.jsonl.old") != 0 ||
+        std::strcmp(VDOG_PRUNE_OLD_SCRATCH_NAME,
+                    "catalog.jsonl.swap.tmp") != 0 ||
+        std::strcmp(VDOG_PRUNE_OLD_INTENT_NAME,
+                    "catalog.jsonl.old.intent") != 0) {
+        return 11;
+    }
+    if (VDOG_PRUNE_OLD_SETTLE_OPS != 12u ||
+        VDOG_PRUNE_OLD_STACK_MAX != 2048u ||
+        VDOG_PRUNE_OLD_INTENT_MAX != 256u ||
+        VDOG_PRUNE_OLD_MIN_DEAD_ROWS != 64u ||
+        VDOG_PRUNE_OLD_WASTE_DIVISOR != 8u ||
+        VDOG_PRUNE_OLD_MIN_DEAD_BYTES != 4096u ||
+        VDOG_PRUNE_OLD_LINES_PER_CALL != 32u) {
+        return 12;
+    }
+    if (vdog_pruner_compact(nullptr, nullptr) != VDOG_ERR_INVALID_ARG ||
+        vdog_pruner_compact_settle(nullptr, nullptr) !=
+            VDOG_ERR_INVALID_ARG) {
+        return 13;
+    }
+    if (vdog_pruner_rotation_state(nullptr, nullptr, nullptr) !=
+        VDOG_ERR_INVALID_ARG) {
+        return 14;
     }
     return 0;
 }

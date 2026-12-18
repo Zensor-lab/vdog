@@ -945,6 +945,35 @@ void test_pru_unpin_releases_the_receipt_not_the_cards_latest_word(void);
 void test_pru_a_damaged_record_can_still_give_its_name_back(void);
 void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void);
 void test_pru_a_hostile_listing_pays_for_what_the_card_examined(void);
+/* The WP-1 battery is HOST-ONLY for the same reason the 95 instance-driving
+ * test_pru_* rows above it are: each pose drives a `static vdog_pruner_t` of
+ * its own against the fake card, and under ESP_PLATFORM the pruner pool is
+ * the null pointer (Round 8's [M6]). The embedded environment here is a
+ * COMPILE-AND-LINK qualification whose app_main() never runs, so registering
+ * cases that could only dereference null there would be a trap, not a gate. */
+#ifndef ESP_PLATFORM
+void test_po_a_bad_argument_is_answered_before_the_card_is_asked(
+    void);
+void test_po_every_gate_refusal_costs_zero_driver_ops_and_creates_no_file(void);
+void test_po_init_refuses_a_line_cap_it_cannot_honour(void);
+void test_po_a_quiet_card_is_not_reported_as_a_residue(void);
+void test_po_an_orphan_scratch_goes_when_the_journal_stands(void);
+void test_po_residue_without_the_token_touches_nothing(void);
+void test_po_a_token_that_does_not_seal_its_own_bytes_licenses_nothing(void);
+void test_po_the_token_that_describes_both_files_clears_both(void);
+void test_po_a_token_that_disagrees_with_either_file_removes_nothing(void);
+void test_po_the_journal_is_promoted_only_from_a_file_the_token_describes(void);
+void test_po_the_settle_is_metadata_only_and_bounded(void);
+void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
+    void);
+void test_po_the_act_drops_every_dead_row_and_rewrites_the_journal(void);
+void test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation(
+    void);
+void test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves(void);
+void test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes(
+    void);
+void test_po_the_instance_and_the_report_fit_the_frozen_budgets(void);
+#endif /* !ESP_PLATFORM */
 void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -1062,6 +1091,23 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing) \
     X(test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept) \
     X(test_pru_a_hostile_listing_pays_for_what_the_card_examined) \
+    X(test_po_a_bad_argument_is_answered_before_the_card_is_asked) \
+    X(test_po_every_gate_refusal_costs_zero_driver_ops_and_creates_no_file) \
+    X(test_po_init_refuses_a_line_cap_it_cannot_honour) \
+    X(test_po_a_quiet_card_is_not_reported_as_a_residue) \
+    X(test_po_an_orphan_scratch_goes_when_the_journal_stands) \
+    X(test_po_residue_without_the_token_touches_nothing) \
+    X(test_po_a_token_that_does_not_seal_its_own_bytes_licenses_nothing) \
+    X(test_po_the_token_that_describes_both_files_clears_both) \
+    X(test_po_a_token_that_disagrees_with_either_file_removes_nothing) \
+    X(test_po_the_journal_is_promoted_only_from_a_file_the_token_describes) \
+    X(test_po_the_settle_is_metadata_only_and_bounded) \
+    X(test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers) \
+    X(test_po_the_act_drops_every_dead_row_and_rewrites_the_journal) \
+    X(test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation) \
+    X(test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves) \
+    X(test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes) \
+    X(test_po_the_instance_and_the_report_fit_the_frozen_budgets) \
     SEG_HOST_PRUNER_TAIL(X)
 #define SEG_HOST_PRUNER_TAIL(X)
 #endif /* ESP_PLATFORM */

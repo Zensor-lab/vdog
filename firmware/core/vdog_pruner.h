@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include "vdog_catalog.h"
+#include "vdog_prune_old.h"
 #include "vdog_sd.h"
 
 #ifdef __cplusplus
@@ -198,6 +199,12 @@ typedef struct {
                                   * is min(ceiling, this, pool - need)     */
     uint32_t max_clip_leases;    /* 0 => frozen 2; may not EXCEED it          */
     uint32_t default_lease_s;    /* 0 => frozen 300; may not exceed 3600      */
+    /* Stage 1.8B (§4.10): rows the healthy rotation emits per call. 0 =>
+     * VDOG_PRUNE_OLD_LINES_PER_CALL; 1..VDOG_PRUNE_OLD_LINES_PER_CALL
+     * accepted; anything larger refuses vdog_pruner_init() with
+     * VDOG_ERR_INVALID_ARG, exactly as max_clip_leases and default_lease_s
+     * are validated (a tunable validated at init is one a test can pin).  */
+    uint32_t old_lines_per_call;
 } vdog_pruner_cfg_t;
 
 /* One register entry: a candidate the walk proved and priced. ~72 B, K of
@@ -297,6 +304,20 @@ typedef struct {
                                         * healthy rotation (1.8B measures it) */
     uint64_t dead_rows;                /* trusted clip rows that no longer
                                         * prove on disk                       */
+    /* Stage 1.8B (§4.2, §7): the two figures the healthy-rotation trigger
+     * reads and the last rotation verdict. dead_bytes and journal_bytes are
+     * UNDEFINED while accounting_valid == 0, like every byte figure here
+     * (interfaces.md §4: NULL from the bit, never these zeroes). */
+    uint64_t dead_bytes;               /* deferred fold, §7.1: bytes of the
+                                        * dead rows a COMPLETE pass committed */
+    uint64_t journal_bytes;            /* bytes the last completed pass read
+                                        * to EOF (§7.2); pure arithmetic, no
+                                        * new stat on the shipped doors       */
+    uint8_t  rotation_phase;           /* vdog_prune_old_phase_t of the last
+                                        * compact()/compact_settle() on this
+                                        * instance                            */
+    uint8_t  compaction_why;           /* vdog_prune_old_why_t of that last
+                                        * refusal; WHY_NONE once completed    */
     uint64_t scan_offset;              /* where the resumable walk stands     */
     uint32_t scanned_lines;            /* lines consumed by the last pass     */
 } vdog_pruner_status_t;
@@ -356,7 +377,13 @@ typedef struct {
     uint64_t overhead_bytes;
     uint64_t sum_unprotected_duration_us; /* retained_duration_s = this/1e6  */
     uint64_t dead_rows;
-    uint32_t unit_bytes;       /* the allocation unit, once PROVEN legal     */
+   uint64_t dead_bytes;     /* the deferred fold (§7.1): bytes of the dead rows
+                              * a COMPLETED pass committed */
+    uint64_t journal_bytes;    /* bytes the last COMPLETED pass read: the size
+                                * the compaction trigger and its scratch bar
+                                * are judged against (captured at the pass's
+                                * EOF, before scan_offset is let go) */
+    uint64_t unit_bytes;       /* the allocation unit, once PROVEN legal     */
     uint8_t  unit_valid;       /* 0 until qualification answered it          */
 
     /* the writer's clip: named by the writer, priced by this module */
@@ -377,6 +404,12 @@ typedef struct {
 
     /* Phase A state: the resumable walk plus the bounded oldest-K register */
     uint64_t scan_offset;
+    /* §7.1: the dead row whose SIZE is not knowable in its own branch. The
+     * scanner advances *io_offset only AFTER the callback returns OK, so the
+     * row's byte count is a difference of two offsets the scanner published -
+     * folded at the start of the next row or at the EOF flush. UINT64_MAX
+     * means "nothing pending": a journal can never be that long.            */
+    uint64_t dead_fold_off;
     uint8_t  scan_complete;
     uint8_t  pass_open;      /* 1 while a pass is accumulating its buckets   */
     /* [R3-F5] a candidate was retired on a CARD answer and the journal has
@@ -506,6 +539,38 @@ typedef struct {
     /* foreign-instance detection: the INSTANCE is stamped, never a file-scope
      * array (the 1.7 foreign-pass idea, implemented as a stamp) */
     uint32_t stamp;
+
+    /* ---- Stage 1.8B healthy-journal rotation resume state (§3.1 H4-1).
+     * Every byte of the rotator's resume set lives HERE, never on a
+     * file-scope buffer (vdog_prune_old.c holds 0 B of .bss, §8) and never on
+     * a long-lived stack frame. Stated growth <= 172 B, gated <= 180 B, which
+     * keeps sizeof(vdog_pruner_t) < 4096 so the shipped T-14 pin holds. */
+    uint8_t  rot_phase;        /* vdog_prune_old_phase_t                     */
+    uint8_t  rot_why;          /* vdog_prune_old_why_t of the last refusal   */
+    uint8_t  rot_settled;      /* 1 once the four-tuple has been inspected   */
+    uint8_t  rot_armed;        /* 1 while a build is in flight across calls  */
+    uint8_t  rot_tail_done;    /* 1 once D-9's trailing reserve row is on the
+                               * scratch, so a resumed build cannot re-emit it*/
+    uint64_t rot_scan_off;     /* the build/promote cursor (scan_lines_from's
+                                * *io_offset). ONE of the two is ever in
+                                * flight: a build needs catalog.jsonl present,
+                                * a promote needs it absent.                  */
+    uint64_t rot_scratch_bytes;/* bytes the scratch holds across a pause     */
+    uint64_t rot_src_size;     /* catalog.jsonl size S1 stat'd, AND the
+                                * intent's pre_bytes: one fact, one field    */
+    uint64_t rot_pre_rows;     /* the intent's pre_rows                      */
+    uint64_t rot_new_clip_rows;/* clip rows on the scratch; the intent's
+                                * new_rows is this plus D-9's one trailing
+                                * reserve row, so it is never stored twice   */
+    uint64_t rot_max_reserve_order; /* D-9: highest reserve row's order      */
+    uint64_t rot_res_rows;     /* reserve rows the build saw (report figure) */
+    uint64_t rot_max_kept_order;    /* D-9: highest KEPT clip row's order    */
+    char     rot_last_clip_id[VDOG_SEG_ID_CHARS + 1u]; /* the token's binding */
+    uint64_t rot_last_order;   /* the PRE-state file's last clip row, with
+                                * rot_last_clip_id: the identity the intent
+                                * binds, and the witness an E-6 promote is
+                                * judged by (§5.3) */
+    uint64_t rot_pre_alloc;    /* allocated_bytes at S0: the credit window   */
 } vdog_pruner_t;
 
 /* ---- lifecycle + accounting (§4, §5.1) --------------------------------- */
@@ -766,6 +831,29 @@ int vdog_pruner_card_removed(vdog_pruner_t *p);
  * nothing is evictable even with protection_walk_complete set — Phase B is
  * WP-3. The types above (pin/lease/register records) stay, because
  * vdog_pruner_t is sized by them; T-14 pins that size once.                */
+
+/* ---- Stage 1.8B healthy journal rotation (docs/plans/1.8b-assignment.md) --
+ * The three published doors. The two WRITERS take pru_enter()/pru_leave()
+ * themselves and map the enter refusal EXPLICITLY (e_ == -1 =>
+ * VDOG_ERR_PRUNER_BUSY, -2/-3 => VDOG_ERR_INVALID_ARG) exactly as the shipped
+ * vdog_pruner_set_active() does (vdog_pruner.c:1950-1968); they never answer
+ * through pru_refusal(), whose -1 is VDOG_ERR_PRUNER_STATE and would hang a
+ * caller that retries on it (verdict V2-M1-1, §4.9). The const door joins the
+ * shipped READ family (pru_read_enter/pru_read_leave/pru_read_refusal).
+ *
+ * vdog_pruner_compact() evaluates the §4.5 gates from instance state with ZERO
+ * driver ops, then runs the write-ahead rotation (S0..S10) through the
+ * package-private vdog_prune_old_run(). vdog_pruner_compact_settle() is the
+ * metadata-only reconciler the host MUST call before vdog_salvage_boot()
+ * (§5.6): it is the only code that removes a leftover rotation artifact, and
+ * it believes only the four-tuple (J / .old / .swap.tmp / CRC-valid intent).
+ * Neither is called by any shipped door (Q1/D-2: run/eval/headroom_cb/
+ * admit_segment/pin/lease_* gain ZERO driver ops). */
+int vdog_pruner_compact(vdog_pruner_t *p, vdog_prune_old_report_t *out);
+int vdog_pruner_compact_settle(vdog_pruner_t *p,
+                               vdog_prune_old_report_t *out);
+int vdog_pruner_rotation_state(const vdog_pruner_t *p, uint8_t *out_phase,
+                               uint8_t *out_why);
 
 /* ---- pure arithmetic face (host-testable with no card) ------------------
  * Exported because the plan pins the THRESHOLD ITSELF (T-2): dropping any term
