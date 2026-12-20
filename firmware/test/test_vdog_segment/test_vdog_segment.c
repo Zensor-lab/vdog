@@ -966,6 +966,31 @@ void test_po_the_journal_is_promoted_only_from_a_file_the_token_describes(void);
 void test_po_the_settle_is_metadata_only_and_bounded(void);
 void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
     void);
+void test_po_a_zero_order_journal_still_buys_its_reserve_row(void);
+void test_po_a_settle_asked_mid_build_leaves_the_act_alone(void);
+void test_po_a_journal_the_act_cannot_stat_arms_nothing(void);
+void test_po_a_commit_park_resumes_the_commit_it_parked_on(void);
+void test_po_a_token_left_behind_a_completed_swap_reconciles(void);
+void test_po_a_token_of_an_unknown_version_licenses_nothing(void);
+void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void);
+void test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly(void);
+void test_po_the_act_bills_the_card_s_own_price_not_a_memory(void);
+void test_po_a_refused_intent_flush_or_close_renames_nothing(void);
+void test_po_a_token_that_never_shrank_the_file_retires_nothing(void);
+void test_po_e1_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e2_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e3_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e4_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e5_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e6_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e6a_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e6b_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e7_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e8_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e9_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e10_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e11_card_state_boots_cold_through_the_pinned_order(void);
+
 void test_po_the_act_drops_every_dead_row_and_rewrites_the_journal(void);
 void test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation(
     void);
@@ -1124,6 +1149,16 @@ void test_pru_cpp_smoke(void);
     X(test_po_the_journal_is_promoted_only_from_a_file_the_token_describes) \
     X(test_po_the_settle_is_metadata_only_and_bounded) \
     X(test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers) \
+    X(test_po_a_zero_order_journal_still_buys_its_reserve_row) \
+    X(test_po_a_settle_asked_mid_build_leaves_the_act_alone) \
+    X(test_po_a_journal_the_act_cannot_stat_arms_nothing) \
+    X(test_po_a_commit_park_resumes_the_commit_it_parked_on) \
+    X(test_po_a_token_left_behind_a_completed_swap_reconciles) \
+    X(test_po_a_token_of_an_unknown_version_licenses_nothing) \
+    X(test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything) \
+    X(test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly) \
+    X(test_po_the_act_bills_the_card_s_own_price_not_a_memory) \
+    X(test_po_a_refused_intent_flush_or_close_renames_nothing) \
     X(test_po_the_act_drops_every_dead_row_and_rewrites_the_journal) \
     X(test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation) \
     X(test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves) \
@@ -1150,6 +1185,20 @@ void test_pru_cpp_smoke(void);
     X(test_po_a_non_canonical_record_licenses_nothing) \
     X(test_po_a_thousand_clips_compact_down_and_leave_nothing_behind) \
     X(test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted) \
+    X(test_po_a_token_that_never_shrank_the_file_retires_nothing) \
+    X(test_po_e1_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e2_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e3_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e4_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e5_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e6_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e6a_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e6b_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e7_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e8_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e9_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e10_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e11_card_state_boots_cold_through_the_pinned_order) \
     SEG_HOST_PRUNER_TAIL(X)
 #define SEG_HOST_PRUNER_TAIL(X)
 #endif /* ESP_PLATFORM */

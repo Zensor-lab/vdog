@@ -115,6 +115,13 @@ typedef struct {
     uint64_t dead_rows_dropped, rows_kept;
     uint64_t reserve_rows_seen, reserve_rows_emitted; /* D-9: <= 1          */
     uint64_t bytes_reclaimed;      /* volume-delta only, §5.4               */
+    uint64_t intent_version;       /* [R2-#4] the version a foreign token
+                                    * NAMED, when intent_version_unknown is
+                                    * 1; meaningless otherwise                */
+    uint8_t  intent_version_unknown; /* [R2-#4] the settle found a record
+                                      * that opened legibly and named a
+                                      * version this build does not sign:
+                                      * reported, not destroyed (§5.2)      */
     uint32_t driver_ops_last;      /* card ops the last call was charged    */
     uint32_t meta_ops_last;        /* [R1-#9] the metadata faces WITHIN that
                                     * price: opens/writes/closes folded into

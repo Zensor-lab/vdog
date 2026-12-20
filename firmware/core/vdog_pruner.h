@@ -582,6 +582,27 @@ typedef struct {
                                 * left behind). The phase field cannot tell
                                 * them apart because po_mark() reports it on
                                 * every answer, refusal or success alike.   */
+    uint8_t  rot_seen_any;     /* [R2-#1] 1 once the build has taken ANY
+                                * trusted row (clip or reserve). The D-9
+                                * owed-test needs it: max_seen == max_kept ==
+                                * 0 over a journal that HELD a zero-order
+                                * reserve row is not "nothing owed" - the
+                                * trailing line is owed whenever the file
+                                * ever named an order the survivors do not
+                                * carry, and a watermark of 0 is a value,
+                                * not an absence.                             */
+    uint8_t  rot_kept_any;     /* [R2-#1] 1 once the build has EMITTED a clip
+                                * row. Together with rot_seen_any it makes
+                                * po_verify_cb()'s reserve-row judgment able
+                                * to tell "the journal's survivors top out at
+                                * 0" from "the journal held nothing at all".  */
+    uint8_t  rot_verified;     /* [R2-#3] 1 once po_verify() has ANSWERED OK:
+                                * the S3 re-ask and every witness it folded
+                                * stand. A pre-S4 budget park keeps this bit,
+                                * which is what licenses the next call to
+                                * retry the COMMIT on ONE journal stat instead
+                                * of rebuilding and re-verifying the whole
+                                * act.                                        */
     uint64_t rot_scan_off;     /* the ONE scan cursor (scan_lines_from's
                                 * *io_offset). The scanning phases are
                                 * MUTUALLY EXCLUSIVE - S1 reads catalog.jsonl

@@ -97,6 +97,17 @@ int pru_rename(vdog_pruner_t *p, pru_budget_t *b,
  * actually holds rather than by a count of the calls someone remembered. */
 int pru_meta_face(vdog_pruner_t *p, pru_budget_t *b);
 
+/* [R2-#7] Bill the driver calls a bounded SCAN actually made. A
+ * vdog_catalog_scan_lines_from() walk opens, seeks, reads and closes through
+ * the vdog_sd vtable behind the catalog's own chunk window, and until now
+ * NONE of those calls were stamped: a rotation that walked the journal for
+ * hundreds of card calls reported driver_ops_last as if it had asked nothing.
+ * The scanner now counts every vdog_sd_* it issues and hands the figure back;
+ * this folds it into the ONE ledger every other card visit pays, so
+ * p->stats_spent (and with it report.driver_ops_last at every po_mark door)
+ * is the card's billing and never a recollection. */
+void pru_bill_scan_ops(vdog_pruner_t *p, uint32_t ops);
+
 /* Re-ask the card's volume and refresh total/free/unit; a refusal clears
  * accounting_valid/scan_complete/figures_derived (vdog_pruner.c:1216). */
 int pru_read_volume(vdog_pruner_t *p);

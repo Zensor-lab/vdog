@@ -612,6 +612,16 @@ int pru_meta_face(vdog_pruner_t *p, pru_budget_t *b)
     return VDOG_OK;
 }
 
+/* [R2-#7] Stamp the card calls a scan already made onto the ONE price the
+ * doors report. This is BILLING, not admission: the scanner has asked the
+ * card by the time it hands the count back, so the figure that belongs to
+ * driver_ops_last is folded in after the fact - and the act's BUDGET parks
+ * answer honestly for the walk they actually paid for. */
+void pru_bill_scan_ops(vdog_pruner_t *p, uint32_t ops)
+{
+    p->stats_spent += ops;
+}
+
 /* ---- pru_prove_clip() [H4]: the ONE "is this a clip?" authority ----------
  *
  * vdog_catalog_manifest_probe() alone only PARSES manifest.json: unlike the
@@ -4501,6 +4511,8 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
      * the new one, so they all die here too - and the reconcile reopens,
      * because nothing has ever asked THIS card the four questions.          */
     p->rot_verify_armed = 0u;
+    p->rot_verified = 0u; /* [R2-#3] a verified leg names bytes on the volume
+                           * that left: the next card re-verifies from zero  */
     p->rot_settle_scan = 0u;
     p->rot_scan_rows = 0u;
     p->rot_cur_after_res = 0u;
@@ -4510,6 +4522,9 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
     p->rot_cur_res = 0u;
     p->rot_max_kept_order = 0ull;
     p->rot_max_seen_order = 0ull; /* [R1-#1] the ruling's watermark dies too */
+    p->rot_seen_any = 0u;     /* [R2-#1] with the watermarks: owed-ness is
+                               * judged from all three witnesses together    */
+    p->rot_kept_any = 0u;
     p->rot_last_clip_id[0] = '\0';
     p->rot_last_order = 0ull;
     p->rot_pre_alloc = 0ull;

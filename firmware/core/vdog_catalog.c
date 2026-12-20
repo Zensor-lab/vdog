@@ -90,17 +90,35 @@ typedef struct {
                           * driver's read cursor: re-seek before the next
                           * chunk read (a pure sequential walk never sets it) */
     uint32_t total; /* bytes consumed from the file (coarse bound checks)    */
+    uint32_t ops; /* [R2-#7] every vdog_sd_* call THIS scan issued: open,
+                   * seek, read, close - the card's own billing for a walk
+                   * that used to be invisible to the pruner's ledger        */
+    uint32_t *ops_out; /* [R2-#7] where to publish the running count (NULL
+                        * for the faces that do not bill)                     */
 } cat_stream_t;
 
+/* [R2-#7] Count one driver call the scan actually made, and hand the running
+ * figure to a caller that bills for it. Legacy faces pass no sink and are
+ * counted only into the stream's own figure, which no one reads. */
+static void cs_ops_bill(cat_stream_t *st)
+{
+    st->ops++;
+    if (st->ops_out != NULL) {
+        *st->ops_out = st->ops;
+    }
+}
+
 static int cs_open(cat_stream_t *st, vdog_sd_t *sd, const char *path,
-                   uint8_t *exists)
+                   uint8_t *exists, uint32_t *ops_out)
 {
     int rc;
 
     memset(st, 0, sizeof(*st));
     st->sd = sd;
+    st->ops_out = ops_out; /* [R2-#7] NULL for the unbillled faces           */
     *exists = 0u;
     rc = vdog_sd_open_recording(sd, path, 0u, 0u, &st->h);
+    cs_ops_bill(st); /* [R2-#7] the open was asked whatever it answered       */
     if (rc == VDOG_ERR_SD_NOT_FOUND) {
         return VDOG_OK; /* an absent journal is an empty journal            */
     }
@@ -133,6 +151,7 @@ static int cs_get(cat_stream_t *st, uint8_t *c, uint8_t *ok)
 
             if (st->seek_needed != 0u) {
                 rc = vdog_sd_seek(st->sd, &st->h, want);
+                cs_ops_bill(st); /* [R2-#7] a refill re-seek is a card call   */
                 if (rc != VDOG_OK) {
                     return rc;
                 }
@@ -140,6 +159,7 @@ static int cs_get(cat_stream_t *st, uint8_t *c, uint8_t *ok)
             }
             rc = vdog_sd_read(st->sd, &st->h, st->buf, VDOG_CATALOG_CHUNK,
                               &got);
+            cs_ops_bill(st); /* [R2-#7] and the chunk read is another         */
             if (rc != VDOG_OK) {
                 return rc;
             }
@@ -189,6 +209,7 @@ static int cs_close(cat_stream_t *st)
 
     if (st->open != 0u) {
         rc = vdog_sd_close(st->sd, &st->h);
+        cs_ops_bill(st); /* [R2-#7] the close is part of the visit's price    */
         st->open = 0u;
     }
     return rc;
@@ -1064,7 +1085,7 @@ static int cat_manifest_stream_ok(const vdog_catalog_t *cat,
     if (facts != NULL) {
         memset(facts, 0, sizeof(*facts));
     }
-    rc = cs_open(&st, cat->sd, man_path, &exists);
+    rc = cs_open(&st, cat->sd, man_path, &exists, NULL);
     if (rc != VDOG_OK || exists == 0u) {
         return rc;
     }
@@ -1463,7 +1484,7 @@ static int cat_scan(vdog_catalog_t *cat, cat_line_cb cb, void *arg)
     if (vdog_catalog_journal_path(cat, path, sizeof(path)) != 0) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = cs_open(&st, cat->sd, path, &exists);
+    rc = cs_open(&st, cat->sd, path, &exists, NULL);
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -2089,7 +2110,7 @@ static int cat_active_order(const vdog_catalog_t *cat, const char *dir_name,
                             sizeof(path)) != 0) {
         return VDOG_OK; /* not representable => it claims nothing             */
     }
-    rc = cs_open(&st, cat->sd, path, &exists);
+    rc = cs_open(&st, cat->sd, path, &exists, NULL);
     if (rc != VDOG_OK || exists == 0u) {
         return rc;
     }
@@ -3272,7 +3293,7 @@ int vdog_catalog_journal_health(vdog_catalog_t *cat,
     if (vdog_catalog_journal_path(cat, path, sizeof(path)) != 0) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = cs_open(&st, cat->sd, path, &exists);
+    rc = cs_open(&st, cat->sd, path, &exists, NULL);
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -3582,7 +3603,7 @@ int vdog_catalog_validate_active_file(vdog_sd_t *sd,
                             sizeof(path)) != 0) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = cs_open(&st, cat->sd, path, &exists);
+    rc = cs_open(&st, cat->sd, path, &exists, NULL);
     if (rc != VDOG_OK || exists == 0u) {
         return rc; /* absent: ok==0 verdict (a miss is never an error)        */
     }
@@ -3983,7 +4004,7 @@ int vdog_catalog_scan_lines(vdog_sd_t *sd, const vdog_catalog_t *cat,
         cb == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    rc = cs_open(&st, sd, path, &exists);
+    rc = cs_open(&st, sd, path, &exists, NULL);
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -4046,6 +4067,7 @@ static int cs_seek_to(cat_stream_t *st, uint64_t off)
 {
     int rc = vdog_sd_seek(st->sd, &st->h, off);
 
+    cs_ops_bill(st); /* [R2-#7] an offset-resumed walk pays its seek          */
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -4058,10 +4080,11 @@ static int cs_seek_to(cat_stream_t *st, uint64_t off)
     return VDOG_OK;
 }
 
-int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
-                                 const char *path, uint64_t *io_offset,
-                                 uint32_t max_lines, uint8_t *out_eof,
-                                 vdog_catalog_line_fn cb, void *arg)
+static int cat_scan_lines_impl(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                               const char *path, uint64_t *io_offset,
+                               uint32_t max_lines, uint8_t *out_eof,
+                               vdog_catalog_line_fn cb, void *arg,
+                               uint32_t *out_ops)
 {
     char line[VDOG_CATALOG_LINE_MAX + 1u];
     cat_stream_t st;
@@ -4076,6 +4099,9 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
         return VDOG_ERR_INVALID_ARG;
     }
     *out_eof = 0u; /* until proven otherwise: partial is the unsafe default  */
+    if (out_ops != NULL) {
+        *out_ops = 0u; /* [R2-#7] nothing asked of the card yet               */
+    }
     /* The reader's window position is a 32-bit file offset: a parked offset
      * beyond it is REFUSED, never wrapped — a wrapped resume would re-read
      * lines the caller has already credited itself with. */
@@ -4086,7 +4112,7 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
         return VDOG_ERR_INVALID_ARG; /* a budget that cannot progress    */
     }
     start = *io_offset;
-    rc = cs_open(&st, sd, path, &exists);
+    rc = cs_open(&st, sd, path, &exists, out_ops);
     if (rc != VDOG_OK) {
         return rc;
     }
@@ -4190,4 +4216,31 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
     }
     crc = cs_close(&st); /* [R1-10] a failing close is never swallowed        */
     return crc;
+}
+
+/* The published face: the shape every caller has always used, with nothing
+ * to bill. [R2-#7] The billing face below is the ONE implementation; this
+ * cannot drift from it because it is a call, not a copy. */
+int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                 const char *path, uint64_t *io_offset,
+                                 uint32_t max_lines, uint8_t *out_eof,
+                                 vdog_catalog_line_fn cb, void *arg)
+{
+    return cat_scan_lines_impl(sd, cat, path, io_offset, max_lines, out_eof,
+                               cb, arg, NULL);
+}
+
+/* [R2-#7] The same walk, answering one extra question: HOW MANY vdog_sd_*
+ * calls did it issue? The rotator bills the figure through
+ * pru_bill_scan_ops() so a journal walk is priced like every other card
+ * visit and report.driver_ops_last is the card's billing. out_ops is
+ * optional; the walk behaves identically either way. */
+int vdog_catalog_scan_lines_from_ops(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                     const char *path, uint64_t *io_offset,
+                                     uint32_t max_lines, uint8_t *out_eof,
+                                     vdog_catalog_line_fn cb, void *arg,
+                                     uint32_t *out_ops)
+{
+    return cat_scan_lines_impl(sd, cat, path, io_offset, max_lines, out_eof,
+                               cb, arg, out_ops);
 }

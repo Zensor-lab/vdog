@@ -47,6 +47,8 @@
                       * embedded environment is a compile-and-link gate that
                       * runs no case [M6], exactly as the pruner battery is. */
 
+#include <pthread.h> /* [R2-#8] T-G1: the latch is raced, not
+ *                   * imitated                                    */
 #define PO_ROOT PUB_ROOT_PREFIX
 #define PO_J  "/vdog/v1/catalog.jsonl"
 #define PO_O  "/vdog/v1/catalog.jsonl.old"
@@ -420,7 +422,10 @@ static int po_ask(vdog_pruner_t *p, vdog_prune_old_report_t *rep,
  * state it has no right to consume and is saying why - and asking it again
  * would only re-read the same bytes until the writer lands its line. Treating
  * that honest refusal as a park is what makes a correct act look like a
- * livelock, so the stop test is the reason, not the code.                   */
+ * livelock, so the stop test is the reason - with ONE exception the code
+ * now makes honest: WHY_BUDGET names the face the LEDGER refused, where
+ * the card was asked nothing at all, so the next call answers that very
+ * question on a fresh grant. A park with a name, not a verdict.          */
 static int po_ask_verdict(vdog_pruner_t *p, vdog_prune_old_report_t *rep,
                           unsigned *calls_out)
 {
@@ -436,7 +441,8 @@ static int po_ask_verdict(vdog_pruner_t *p, vdog_prune_old_report_t *rep,
                                        "a compaction call ended with a "
                                        "directory handle still open");
         if (rc != VDOG_ERR_PRUNER_BUDGET ||
-            (uint8_t)rep->why != (uint8_t)VDOG_PRUNE_OLD_WHY_NONE) {
+            ((uint8_t)rep->why != (uint8_t)VDOG_PRUNE_OLD_WHY_NONE &&
+             (uint8_t)rep->why != (uint8_t)VDOG_PRUNE_OLD_WHY_BUDGET)) {
             if (calls_out != NULL) {
                 *calls_out = calls + 1u;
             }
@@ -1035,40 +1041,37 @@ void test_po_the_settle_is_metadata_only_and_bounded(void)
                                   " scan pass this call");
     TEST_ASSERT_TRUE_MESSAGE(FFS_calls[FFS_OP_READ] > r0,
                              "neither the token nor the archive was read");
-    TEST_ASSERT_TRUE_MESSAGE(rep.driver_ops_last <= VDOG_PRUNE_OLD_SETTLE_OPS,
-                            "one boot's reconciler exceeded its frozen op cap");
+    /* [R2-#3] §4.7 freezes VDOG_PRUNE_OLD_SETTLE_OPS over the settle's
+     * METADATA faces - the stats, the removals, the renames, the visits it
+     * pays as one unit - and the verification this state owes (E-4) is a
+     * SCAN, which the same table budgets against cfg.scan_lines_budget.
+     * v1 asked the frozen cap of the wrong ruler, so a settle that read the
+     * archive it was licensed to judge was convicted for reading it. The cap
+     * is asked of the face it bounds.                                      */
+    TEST_ASSERT_TRUE_MESSAGE(rep.meta_ops_last <= VDOG_PRUNE_OLD_SETTLE_OPS,
+                             "one boot's reconciler exceeded its frozen"
+                             " metadata cap");
+    /* [R2-#7] and the walk's price is pinned where the finding said it was
+     * missing: the report now publishes the card's billing, not a
+     * recollection of it. MEASURED at this head: seven metadata faces (the
+     * two four-tuple stats, the token visit, the journal re-ask, the two
+     * removals and the rename this state owes) plus the EIGHT card calls the
+     * archive's ONE scan pass paid - its open, three 512-byte chunk reads
+     * with their two re-seeks, and its close. Under the parent the figure
+     * was seven: the walk was free, which is exactly the hole [R2-#7]
+     * named. The bound below keeps it a BOUNDED pass, not an open cheque:
+     * the metadata cap plus one pass over a nine-row archive.             */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(15u, (unsigned)rep.driver_ops_last,
+                                   "the settle's published price is not the"
+                                   " card's billing: its metadata faces plus"
+                                   " the one bounded scan pass it owed");
+    TEST_ASSERT_TRUE_MESSAGE(
+        rep.driver_ops_last <= VDOG_PRUNE_OLD_SETTLE_OPS + 8u,
+        "the settle's walk outgrew one bounded pass beside its metadata cap");
     po_down(&s_po);
 }
 
 /* ======================= §4.9  BUSY versus INVALID_ARG =================== */
-
-void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
-    void)
-{
-    vdog_prune_old_report_t rep;
-
-    po_up(&s_po, 0u);
-    /* The latch is the shipped one, so the honest way to be "inside a pass" is
-     * to take it the way a pass does: vdog_pruner_run() holds it, and while it
-     * is held every compaction door answers BUSY and moves nothing. */
-    /* Posed directly: the module's own publication stamp, which is what the
-     * entry family reads (pru_enter), is held by a pass; a second pruner that
-     * is not the authority is refused before its magic is ever read [R7-#3]. */
-    {
-        static vdog_pruner_t stranger;
-
-        memset(&stranger, 0, sizeof(stranger));
-        TEST_ASSERT_EQUAL_INT_MESSAGE(
-            VDOG_ERR_INVALID_ARG, vdog_pruner_compact(&stranger, &rep),
-            "a pruner the module never published is an ARGUMENT error, not a"
-            " busy one");
-        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
-                              vdog_pruner_compact_settle(&stranger, &rep));
-    }
-    po_down(&s_po);
-}
-
-/* ============================== §8  the budgets ========================== */
 
 void test_po_the_instance_and_the_report_fit_the_frozen_budgets(void)
 {
@@ -4300,6 +4303,1116 @@ void test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted(void)
         po_no_handles_open("the refused verification kept a handle open");
         po_down(&s_po);
     }
+}
+
+/* ============ Round 2, findings 1-3: the witnesses each one named ========
+ * Every case below is one finding's harm, posed through the shipped doors
+ * only, and each pins a figure the finding said the report had no face for.
+ */
+
+/* [R2-#1] The watermark's zero was invisible: a journal whose every trusted
+ * row named order 0 (or whose every clip sat at 0 and was dropped) folded
+ * max_seen == max_kept == 0, the OLD two-witness test read that as "nothing
+ * owed", emitted NO reserve row, and swapped a ledger over a card whose
+ * burned floor was 0 with nothing recording it - the next
+ * vdog_catalog_reserve_order() handed the same number out again and two
+ * clips would share a capture_order. Three witnesses decide what is owed
+ * now (seen_any, kept_any, the two maxima), and this case poses the exact
+ * card the two-witness test could not tell apart from an empty one.        */
+void test_po_a_zero_order_journal_still_buys_its_reserve_row(
+    void)
+{
+    char text[8192];
+    char want[VDOG_CATALOG_LINE_MAX + 2u];
+    uint64_t order = 999ull;
+    unsigned i, calls, want_len;
+    long nb;
+    int rc;
+
+    po_up(&s_po, 0u);
+    /* Sixty-four live clips, ALL published at capture_order 0, then each
+     * one's payload removed through the driver so the rotator's walk meets
+     * exactly what a card of this shape carries: sixty-four trusted rows
+     * naming zero, nothing left to keep.                                    */
+    for (i = 0u; i < VDOG_PRUNE_OLD_MIN_DEAD_ROWS; ++i) {
+        po_dead_clip(0x5000u + (uint32_t)i, 0ull);
+    }
+    po_run_until_ok(&s_po, &s_po_run); /* folds the dead-row accounting      */
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, s_po.scan_complete,
+                                    "the accounting pass did not reach EOF");
+    TEST_ASSERT_TRUE_MESSAGE(s_po.dead_rows >= VDOG_PRUNE_OLD_MIN_DEAD_ROWS,
+                             "the zero-order pose has no dead rows to drop");
+
+    rc = po_ask(&s_po, &rep_big, &calls);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the rotation refused the card every row"
+                                  " of it names zero");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, rep_big.completed,
+                                    "a rotation that did not complete is not"
+                                    " this case's answer");
+    /* The new ledger is ONE line: D-9's trailing reserve row at order 0. An
+     * emission the two-witness test skipped leaves ZERO lines here.        */
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, rep_big.reserve_rows_emitted,
+                                     "the burned floor of 0 owed a reserve"
+                                     " row and the build emitted none");
+    want_len = po_reserve_line(want, sizeof(want), 0ull);
+    nb = po_bytes(PO_J, text, sizeof(text));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)want_len, (int)nb,
+                                  "the promoted ledger is not exactly the one"
+                                  " reserve row the zero floor owed");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(text, want, want_len),
+                                  "the promoted ledger is not the shipped"
+                                  " renderer's own bytes for order 0");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, po_reserve_rows(text, (unsigned)nb),
+                                   "the ledger holds a second reserve row");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+
+    /* The harm itself, asked of the shipped seeder: a fresh catalog reading
+     * the ledger we just promoted must hand out a number STRICTLY above the
+     * floor it records - never the 0 the dropped clips already burned.     */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(&s_po_cat, seg_sd(), PO_ROOT));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_reserve_order(&s_po_cat, &order));
+    TEST_ASSERT_TRUE_MESSAGE(order > 0ull,
+                             "a ledger with no reserve row reissued the"
+                             " capture_order the dropped clips burned");
+    po_down(&s_po);
+}
+
+/* [R2-#2] The settle used to stamp its own phase and clear the act's arm
+ * BEFORE it asked the card anything, so a boot reconciler that ran while an
+ * act was mid-build retired that act's licence out from under it: the next
+ * compact() call started a FRESH build over a scratch the old act still
+ * owned. The armed answer is now a PARK - report names SETTLE, state moves
+ * nothing - and the act resumes exactly where it stood.                    */
+void test_po_a_settle_asked_mid_build_leaves_the_act_alone(void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t off0, sb0;
+    uint8_t phase0, armed0, varmed0;
+    int rc;
+
+    po_up(&s_po, 2u); /* a small line grant: the build parks, armed          */
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "the pose did not leave a build parked");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_BUILD,
+                                   (uint8_t)s_po.rot_phase,
+                                   "a parked build does not name its phase");
+    off0 = s_po.rot_scan_off;
+    sb0 = s_po.rot_scratch_bytes;
+    phase0 = s_po.rot_phase;
+    armed0 = s_po.rot_armed;
+    varmed0 = s_po.rot_verify_armed;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, armed0,
+                                   "the parked build holds no arm to keep");
+
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET,
+                          vdog_pruner_compact_settle(&s_po, &rep_big));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_SETTLE,
+                                   (uint8_t)rep_big.phase_last,
+                                   "the refusing settle does not report the"
+                                   " call it was");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(phase0, (uint8_t)s_po.rot_phase,
+                                   "the settle stamped its phase over an"
+                                   " armed build");
+    TEST_ASSERT_EQUAL_UINT64(off0, s_po.rot_scan_off);
+    TEST_ASSERT_EQUAL_UINT64(sb0, s_po.rot_scratch_bytes);
+    TEST_ASSERT_EQUAL_UINT(armed0, s_po.rot_armed);
+    TEST_ASSERT_EQUAL_UINT(varmed0, s_po.rot_verify_armed);
+
+    /* And the act the settle declined to touch still finishes: the same
+     * scratch, the same cursor, no rebuild.                                 */
+    rc = po_ask(&s_po, &rep_big, NULL);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, rep_big.completed,
+                                    "the act the settle stepped around never"
+                                    " completed");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    po_down(&s_po);
+}
+
+/* [R2-#2] second half: the arm licensed writes that had not been witnessed
+ * yet - the OLD code raised rot_armed BEFORE the S1 stat answered, so a card
+ * that refused the very first question of the act left a build "armed" over
+ * a journal it had not even measured. The arm now goes up only after that
+ * stat comes back OK, and a refused opener arms nothing.                    */
+void test_po_a_journal_the_act_cannot_stat_arms_nothing(void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    int rc;
+
+    po_up(&s_po, 0u);
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    /* The card refuses EXACTLY the next stat: that is the act's S1 opener.  */
+    FFS_fail_at[FFS_OP_STAT] = (int)FFS_calls[FFS_OP_STAT] + 1;
+    FFS_fail_rc[FFS_OP_STAT] = VDOG_ERR_DRIVER;
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    FFS_fail_at[FFS_OP_STAT] = 0;
+    FFS_fail_rc[FFS_OP_STAT] = 0;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CARD, rc,
+                                  "a journal the card will not describe is"
+                                  " not a card answer");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_WHY_CARD_FAULT,
+                                   (uint8_t)rep_big.why,
+                                   "the refused opener does not name the card");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, s_po.rot_armed,
+                                   "the act armed itself before its first"
+                                   " question was answered");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, s_po.rot_verify_armed,
+                                   "a build that never opened armed a verify");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_IDLE,
+                                   (uint8_t)s_po.rot_phase,
+                                   "a refused opener left a phase standing");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    /* Nothing wedged: with the card answering again the same door rotates.  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, po_ask(&s_po, &rep_big, NULL));
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    po_down(&s_po);
+}
+
+/* [R2-#3] A park that NAMED its reason was a verdict to the old [R1-#5]
+ * guards: rot_armed went down, the built scratch became residue, and the
+ * next call bought the whole walk again - a legal 1,000-clip rotation
+ * livelocked (the scaling case is its teeth). Here the census is the
+ * witness: under a grant so small the act parks on almost every line, the
+ * scratch is opened EXACTLY once, written EXACTLY once, and the swap is
+ * exactly the two renames - no call re-bought what a park had already paid
+ * for.                                                                      */
+void test_po_a_commit_park_resumes_the_commit_it_parked_on(void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    unsigned rn0;
+    unsigned writes_t;
+    int rc;
+
+    po_up(&s_po, 2u); /* two lines a call: many parks over a real build      */
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    rn0 = FFS_calls[FFS_OP_RENAME];
+    /* The ruler, not FFS_log: a completed pose has filled the 160-entry log
+     * long before this window, and a saturated log reports silence as zero.
+     * Every kept line is written EXACTLY once across the whole rotation;
+     * a park the old code treated as a verdict dropped the arm and the next
+     * call re-created the scratch and re-WROTE every kept line again.      */
+    ffs_path_arm(NULL, 0, PO_T);
+
+    rc = po_ask(&s_po, &rep_big, NULL);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a rotation with a tiny line grant did not"
+                                  " reach its answer");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, rep_big.completed,
+                                    "the tiny-grant rotation did not complete");
+    writes_t = FFS_count_hits[FFS_OP_WRITE];
+    ffs_path_arm(NULL, 0, NULL);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        (unsigned)(rep_big.rows_kept + rep_big.reserve_rows_emitted),
+        writes_t,
+        "a parked call re-bought the scratch's bytes: a park was treated as"
+        " a verdict and the kept lines were written again");
+    TEST_ASSERT_TRUE_MESSAGE(writes_t >= 1u,
+                             "the scratch was never written: the census is"
+                             " vacuous");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, FFS_calls[FFS_OP_RENAME] - rn0,
+                                   "the swap is two renames, once: a re-bought"
+                                   " act renames again");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    po_no_handles_open("the tiny-grant rotation kept a handle open");
+    po_down(&s_po);
+}
+
+/* The token of po_token(), at a PROTOCOL VERSION the caller names. E-8's row
+ * in §5.2 is about a record this unit can read the shape of but not the
+ * language of, which the sealed-bytes pose (E-7) cannot produce.            */
+static void po_token_v(const char *path, uint64_t pre_b, uint64_t pre_r,
+                       uint64_t new_b, uint64_t new_r, const char *last_id,
+                       uint64_t last_order, unsigned version)
+{
+    char body[192];
+    char text[VDOG_PRUNE_OLD_INTENT_MAX + 2u];
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+    int n;
+
+    n = snprintf(body, sizeof(body),
+                 "{\"v\":%u,\"pre_bytes\":%llu,\"pre_rows\":%llu,"
+                 "\"new_bytes\":%llu,\"new_rows\":%llu,"
+                 "\"last_clip_id\":\"%s\",\"last_capture_order\":%llu",
+                 version,
+                 (unsigned long long)pre_b, (unsigned long long)pre_r,
+                 (unsigned long long)new_b, (unsigned long long)new_r,
+                 last_id, (unsigned long long)last_order);
+    TEST_ASSERT_TRUE_MESSAGE(n > 0 && (size_t)n < sizeof(body),
+                             "the pose's token body outgrew its buffer");
+    vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)body, (size_t)n), hex);
+    n = snprintf(text, sizeof(text), "%s,\"crc32\":\"%s\"}\n", body, hex);
+    TEST_ASSERT_TRUE_MESSAGE(n > 0 && (size_t)n < sizeof(text),
+                             "the pose's token outgrew the frozen cap");
+    po_write(path, text);
+}
+
+/* [R2-#4] E-3-prime: the swap COMPLETED - the promoted ledger stands, the
+ * archive is unlinked - and only the token's own removal was refused. The
+ * OLD else-branch judged every no-`.old` four-tuple against the record's
+ * PRE-state file, so this state - the standing journal being the record's
+ * NEW-side file - matched nothing: the settle reddened STATE on EVERY boot
+ * over a journal that was exactly what the record had signed. The card now
+ * decides which file stands, and the POST shape reconciles.                 */
+void test_po_a_token_left_behind_a_completed_swap_reconciles(
+    void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    char before[32768];
+    char now[32768];
+    long jb0, jb1;
+    int rc;
+
+    po_up(&s_po, 0u);
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    jb0 = po_bytes(PO_J, before, sizeof(before));
+    TEST_ASSERT_TRUE_MESSAGE(jb0 > 0, "the pose left no journal");
+    /* S8's unlink of the token is the only refusal on the card.             */
+    ffs_path_arm(".intent", 0, NULL);
+    FFS_fail_at_path[FFS_OP_REMOVE] = FFS_PATH_FAIL_ALL;
+    rc = po_ask(&s_po, &rep_big, NULL);
+    ffs_path_arm(NULL, 0, NULL);
+    FFS_fail_at_path[FFS_OP_REMOVE] = -1;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "a swap that landed must still be answered");
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                   (uint8_t)rep_big.why,
+                                   "a token that outlived its work is residue"
+                                   " and says so");
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.reclaim_unreported);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_I),
+                                  "the pose did not leave the token standing");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+
+    /* The next boot's reconciler: the standing journal IS the record's new
+     * file; judged against new_bytes/new_rows (the PRE-only identity tuple
+     * belongs to a file that no longer exists), it retires the token and
+     * claims nothing it did not move. Under the parent this refused STATE on
+     * every call and the token stood forever - the token its own S4 had
+     * written did not even parse (a stray comma), so every boot answered
+     * E-7. The ledger the swap left behind is sampled HERE: the settle may
+     * retire the record, never edit the file the record signed.            */
+    jb0 = po_bytes(PO_J, before, sizeof(before));
+    TEST_ASSERT_TRUE_MESSAGE(jb0 > 0, "the swap left no journal behind");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, po_settle_ask(&s_po, &rep_big,
+                                                         NULL),
+                                  "a completed rotation with its token left"
+                                  " behind could never be reconciled");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    jb1 = po_bytes(PO_J, now, sizeof(now));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)jb0, (int)jb1,
+                                  "reconciling a finished swap edited the"
+                                  " ledger it was only allowed to retire");
+    po_down(&s_po);
+}
+
+/* [R2-#4] The POST branch's shrink clause, posed: a record whose NEW side
+ * describes the standing journal byte for byte while its PRE side claims a
+ * file bigger than the ledger ever was is not the state §5.2 lets the
+ * settle retire. The swap a rotation never made gets reconciled by nobody:
+ * refusal, nothing removed, the record left for whatever wrote it.        */
+void test_po_a_token_that_never_shrank_the_file_retires_nothing(void)
+{
+    vdog_prune_old_report_t rep;
+    char keep[4096];
+    char now[4096];
+    long jlen;
+    long jb1;
+
+    po_up(&s_po, 0u);
+    po_seed_journal(PO_J, 6u, 5ull);
+    jlen = po_bytes(PO_J, keep, sizeof(keep));
+    TEST_ASSERT_TRUE(jlen > 0);
+    /* new side EXACTLY the journal; pre side SMALLER than it: the record
+     * claims a swap that grew (or never shrank) the ledger - §5.2's POST
+     * licence is for a compaction, and this is not one.                    */
+    po_token(PO_I, (uint64_t)jlen - 5ull, 6ull, (uint64_t)jlen, 6ull,
+             PO_TOK_5, 10ull, 0);
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE,
+                                  vdog_pruner_compact_settle(&s_po, &rep),
+                                  "a swap that shrank nothing reconciled"
+                                  " itself anyway");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                   (unsigned)rep.why,
+                                   "the refusal does not name the residue");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_I),
+                                  "the settle retired a record its shrink"
+                                  " clause forbids it from believing");
+    jb1 = po_bytes(PO_J, now, sizeof(now));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)jlen, (int)jb1,
+                                  "judging the claim edited the ledger");
+    po_no_handles_open("the refusal left a handle open");
+    po_down(&s_po);
+}
+
+/* [R2-#4] E-8: a record that is well formed and correctly sealed but names a
+ * protocol version this unit does not speak is NOT E-7 (junk that seals
+ * nothing licenses nothing and the settle touches NOTHING), and it is not a
+ * licence. The honest answer sits between: refuse, keep the archive the
+ * record might still describe, clear OUR OWN scratch while the journal
+ * stands (it is ours by construction, not by this record's word), and put
+ * the version in the report so a later build can say WHICH language it met. */
+void test_po_a_token_of_an_unknown_version_licenses_nothing(void)
+{
+    vdog_prune_old_report_t rep;
+    char keep[4096];
+    long jlen;
+
+    po_up(&s_po, 0u);
+    po_seed_journal(PO_J, 6u, 5ull);
+    po_seed_journal(PO_O, 9u, 1ull);
+    po_write(PO_T, "{\"op\":\"clip\"}\n{\"op\":\"clip\"}\n");
+    jlen = po_bytes(PO_J, keep, sizeof(keep));
+    TEST_ASSERT_TRUE(jlen > 0);
+    po_token_v(PO_I, 9000ull, 9ull, (uint64_t)jlen, 6ull, PO_TOK_5, 10ull,
+               2u); /* sealed, well formed, a version we do not know         */
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_STATE,
+                                  vdog_pruner_compact_settle(&s_po, &rep),
+                                  "a licence in an unknown language passed");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                   (unsigned)rep.why,
+                                   "the refusal does not name the residue");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u, (unsigned)rep.intent_version,
+                                   "the report does not name the version it"
+                                   " met");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, (unsigned)rep.intent_version_unknown,
+                                   "an unknown version is not reported as"
+                                   " unknown");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_O),
+                                  "an unreadable licence removed the archive"
+                                  " it cannot vouch for");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_I),
+                                  "the record is refused, not edited: it"
+                                  " stands until its language answers");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, po_exists(PO_T),
+                                  "our own scratch stayed beside a standing"
+                                  " journal under a licence we cannot read");
+    TEST_ASSERT_EQUAL_INT(1, po_exists(PO_J));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)jlen, (int)po_bytes(PO_J, keep,
+                                                           sizeof(keep)),
+                                  "the live journal moved while an unreadable"
+                                  " record was being refused");
+    TEST_ASSERT_EQUAL_UINT8(0u, s_po.accounting_valid);
+    TEST_ASSERT_EQUAL_UINT8(0u, s_po.scan_complete);
+    po_down(&s_po);
+}
+
+/* [R2-#5] The cold reconciler's credit was priced against a BEFORE it had
+ * never witnessed: on a boot that had not asked the volume yet, the cached
+ * allocated_bytes was 0, so the net window [0, after] claimed nothing while
+ * the unlink had really moved clusters. The refresh now happens BEFORE the
+ * unlink can move anything - after it there is no way back - and a card that
+ * will not answer leaves the bytes OWED (reclaim_unreported), never silent. */
+void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void)
+{
+    char before[4096];
+    char now[4096];
+    char lid[VDOG_SEG_ID_CHARS + 1u];
+    vdog_sd_capacity_t cap;
+    uint64_t free0 = 0ull, free1 = 0ull, moved;
+    long jlen;
+    long jb0, jb1;
+    unsigned census = 0u;
+    unsigned oc;
+    unsigned snap[FFS_OP_COUNT];
+
+    po_up(&s_po, 0u);
+    po_seed_journal(PO_J, 6u, 5ull);          /* the record's PRE file       */
+    po_write(PO_T, "{\"op\":\"clip\"}\n{\"op\":\"clip\"}\n");
+    jlen = po_bytes(PO_J, before, sizeof(before));
+    TEST_ASSERT_TRUE(jlen > 0);
+    po_id(lid, 5u); /* the seeder's last row: base 5, six rows -> id 5, 10   */
+    po_token(PO_I, (uint64_t)jlen, 6ull, ((uint64_t)jlen / 2ull) + 1ull,
+             3ull, lid, 10ull, 0);
+    jb0 = po_bytes(PO_J, now, sizeof(now));
+    TEST_ASSERT_EQUAL_INT((int)jlen, (int)jb0);
+
+    /* The pose: this boot has not asked the volume yet. The figure is the
+     * module's own cache, and blanking it is exactly the cold-boot state the
+     * finding names - the settle must go and ASK before it moves a byte.    */
+    s_po.allocated_bytes = 0ull;
+    /* Sample through the SAME face the credit is priced against: the cached
+     * answer belongs to the bring-up's pose, the refresh is the card.      */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(seg_sd()));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, vdog_sd_capacity(seg_sd(), &cap),
+                                  "the card would not name its free bytes:"
+                                  " no before-side to price against");
+    free0 = cap.free_bytes; /* the CARD's figure, not the pruner's cache     */
+    /* [R2-#7] on the COLD leg too: the reconciler's walk belongs in the
+     * published price, so pin it against the card's own census - every
+     * driver call this settle made, counted independently of stats_spent.
+     * Without the cold leg's bill the figure drops below the census and
+     * this reds; the walk is no longer free.                               */
+    ffs_counters_snapshot(snap);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, po_settle_ask(&s_po, &rep_big,
+                                                         NULL),
+                                  "the E-3 four-tuple refused a boot that was"
+                                  " only asked to reconcile it");
+    for (oc = 0u; oc < (unsigned)FFS_OP_COUNT; ++oc) {
+        census += FFS_calls[oc] - snap[oc];
+    }
+    /* MEASURED at this head: the card counted fifteen calls for this
+     * reconcile - the journal's scan pass (open, its streamed reads and
+     * closes, the token's visit: SEVEN scanner visits folded by
+     * pru_bill_scan_ops) beside the six metadata faces (the four-tuple
+     * stats and the two removals) - and the report published thirteen:
+     * every ledger visit billed, only the two volume-sampling asks (not
+     * ledger visits) outside. Under the parent the figure was six: the
+     * cold walk walked free, the very hole [R2-#7] names.               */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(13u, (unsigned)rep_big.driver_ops_last,
+                                   "the cold reconcile's published price is"
+                                   " not the card's billing: its metadata"
+                                   " faces plus the scan pass it owed");
+    TEST_ASSERT_TRUE_MESSAGE((unsigned)rep_big.driver_ops_last + 2u >= census,
+                             "the published price fell more than the two"
+                             " volume asks behind the card's census: a whole"
+                             " leg stopped being billed");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(seg_sd()));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, vdog_sd_capacity(seg_sd(), &cap),
+                                  "the card would not name its free bytes"
+                                  " after the moves either");
+    free1 = cap.free_bytes;
+    moved = free1 - free0;
+    TEST_ASSERT_TRUE_MESSAGE(moved > 0ull,
+                             "the two files this state removes never touched"
+                             " the volume: the pose is vacuous");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, rep_big.reclaim_unreported,
+                                    "the volume answered: the move is owed a"
+                                    " figure, not a shrug");
+    /* The credit is the card's own delta for the unlink the settle licensed
+     * - the scratch's share of what moved, which is at least half of the
+     * pair's clusters and never more than all of them. Under the parent the
+     * SAME pose reported the remembered zero while the clusters really
+     * moved: that is the finding this pin reddens.                          */
+    TEST_ASSERT_TRUE_MESSAGE(rep_big.bytes_reclaimed >= moved / 2ull,
+                             "a cold reconcile that unlinked two files priced"
+                             " its reclamation off a volume answer it never"
+                             " asked for");
+    TEST_ASSERT_TRUE_MESSAGE(rep_big.bytes_reclaimed <= moved,
+                             "the credit grew past what the card freed");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    jb1 = po_bytes(PO_J, now, sizeof(now));
+    TEST_ASSERT_EQUAL_INT((int)jb0, (int)jb1);
+    po_down(&s_po);
+
+    /* (b) what a refused capacity face REALLY is on this card: every fatal
+     * driver verdict at the volume face tears the session down through
+     * fail_session() (vdog_sd.c, 1.7-inherited), so the honest shape is a
+     * CARD answer that MOVES NOTHING and CLAIMS NOTHING - the reconcile is
+     * deferred to a boot whose card answers, which is leg (a)'s pose. The
+     * unreported-debt half of this rule belongs to the act's own S8/S10
+     * face and is pinned there (disclosed: a cold unlink that mutated while
+     * its credit read faulted is not a shape this card can present).       */
+    po_up(&s_po, 0u);
+    po_seed_journal(PO_J, 6u, 5ull);
+    po_write(PO_T, "{\"op\":\"clip\"}\n{\"op\":\"clip\"}\n");
+    jlen = po_bytes(PO_J, before, sizeof(before));
+    po_token(PO_I, (uint64_t)jlen, 6ull, ((uint64_t)jlen / 2ull) + 1ull,
+             3ull, lid, 10ull, 0);
+    s_po.allocated_bytes = 0ull;
+    FFS_capacity_fail = VDOG_SD_DRV_IO;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CARD,
+                                  po_settle_ask(&s_po, &rep_big, NULL),
+                                  "a refused volume face was answered as a"
+                                  " verdict instead of a card fault");
+    FFS_capacity_fail = 0;
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, rep_big.bytes_reclaimed,
+                                     "a volume nobody heard claimed bytes");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_T),
+                                  "the faulted settle unlinked a file behind"
+                                  " the volume it could not price");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_I),
+                                  "the faulted settle retired the licence it"
+                                  " could not pay for");
+    po_down(&s_po);
+}
+
+/* [R2-#6] §4.8's restart, answered as a park: the scratch vanished behind a
+ * parked build (a repair pass, a removal nobody licensed), and the build
+ * that meets its absence RESTARTS the attempt - it does not append at the
+ * remembered offset, does not blame the card, and does not keep a phase
+ * alive over a file that no longer exists.                                   */
+void test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly(void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    int rc;
+
+    po_up(&s_po, 2u);
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_BUILD,
+                                   (uint8_t)s_po.rot_phase,
+                                   "the pose did not park a build");
+    TEST_ASSERT_TRUE_MESSAGE(s_po.rot_scratch_bytes > 0ull,
+                             "the parked build had written nothing to resume");
+    TEST_ASSERT_EQUAL_INT(1, po_exists(PO_T));
+    /* The card loses the scratch behind us - by something we never asked.   */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(seg_sd(), PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "a vanished scratch was answered as a"
+                                  " verdict instead of a fresh start");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_IDLE,
+                                   (uint8_t)s_po.rot_phase,
+                                   "the restart left a phase standing");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, s_po.rot_armed,
+                                   "the restart kept an arm over a file that"
+                                   " no longer exists");
+    TEST_ASSERT_EQUAL_UINT64(0ull, s_po.rot_scratch_bytes);
+    TEST_ASSERT_EQUAL_UINT64(0ull, s_po.rot_scan_off);
+
+    /* and the same door, asked again, completes the rotation the park lost  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, po_ask(&s_po, &rep_big, NULL));
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    po_down(&s_po);
+}
+
+/* [R2-#7] driver_ops_last is the act's price on the CARD's ledger, not a
+ * recollection of the metadata faces. The walk is what the old figure
+ * omitted: a parked build had already opened the journal, streamed chunks
+ * and re-seought it - card calls by the dozen - and still reported the
+ * metadata count as its whole bill. The first park of a real rotation is
+ * where that difference is visible.                                          */
+void test_po_the_act_bills_the_card_s_own_price_not_a_memory(void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    unsigned calls;
+    int rc;
+
+    po_up(&s_po, 4u); /* a small grant: the FIRST call parks inside the walk */
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint8_t)VDOG_PRUNE_OLD_BUILD,
+                                   (uint8_t)s_po.rot_phase,
+                                   "the pose did not park a build");
+    TEST_ASSERT_TRUE_MESSAGE(rep_big.driver_ops_last > rep_big.meta_ops_last,
+                             "the act billed only its metadata faces: the"
+                             " scan it paid for is missing from the figure");
+    TEST_ASSERT_TRUE_MESSAGE(rep_big.driver_ops_last > 0u,
+                             "a call that opened and streamed the journal"
+                             " reported paying nothing");
+    /* and it still finishes, with the ledger still climbing                  */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, po_ask(&s_po, &rep_big, &calls));
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    po_down(&s_po);
+}
+
+/* [R2-#8] T-D2's other two faces: the INTENT's flush and close. The record
+ * is the ownership token for everything the swap does, so a token the card
+ * would not commit - or would not let go of - licenses NOTHING: the act is
+ * refused, no rename is even attempted, and no artifact stands behind the
+ * refusal. The scratch's flush/close are pinned by their own case; these
+ * are the faces §5.3 says must answer APART.                                */
+void test_po_a_refused_intent_flush_or_close_renames_nothing(void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    unsigned rn0;
+    unsigned face;
+
+    for (face = 0u; face < 2u; ++face) {
+        const ffs_op_t op = (face == 0u) ? FFS_OP_SYNC : FFS_OP_CLOSE;
+        int rc;
+
+        po_up(&s_po, 0u);
+        po_trigger_pose(live);
+        po_run_until_ok(&s_po, &s_po_run);
+        rn0 = FFS_calls[FFS_OP_RENAME];
+        ffs_path_arm(".intent", 0, NULL);
+        FFS_fail_at_path[op] = FFS_PATH_FAIL_ALL;
+        rc = po_ask(&s_po, &rep_big, NULL);
+        ffs_path_arm(NULL, 0, NULL);
+        FFS_fail_at_path[op] = -1;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CARD, rc,
+                                      "a swap ran behind a token the card"
+                                      " would not answer for");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)rep_big.completed,
+                                       "a refused token face claims it"
+                                       " completed");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(rn0, FFS_calls[FFS_OP_RENAME],
+                                       "the swap renamed behind a token that"
+                                       " was never committed");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, po_exists(PO_T),
+                                      "the act kept its own scratch behind a"
+                                      " refusal that retired it");
+        TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, s_po.rot_armed,
+                                       "the act kept its licence through a"
+                                       " token nobody took");
+        if (face == 0u) {
+            /* Flush refused, close answered: the slot is gone, and the
+             * discard that owns this unit's artifacts puts the half-built
+             * record down with them.                                        */
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, po_exists(PO_I),
+                                          "the refused token still stands"
+                                          " where its slot answered");
+        } else {
+            /* Close refused: the slot is still live, and vdog_sd refuses a
+             * remove beneath an open path BEFORE the driver (the same rule
+             * round 12 measured at vdog_sd.c:2033). The record was created
+             * and never committed; neither this call nor a same-boot settle
+             * can put it down, and it must not be torn at the driver's
+             * expense. It goes when the slot does - the boot - and the
+             * E-3 retire path that finally clears such a record is pinned
+             * by its own cases.                                             */
+            /* The refusal is exactly as deep as the unanswered face and no
+             * deeper: the CORE took its slot back at the close attempt
+             * (vdog_sd.c:1981 - "close has no leniency", which is why the
+             * record may not be appended to a second time), while the
+             * DRIVER still counts the one enumeration it never answered -
+             * and that is precisely why the record stands: an honest card
+             * does not delete a file it is still holding open.              */
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_open_count(seg_sd()),
+                                           "the unanswered close kept a core"
+                                           " slot - close must have no"
+                                           " leniency");
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                           vdog_sd_dir_open_count(seg_sd()),
+                                           "the refused close kept a listing"
+                                           " open");
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(1u,
+                                           ffs_find(PO_I)->open_count,
+                                           "the driver answered a remove it"
+                                           " was still counting an open for");
+        }
+        if (face == 0u) {
+            po_no_handles_open("the answered-close refusal kept a handle"
+                               " open");
+        }
+        po_down(&s_po);
+    }
+}
+
+/* [R2-#8] T-G1's BUSY half, which the case's name promised and its body did
+ * not pose: the shipped section latch, contended for by TWO threads driving
+ * the compaction door on the one published authority while a real rotation
+ * is in flight. The hard witness is that the latch was a TAKE and not a
+ * look: every completion bought EXACTLY its own two renames (a second act
+ * inside the first renames a file out from under it), every answer stayed
+ * inside the legal set, and the card ends with nothing standing. That
+ * BUSY was seen at all is a race observation, disclosed as one: the verdict
+ * of the case never depends on its count.                                    */
+typedef struct {
+    vdog_pruner_t *p;
+    unsigned busy;
+    unsigned illegal;
+    unsigned done;
+} po_race_t;
+
+static void *po_compact_worker(void *arg)
+{
+    po_race_t *r = (po_race_t *)arg;
+    vdog_prune_old_report_t rep;
+    unsigned i;
+
+    for (i = 0u; i < 400u; ++i) {
+        const int rc = vdog_pruner_compact(r->p, &rep);
+
+        if (rc == VDOG_ERR_PRUNER_BUSY) {
+            (void)__atomic_add_fetch(&r->busy, 1u, __ATOMIC_RELAXED);
+        } else if (rc == VDOG_OK) {
+            if (rep.completed != 0u) {
+                (void)__atomic_add_fetch(&r->done, 1u, __ATOMIC_RELAXED);
+            }
+        } else if (rc != VDOG_ERR_PRUNER_BUDGET &&
+                   rc != VDOG_ERR_PRUNER_STATE &&
+                   rc != VDOG_ERR_PRUNER_CARD) {
+            (void)__atomic_add_fetch(&r->illegal, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
+    void)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    po_race_t ra, rb;
+    unsigned rn0, rn1, done_total, drain;
+    int rc;
+    pthread_t ta, tb;
+
+    po_up(&s_po, 2u);
+    /* A pruner the module never published is refused before its magic is
+     * read [R7-#3]: argument and busy are different questions.               */
+    {
+        static vdog_pruner_t stranger;
+
+        memset(&stranger, 0, sizeof(stranger));
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            VDOG_ERR_INVALID_ARG, vdog_pruner_compact(&stranger, &rep_big),
+            "a pruner the module never published is an ARGUMENT error, not a"
+            " busy one");
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              vdog_pruner_compact_settle(&stranger, &rep_big));
+    }
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    rn0 = FFS_calls[FFS_OP_RENAME];
+    memset(&ra, 0, sizeof(ra));
+    memset(&rb, 0, sizeof(rb));
+    ra.p = rb.p = &s_po;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&ta, NULL, po_compact_worker,
+                                            &ra));
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&tb, NULL, po_compact_worker,
+                                            &rb));
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u,
+                                   __atomic_load_n(&ra.illegal,
+                                                   __ATOMIC_ACQUIRE) +
+                                   __atomic_load_n(&rb.illegal,
+                                                   __ATOMIC_ACQUIRE),
+                                   "the contended door produced an answer no"
+                                   " compaction door is allowed to give");
+    /* Drain anything a worker parked, from the main thread.                  */
+    for (drain = 0u; drain < 64u; ++drain) {
+        rc = vdog_pruner_compact(&s_po, &rep_big);
+        if (rc == VDOG_OK && rep_big.completed != 0u) {
+            break;
+        }
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+    }
+    rn1 = FFS_calls[FFS_OP_RENAME];
+    done_total = __atomic_load_n(&ra.done, __ATOMIC_ACQUIRE) +
+                 __atomic_load_n(&rb.done, __ATOMIC_ACQUIRE) +
+                 ((rc == VDOG_OK && rep_big.completed != 0u) ? 1u : 0u);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2u * done_total, rn1 - rn0,
+                                   "a completion did not buy exactly its own"
+                                   " two renames: two acts stood inside the"
+                                   " pruner together");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    po_no_handles_open("the contended door kept a handle open");
+    po_down(&s_po);
+}
+
+
+/* ============ [R2-#8] §9.2 T-E1..T-E13: each crash row BOOTS =============
+ * The plan pins the thirteen crash rows of §6 to a cold boot through the
+ * order §5.6 fixes: init(), compact_settle(), vdog_salvage_boot(),
+ * run() + eval(). The settle-side judgements of these rows have been pinned
+ * since round 1 by the cases above; what was missing - and what round 2
+ * named - was the BOOT: after the settle answers, 1.7's probe must answer
+ * the POST-state card (never rebuilding a ledger this unit owns, never
+ * naming a catalog.damaged-* over residue that is ours to reconcile), and
+ * the boot must then CONTINUE: the shipped pass runs to EOF and eval
+ * answers. One thin case per row, one shared boot, so a row cannot be
+ * remembered into passing by a pose that drifted from the table.           */
+
+typedef struct {
+    int set_rc;               /* the settle's terminal answer               */
+    int set_why;              /* terminal why, or -1 to leave it unjudged   */
+    uint8_t after_j;          /* which artifacts STAND when the settle is   */
+    uint8_t after_o;          /*   done - the §6 table's Accepted outcome   */
+    uint8_t after_t;
+    uint8_t after_i;
+    uint8_t touches;          /* the row must remove/rename NOTHING         */
+    int rebuilt;              /* what the boot's probe answers afterwards   */
+} po_e_row_t;
+
+/* The row's card state, posed exactly as §6's "The card holds" column
+ * spells it, on a card po_up() has already taken through init() and its
+ * clean-card settle. Rows 1..11 are E-1..E-11, 12 is E-6a, 13 is E-6b.    */
+static void po_e_pose(unsigned n)
+{
+    char keep[4096];
+    long jlen;
+    long olen;
+
+    switch (n) {
+    case 1u: /* E-1: J only (died before S1, or a clean refusal)            */
+        po_seed_journal(PO_J, 6u, 5ull);
+        break;
+    case 2u: /* E-2: J + T                                                   */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_T, 2u, 900ull);
+        break;
+    case 3u: /* E-3: J + T + a valid I that names J as the pre-state file   */
+        po_seed_journal(PO_J, 4u, 300ull);
+        po_seed_journal(PO_T, 2u, 900ull);
+        po_token_of(PO_I, PO_J, 4u, 300ull, PO_T, 2u, 0);
+        break;
+    case 4u: /* E-4: J + O + T + I - the FAT duplication no S1..S9 produced */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_O, 9u, 1ull);
+        po_seed_journal(PO_T, 2u, 900ull);
+        po_token_of(PO_I, PO_O, 9u, 1ull, PO_J, 6u, 0);
+        break;
+    case 5u: /* E-5: the swap landed, the unlink never did (J new + O + I)  */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_O, 9u, 1ull);
+        po_token_of(PO_I, PO_O, 9u, 1ull, PO_J, 6u, 0);
+        break;
+    case 6u: /* E-6: J absent, the ledger waits at .old, the scratch        *
+              * already gone - the verify-at-.old row                        */
+        po_seed_journal(PO_O, 7u, 2ull);
+        po_token_of(PO_I, PO_O, 7u, 2ull, NULL, 0u, 0);
+        break;
+    case 12u: /* E-6a: the same four-tuple WITH the scratch still there     */
+        po_seed_journal(PO_O, 7u, 2ull);
+        po_write(PO_T, "{\"op\":\"reserve\",\"capture_order\":99}\n");
+        po_token_of(PO_I, PO_O, 7u, 2ull, NULL, 0u, 0);
+        break;
+    case 13u: { /* E-6b: and the archive FAILS that verification            */
+        char lid[VDOG_SEG_ID_CHARS + 1u];
+
+        po_seed_journal(PO_O, 7u, 2ull);
+        olen = po_bytes(PO_O, keep, sizeof(keep));
+        TEST_ASSERT_TRUE(olen > 0);
+        po_write(PO_T, "{\"op\":\"reserve\",\"capture_order\":99}\n");
+        po_id(lid, 6u);
+        po_token(PO_I, (uint64_t)olen + 7ull, 7ull, (uint64_t)olen, 7ull,
+                 lid, 8ull, 0);
+        break;
+    }
+    case 7u: { /* E-7: J + O + I whose CRC does not seal its own bytes      */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_O, 9u, 1ull);
+        po_write(PO_T, "{\"op\":\"clip\"}\n");
+        jlen = po_bytes(PO_J, keep, sizeof(keep));
+        TEST_ASSERT_TRUE(jlen > 0);
+        po_token(PO_I, 6000ull, 9ull, (uint64_t)jlen, 6ull,
+                 PO_TOK_5, 10ull, 1);
+        break;
+    }
+    case 8u: { /* E-8: J + T + I sealed in a version this build cannot read */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_O, 9u, 1ull);
+        po_write(PO_T, "{\"op\":\"clip\"}\n{\"op\":\"clip\"}\n");
+        jlen = po_bytes(PO_J, keep, sizeof(keep));
+        TEST_ASSERT_TRUE(jlen > 0);
+        po_token_v(PO_I, 9000ull, 9ull, (uint64_t)jlen, 6ull,
+                   PO_TOK_5, 10ull, 2u);
+        break;
+    }
+    case 9u: /* E-9: nothing but the token, claiming a swap no file proves  */
+        po_token(PO_I, 4096ull, 4u, 1024ull, 3u, PO_TOK_5, 7ull, 0);
+        break;
+    case 10u: /* E-10: the settle's OWN stat is refused by the card         */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_O, 9u, 1ull);
+        po_token_of(PO_I, PO_O, 9u, 1ull, PO_J, 6u, 0);
+        FFS_fail_at[FFS_OP_STAT] = (int)FFS_calls[FFS_OP_STAT] + 1;
+        FFS_fail_rc[FFS_OP_STAT] = VDOG_ERR_DRIVER;
+        break;
+    case 11u: /* E-11: the swap completed and S8's unlink was refused - the *
+               * card cannot tell this from E-5 and the settle believes only *
+               * the card (§5.2), so the same act is owed                    */
+        po_seed_journal(PO_J, 6u, 5ull);
+        po_seed_journal(PO_O, 9u, 1ull);
+        po_token_of(PO_I, PO_O, 9u, 1ull, PO_J, 6u, 0);
+        break;
+    default:
+        TEST_FAIL_MESSAGE("no such crash row");
+        break;
+    }
+}
+
+static void po_e_boot(unsigned n, const po_e_row_t *w, const char *tag)
+{
+    char live[VDOG_SEG_ID_CHARS + 1u];
+    char dbg[96];
+    unsigned rn0, rm0;
+    unsigned boots;
+    int rc;
+
+    snprintf(dbg, sizeof(dbg), "%s: a crash row failed its boot", tag);
+    po_up(&s_po, 0u);                /* init() is §5.6's first door          */
+    po_e_pose(n);
+    rn0 = FFS_calls[FFS_OP_RENAME];
+    rm0 = FFS_calls[FFS_OP_REMOVE];
+
+    /* ---- compact_settle(), the boot's FIRST ask about our residue ------- */
+    for (boots = 0u; boots < 64u; ++boots) {
+        const uint64_t off0 = s_po.rot_scan_off;
+
+        rc = vdog_pruner_compact_settle(&s_po, &rep_big);
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+        TEST_ASSERT_TRUE_MESSAGE(s_po.rot_scan_off != off0,
+                                 "a paused settle parked no cursor: the boot"
+                                 " would read the same bytes forever");
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(w->set_rc, rc, dbg);
+    if (w->set_why >= 0) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)w->set_why,
+                                       (unsigned)rep_big.why, dbg);
+    }
+    if (w->touches != 0u) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(rn0, FFS_calls[FFS_OP_RENAME], dbg);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(rm0, FFS_calls[FFS_OP_REMOVE], dbg);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)w->after_j, po_exists(PO_J), dbg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)w->after_o, po_exists(PO_O), dbg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)w->after_t, po_exists(PO_T), dbg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)w->after_i, po_exists(PO_I), dbg);
+    if (n == 10u) { /* the refused stat belonged to the settle's question    */
+        FFS_fail_at[FFS_OP_STAT] = 0;
+        FFS_fail_rc[FFS_OP_STAT] = 0;
+    }
+    po_no_handles_open("the settle ended a call with a handle open");
+
+    /* ---- vdog_salvage_boot(), the SECOND door: it must answer the         *
+     * POST-state card, and a ledger this unit owns must never reach the     *
+     * rebuild path.                                                         */
+    po_boot_salvage(w->rebuilt);
+    if (w->rebuilt == 0) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, po_damaged_ledgers(), dbg);
+    }
+
+    /* ---- run() + eval(): the boot CONTINUES. A published live clip and    *
+     * the shipped pass to EOF: the crash row is reconciled history, not a   *
+     * wedge. The residue rows' standing artifacts are §6's owed outcome     *
+     * and were pinned above; from the probe on 1.7 owns the card, so this   *
+     * leg pins that the boot still runs its pass and answers eval.          */
+    po_trigger_pose(live);
+    po_run_until_ok(&s_po, &s_po_run);
+    {
+        vdog_pruner_status_t st;
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_eval(&s_po, &st));
+    }
+    po_no_handles_open("the boot left a handle open");
+    po_down(&s_po);
+}
+
+#define PO_E_NONE (-1)
+
+void test_po_e1_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 1u, 0 };
+    po_e_boot(1u, &w, "E-1");
+}
+
+void test_po_e2_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(2u, &w, "E-2");
+}
+
+void test_po_e3_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(3u, &w, "E-3");
+}
+
+void test_po_e4_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(4u, &w, "E-4");
+}
+
+void test_po_e5_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(5u, &w, "E-5");
+}
+
+void test_po_e6_card_state_boots_cold_through_the_pinned_order(void)
+{
+    /* the verified archive is PROMOTED by rename and the token is then
+     * retired - both censuses legitimately move here, and the promote's own
+     * byte-travel and zero-credit pins live in the round-1 case.            */
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(6u, &w, "E-6");
+}
+
+void test_po_e6a_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(12u, &w, "E-6a");
+}
+
+void test_po_e6b_card_state_boots_cold_through_the_pinned_order(void)
+{
+    /* an unverified archive licenses NOTHING: the four-tuple stands and
+     * the probe owns the card from there.                                   */
+    static const po_e_row_t w = { VDOG_ERR_PRUNER_STATE,
+                                  (int)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                  0u, 1u, 1u, 1u, 1u, 1 };
+    po_e_boot(13u, &w, "E-6b");
+}
+
+void test_po_e7_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_ERR_PRUNER_STATE,
+                                  (int)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                  1u, 1u, 1u, 1u, 1u, 1 };
+    po_e_boot(7u, &w, "E-7");
+}
+
+void test_po_e8_card_state_boots_cold_through_the_pinned_order(void)
+{
+    /* our own scratch goes (it is ours); the unreadable licence and the
+     * archive it cannot vouch for stand - and a standing .old is EXACTLY
+     * what 1.7's probe is a rebuild trigger for: the settle could not
+     * read the licence, so from here the card is the probe's to judge.     */
+    static const po_e_row_t w = { VDOG_ERR_PRUNER_STATE,
+                                  (int)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                  1u, 1u, 0u, 1u, 0u, 1 };
+    po_e_boot(8u, &w, "E-8");
+}
+
+void test_po_e9_card_state_boots_cold_through_the_pinned_order(void)
+{
+    /* a token claiming a swap no file proves is THIS unit's problem, not
+     * the card's: there is no journal, none of OUR residue, and the probe
+     * (whose list never names .intent) answers the card CLEAN. The boot's
+     * next publication puts a ledger back.                                  */
+    static const po_e_row_t w = { VDOG_ERR_PRUNER_STATE,
+                                  (int)VDOG_PRUNE_OLD_WHY_RESIDUE,
+                                  0u, 0u, 0u, 1u, 1u, 0 };
+    po_e_boot(9u, &w, "E-9");
+}
+
+void test_po_e10_card_state_boots_cold_through_the_pinned_order(void)
+{
+    /* the settle could not SEE, so it decided nothing - and the boot's
+     * probe, whose own eyes are unimpaired, takes the card from there.     */
+    static const po_e_row_t w = { VDOG_ERR_PRUNER_CARD,
+                                  (int)VDOG_PRUNE_OLD_WHY_CARD_FAULT,
+                                  1u, 1u, 0u, 1u, 1u, 1 };
+    po_e_boot(10u, &w, "E-10");
+}
+
+void test_po_e11_card_state_boots_cold_through_the_pinned_order(void)
+{
+    static const po_e_row_t w = { VDOG_OK, PO_E_NONE, 1u, 0u, 0u, 0u, 0u, 0 };
+    po_e_boot(11u, &w, "E-11");
 }
 
 #endif /* !ESP_PLATFORM */
