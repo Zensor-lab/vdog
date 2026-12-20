@@ -573,6 +573,45 @@ int pru_stat(vdog_pruner_t *p, pru_budget_t *b, const char *path,
     return VDOG_OK;
 }
 
+/* [R1-#9] The unlink, the rename and the file visit are card work like a
+ * stat. They used to be reached straight through, which left the rotator's
+ * price figure understated by exactly the removals and swaps it performed
+ * and let an artifact be deleted after the call's allowance had run out.
+ * Same two ledgers, same lease check, same p->stats_spent stamp as pru_stat.*/
+int pru_remove(vdog_pruner_t *p, pru_budget_t *b, const char *path)
+{
+    if (b->stats_left < 1u || pru_lease_allows(p, 1u) == 0) {
+        return VDOG_ERR_PRUNER_BUDGET; /* BOTH ledgers must agree to ask     */
+    }
+    b->stats_left--;
+    b->stats_used++;
+    p->stats_spent++;
+    return vdog_sd_remove(p->sd, path);
+}
+
+int pru_rename(vdog_pruner_t *p, pru_budget_t *b,
+               const char *from, const char *to)
+{
+    if (b->stats_left < 1u || pru_lease_allows(p, 1u) == 0) {
+        return VDOG_ERR_PRUNER_BUDGET; /* BOTH ledgers must agree to ask     */
+    }
+    b->stats_left--;
+    b->stats_used++;
+    p->stats_spent++;
+    return vdog_sd_rename(p->sd, from, to);
+}
+
+int pru_meta_face(vdog_pruner_t *p, pru_budget_t *b)
+{
+    if (b->stats_left < 1u || pru_lease_allows(p, 1u) == 0) {
+        return VDOG_ERR_PRUNER_BUDGET; /* BOTH ledgers must agree to ask     */
+    }
+    b->stats_left--;
+    b->stats_used++;
+    p->stats_spent++;
+    return VDOG_OK;
+}
+
 /* ---- pru_prove_clip() [H4]: the ONE "is this a clip?" authority ----------
  *
  * vdog_catalog_manifest_probe() alone only PARSES manifest.json: unlike the
@@ -1290,7 +1329,7 @@ int pru_read_volume(vdog_pruner_t *p)
  * Pool, allocated, headroom, need and the applied protection limit, all
  * through the checked primitives; then the identity check that turns a card
  * lie or an over-committed book into a refusal instead of a silent zero. */
-static int pru_derive(vdog_pruner_t *p)
+int pru_derive(vdog_pruner_t *p)
 {
     uint64_t bundle;
     uint64_t sum = 0ull;
@@ -3915,7 +3954,7 @@ int vdog_pruner_unpin(vdog_pruner_t *p, const char *event_id,
  * ask per row without paying the card. A lease counts while its slot is live;
  * whether its ttl has ELAPSED is answered by lease_check with the caller's
  * clock, because this face has no clock argument by design (section 5.1). */
-static int pru_protected_answer(const vdog_pruner_t *p, const char *clip_id)
+int pru_protected_answer(const vdog_pruner_t *p, const char *clip_id)
 {
     if (clip_id == NULL || vdog_catalog_id_ok(clip_id) != 1) {
         return 0;
@@ -4455,6 +4494,27 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
     p->rot_scratch_bytes = 0ull;
     p->rot_src_size = 0ull;
     p->rot_armed = 0u;
+    /* [R1-#5] Every OTHER resume fact is just as much a claim about the card
+     * that left: an armed verification, an armed settle scan, and the row
+     * witnesses and order watermarks they were built from. Inheriting them
+     * would let a scan parked on the old volume answer its own witness on
+     * the new one, so they all die here too - and the reconcile reopens,
+     * because nothing has ever asked THIS card the four questions.          */
+    p->rot_verify_armed = 0u;
+    p->rot_settle_scan = 0u;
+    p->rot_scan_rows = 0u;
+    p->rot_cur_after_res = 0u;
+    p->rot_res_rows = 0u;
+    p->rot_pre_rows = 0u;
+    p->rot_new_clip_rows = 0u;
+    p->rot_cur_res = 0u;
+    p->rot_max_kept_order = 0ull;
+    p->rot_max_seen_order = 0ull; /* [R1-#1] the ruling's watermark dies too */
+    p->rot_last_clip_id[0] = '\0';
+    p->rot_last_order = 0ull;
+    p->rot_pre_alloc = 0ull;
+    p->rot_tail_done = 0u;
+    p->rot_settled = 0u;
     /* [R9-#1] And the writer's active clip goes with the card. The claim
      * names a clip being recorded ON THIS CARD: when the card leaves, the
      * clip leaves with it, so on whatever is mounted next the claim protects

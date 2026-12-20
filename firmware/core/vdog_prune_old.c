@@ -244,7 +244,15 @@ static int po_gate(vdog_pruner_t *p, vdog_prune_old_why_t *why)
      * pre-check is what makes "S4..S9 never splits across a latch release" a
      * fact rather than an intention, because the section that runs them is the
      * one that was already found able to finish them. */
-    if (p->cfg.stat_budget < 10u || p->cfg.scan_lines_budget < 1u ||
+    /* The plan's own numbers (verdict M2-2): ten stats is what the artifact
+     * re-asks of S3/S5/S8 plus the intent's own create/flush/close/re-stat
+     * cost, and that same ledger has to be able to fund the eight metadata
+     * faces of the latched S4..S9 section in ONE go. One instance budget
+     * answers both questions, so one bar is asked of it - the larger of the
+     * two - and the act can then never be observed mid-section [R1-#9].     */
+    if (p->cfg.stat_budget < 10u ||
+        p->cfg.stat_budget < VDOG_PRUNE_OLD_COMMIT_OPS ||
+        p->cfg.scan_lines_budget < 1u ||
         p->cfg.old_lines_per_call < 1u) {
         *why = VDOG_PRUNE_OLD_WHY_MIN_VIABLE;
         return VDOG_ERR_PRUNER_BUDGET;              /* -143 */
@@ -290,9 +298,15 @@ static int po_reason_enum(const char *spelling)
  * Answers VDOG_OK with *keep = 0 (the card says nothing is allocated behind
  * this row: a dead row, dropped), VDOG_OK with *keep = 1 and *fin filled,
  * BUDGET to park this row, or CARD. */
+/* `why_out` names the reason a refusal happened, because the same return code
+ * covers two different findings and the report owes the host the TRUE one:
+ * a card that will not answer is a card fault, a card that answers "no such
+ * clip" about a clip we hold claims for is a protected-claim refusal, and a
+ * row that contradicts its own clip is damage. */
 static int po_prove_row(vdog_pruner_t *p, pru_budget_t *b,
                         const vdog_catalog_entry_t *e, uint64_t order,
-                        vdog_segment_final_t *fin, uint8_t *keep)
+                        vdog_segment_final_t *fin, uint8_t *keep,
+                        uint8_t *why_out)
 {
     vdog_manifest_facts_t f;
     uint64_t alloc = 0ull;
@@ -308,6 +322,20 @@ static int po_prove_row(vdog_pruner_t *p, pru_budget_t *b,
         return VDOG_ERR_PRUNER_CARD;
     }
     if (alloc == 0ull) {
+        /* [R1-#10 / T-B7] The card denies this clip - but is it a clip this
+         * module still holds claims for? A pin is DURABLE and a lease is not,
+         * and round 7's BLOCKER was exactly this family: silently retiring a
+         * claim the module still answers for re-prices a downloaded or
+         * protected clip as free. Dropping the row would do the same thing
+         * from the other side, and publishing it would publish bytes the card
+         * denies. The only honest answer is to publish NOTHING and name the
+         * claim that stopped us; the claim's owner (the download session, the
+         * pin's unpin, or card_removed) settles it, not a compaction.
+         * Pure RAM, so this costs the act zero card asks.                  */
+        if (pru_protected_answer(p, e->clip_id) != 0) {
+            *why_out = (uint8_t)VDOG_PRUNE_OLD_WHY_PROTECTED;
+            return VDOG_ERR_PRUNER_STATE;
+        }
         return VDOG_OK; /* dead row: dropped, counted, never rewritten        */
     }
     if (e->clip_id[0] == '\0' || e->bytes == 0ull) {
@@ -369,13 +397,18 @@ static int po_prove_row(vdog_pruner_t *p, pru_budget_t *b,
 typedef struct {
     vdog_pruner_t *p;
     pru_budget_t *b;
+    struct po_act *a;        /* the unit paying for this walk's faces [R1-#9] */
     vdog_sd_handle_t h;      /* the scratch, while the build leg holds it    */
     uint8_t have_h;
     uint8_t verify;          /* 1 = walking the SCRATCH to re-prove it        */
     uint32_t lines;          /* lines consumed since this call began         */
     uint32_t emitted;        /* rows written since this call began (the cap) */
-    uint64_t seen_rows;      /* clip rows accounted by this walk             */
-    uint64_t max_order;      /* highest capture_order this walk saw          */
+    /* [R1-#2/#3] The rows a scan ACCEPTED are witnesses of the SCAN, not of
+     * a call: they live on the INSTANCE (rot_scan_rows, rot_res_rows,
+     * rot_cur_after_res) so a verification that parked on a budget can pick
+     * up its own evidence where it left it. A struct that dies with the call
+     * can never be what a resumed leg re-asks.                            */
+    uint64_t max_order;      /* last accepted clip row's order (identity)    */
     char last_id[VDOG_SEG_ID_CHARS + 1u]; /* the identity the scratch holds   */
     int err;                 /* sticky verdict to travel out of the walk     */
 } po_walk_t;
@@ -462,11 +495,17 @@ static int po_build_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
          * to vdog_catalog_reserve_order()'s seeder. */
         p->rot_res_rows++;
         p->rot_pre_rows++; /* the PRE-state file counts every row it holds    */
-        if (p->rot_res_rows == 0ull || p->rot_pre_rows == 0ull) {
+        if (p->rot_res_rows == 0u || p->rot_pre_rows == 0u) {
+            /* [R1-#8] UINT32_MAX rows out of a file this unit has also had to
+             * STAT is not a shape the card answers; a counter that wrapped is
+             * refused outright, never folded back into the report as a small
+             * number.                                                     */
             return VDOG_ERR_PRUNER_RANGE; /* a count that wrapped is not one  */
         }
-        if (order > p->rot_max_reserve_order) {
-            p->rot_max_reserve_order = order;
+        if (order > p->rot_max_seen_order) {
+            /* [R1-#1] A reserve row is a trusted row like any other: its
+             * number belongs to the ONE watermark the trailing line carries. */
+            p->rot_max_seen_order = order;
         }
         return VDOG_OK;
     }
@@ -477,51 +516,146 @@ static int po_build_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
     {
         vdog_segment_final_t fin;
         uint8_t keep = 0u;
+        uint8_t why = (uint8_t)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
 
-        rc = po_prove_row(p, w->b, entry, order, &fin, &keep);
+        rc = po_prove_row(p, w->b, entry, order, &fin, &keep, &why);
         if (rc == VDOG_ERR_PRUNER_BUDGET) {
             return VDOG_ERR_PRUNER_BUDGET;
         }
         if (rc != VDOG_OK) {
             w->err = (int)((rc == VDOG_ERR_PRUNER_CARD) ?
-                           VDOG_PRUNE_OLD_WHY_CARD_FAULT :
-                           VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
+                           (uint8_t)VDOG_PRUNE_OLD_WHY_CARD_FAULT : why);
             return rc;
         }
-        /* The intent record binds the PRE-state file's LAST clip row (§5.3:
-         * the identity that makes the token specific to one file and not merely
-         * one length), so it is recorded for every trusted clip row - kept or
-         * dropped alike - which is also what makes an E-6 promote checkable:
-         * the settle re-scans the `.old` and must find the same identity. */
+        if (keep != 0u) {
+            rc = po_emit_clip(w, entry, &fin);
+            if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                return VDOG_ERR_PRUNER_BUDGET;
+            }
+            if (rc != VDOG_OK) {
+                w->err = (int)((rc == VDOG_ERR_PRUNER_CARD) ?
+                               VDOG_PRUNE_OLD_WHY_CARD_FAULT :
+                               VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
+                return rc;
+            }
+            p->rot_new_clip_rows++;
+            if (p->rot_new_clip_rows == 0u) {
+                return VDOG_ERR_PRUNER_RANGE; /* a count that wrapped is not  */
+            }
+            if (order > p->rot_max_kept_order) {
+                p->rot_max_kept_order = order;
+            }
+        }
+        /* [R1-#8] The consumption counters move HERE and nowhere earlier:
+         * the scanner advances its offset only after the callback returns
+         * OK (vdog_catalog.c:4186), so a row whose emission parked on the
+         * grant is DELIVERED AGAIN on the resume - and a counter folded
+         * before that answer would have double-counted the row, which is
+         * double-counted intent fields and a double-counted report.
+         *
+         * [R1-#1] The two identity witnesses fold over EVERY trusted clip
+         * row, kept or dropped alike: the intent binds the PRE-state file,
+         * which physically carries the dropped rows too, and the trailing
+         * reserve line must stand above every order the journal ever
+         * named. A dropped clip's order is burned exactly like a kept
+         * one's - 1.7 seeds reservations from the file, and a row that
+         * stops being named stops being a witness - so D-9's line is
+         * judged by the whole pre-compaction history, not merely by the
+         * survivors, and the E-3/E-6 re-scan of the pre-state file finds
+         * the identity this build recorded.                                  */
         p->rot_pre_rows++;
-        if (p->rot_pre_rows == 0ull) {
-            return VDOG_ERR_PRUNER_RANGE;
+        if (p->rot_pre_rows == 0u) {
+            return VDOG_ERR_PRUNER_RANGE; /* [R1-#8] wrapped, not counted     */
         }
         memcpy(p->rot_last_clip_id, entry->clip_id,
                sizeof(p->rot_last_clip_id));
         p->rot_last_order = order;
-        if (keep == 0u) {
-            return VDOG_OK; /* dead: dropped, counted by pre_rows minus kept  */
+        if (order > p->rot_max_seen_order) {
+            p->rot_max_seen_order = order; /* [R1-#1] kept AND dropped        */
         }
-        rc = po_emit_clip(w, entry, &fin);
-        if (rc == VDOG_ERR_PRUNER_BUDGET) {
-            return VDOG_ERR_PRUNER_BUDGET;
-        }
-        if (rc != VDOG_OK) {
-            w->err = (int)((rc == VDOG_ERR_PRUNER_CARD) ?
-                           VDOG_PRUNE_OLD_WHY_CARD_FAULT :
-                           VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
-            return rc;
-        }
-    }
-    p->rot_new_clip_rows++;
-    if (p->rot_new_clip_rows == 0ull) {
-        return VDOG_ERR_PRUNER_RANGE;
-    }
-    if (order > p->rot_max_kept_order) {
-        p->rot_max_kept_order = order;
     }
     return VDOG_OK;
+}
+
+/* The act's own context: the report it is filling, the price it has paid, and
+ * the four artifact paths it derived once through the catalog's ONE
+ * derivation. Nothing in here survives the call - the resume set is the
+ * instance's rot_* block, which is what makes a parked act portable across a
+ * reboot as well as across a call. The billing helpers below it are declared
+ * HERE, before the first walker that pays a face, so no card visit is ever
+ * made on an uncharged ledger. */
+typedef struct po_act {
+    vdog_pruner_t *p;
+    vdog_prune_old_report_t *out;
+    pru_budget_t b;
+    uint32_t meta_ops;      /* metadata faces THIS unit called itself        */
+    uint32_t stats_base;    /* p->stats_spent at entry, for the price figure */
+    char jp[VDOG_SD_PATH_MAX + 1u]; /* catalog.jsonl                          */
+    char op[VDOG_SD_PATH_MAX + 1u];
+    char tp[VDOG_SD_PATH_MAX + 1u];
+    uint8_t token_left;       /* [R1-#5] S8 asked and the card would not take
+                               * the token back: the swap COMPLETED, but the
+                               * licence outlived its work, and the completion
+                               * block below must not paint over that with
+                               * rot_settled = 1 and WHY_NONE.              */
+} po_act_t;
+
+/* One file visit - its open, its work and its close - is ONE face on the
+ * pruner's ledger, charged at the single place it is paid, so the act's and
+ * the settle's price figures are the card's billing rather than a
+ * recollection of it [R1-#9]. */
+/* The price is PUBLISHED as it is paid. A report that only the completion
+ * path filled used to say "0 metadata ops" for a call that had already opened,
+ * written and closed two files and then parked; the caller's only face for
+ * "did this stay inside its allowance" now carries the running truth from the
+ * first face onward, on every return, verdict or park [R1-#9]. */
+static void po_price(po_act_t *a)
+{
+    a->meta_ops++;
+    if (a->out != NULL) {
+        a->out->meta_ops_last = a->meta_ops;
+    }
+}
+
+static int po_face(po_act_t *a)
+{
+    const int rc = pru_meta_face(a->p, &a->b);
+
+    if (rc == VDOG_OK) {
+        po_price(a);
+    }
+    return rc;
+}
+
+/* One metadata face, counted where it is paid: driver_ops_last is the act's
+ * own price, not an estimate of one. */
+static int po_stat_of(po_act_t *a, const char *path, uint8_t *exists,
+                      uint8_t *is_dir, uint64_t *size)
+{
+    const int rc = pru_stat(a->p, &a->b, path, exists, is_dir, size);
+
+    po_price(a);
+    return rc;
+}
+
+static int po_remove(po_act_t *a, const char *path)
+{
+    const int rc = pru_remove(a->p, &a->b, path); /* [R1-#9] a paid face     */
+
+    if (rc != VDOG_ERR_PRUNER_BUDGET) {
+        po_price(a); /* what the ledger refused to fund was never asked       */
+    }
+    return rc;
+}
+
+static int po_rename(po_act_t *a, const char *from, const char *to)
+{
+    const int rc = pru_rename(a->p, &a->b, from, to); /* [R1-#9] a paid face */
+
+    if (rc != VDOG_ERR_PRUNER_BUDGET) {
+        po_price(a); /* the driver's verdict still belongs to the caller      */
+    }
+    return rc;
 }
 
 /* Open (or re-open) the scratch exactly as §4.8 pins it, and position it at
@@ -532,20 +666,30 @@ static int po_scratch_open(po_walk_t *w, char *path)
     uint8_t fresh = (p->rot_scratch_bytes == 0ull) ? 1u : 0u;
     int rc;
 
+    /* [R1-#9] The open, its writes and its close are ONE face, and it is paid
+     * AT THE OPEN: a face charged at the close could be refused there, which
+     * would leave a handle open across the call boundary - exactly what T-C6
+     * refuses to allow. A ledger that cannot fund the visit therefore parks
+     * the call BEFORE a handle exists.                                       */
+    rc = po_face(w->a);
+    if (rc != VDOG_OK) {
+        return rc; /* VDOG_ERR_PRUNER_BUDGET: a park, answered by the caller  */
+    }
     rc = vdog_sd_open_recording(p->sd, path, fresh, 1u, &w->h);
     if (rc == VDOG_ERR_SD_EXISTS && fresh != 0u) {
         /* Somebody's scratch is sitting on the name and the journal stands
          * (the trigger gate already refused any other residue), so it is ours
          * to clear: remove once, retry once, and a SECOND EXISTS is a card we
          * do not trust with a swap. */
-        rc = vdog_sd_remove(p->sd, path);
+        rc = po_remove(w->a, path); /* the residue is a face too [R1-#9]     */
         if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
-            return VDOG_ERR_PRUNER_CARD;
+            return (rc == VDOG_ERR_PRUNER_BUDGET) ? VDOG_ERR_PRUNER_BUDGET :
+                                                    VDOG_ERR_PRUNER_CARD;
         }
         rc = vdog_sd_open_recording(p->sd, path, 1u, 1u, &w->h);
     }
     if (rc != VDOG_OK) {
-        return (rc == VDOG_ERR_SD_EXISTS) ? VDOG_ERR_PRUNER_CARD : 
+        return (rc == VDOG_ERR_SD_EXISTS) ? VDOG_ERR_PRUNER_CARD :
                (rc == VDOG_ERR_SD_NOT_FOUND) ? VDOG_ERR_PRUNER_GONE :
                                                VDOG_ERR_PRUNER_CARD;
     }
@@ -564,9 +708,15 @@ static int po_scratch_open(po_walk_t *w, char *path)
     return VDOG_OK;
 }
 
-/* Flush and close the scratch. BOTH answers must be OK for the caller to
- * claim the bytes it wrote; a refused close follows the shipped retryable
- * rule and is reported as a card fault rather than swallowed. */
+/* Flush and close the scratch. BOTH answers must be AFFIRMATIVE - each
+ * VDOG_OK, in its own right - for the caller to claim the bytes it wrote.
+ * [R1-#4] There is deliberately no `vdog_sd_close_is_retryable()` leniency
+ * here: closing a file invalidates its slot whatever the verdict says
+ * (vdog_sd.c:1981), so a "retryable" refusal can never be retried into an
+ * answer - the slot is gone and the reopen that follows re-arms at the
+ * scratch's recorded byte, which is a NEW claim, not the answered one. A
+ * refusal therefore travels, exactly as a refused write does, and S5 is
+ * never entered on a maybe. */
 static int po_scratch_put_down(po_walk_t *w)
 {
     vdog_pruner_t *p = w->p;
@@ -582,56 +732,20 @@ static int po_scratch_put_down(po_walk_t *w)
     if (rc != VDOG_OK) {
         return VDOG_ERR_PRUNER_CARD;
     }
-    if (crc != VDOG_OK && !vdog_sd_close_is_retryable(p->sd, crc)) {
+    if (crc != VDOG_OK) {
+        /* [R1-#4] Refused, refused, REFUSED - and answered as THIS unit's
+         * card fault, not the driver's raw code: closing the file has
+         * already invalidated the slot (vdog_sd.c:1981), so no caller can
+         * do anything with a driver reason that this leg cannot retry, and
+         * the door API has always answered card trouble with
+         * VDOG_ERR_PRUNER_CARD. The refusal itself - flush OK, close not -
+         * is what T-D2 pins the two faces answer separately.                */
         return VDOG_ERR_PRUNER_CARD;
     }
     return VDOG_OK;
 }
 
 /* ------------------------------------------------------- S1..S3, S4..S10 */
-
-/* The act's own context: the report it is filling, the price it has paid, and
- * the four artifact paths it derived once through the catalog's ONE
- * derivation. Nothing in here survives the call - the resume set is the
- * instance's rot_* block, which is what makes a parked act portable across a
- * reboot as well as across a call. */
-typedef struct {
-    vdog_pruner_t *p;
-    vdog_prune_old_report_t *out;
-    pru_budget_t b;
-    uint32_t meta_ops;      /* metadata faces THIS unit called itself        */
-    uint32_t stats_base;    /* p->stats_spent at entry, for the price figure */
-    char jp[VDOG_SD_PATH_MAX + 1u]; /* catalog.jsonl                          */
-    char op[VDOG_SD_PATH_MAX + 1u];
-    char tp[VDOG_SD_PATH_MAX + 1u];
-} po_act_t;
-
-/* One metadata face, counted where it is paid: driver_ops_last is the act's
- * own price, not an estimate of one. */
-static int po_stat_of(po_act_t *a, const char *path, uint8_t *exists,
-                      uint8_t *is_dir, uint64_t *size)
-{
-    const int rc = pru_stat(a->p, &a->b, path, exists, is_dir, size);
-
-    a->meta_ops++;
-    return rc;
-}
-
-static int po_remove(po_act_t *a, const char *path)
-{
-    const int rc = vdog_sd_remove(a->p->sd, path);
-
-    a->meta_ops++;
-    return rc;
-}
-
-static int po_rename(po_act_t *a, const char *from, const char *to)
-{
-    const int rc = vdog_sd_rename(a->p->sd, from, to);
-
-    a->meta_ops++;
-    return rc;
-}
 
 /* D-9's one trailing reserve row, emitted once the build has reached the end
  * of the journal. It carries the HIGHEST burned order the journal named, which
@@ -641,18 +755,37 @@ static int po_tail_reserve(po_walk_t *w, char *path)
 {
     vdog_pruner_t *p = w->p;
     char line[VDOG_CATALOG_LINE_MAX + 2u];
+    uint64_t order;
     int rc;
 
-    if (p->rot_res_rows == 0ull ||
-        p->rot_max_reserve_order <= p->rot_max_kept_order) {
-        p->rot_tail_done = 1u; /* nothing is owed                            */
+    if (p->rot_max_seen_order <= p->rot_max_kept_order) {
+        /* Nothing is owed, and rot_tail_done says NOTHING was emitted: every
+         * reader of it (the intent's new_rows, S10's reserve_rows_emitted and
+         * po_verify_cb's D-9 tuple) asks "does the file hold that line", so
+         * marking it here would have a journal with no reserve row verified
+         * against a line that was never written [R1-#3]. Idempotent: a resume
+         * re-derives the same answer from the same witnesses.               */
         return VDOG_OK;
     }
     if (w->emitted >= p->cfg.old_lines_per_call) {
         return VDOG_ERR_PRUNER_BUDGET; /* the cap covers this line too       */
     }
-    if (vdog_catalog_build_reserve_line(p->rot_max_reserve_order, line,
-                                        sizeof(line)) != 0) {
+    /* [R1-#1][R1-#3] D-9 as §4's row table and the Lead's coding-time
+     * ruling pose it: the ONE trailing line carries the HIGHEST
+     * capture_order of every trusted row the build read - reserve rows and
+     * clip rows, kept AND dropped - and it exists exactly when that number
+     * beats what the surviving rows already say. A dropped clip's order is
+     * still burned: the file no longer names it, so the file can no longer
+     * vouch for it, and vdog_catalog_reserve_order()'s seeder reading the
+     * new journal would otherwise hand that number out a second time and
+     * publish two clips under one capture_order. The tombstone fold is not
+     * a substitute either: it only covers clips 1.7 actually saw, while
+     * this unit drops rows the card denied long before any tombstone
+     * exists. Both numbers are witnesses THIS walk wrote, each folded in
+     * po_build_cb as its kind was read, which is what finding #1 was
+     * about: the bound had been read off a policy no code filled.          */
+    order = p->rot_max_seen_order;
+    if (vdog_catalog_build_reserve_line(order, line, sizeof(line)) != 0) {
         return VDOG_ERR_PRUNER_RANGE;
     }
     if (w->have_h == 0u) {
@@ -664,6 +797,8 @@ static int po_tail_reserve(po_walk_t *w, char *path)
     rc = po_scratch_write(w, line);
     if (rc == VDOG_OK) {
         p->rot_tail_done = 1u; /* the ONE non-clip line the new file holds    */
+        /* The watermark stays the FOLD's figure: an emit that wrote a line
+         * the fold did not decide would have to be caught, not believed.    */
     }
     return rc;
 }
@@ -692,8 +827,26 @@ static int po_verify_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
         return VDOG_OK;
     }
     if (is_reserve != 0u) {
-        if (order != p->rot_max_reserve_order ||
+        /* [R1-#3] D-9 is part of what a verification CHECKS, never a property
+         * it assumes: at most ONE reserve row, and it must be the LAST line
+         * the build emitted. A second one, or one that arrived after a clip
+         * row had already been accepted, is damage - and the scratch that
+         * carries it is never promoted to the journal.                     */
+        if (p->rot_cur_res != 0u || p->rot_cur_after_res != 0u) {
+            w->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
+            *stop = 1u;
+            return VDOG_OK;
+        }
+        p->rot_cur_res = 1u; /* OUR count: the build's rot_res_rows still
+                              * says what the JOURNAL held, which is what the
+                              * report and po_tail_reserve() ask [R1-#3]     */
+        if (order != p->rot_max_seen_order ||
             order <= p->rot_max_kept_order) {
+            /* [R1-#1] The scratch's ONE reserve line must carry exactly the
+             * watermark the build folded over EVERY trusted input row - kept
+             * and dropped alike - and must beat every surviving clip row.
+             * A different number, or one the kept rows already say, is not
+             * the line po_tail_reserve() decided to write: damage.          */
             w->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
             *stop = 1u;
             return VDOG_OK;
@@ -716,7 +869,18 @@ static int po_verify_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
         w->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
         return VDOG_ERR_PRUNER_STATE;
     }
-    w->seen_rows++;
+    /* [R1-#3] a clip row AFTER the trailing reserve row means that row is
+     * not trailing: damage, and the scratch goes. [R1-#2] The count of rows
+     * THIS scan accepted lives on the instance, because the walk that parks
+     * on a budget must be able to re-ask the same question after the park
+     * instead of starting its evidence over from nothing.                 */
+    if (p->rot_cur_res != 0u) {
+        p->rot_cur_after_res = 1u;
+        w->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
+        *stop = 1u;
+        return VDOG_OK;
+    }
+    p->rot_scan_rows++;
     if (order > w->max_order) {
         w->max_order = order;
         memcpy(w->last_id, entry->clip_id, sizeof(w->last_id));
@@ -727,25 +891,31 @@ static int po_verify_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
 /* The scratch's own byte count, asked of the driver rather than remembered: a
  * build that wrote 4,000 B and a file the card says is 3,000 B are two
  * answers about one fact, and the card's is the one that gets published. */
-static int po_scratch_size(vdog_pruner_t *p, const char *path,
-                           uint64_t *size)
+static int po_scratch_size(po_act_t *a, const char *path, uint64_t *size)
 {
-    vdog_sd_stat_t st;
+    uint8_t exists = 0u;
+    uint8_t is_dir = 0u;
     int rc;
 
-    memset(&st, 0, sizeof(st));
-    rc = vdog_sd_stat(p->sd, path, &st);
-    if (rc == VDOG_ERR_SD_NOT_FOUND) {
-        *size = 0ull;
-        return VDOG_ERR_PRUNER_GONE;
+    /* [R1-#9] The size of the file about to be swapped onto the journal is a
+     * stat like any other, and it used to be asked of the driver BEHIND the
+     * ledger: the act then reported a price that left out the very question
+     * its decision turned on. Through pru_stat() now, where NOT_FOUND is the
+     * quiet GONE the settle expects, a ledger refusal is an honest BUDGET
+     * park, and any other refusal is the card's own fault - never a GONE
+     * dressed over a fault, which would have the act discard a scratch the
+     * card may still be holding open.                                        */
+    rc = po_stat_of(a, path, &exists, &is_dir, size);
+    if (rc == VDOG_ERR_PRUNER_BUDGET) {
+        return rc;
     }
     if (rc != VDOG_OK) {
         return VDOG_ERR_PRUNER_CARD;
     }
-    if (st.exists == 0u || st.is_dir != 0u) {
+    if (exists == 0u || is_dir != 0u) {
+        *size = 0ull;
         return VDOG_ERR_PRUNER_GONE;
     }
-    *size = st.size;
     return VDOG_OK;
 }
 
@@ -825,8 +995,9 @@ static int po_put(char *body, uint32_t cap, uint32_t *n, const char *fmt, ...)
     return 0;
 }
 
-static int po_intent_write(vdog_pruner_t *p, uint64_t new_bytes)
+static int po_intent_write(po_act_t *a, uint64_t new_bytes)
 {
+    vdog_pruner_t *p = a->p;
     char path[VDOG_SD_PATH_MAX + 1u];
     char body[VDOG_PRUNE_OLD_INTENT_MAX + 8u];
     vdog_sd_handle_t h;
@@ -873,9 +1044,14 @@ static int po_intent_write(vdog_pruner_t *p, uint64_t new_bytes)
         return VDOG_ERR_PRUNER_RANGE;
     }
 
+    if (po_face(a) != VDOG_OK) {
+        /* [R1-#9] The token's open+write+flush+close is one face, charged
+         * BEFORE the card is asked, because S4..S9 must not split (§4.7). */
+        return VDOG_ERR_PRUNER_BUDGET;
+    }
     rc = vdog_sd_open_recording(p->sd, path, 1u, 1u, &h);
     if (rc == VDOG_ERR_SD_EXISTS) {
-        (void)vdog_sd_remove(p->sd, path);
+        (void)po_remove(a, path); /* the residue is a face too               */
         rc = vdog_sd_open_recording(p->sd, path, 1u, 1u, &h);
     }
     if (rc != VDOG_OK) {
@@ -895,7 +1071,14 @@ static int po_intent_write(vdog_pruner_t *p, uint64_t new_bytes)
         return VDOG_ERR_PRUNER_CARD;
     }
     rc = vdog_sd_close(p->sd, &h);
-    if (rc != VDOG_OK && !vdog_sd_close_is_retryable(p->sd, rc)) {
+    if (rc != VDOG_OK) {
+        /* [R1-#4] The token is the licence for EVERY later removal, so its
+         * close must answer affirmatively like its flush did: there is no
+         * retryable leniency to lean on, because closing the file has
+         * already invalidated the slot (vdog_sd.c:1981) and a "retry" would
+         * be a fresh claim, not the answered one. Answered as this unit's
+         * CARD fault - the door has one face for card trouble, and S5 is
+         * never entered on a maybe.                                          */
         return VDOG_ERR_PRUNER_CARD;
     }
     (void)n; /* the token's length is its own; nothing remembers it          */
@@ -1048,9 +1231,10 @@ static int po_intent_parse(const char *b, uint32_t n, po_intent_t *rec)
  * authenticated, 0 when it is absent, malformed or over-long - and `*present`
  * tells the caller the difference between "no record" and "a record nobody can
  * trust", which is the difference between a quiet card and E-7. */
-static int po_intent_read(vdog_pruner_t *p, const char *path,
+static int po_intent_read(po_act_t *a, const char *path,
                           po_intent_t *rec, uint8_t *present)
 {
+    vdog_pruner_t *p = a->p;
     char buf[VDOG_PRUNE_OLD_INTENT_MAX + 2u];
     vdog_sd_handle_t h;
     uint32_t got = 0u;
@@ -1058,6 +1242,11 @@ static int po_intent_read(vdog_pruner_t *p, const char *path,
 
     memset(rec, 0, sizeof(*rec));
     *present = 0u;
+    if (po_face(a) != VDOG_OK) {
+        /* [R1-#9] The token's open+read+close is a face, and the settle's
+         * twelve-op cap (§5.5) is only a fact if it is charged.           */
+        return VDOG_ERR_PRUNER_BUDGET;
+    }
     rc = vdog_sd_open_recording(p->sd, path, 0u, 0u, &h);
     if (rc == VDOG_ERR_SD_NOT_FOUND) {
         return 0;
@@ -1094,10 +1283,13 @@ static int po_intent_read(vdog_pruner_t *p, const char *path,
  * answer for an absent path (vdog_sd.h:682), so it is success here: the rule
  * this serves is "after a refusal at or before S3, no artifact of this unit is
  * present", and an artifact that was never created satisfies it. */
-static int po_remove_ok(vdog_pruner_t *p, const char *path)
+static int po_remove_ok(po_act_t *a, const char *path)
 {
-    const int rc = vdog_sd_remove(p->sd, path);
+    const int rc = pru_remove(a->p, &a->b, path); /* [R1-#9] a paid face     */
 
+    if (rc != VDOG_ERR_PRUNER_BUDGET) {
+        po_price(a);
+    }
     return (rc == VDOG_ERR_SD_NOT_FOUND) ? VDOG_OK : rc;
 }
 
@@ -1107,9 +1299,9 @@ static int po_remove_ok(vdog_pruner_t *p, const char *path)
  * newline ends in an unterminated line, and that line may become legal the
  * moment the next append lands. Answers 1 (torn), 0 (terminated), or -1 when
  * the card cannot answer - and "cannot answer" is never read as "not torn". */
-static int po_tail_terminated(vdog_pruner_t *p, const char *path,
-                              uint64_t size)
+static int po_tail_terminated(po_act_t *a, const char *path, uint64_t size)
 {
+    vdog_pruner_t *p = a->p;
     vdog_sd_handle_t h;
     uint8_t c = 0u;
     uint32_t got = 0u;
@@ -1117,6 +1309,12 @@ static int po_tail_terminated(vdog_pruner_t *p, const char *path,
 
     if (size == 0ull) {
         return 1; /* an empty file has no unterminated line                   */
+    }
+    if (po_face(a) != VDOG_OK) {
+        /* [R1-#9] The last-byte probe is open+seek+read+close: one face, and
+         * a ledger that cannot pay it answers "cannot tell", which the
+         * caller fails CLOSED over as damage rather than calling torn.     */
+        return -1;
     }
     rc = vdog_sd_open_recording(p->sd, path, 0u, 0u, &h);
     if (rc != VDOG_OK) {
@@ -1140,12 +1338,13 @@ static int po_tail_terminated(vdog_pruner_t *p, const char *path,
  * leaves NEITHER behind. The journal is untouched by construction (no rename
  * has been attempted), which is the half of the claim a test pins by comparing
  * the file's bytes before and after. */
-static void po_discard(vdog_pruner_t *p, const char *scratch,
-                       const char *intent)
+static void po_discard(po_act_t *a, const char *scratch, const char *intent)
 {
-    (void)po_remove_ok(p, scratch);
+    vdog_pruner_t *p = a->p;
+
+    (void)po_remove_ok(a, scratch); /* [R1-#9] paid faces, not free asks     */
     if (intent != NULL) {
-        (void)po_remove_ok(p, intent);
+        (void)po_remove_ok(a, intent);
     }
     p->rot_scratch_bytes = 0ull;
     p->rot_scan_off = 0ull;
@@ -1158,146 +1357,196 @@ static void po_discard(vdog_pruner_t *p, const char *scratch,
     p->rot_armed = 0u;
 }
 
-/* --------------------------------------- E-6 / E-6a: verify before promote */
+/* ------------------------- E-3 / E-4 / E-6 / E-6a: verify by scan, at rest */
 
-/* Verifying the promote candidate is a scan, not a settle: it walks every line
- * of the `.old` through the SAME canonical reader, AT THE `.old` PATH, before
- * any rename (verdict V2-B1-1: "verification always happens at the `.old` path,
- * before any rename", so every promote is verify -> rename, never the reverse).
- * It is pausable across calls under cfg.scan_lines_budget, because a multi-KiB
- * `.old` holds more lines than one call may read and a settle that ran out
- * mid-verify must park rather than guess. */
+/* Verifying a record against a file on the card is a SCAN, not a settle: it
+ * walks every line through the SAME canonical reader, AT THE PATH THE FILE
+ * STANDS ON (verdict V2-B1-1: verification always happens before any rename,
+ * so every promote is verify -> rename, never the reverse - and in E-3 the
+ * path is the whole point, because a record judged against some other file
+ * judges nothing). It is pausable across calls under cfg.scan_lines_budget,
+ * because a multi-KiB file holds more lines than one call may read.
+ *
+ * [R1-#2] The witnesses live on the INSTANCE, not in a struct that dies with
+ * a park: a scan that stopped at the grant must re-ask the SAME question with
+ * its own row tally, cursor and identity on the next call, without re-paying
+ * the grant and without re-counting the rows it already consumed. The armed
+ * facts - which file the scan stands on, and its size as of the last stat -
+ * live beside them, so every settle entry re-decides from the CURRENT
+ * four-tuple what the scan must answer about, and a card that swapped a file
+ * out from under a parked scan re-arms from byte 0 instead of letting a stale
+ * half-answer judge a whole file. */
+#define PO_COLD_NONE      0u
+#define PO_COLD_JOURNAL   1u /* E-3: the record against the standing journal */
+#define PO_COLD_OLD       2u /* E-4 / E-6 / E-6a: the `.old` under judgement */
+
 typedef struct {
-    const po_intent_t *rec; /* what the record claims the file is             */
-    uint64_t rows;          /* lines the walk accepted                        */
-    uint64_t clip_rows;     /* of those, the ones that name a clip            */
-    uint64_t last_order;    /* the last clip row's capture_order              */
-    char     last_id[VDOG_SEG_ID_CHARS + 1u]; /* and its identity             */
-    int      err;           /* sticky WHY_*, to travel out of the walk        */
-} po_vver_t;
+    vdog_pruner_t *p; /* the witnesses fold into the instance [R1-#2]         */
+    int      err;     /* sticky WHY_*, to travel out of the walk              */
+} po_cold_t;
 
-static int po_vver_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
+static int po_cold_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
                       uint64_t order, const vdog_catalog_entry_t *entry,
                       uint8_t *stop)
 {
-    po_vver_t *v = (po_vver_t *)arg;
+    po_cold_t *c = (po_cold_t *)arg;
 
     (void)stop;
     if (trusted == 0u) {
-        /* E-6b: a damaged `.old` is NEVER promoted - the card goes to 1.7,
-         * and the reason travels as a verdict, never as an I/O failure. */
-        v->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
+        /* A line the canonical reader could not trust answers for nothing:
+         * a damaged candidate is NEVER promoted (E-6b) and a file that
+         * cannot vouch for its own rows can never certify a record either.
+         * The reason travels as a verdict, never as an I/O failure.        */
+        c->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
         *stop = 1u;
         return VDOG_OK;
     }
-    v->rows++;
+    c->p->rot_scan_rows++;
+    if (c->p->rot_scan_rows == 0u) {
+        /* [R1-#8] a wrapped tally is not a tally and certifies nothing      */
+        c->err = (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL;
+        *stop = 1u;
+        return VDOG_OK;
+    }
     if (is_reserve == 0u) {
-        v->clip_rows++;
-        v->last_order = order;
-        memcpy(v->last_id, entry->clip_id, sizeof(v->last_id));
+        c->p->rot_last_order = order;
+        memcpy(c->p->rot_last_clip_id, entry->clip_id,
+               sizeof(c->p->rot_last_clip_id));
     }
     return VDOG_OK;
 }
 
-/* Walk the `.old` from `*io_off` under the line grant. Answers VDOG_OK with
- * *done clear when the grant ran out (park, ask again), VDOG_OK with *done set
- * when the whole file has been read, and the primary error otherwise. */
-static int po_vver_walk(vdog_pruner_t *p, po_vver_t *v, const char *path,
-                        uint64_t *io_off, uint8_t *done)
+/* One leg of a cold verification. EXACTLY ONE scan pass per settle call
+ * [R1-#2]: cfg.scan_lines_budget is a per-call bound, and the parent that
+ * re-issued the grant sixty-four times inside one call was not a bounded
+ * progress guarantee, it was an unbounded one with a counter on it.
+ *
+ * Answers:
+ *   VDOG_OK + *match = 1   - rows, final clip identity and COMPLETE byte
+ *                            consumption all stand behind the record;
+ *   VDOG_OK + *match = 0   - the file was JUDGED and disagrees (a scanner
+ *                            -114 and a cursor that stopped short of the
+ *                            stat'd size are both verdicts here, [R1-#6]/
+ *                            [R1-#8], not parks: re-asking a question the
+ *                            file has already answered is how a settle
+ *                            parks forever);
+ *   VDOG_ERR_PRUNER_BUDGET - the grant ran out; resume the SAME scan at the
+ *                            same byte on the next call;
+ *   VDOG_ERR_PRUNER_CARD   - the card refused to speak.
+ * A removal is licensed by *match == 1 and by nothing else. */
+static int po_cold_scan(po_act_t *a, uint8_t kind, const char *path,
+                        uint64_t size, const po_intent_t *rec,
+                        uint8_t *match)
 {
-    uint32_t hops = 0u;
+    vdog_pruner_t *p = a->p;
+    po_cold_t c;
     uint8_t eof = 0u;
     int rc;
 
-    *done = 0u;
-    for (;;) {
-        rc = vdog_catalog_scan_lines_from(p->sd, p->cat, path, io_off,
-                                         p->cfg.scan_lines_budget, &eof,
-                                         po_vver_cb, v);
-        if (rc == VDOG_ERR_PRUNER_BUDGET ||
-            rc == VDOG_ERR_CAT_SCAN_INCOMPLETE) {
-            return VDOG_OK; /* parked: the next call resumes at the same byte */
-        }
-        if (v->err != 0) {
-            /* Our own verdict: the reason travels, not an I/O failure. */
-            return VDOG_OK;
-        }
-        if (rc != VDOG_OK) {
-            return rc;
-        }
-        if (eof != 0u) {
-            *done = 1u;
-            return VDOG_OK;
-        }
-        if (++hops > 64u) {
-            return VDOG_OK; /* no progress: park rather than spin in one call */
-        }
-    }
-}
-
-/* Judge the `.old` against the token, by scan, at the path it is standing on.
- * Answers VDOG_OK + *match = 1 when every line is a record, the row count is
- * the one the token states, and the final clip row IS the one the token binds;
- * VDOG_OK + *match = 0 when any of that fails (the file then stays exactly
- * where it is - the settle removes nothing on a mismatch, E-6b); or BUDGET when
- * the grant ran out and the scan must be resumed from the same byte.
- *
- * size == pre_bytes is the caller's stat check, so what is settled here is the
- * part a length cannot answer: rows, and the last row's identity. A file whose
- * length, row count AND final identity all match the token is the file the
- * token was written for; a 1.7-era `.old` is not, and neither is a file whose
- * tail was torn by the power cut that left it here. */
-static int po_old_matches(vdog_pruner_t *p, const char *old_path,
-                          const po_intent_t *rec, uint8_t *match)
-{
-    po_vver_t v;
-    uint8_t done = 0u;
-    int rc;
-
     *match = 0u;
-    memset(&v, 0, sizeof(v));
-    v.rec = rec;
-    rc = po_vver_walk(p, &v, old_path, &p->rot_scan_off, &done);
+    if (size != rec->pre_bytes) {
+        /* [R1-#2] The record is the licence, so the record is the yardstick:
+         * every cold verification here judges the PRE-state file, and the
+         * pre-state file is the one the record signed at pre_bytes. A size
+         * that is not the signed one is the matrix's "stale (size != the
+         * record's)" row: JUDGED, never re-armed. The four-tuple is re-stat'd
+         * on every settle entry, so a card that grew a parked scan's file
+         * underneath us is caught here rather than answered for by half a
+         * tally - and no remembered size can drift from the truth the card
+         * just gave.                                                         */
+        p->rot_settle_scan = PO_COLD_NONE;
+        p->rot_why = (uint8_t)VDOG_PRUNE_OLD_WHY_RESIDUE;
+        return VDOG_OK;
+    }
+    if (p->rot_settle_scan != kind) {
+        /* [R1-#2] The armed fact describes the QUESTION, not merely a loop:
+         * a different target is a different question, and it is owed an
+         * answer from byte 0. Same target, same record, same size: the
+         * cursor and the tally are kept and the scan RESUMES.                */
+        p->rot_settle_scan = kind;
+        p->rot_scan_off = 0ull;
+        p->rot_scan_rows = 0u;
+        p->rot_last_clip_id[0] = '\0';
+        p->rot_last_order = 0ull;
+    }
+    memset(&c, 0, sizeof(c));
+    c.p = p;
+    rc = vdog_catalog_scan_lines_from(p->sd, p->cat, path, &p->rot_scan_off,
+                                      p->cfg.scan_lines_budget, &eof,
+                                      po_cold_cb, &c);
+    if (c.err != 0 || rc == VDOG_ERR_CAT_SCAN_INCOMPLETE) {
+        /* Verdict, not park [R1-#6]: a row the canonical reader could not
+         * trust, or a no-newline run the scanner cannot certify inside its
+         * bound, means the file is NOT the one the record was written for.
+         * Nothing removes anything, and re-arming would only re-buy the
+         * same refusal.                                                    */
+        p->rot_settle_scan = PO_COLD_NONE;
+        p->rot_why = (uint8_t)((c.err != 0) ? c.err :
+                               (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
+        return VDOG_OK;
+    }
     if (rc != VDOG_OK) {
-        return rc;
+        p->rot_settle_scan = PO_COLD_NONE;
+        return VDOG_ERR_PRUNER_CARD; /* the card refused the re-ask          */
     }
-    if (v.err != 0) {
-        /* Our own verdict ended the scan (an untrusted row): the reason travels
-         * BEFORE the resume question, because there is nothing to resume - the
-         * file is judged and refused. */
-        p->rot_why = (uint8_t)v.err;
+    if (eof == 0u) {
+        return VDOG_ERR_PRUNER_BUDGET; /* resume at the same byte next call  */
+    }
+    if (p->rot_scan_off != size) {
+        /* [R1-#3][R1-#8] The scanner reports EOF when it finds no newline
+         * left (vdog_catalog.c:4153): an eof with the cursor BEHIND the
+         * stat'd size has not consumed the file, and a part-read file is
+         * not a verified file. A torn candidate is never promoted and a
+         * torn journal never certifies a token - either way the artifacts
+         * stay exactly where they are and the card goes to 1.7's probe.    */
+        p->rot_settle_scan = PO_COLD_NONE;
+        p->rot_why = (uint8_t)VDOG_PRUNE_OLD_WHY_TORN_TAIL;
         return VDOG_OK;
     }
-    if (done == 0u) {
-        return VDOG_ERR_PRUNER_BUDGET; /* resume the scan on the next call    */
+    if (p->rot_scan_rows != rec->pre_rows ||
+        p->rot_last_order != rec->last_order ||
+        strcmp(p->rot_last_clip_id, rec->last_id) != 0) {
+        p->rot_settle_scan = PO_COLD_NONE;
+        p->rot_why = (uint8_t)VDOG_PRUNE_OLD_WHY_RESIDUE; /* JUDGED: a whole,
+                                   * readable file that simply is not the
+                                   * record's file - damage said nothing,
+                                   * and the report must not say more.     */
+        return VDOG_OK; /* judged and not the record's file: remove nothing  */
     }
-    if (v.rows != rec->pre_rows || v.last_order != rec->last_order ||
-        strcmp(v.last_id, rec->last_id) != 0) {
-        return VDOG_OK;
-    }
+    p->rot_settle_scan = PO_COLD_NONE;
     *match = 1u;
     return VDOG_OK;
 }
 
-/* The E-6/E-6a promote, in the order §5.3 pins it: verify at the `.old` path,
- * and rename ONLY after the scan says the file is whole (verdict V2-B1-1 - a
- * promote that published first would publish the very file the settle exists
- * to distrust). A promote credits nothing: a rename frees no clusters §5.4. */
-static int po_promote(vdog_pruner_t *p, const char *old_path, const char *jp,
-                      const po_intent_t *rec, uint8_t *promoted)
+/* [R1-#7] Remove one cold artifact with the volume PAIR that witnesses its
+ * credit: the same pru_read_volume()/pru_derive() bookkeeping S10 runs for
+ * the act, applied around THIS unlink, so a settled byte is the card's own
+ * answer and never a memory of one. A refused unlink leaves the bytes OWED
+ * (reclaim_unreported), and so does a refused re-read - the debt travels,
+ * it is never silently zeroed. */
+static int po_cold_unlink(po_act_t *a, vdog_prune_old_report_t *out,
+                          const char *path, uint8_t *touched)
 {
-    uint8_t match = 0u;
+    vdog_pruner_t *p = a->p;
+    uint64_t before;
     int rc;
 
-    *promoted = 0u;
-    rc = po_old_matches(p, old_path, rec, &match);
-    if (rc != VDOG_OK || match == 0u) {
-        return rc;
+    if (a->meta_ops >= VDOG_PRUNE_OLD_SETTLE_OPS) {
+        return VDOG_ERR_PRUNER_BUDGET; /* the frozen cap parks, ask again    */
     }
-    if (vdog_sd_rename(p->sd, old_path, jp) != VDOG_OK) {
-        return VDOG_ERR_PRUNER_CARD; /* destination absent, so a legal rename */
+    before = p->allocated_bytes;
+    rc = po_remove(a, path);
+    if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
+        out->reclaim_unreported = 1u; /* the bytes stay owed, not reclaimed   */
+        return VDOG_ERR_PRUNER_CARD;
     }
-    *promoted = 1u;
+    *touched = 1u;
+    if (pru_read_volume(p) != VDOG_OK || pru_derive(p) != VDOG_OK) {
+        out->reclaim_unreported = 1u; /* moved, but nobody witnessed it       */
+    } else {
+        out->bytes_reclaimed +=
+            pru_sub_saturating(before, p->allocated_bytes);
+    }
     return VDOG_OK;
 }
 
@@ -1310,54 +1559,110 @@ static int po_promote(vdog_pruner_t *p, const char *old_path, const char *jp,
 static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
 {
     po_walk_t w;
+    uint8_t put_refused; /* [T-D2] the put-down itself was refused          */
     int rc;
 
+    (void)p; /* the act owns the instance; the signature keeps this phase's
+              * shape uniform with po_verify()'s [R1-#9]                    */
     *done = 0u;
     memset(&w, 0, sizeof(w));
     w.p = p;
     w.b = &a->b;
+    w.a = a;
     w.verify = 0u;
 
     rc = po_scratch_open(&w, a->tp);
+    if (rc == VDOG_ERR_PRUNER_BUDGET) {
+        /* Nothing was asked of the card and no handle exists: an ordinary
+         * park, answered with no reason, exactly like a walk that ran out of
+         * grant [R1-#9].                                                     */
+        po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD, VDOG_PRUNE_OLD_WHY_NONE);
+        return VDOG_ERR_PRUNER_BUDGET;
+    }
     if (rc != VDOG_OK) {
         po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD, VDOG_PRUNE_OLD_WHY_CARD_FAULT);
         return (rc == VDOG_ERR_PRUNER_GONE) ? VDOG_ERR_PRUNER_GONE
                                             : VDOG_ERR_PRUNER_CARD;
     }
     rc = po_walk(&w, a->jp, p->cfg.scan_lines_budget, done);
+    put_refused = 0u;
     {
-       const int put = po_scratch_put_down(&w); /* BEFORE any verdict travels */
+        /* [R1-#9] the put-down is paid for BEFORE any verdict travels.    */
+        const int put = po_scratch_put_down(&w);
 
-        if (rc == VDOG_OK) {
-            rc = put;
+        if (put != VDOG_OK) {
+            /* [R1-#4 / T-D2] The two faces of putting the scratch down are
+             * asked apart (§5.3) and this is the answer BOTH get: whatever
+             * the walk decided, a scratch whose flush or close the card
+             * refused is not a build a later call may append to. A resume
+             * seeks to `rot_scratch_bytes` and writes there
+             * (po_scratch_open), which is only sound while those bytes are
+             * COMMITTED - and a refused flush never committed them, while a
+             * refused close has already invalidated the slot that would have
+             * told us so (vdog_sd.c:1981). The bytes therefore answer for
+             * nothing and the attempt is retired below, exactly like every
+             * other build refusal; only the walk's OWN card refusal - with
+             * the handle honestly put down - stays a scratch worth resuming. */
+            put_refused = 1u;
+            if (rc == VDOG_OK) {
+                rc = put;
+            }
         }
     }
     if (rc != VDOG_OK && w.err == 0) {
         /* Nothing of ours decided this: the card refused a re-ask mid-act. */
         po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD, VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        if (put_refused != 0u) {
+            po_discard(a, a->tp, NULL); /* mark FIRST, then retire [R1-#9]   */
+        }
         return rc;
     }
     if (w.err == (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL) {
-        /* Damage or a torn tail, decided by WHERE the untrusted line is: one
-         * that runs to the end of the file may become legal when the next
-         * append lands, and one that does not is damage this unit never judges
-         * (D-8). Either way the scratch goes and the journal is untouched. */
-        const int term = po_tail_terminated(p, a->jp, p->rot_src_size);
-        const int torn = (term == 0) ? 1 :
-                         (term == 1) ? ((p->rot_scan_off +
-                                         (uint64_t)VDOG_CATALOG_LINE_MAX + 2ull)
-                                        >= p->rot_src_size) : 0;
+        /* [R1-#8] Damage and a torn tail are DIFFERENT answers, and each now
+         * comes from the ONE question that decides it - what the file's last
+         * byte actually is - rather than from how far the cursor happened to
+         * get. A file whose final byte is not a newline ends in exactly one
+         * unterminated line, and a line the writer is still composing is not
+         * damage: the next append can make it whole, so this is a PAUSE that
+         * costs nothing (E-3). A file that DOES end in a newline has no
+         * excuse for an untrusted line anywhere in it: that is damage, and
+         * repairing it is 1.7's, never this unit's (D-8). And a probe the
+         * card would not answer asks again later, instead of condemning a
+         * journal nobody actually looked at.                               */
+        const int term = po_tail_terminated(a, a->jp, p->rot_src_size);
 
+        if (term < 0) {
+            /* Nothing is discarded: with no answer there is no verdict to
+             * act on, and the scratch this act made stays its own to keep. */
+            po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
+                    VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
+        if (term == 0) {
+            po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
+                    VDOG_PRUNE_OLD_WHY_TORN_TAIL);
+            po_discard(a, a->tp, NULL);
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
         po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
-                (torn != 0) ? VDOG_PRUNE_OLD_WHY_TORN_TAIL
-                            : VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
-        po_discard(p, a->tp, NULL);
-        return (torn != 0) ? VDOG_ERR_PRUNER_BUDGET : VDOG_ERR_PRUNER_STATE;
+                VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
+        po_discard(a, a->tp, NULL);
+        return VDOG_ERR_PRUNER_STATE;
     }
     if (w.err != 0) {
         po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD, (vdog_prune_old_why_t)w.err);
-        po_discard(p, a->tp, NULL);
-        return VDOG_ERR_PRUNER_CARD;
+        po_discard(a, a->tp, NULL);
+        /* [R1-#10 / T-B7] A protected-claim refusal is NOT a card fault: the
+         * card answered, and answered truly ("nothing is allocated behind this
+         * row") - it is THIS module's own claim (a pin, a lease, the writer's
+         * active clip) that makes dropping the row a lie and keeping it a
+         * bigger one. It therefore travels with the same face the §4.5 gate
+         * uses when it refuses an act beside a live claim, so a host can tell
+         * "the card would not speak" (-152) from "we hold this clip back"
+         * (-151) without parsing a report. Nothing else about a build refusal
+         * changes family: what the card refused stays a card fault.          */
+        return (w.err == (int)VDOG_PRUNE_OLD_WHY_PROTECTED)
+            ? VDOG_ERR_PRUNER_PROTECTED : VDOG_ERR_PRUNER_CARD;
     }
     if (*done == 0u) {
         /* Parked mid-build. The scratch and the cursor stay exactly as they
@@ -1370,6 +1675,11 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
     if (p->rot_tail_done == 0u) {
         w.emitted = 0u;
         rc = po_scratch_open(&w, a->tp);
+        if (rc == VDOG_ERR_PRUNER_BUDGET) {
+            po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
+                    VDOG_PRUNE_OLD_WHY_NONE);
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
         if (rc != VDOG_OK) {
             po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
                     VDOG_PRUNE_OLD_WHY_CARD_FAULT);
@@ -1390,7 +1700,7 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
         if (rc != VDOG_OK) {
             po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
                     VDOG_PRUNE_OLD_WHY_CARD_FAULT);
-        po_discard(p, a->tp, NULL);
+        po_discard(a, a->tp, NULL);
             return VDOG_ERR_PRUNER_CARD;
         }
     }
@@ -1408,7 +1718,7 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
      * a partial line. */
     if (*done != 0u && p->rot_scan_off < p->rot_src_size) {
         po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD, VDOG_PRUNE_OLD_WHY_TORN_TAIL);
-        po_discard(p, a->tp, NULL);
+        po_discard(a, a->tp, NULL);
         return VDOG_ERR_PRUNER_BUDGET;
     }
     if (p->rot_new_clip_rows == 0ull) {
@@ -1425,7 +1735,7 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
              * not what the accounting said it was. Publish nothing. */
             po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
                     VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
-        po_discard(p, a->tp, NULL);
+        po_discard(a, a->tp, NULL);
             return VDOG_ERR_PRUNER_STATE;
         }
         if (p->rolling_bytes != 0ull) {
@@ -1435,7 +1745,7 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
              * the only way back. Refuse and let the next pass re-derive.    */
             po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
                     VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL);
-        po_discard(p, a->tp, NULL);
+        po_discard(a, a->tp, NULL);
             return VDOG_ERR_PRUNER_STATE;
         }
         /* Every clip row the journal named is one the card denies, and it
@@ -1462,8 +1772,22 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
     memset(&w, 0, sizeof(w));
     w.p = p;
     w.b = &a->b;
+    w.a = a;
     w.verify = 1u;
-    p->rot_scan_off = 0ull; /* the verify always reads the scratch from 0     */
+    if (p->rot_verify_armed == 0u) {
+        /* FRESH leg: the scan starts at byte 0 and its witnesses start empty.
+         * [R1-#2] A RESUMED leg keeps the cursor AND the witnesses exactly as
+         * the parked call left them. Re-zeroing the cursor made every retry
+         * re-walk the scratch from its first byte and re-charge the grant;
+         * re-zeroing the counters made a verification that parked halfway
+         * unable to answer its own row count, so it could only park again -
+         * forever - on any scratch big enough to need a second call.       */
+        p->rot_verify_armed = 1u;
+        p->rot_scan_off = 0ull;
+        p->rot_scan_rows = 0u;
+        p->rot_cur_res = 0u;
+        p->rot_cur_after_res = 0u;
+    }
     rc = po_walk(&w, a->tp, p->cfg.scan_lines_budget, &done);
     {
         const int put = po_scratch_put_down(&w);
@@ -1473,20 +1797,41 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
         }
     }
     if (rc != VDOG_OK && w.err == 0) {
-        po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
-                VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        /* [R1-#8] The scanner's own answer, told apart rather than flattened:
+         * -114 SCAN_INCOMPLETE (the walk could not certify what it read) is a
+         * STATE answer naming a torn tail; anything else the driver said is a
+         * card fault naming the driver's code. Saying "card fault" over a
+         * scan that simply could not finish is how a rotating card gets
+         * blamed for a boundary we failed to cross.                        */
+        if (rc == VDOG_ERR_PRUNER_STATE) {
+            po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
+                    VDOG_PRUNE_OLD_WHY_TORN_TAIL);
+        } else {
+            po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
+                    VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        }
         return rc;
     }
-    if (w.err != 0 || (done != 0u && w.seen_rows != p->rot_new_clip_rows)) {
-        /* Our own output is not what we wrote, or a clip went between the
-         * build and the verify: discard, refuse, let the next pass decide.
-         * Checked BEFORE the resume question: a row our own reader could not
-         * trust is a verdict, not a park, and a park here would be an
-         * infinite one. */
+    if (w.err != 0 ||
+        (done != 0u && p->rot_scan_rows != p->rot_new_clip_rows) ||
+        (done != 0u && p->rot_cur_res !=
+         ((p->rot_tail_done != 0u) ? 1u : 0u)) ||
+        p->rot_cur_after_res != 0u) {
+        /* [R1-#3] The WHOLE tuple D-9 promises is checked here, not a subset:
+         * the clip-row count is what the build claims to have written, the
+         * reserve-row count is exactly the one trailing line D-9 allows (and
+         * zero when the build owed none), and nothing may land after that
+         * line. [R1-#2] The counts are the instance's, so a verification that
+         * spanned a park still owns the evidence it gathered. Our own output
+         * is not what we wrote, or a clip went between the build and the
+         * verify: discard, refuse, let the next pass decide. Checked BEFORE
+         * the resume question: a row our own reader could not trust is a
+         * verdict, not a park, and a park here would be an infinite one.   */
         po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
                 (vdog_prune_old_why_t)((w.err != 0) ? w.err :
                                       (int)VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL));
-        po_discard(p, a->tp, NULL);
+        po_discard(a, a->tp, NULL);
+        p->rot_verify_armed = 0u; /* the leg is over; its evidence goes too  */
         return VDOG_ERR_PRUNER_STATE;
     }
     if (done == 0u) {
@@ -1494,17 +1839,41 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
                 VDOG_PRUNE_OLD_WHY_NONE);
         return VDOG_ERR_PRUNER_BUDGET;
     }
-    rc = po_scratch_size(p, a->tp, new_bytes);
-    if (rc != VDOG_OK) {
+    rc = po_scratch_size(a, a->tp, new_bytes);
+    if (rc == VDOG_ERR_PRUNER_BUDGET) {
+        /* the ledger said no before the card was asked: an honest park     */
         po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
-                VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                VDOG_PRUNE_OLD_WHY_BUDGET);
+        return rc;
+    }
+    if (rc != VDOG_OK) {
+        /* [R1-#9] The size question is a metered stat now: when the LEDGER
+         * says no the card was never asked, and that is a park the next call
+         * can answer - not a fault to blame the card for.                  */
+        po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
+                (rc == VDOG_ERR_PRUNER_BUDGET) ?
+                    VDOG_PRUNE_OLD_WHY_BUDGET : VDOG_PRUNE_OLD_WHY_CARD_FAULT);
         return rc;
     }
     if (*new_bytes != p->rot_scratch_bytes) {
         po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
                 VDOG_PRUNE_OLD_WHY_CARD_FAULT);
-        po_discard(p, a->tp, NULL);
+        po_discard(a, a->tp, NULL);
+        p->rot_verify_armed = 0u;
         return VDOG_ERR_PRUNER_CARD;
+    }
+    if (p->rot_scan_off != *new_bytes) {
+        /* [R1-#8] The scanner answered "end of file" WITHOUT having consumed
+         * every byte: vdog_catalog_scan_lines_from() reports EOF when it
+         * finds no newline left, so a torn final line ends a walk whose
+         * cursor is still short of the size. A scratch whose verified prefix
+         * is not its whole length has never been verified, and nothing may
+         * be renamed on the strength of it.                                */
+        po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
+                VDOG_PRUNE_OLD_WHY_TORN_TAIL);
+        po_discard(a, a->tp, NULL);
+        p->rot_verify_armed = 0u;
+        return VDOG_ERR_PRUNER_STATE;
     }
     /* S3: the journal must still be the file the build read. A journal that
      * grew (an append landed behind us) or vanished makes the scratch a
@@ -1532,7 +1901,8 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
         if (now != p->rot_src_size) {
             po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
                     VDOG_PRUNE_OLD_WHY_TORN_TAIL);
-        po_discard(p, a->tp, NULL);
+            po_discard(a, a->tp, NULL);
+            p->rot_verify_armed = 0u;
             return VDOG_ERR_PRUNER_BUDGET;
         }
     }
@@ -1546,20 +1916,32 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
  * moves aside before the swap lands); then the unlink; then the token LAST. */
 static int po_commit(vdog_pruner_t *p, po_act_t *a, uint64_t new_bytes)
 {
+    /* §4.7's promise, checked rather than intended: the whole of S4..S9 runs
+     * inside ONE latch section, so the metadata it is going to ask for has
+     * to be reservable NOW, before the first byte of the token is written.
+     * Eight is the plan's figure (two opens, two writes, two closes, two
+     * renames); two more cover the token's own removal and the `.old`'s
+     * unlink, which are part of the same section. A section that cannot be
+     * funded in one go is refused BEFORE anything is created, so it can
+     * never be observed half-done by the next call or by the boot settle. */
     char ip[VDOG_SD_PATH_MAX + 1u];
     int rc;
 
+    if (a->b.stats_left < VDOG_PRUNE_OLD_COMMIT_OPS) {
+        po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT, VDOG_PRUNE_OLD_WHY_NONE);
+        return VDOG_ERR_PRUNER_BUDGET;
+    }
     if (po_path(p, PO_INTENT, ip, sizeof(ip)) != 0) {
         return VDOG_ERR_PRUNER_RANGE;
     }
     p->rot_phase = VDOG_PRUNE_OLD_COMMIT;
-    rc = po_intent_write(p, new_bytes);
+    rc = po_intent_write(a, new_bytes);
     if (rc != VDOG_OK) {
         /* Nothing has moved: the scratch is this unit's own to clear, and the
          * journal never left its name. */
         po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT,
                 VDOG_PRUNE_OLD_WHY_CARD_FAULT);
-        po_discard(p, a->tp, ip);
+        po_discard(a, a->tp, ip);
         return rc;
     }
     rc = po_rename(a, a->jp, a->op);
@@ -1568,7 +1950,8 @@ static int po_commit(vdog_pruner_t *p, po_act_t *a, uint64_t new_bytes)
          * settle, which reads the four-tuple rather than trusting what this
         * call remembers (§4.9: a refusal at or after S4 leaves the record). */
         p->rot_settled = 0u;
-       po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT, VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT,
+                VDOG_PRUNE_OLD_WHY_CARD_FAULT);
         return VDOG_ERR_PRUNER_CARD;
     }
     rc = po_rename(a, a->tp, a->jp);
@@ -1599,9 +1982,17 @@ static int po_commit(vdog_pruner_t *p, po_act_t *a, uint64_t new_bytes)
         po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT, VDOG_PRUNE_OLD_WHY_RESIDUE);
         return VDOG_ERR_PRUNER_CARD;
     }
-    /* S8: retire the token, and only now: the work it licensed has answered. */
-    if (po_remove_ok(p, ip) != VDOG_OK) {
-       p->rot_settled = 0u; /* harmless: the next settle clears a stale token */
+    /* S8: retire the token, and only now: the work it licensed has answered.
+     * [R1-#5] The answer is SURFACED, never swallowed. A token the card would
+     * not remove is a licence that outlived its work, so the act reports
+     * itself NOT settled and the next settle asks the four questions again,
+     * instead of a report telling the caller nothing is outstanding.        */
+    if (po_remove_ok(a, ip) != VDOG_OK) {
+        p->rot_settled = 0u;
+        p->rot_settle_scan = PO_COLD_NONE;
+        a->token_left = 1u;    /* [R1-#5] the completion block must see this  */
+        a->out->reclaim_unreported = 1u; /* something is owed (§5.4)         */
+        po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT, VDOG_PRUNE_OLD_WHY_RESIDUE);
     }
     return VDOG_OK;
 }
@@ -1634,10 +2025,13 @@ static void po_reset_build(vdog_pruner_t *p)
     p->rot_scan_off = 0ull;
     p->rot_scratch_bytes = 0ull;
     p->rot_src_size = 0ull;
-    p->rot_pre_rows = 0ull;
-    p->rot_new_clip_rows = 0ull;
-    p->rot_max_reserve_order = 0ull;
-    p->rot_res_rows = 0ull;
+    p->rot_pre_rows = 0u;
+    p->rot_new_clip_rows = 0u;
+    p->rot_res_rows = 0u;
+    p->rot_max_seen_order = 0ull; /* [R1-#1] fresh act, fresh watermark      */
+    p->rot_scan_rows = 0u;     /* [R1-#2] a fresh act owns no scan evidence  */
+    p->rot_cur_after_res = 0u;
+    p->rot_verify_armed = 0u;
     p->rot_max_kept_order = 0ull;
     p->rot_tail_done = 0u;
     p->rot_last_clip_id[0] = '\0';
@@ -1679,13 +2073,29 @@ int vdog_prune_old_run(vdog_pruner_t *p, vdog_prune_old_report_t *out)
         return rc;
     }
     before_bytes = p->journal_bytes;
-    p->rot_pre_alloc = p->allocated_bytes;
-    pru_budget_start(p, &a.b);
 
     /* A fresh act begins its own cursor; a resumed one keeps the instance's
      * (§4.8), which is what lets a build span calls and a reboot. */
     fresh = (p->rot_phase != VDOG_PRUNE_OLD_BUILD &&
              p->rot_phase != VDOG_PRUNE_OLD_VERIFY_SCRATCH) ? 1 : 0;
+    if (fresh != 0) {
+        /* [R1-#7] The credit window's BEFORE side is a card figure, so the
+         * card is asked for it HERE, before a single byte of scratch exists:
+         * pru_read_volume() refreshes total/free and pru_derive() is the ONE
+         * writer of allocated_bytes (§4.1). Taking the snapshot off a figure
+         * the last eviction pass happened to derive makes S10's NET reclaim
+         * a difference between two unrelated moments, and the scratch this
+         * act itself allocated would then read as reclaimed space. A refresh
+         * that the card refuses is a refusal of the act with NOTHING created
+         * yet - never an act measured against a stale baseline.            */
+        if (pru_read_volume(p) != VDOG_OK || pru_derive(p) != VDOG_OK) {
+            po_mark(p, out, VDOG_PRUNE_OLD_IDLE,
+                    VDOG_PRUNE_OLD_WHY_NOT_QUALIFIED);
+            return VDOG_ERR_PRUNER_NO_CAPACITY;
+        }
+        p->rot_pre_alloc = p->allocated_bytes;
+    }
+    pru_budget_start(p, &a.b);
     if (fresh != 0) {
         po_reset_build(p);
         p->rot_phase = VDOG_PRUNE_OLD_BUILD;
@@ -1715,16 +2125,45 @@ int vdog_prune_old_run(vdog_pruner_t *p, vdog_prune_old_report_t *out)
     if (p->rot_phase == VDOG_PRUNE_OLD_BUILD) {
         rc = po_build(p, &a, &done);
         if (rc != VDOG_OK) {
+            /* [R1-#5] A VERDICT - any answer but an unmetered BUDGET park -
+             * ends the act and hands the card to the settle. A scratch whose
+             * build was refused is residue by definition, and leaving the act
+             * armed would have the door resume something the act itself has
+             * already judged, with the settle locked out by rot_armed: the
+             * two doors deadlocking over one file is the bug this retires. */
+            if (!(rc == VDOG_ERR_PRUNER_BUDGET &&
+                  out->why == VDOG_PRUNE_OLD_WHY_NONE)) {
+                p->rot_armed = 0u;
+                p->rot_verify_armed = 0u;
+            }
             return rc;
         }
         p->rot_phase = VDOG_PRUNE_OLD_VERIFY_SCRATCH;
     }
     rc = po_verify(p, &a, &new_bytes);
     if (rc != VDOG_OK) {
+        /* [R1-#5] The same rule one phase on: a verification that reached a
+         * verdict - damage, a short scan, a size that lies - retires the
+         * act, because its own paths have already put the scratch down and
+         * only the settle's four questions remain.                         */
+        if (!(rc == VDOG_ERR_PRUNER_BUDGET &&
+              out->why == VDOG_PRUNE_OLD_WHY_NONE)) {
+            p->rot_armed = 0u;
+            p->rot_verify_armed = 0u;
+        }
         return rc;
     }
     rc = po_commit(p, &a, new_bytes);
     if (rc != VDOG_OK) {
+        /* [R1-#5] Once S4 has been attempted the ACT is over, whatever the
+         * card said: the token - not this call's memory - owns every
+         * artifact now, and a resume that re-verified and re-renamed beside
+         * a standing record would be a second rotation pretending to be the
+         * first. So BOTH arms come down here, even on a budget park, and it
+         * is the settle - the boot's or the door's - that finishes the job
+         * from the four-tuple, which is exactly what the record is for.    */
+        p->rot_armed = 0u;
+        p->rot_verify_armed = 0u;
         return rc;
     }
 
@@ -1733,7 +2172,15 @@ int vdog_prune_old_run(vdog_pruner_t *p, vdog_prune_old_report_t *out)
      * cluster and the scratch consumed by S6's rename, so none of them can
      * masquerade as reclaimed space. */
     p->rot_phase = VDOG_PRUNE_OLD_ACCOUNT;
-    if (pru_read_volume(p) != VDOG_OK) {
+    /* [R1-#7] The AFTER side of the window is derived, not remembered:
+     * pru_read_volume() alone leaves allocated_bytes holding the eviction
+     * pass's last answer, so the "reclaim" below would have been
+     * pre-act-figures minus pre-act-figures - zero for a rotation that
+     * really did free clusters, and worse, a number no one had asked the
+     * card about. A refused read or a refused derivation keeps the credit
+     * UNREPORTED (the debt travels in reclaim_unreported, §5.4); it is never
+     * silently zeroed into a completed report.                            */
+    if (pru_read_volume(p) != VDOG_OK || pru_derive(p) != VDOG_OK) {
         out->reclaim_unreported = 1u; /* owed, not claimed                    */
     } else {
         out->bytes_reclaimed = pru_sub_saturating(p->rot_pre_alloc,
@@ -1755,12 +2202,20 @@ int vdog_prune_old_run(vdog_pruner_t *p, vdog_prune_old_report_t *out)
      * re-derives it from the card rather than from a remembered figure. */
     p->accounting_valid = 0u;
     p->scan_complete = 0u;
-    p->rot_settled = 1u;
     p->rot_armed = 0u;
     po_reset_build(p);
     p->rot_phase = VDOG_PRUNE_OLD_IDLE;
     out->phase_last = VDOG_PRUNE_OLD_IDLE;
-    out->why = VDOG_PRUNE_OLD_WHY_NONE;
+    if (a.token_left == 0u) {
+        p->rot_settled = 1u;
+        out->why = VDOG_PRUNE_OLD_WHY_NONE;
+    }
+    /* [R1-#5] token_left: the swap COMPLETED (out->completed says so) but the
+     * licence outlived its work, and the report the caller reads keeps the
+     * verdict po_commit() already gave it - rot_settled == 0 and
+     * VDOG_PRUNE_OLD_WHY_RESIDUE - so compact() stays gated and the settle,
+     * not this call's optimism, is what eventually retires the token. The
+     * completion block used to overwrite both with 1/NONE here.            */
     return VDOG_OK;
 }
 
@@ -1773,6 +2228,37 @@ int vdog_prune_old_run(vdog_pruner_t *p, vdog_prune_old_report_t *out)
  * out. The metadata faces are capped at VDOG_PRUNE_OLD_SETTLE_OPS so a card
  * that answers nothing cannot pin the boot here; the volume reads that witness
  * a credit are NOT metadata and are not counted against it (§5.4). */
+/* [R1-#6] One body for every answer that leaves residue on the card. The
+ * phase and why are REPORTING facts (what this call did); the settle flag is
+ * a CLAIM about the card, and a card that still holds a `.old`, a `.tmp` or a
+ * token has NOT been reconciled - whatever a caller that cannot act on the
+ * residue would prefer to hear. Leaving it clear costs one bounded metadata
+ * re-ask at the next door and buys the honest answer at every one after. */
+static void po_refuse(vdog_pruner_t *p, vdog_prune_old_report_t *out)
+{
+    p->rot_settled = 0u;
+    p->rot_settle_scan = PO_COLD_NONE;
+    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
+    p->rot_phase = VDOG_PRUNE_OLD_IDLE;
+}
+
+/* [R1-#8] The same refusal, but the WHY the scan already worked out is the
+ * report's WHY: a line the reader refused (DAMAGED_JOURNAL), a tail the
+ * scanner could not certify (TORN_TAIL) and a whole file that simply is not
+ * the record's file (RESIDUE) are three different answers to the caller, and
+ * flattening them into one is exactly the "everything looks like damage"
+ * failure the finding named. rot_settled stays 0 either way: compact() keeps
+ * its gate.                                                                */
+static int po_refuse_why(vdog_pruner_t *p, vdog_prune_old_report_t *out)
+{
+    p->rot_settled = 0u;
+    p->rot_settle_scan = PO_COLD_NONE;
+    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+            (vdog_prune_old_why_t)p->rot_why);
+    p->rot_phase = VDOG_PRUNE_OLD_IDLE;
+    return VDOG_ERR_PRUNER_STATE;
+}
+
 int vdog_prune_old_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
 {
     po_act_t a;
@@ -1781,10 +2267,11 @@ int vdog_prune_old_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
     uint8_t jx = 0u, ox = 0u, tx = 0u, ipx = 0u;
     uint8_t jdir = 0u, odir = 0u, tdir = 0u;
     uint64_t jsz = 0ull, osz = 0ull, tsz = 0ull;
-    uint64_t before, after;
-    uint8_t promoted = 0u;
     uint8_t touched = 0u;
+    uint8_t matched = 0u;
+    uint8_t retire_i = 0u;
     int rc;
+    int irc;
 
     if (p == NULL || out == NULL) {
         return VDOG_ERR_INVALID_ARG;
@@ -1826,12 +2313,47 @@ int vdog_prune_old_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
         po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_CARD_FAULT);
         return (rc == VDOG_ERR_PRUNER_BUDGET) ? rc : VDOG_ERR_PRUNER_CARD;
     }
-    if (jx == 0u && ox == 0u && tx == 0u && jdir == 0u && odir == 0u &&
-        tdir == 0u) {
-        /* Nothing of ours on the card. The quiet answer, and the one that must
-         * NOT report a residue, so a healthy boot's path through the probe is
-         * exactly what it is today (§4.3). */
+    if (po_path(p, PO_INTENT, ip, sizeof(ip)) != 0) {
+        return VDOG_ERR_PRUNER_RANGE;
+    }
+    irc = po_intent_read(&a, ip, &rec, &ipx);
+    if (irc == VDOG_ERR_PRUNER_BUDGET) {
+        /* [R1-#6] The token question is not answerable on this grant, and
+         * "I could not ask" is a PARK, never the quiet verdict the old
+         * (void) call handed out by leaving `ipx` at zero: a card with a
+         * token this call never read would have gone settled and unlocked
+         * compact() over a standing licence.                              */
+        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
+        return VDOG_ERR_PRUNER_BUDGET;
+    }
+    if (irc < 0) {
+        /* [R1-#6] The card refused to speak about the token. "Cannot read"
+         * is a CARD fault, surfaced - never folded into "no record", which
+         * is the difference between an E-7 and a quiet card answered off a
+         * stalled card.                                                   */
+        p->rot_settled = 0u;
+        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        return VDOG_ERR_PRUNER_CARD;
+    }
+    if (jx != 0u || ox != 0u || tx != 0u || ipx != 0u || jdir != 0u ||
+        odir != 0u || tdir != 0u) {
+        /* [R1-#6] Residue is on the record the MOMENT the card shows it,
+         * before any dispatch below: a pass that parks or refuses further
+         * down must not leave an earlier call's rot_settled == 1 standing
+         * as if ownership were resolved. compact()'s gate reads this field;
+         * it cannot pass while any of the four stands unjudged.          */
+        p->rot_settled = 0u;
+    }
+    if (jx == 0u && ox == 0u && tx == 0u && ipx == 0u && jdir == 0u &&
+        odir == 0u && tdir == 0u) {
+        /* Nothing of ours on the card - ALL FOUR facts, [R1-#6]: the old
+         * quiet check never asked about the token, so a card carrying
+         * nothing but an intent answered "quiet" and unlocked compact()
+         * over a standing licence. This is the answer that must NOT report
+         * a residue, so a healthy boot's path through the probe is exactly
+         * what it is today (§4.3).                                     */
         p->rot_settled = 1u;
+        p->rot_settle_scan = PO_COLD_NONE;
         po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
         p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
                                      * of the act: at rest the card
@@ -1839,189 +2361,278 @@ int vdog_prune_old_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
                                      * SETTLE for this call        */
         return VDOG_OK;
     }
-    if (po_path(p, PO_INTENT, ip, sizeof(ip)) != 0) {
-        return VDOG_ERR_PRUNER_RANGE;
+    if (jdir != 0u || odir != 0u || tdir != 0u) {
+        /* A directory where a file belongs: the card is answering something
+         * this unit cannot read, so it mutates NOTHING and reports (§5.2
+         * read across every row: no verified record, no removal).        */
+        po_refuse(p, out); /* [R1-#6] a directory was found                   */
+        return VDOG_ERR_PRUNER_STATE;
     }
-    (void)po_intent_read(p, ip, &rec, &ipx);
-   a.meta_ops += 2u; /* the record's own open + read (one face, counted once) */
     if (ipx != 0u && rec.ok == 0u) {
-        /* E-7: the token is there and does not seal its own bytes, so it
-         * licenses nothing at all. NOTHING is removed. */
-        p->rot_settled = 1u;
-        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
-        p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
+        /* E-7: the token is there and does not seal its own bytes (or names
+         * a version this unit does not know), so it licenses nothing at all.
+         * NOTHING is removed - not the scratch beside it, not the archive:
+         * an unverified token is no one's ownership proof.                */
+        po_refuse(p, out); /* [R1-#6] an unsealed token still stands          */
         return VDOG_ERR_PRUNER_STATE;
     }
-
     if (jx == 0u && ox == 0u) {
-        /* No journal, no `.old`. With J absent the settle mutates NOTHING:
-         * an orphan scratch (E-10) and an intent that claims a swap which left
-         * no trace (E-9) are both 1.7's probe's business, not ours. */
-        p->rot_settled = 1u;
-        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
-        p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
+        /* No journal, no `.old`. With `J` absent the settle mutates NOTHING
+         * (Q-v2 ruling 2): an orphan scratch (E-10) and an intent claiming
+         * a swap that left no trace (E-9) are both 1.7's probe's business,
+         * not ours - it owns a card with no journal.                     */
+        po_refuse(p, out); /* [R1-#6] residue with no journal to judge it     */
         return VDOG_ERR_PRUNER_STATE;
     }
 
-    if (ox != 0u && odir == 0u) {
-        if (ipx == 0u) {
-            /* E-8: a 1.7-era `.old` with no record is salvage's residue, not
-             * ours - and vdog_salvage.c:7201 is the only thing on main that
-             * removes one. Leave it; report the residue. */
-            p->rot_settled = 1u;
-            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
-            p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
+    if (ipx == 0u) {
+        /* No record stands: the ONLY licensed removal is the orphan scratch
+         * while the journal stands (Q-v2 ruling 2, §5.2 row 2: 1 stat + 1
+         * unlink - `sal_journal_probe()` never scans this name, so after an
+         * E-2-shape crash an abandoned build's `.tmp` would otherwise leak
+         * its clusters forever). A surviving `.old` with no record is 1.7's
+         * archive (E-8): vdog_salvage.c:7201 is the only remover main has,
+         * so we leave it and report the residue.                          */
+        if (jx == 0u) {
+            /* [R1-#5] "Because J stands" is a CONDITION, not decoration: the
+             * scratch licence, the archive's non-removal and the settle's own
+             * silence all hang on it. With no journal the card belongs to
+             * 1.7's probe (§5.2 rows 8 and 10) and this settle touches
+             * NOTHING - not the archive, and not a scratch whose clusters
+             * look so tempting. */
+            po_refuse(p, out);
             return VDOG_ERR_PRUNER_STATE;
         }
-        if (jx != 0u && jdir == 0u) {
-            /* E-4 / E-5 / E-11: the swap landed and something was owed behind
-             * it. The token must describe BOTH files, or the settle is looking
-             * at a state no S1..S9 produced and removes nothing at all. */
-            if (jdir != 0u || jsz != rec.new_bytes ||
-                osz != rec.pre_bytes || rec.new_bytes >= rec.pre_bytes) {
-                p->rot_settled = 1u;
-                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
-                        VDOG_PRUNE_OLD_WHY_RESIDUE);
-            p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
-                return VDOG_ERR_PRUNER_STATE;
-            }
-            /* §4.7's verdict M3, applied where it bites: this path REMOVES
-             * an archive the swap already retired, so its licence is the
-             * record's own CRC plus the two lengths of the four-tuple that
-             * were just checked - NOT a scan. Reading a multi-KiB `.old` in
-             * order to delete it would spend the frozen metadata cap on a
-             * file whose contents decide nothing here. A scan belongs to the
-             * ONE path that PUBLISHES a `.old` it never wrote (E-6a). */
-            before = p->allocated_bytes;
-            rc = po_remove(&a, a.op);
-            if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
-                out->reclaim_unreported = 1u; /* the bytes stay owed */
-                p->rot_settled = 1u;
-                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
-                        VDOG_PRUNE_OLD_WHY_RESIDUE);
-                return VDOG_ERR_PRUNER_CARD;
-            }
-            touched = 1u;
-            if (pru_read_volume(p) == VDOG_OK) {
-                after = p->allocated_bytes;
-                out->bytes_reclaimed += pru_sub_saturating(before, after);
-            } else {
-                out->reclaim_unreported = 1u;
-            }
-        } else if (jx == 0u) {
-            /* E-6 / E-6a: the true between-S5-and-S6 state, and what an S6
-             * failure leaves when its in-call recovery also failed. Verify at
-             * the `.old` path, promote only a file the scan says is whole, and
-             * a promote credits NOTHING (§5.4: a rename frees no clusters). */
-            if (a.meta_ops >= VDOG_PRUNE_OLD_SETTLE_OPS) {
-                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
-                return VDOG_ERR_PRUNER_BUDGET;
-            }
-            if (osz != rec.pre_bytes) {
-                p->rot_settled = 1u;
-                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
-                        VDOG_PRUNE_OLD_WHY_RESIDUE);
-            p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
-                return VDOG_ERR_PRUNER_STATE;
-            }
-            p->rot_scan_off = 0ull;
-            rc = po_promote(p, a.op, a.jp, &rec, &promoted);
+        if (tx != 0u) {
+            rc = po_cold_unlink(&a, out, a.tp, &touched); /* [R1-#7] paired   */
             if (rc == VDOG_ERR_PRUNER_BUDGET) {
-                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
-                return VDOG_ERR_PRUNER_BUDGET; /* resume the scan next call   */
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_NONE);
+                return VDOG_ERR_PRUNER_BUDGET;
             }
             if (rc != VDOG_OK) {
                 po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
                         VDOG_PRUNE_OLD_WHY_CARD_FAULT);
                 return VDOG_ERR_PRUNER_CARD;
             }
-            if (promoted == 0u) {
-                /* E-6b: never promoted. The journal stays absent and the card
-                 * goes to 1.7's probe, which owns a card with no journal. */
-                p->rot_settled = 1u;
-                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
-                        VDOG_PRUNE_OLD_WHY_RESIDUE);
-            p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
-                return VDOG_ERR_PRUNER_STATE;
-            }
-            touched = 1u;
-            p->accounting_valid = 0u;
-            p->scan_complete = 0u;
-            jx = 1u; /* WE just created the ledger: the fact is ours, no
-                      * re-ask needed, and it is what makes the orphan scratch
-                      * beside it removable under the rule below (E-6 leaves a
-                      * `.tmp` standing next to the file it was swapped for). */
-           out->journal_bytes_after = jsz; /* the promoted file, per its stat */
-        } else {
-            /* A directory where a file belongs: the card is answering something
-             * this unit cannot read, so it mutates nothing. */
-            p->rot_settled = 1u;
-            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
-            p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* the reconciler is not a phase
-                                     * of the act: at rest the card
-                                     * is IDLE and the report says
-                                     * SETTLE for this call        */
+        }
+        if (ox != 0u) {
+            po_refuse(p, out); /* [R1-#6] 1.7's archive is left standing      */
             return VDOG_ERR_PRUNER_STATE;
         }
+        goto settle_done;
     }
 
-    /* An orphan scratch is ours to clear whenever the journal STANDS, whether
-     * or not a record exists (Q-v2 ruling 2): 1.7's probe never scans this
-     * name, so leaving it would leak its clusters forever after an E-2-shape
-     * crash. With J absent the branch above has already refused. Its unlink -
-   * not the promote beside it - is what takes the before/after pair (§5.4). */
-    if (tx != 0u && tdir == 0u && jx != 0u &&
-        a.meta_ops < VDOG_PRUNE_OLD_SETTLE_OPS) {
-        before = p->allocated_bytes;
-        rc = po_remove(&a, a.tp);
-        if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
-            out->reclaim_unreported = 1u;
-            p->rot_settled = 1u;
-            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
+    if (ox != 0u) {
+        if (jx != 0u) {
+            if (tx != 0u) {
+                /* E-4: NOT a promote - the incumbent journal stands. This is
+                 * the state S1..S9 cannot produce (S5 removed J, S6 consumes
+                 * T), so it is a FAT metadata duplication or 1.7's rebuild
+                 * committing over an older `.old`. [R1-#6]: the licence is
+                 * the FULL scan - rows, final clip identity and complete
+                 * byte consumption - judged at the `.old` path, not the two
+                 * lengths the old code stopped at: two files of the right
+                 * sizes can still be two different files.                 */
+                rc = po_cold_scan(&a, PO_COLD_OLD, a.op, osz, &rec,
+                                  &matched);
+                if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_NONE);
+                    return VDOG_ERR_PRUNER_BUDGET;
+                }
+                if (rc != VDOG_OK) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                    return VDOG_ERR_PRUNER_CARD;
+                }
+                if (matched == 0u) {
+                    return po_refuse_why(p, out); /* judged: no removal,
+                                                   * report what the scan
+                                                   * actually saw (§5.2)  */
+                }
+                rc = po_cold_unlink(&a, out, a.op, &touched); /* then O       */
+                if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_NONE);
+                    return VDOG_ERR_PRUNER_BUDGET;
+                }
+                if (rc != VDOG_OK) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                    return VDOG_ERR_PRUNER_CARD;
+                }
+                if (tx != 0u) { /* then T, while the licence still stands    */
+                    rc = po_cold_unlink(&a, out, a.tp, &touched);
+                    if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                                VDOG_PRUNE_OLD_WHY_NONE);
+                        return VDOG_ERR_PRUNER_BUDGET;
+                    }
+                    if (rc != VDOG_OK) {
+                        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                                VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                        return VDOG_ERR_PRUNER_CARD;
+                    }
+                }
+            } else {
+                /* E-5 / E-11: died after S6, before S8 (or S8's unlink was
+                 * refused). Three sizes must all say the swap landed and the
+                 * archive is the file the record retired (verdict V2-B1-3);
+                 * here no rename publishes anything, so the four-tuple's
+                 * lengths ARE the state S5..S8 leaves, and no scan is owed
+                 * for a removal the swap already performed (§4.7's M3).  */
+                if (osz != rec.pre_bytes || jsz != rec.new_bytes ||
+                    rec.new_bytes >= rec.pre_bytes) {
+                    po_refuse(p, out); /* the token names no S1..S9 state     */
+                    return VDOG_ERR_PRUNER_STATE;
+                }
+                rc = po_cold_unlink(&a, out, a.op, &touched);
+                if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_NONE);
+                    return VDOG_ERR_PRUNER_BUDGET;
+                }
+                if (rc != VDOG_OK) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                    return VDOG_ERR_PRUNER_CARD;
+                }
+            }
+        } else {
+            /* E-6 / E-6a: the true between-S5-and-S6 state (with T) and what
+             * a failed S6 leaves when its in-call recovery also failed (with
+             * or without T). Verify at the `.old` PATH by scan under
+             * cfg.scan_lines_budget - ONE bounded pass per call, resumable,
+             * [R1-#2] - and promote only a file the scan says is whole. A
+             * promote credits nothing (§5.4: a rename frees no clusters);
+             * T goes between the promote and the token, and a verification
+             * failure removes nothing (E-6b): the card, journal absent, is
+             * 1.7's probe's to judge.                                     */
+            if (osz != rec.pre_bytes) {
+                po_refuse(p, out); /* the token names no S1..S9 state         */
+                return VDOG_ERR_PRUNER_STATE;
+            }
+            rc = po_cold_scan(&a, PO_COLD_OLD, a.op, osz, &rec, &matched);
+            if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_NONE);
+                return VDOG_ERR_PRUNER_BUDGET; /* resume the SAME scan        */
+            }
+            if (rc != VDOG_OK) {
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                return VDOG_ERR_PRUNER_CARD;
+            }
+            if (matched == 0u) {
+                return po_refuse_why(p, out); /* [R1-#6] E-6b: never
+                                              * promoted; the scan's own
+                                              * verdict is the report     */
+            }
+            rc = po_rename(&a, a.op, a.jp); /* destination absent: legal      */
+            if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_NONE);
+                return VDOG_ERR_PRUNER_BUDGET;
+            }
+            if (rc != VDOG_OK) {
+                p->rot_settled = 0u;
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                return VDOG_ERR_PRUNER_CARD;
+            }
+            touched = 1u;
+            p->accounting_valid = 0u; /* WE just created the ledger: bytes    *
+                                       * moved, so the figures are re-asked  */
+            p->scan_complete = 0u;
+            /* the promoted file, measured by its own stat                */
+            out->journal_bytes_after = osz;
+            if (tx != 0u) {
+                /* §5.2's row: remove T BETWEEN the promote and the token */
+                rc = po_cold_unlink(&a, out, a.tp, &touched);
+                if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_NONE);
+                    return VDOG_ERR_PRUNER_BUDGET;
+                }
+                if (rc != VDOG_OK) {
+                    po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                            VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                    return VDOG_ERR_PRUNER_CARD;
+                }
+            }
+        }
+        retire_i = 1u;
+    } else {
+        /* No `.old`: E-3 (died after S4, before S5 - the journal was never
+         * moved) or a token outliving a swap that never started. [R1-#6]:
+         * the record must verify against the STANDING journal - its length,
+         * its rows, its identity, whole bytes consumed - BEFORE anything of
+         * the act is removed. `size == pre_bytes` alone was the whole
+         * licence the old code carried; the scan is the row the matrix
+         * actually asks for ("the record must still verify against J"). On
+         * any disagreement the token stays and NOTHING goes.             */
+        if (jsz != rec.pre_bytes) {
+            po_refuse(p, out); /* not the file the record was written for     */
+            return VDOG_ERR_PRUNER_STATE;
+        }
+        rc = po_cold_scan(&a, PO_COLD_JOURNAL, a.jp, jsz, &rec, &matched);
+        if (rc == VDOG_ERR_PRUNER_BUDGET) {
+            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
+        if (rc != VDOG_OK) {
+            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                    VDOG_PRUNE_OLD_WHY_CARD_FAULT);
             return VDOG_ERR_PRUNER_CARD;
         }
-        touched = 1u;
-        if (pru_read_volume(p) == VDOG_OK) {
-            after = p->allocated_bytes;
-            out->bytes_reclaimed += pru_sub_saturating(before, after);
-        } else {
-            out->reclaim_unreported = 1u;
+        if (matched == 0u) {
+            return po_refuse_why(p, out); /* judged against J: I stays,
+                                           * nothing moves; the scan's
+                                           * verdict is the report        */
         }
+        if (tx != 0u) {
+            rc = po_cold_unlink(&a, out, a.tp, &touched);
+            if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_NONE);
+                return VDOG_ERR_PRUNER_BUDGET;
+            }
+            if (rc != VDOG_OK) {
+                po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                        VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                return VDOG_ERR_PRUNER_CARD;
+            }
+        }
+        retire_i = 1u;
     }
 
-    /* The token goes LAST, and only once the work it licensed has answered:
-     * while it stands, a later boot asks the same four questions and can reach
-     * the same safe answer. An unverified token was refused above and is left
-     * exactly where it is (E-7). */
-    if (ipx != 0u && rec.ok != 0u && touched != 0u &&
-        a.meta_ops < VDOG_PRUNE_OLD_SETTLE_OPS) {
+    if (retire_i != 0u) {
+        /* The token goes LAST, and only once the work it licensed has
+         * answered: while it stands, a later boot asks the same four
+         * questions and can reach the same safe answer. An unverified token
+         * was refused above and is left exactly where it is (E-7).        */
+        if (a.meta_ops >= VDOG_PRUNE_OLD_SETTLE_OPS) {
+            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
+            return VDOG_ERR_PRUNER_BUDGET; /* the frozen cap parks, ask again */
+        }
         rc = po_remove(&a, ip);
         if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
-            p->rot_settled = 1u;
-            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_RESIDUE);
+            /* [R1-#6] The licence outlives its work on purpose: a token the
+             * card would not remove keeps the reconcile OPEN, because the
+             * next boot asking the same four questions is exactly what the
+             * record exists for.                                           */
+            p->rot_settled = 0u;
+            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                    VDOG_PRUNE_OLD_WHY_CARD_FAULT);
             return VDOG_ERR_PRUNER_CARD;
         }
     }
+settle_done:
     p->rot_settled = 1u;
     p->rot_scan_off = 0ull;
+    p->rot_settle_scan = PO_COLD_NONE; /* [R1-#2] no question stays armed     */
+    p->rot_scan_rows = 0u;              /* nor does a parked tally            */
     p->rot_phase = VDOG_PRUNE_OLD_IDLE;
     po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
     if (touched != 0u) {

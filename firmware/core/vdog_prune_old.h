@@ -50,6 +50,15 @@ extern "C" {
                                               * max(this, p->unit_bytes),
                                               * §4.5 item 6                 */
 #define VDOG_PRUNE_OLD_SETTLE_OPS     12u    /* metadata-only settle, §5.5  */
+#define VDOG_PRUNE_OLD_COMMIT_OPS        8u    /* §4.7's latched S4..S9
+                                                * section, reservable BEFORE
+                                                * the first byte of the token:
+                                                * the intent's open/write/
+                                                * close, the two renames, the
+                                                * E-6a rollback rename, the
+                                                * `.old` unlink and the token
+                                                * unlink, with the plan's
+                                                * "at least 8" as the bar    */
 #define VDOG_PRUNE_OLD_STACK_MAX    2048u    /* per-frame budget, §8        */
 
 /* The phase the act last stood in (or, for the settle, last inspected).
@@ -78,11 +87,20 @@ typedef enum {
     VDOG_PRUNE_OLD_WHY_NOT_QUALIFIED,  /* the card is not QUALIFIED         */
     VDOG_PRUNE_OLD_WHY_ACTIVE,         /* an active clip                    */
     VDOG_PRUNE_OLD_WHY_LEASE,          /* a live lease / the downloader     */
+    VDOG_PRUNE_OLD_WHY_PROTECTED,      /* [R1-#10] the card denied a clip the
+                                        * module still holds a pin / lease /
+                                        * active claim for: it is neither a
+                                        * drop (that re-prices a protected
+                                        * clip as free) nor a kept row (that
+                                        * publishes bytes the card denies), so
+                                        * the act publishes NOTHING          */
     VDOG_PRUNE_OLD_WHY_RESIDUE,        /* an unsettled intent: settle first */
     VDOG_PRUNE_OLD_WHY_MIN_VIABLE,     /* §4.7 budgets cannot finish the act*/
     VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL,/* a trusted == 0 line (D-8)         */
     VDOG_PRUNE_OLD_WHY_TORN_TAIL,      /* eof == 1 with io_offset < size    */
-    VDOG_PRUNE_OLD_WHY_CARD_FAULT      /* the card refused a re-ask mid-act */
+    VDOG_PRUNE_OLD_WHY_CARD_FAULT,     /* the card refused a re-ask mid-act */
+    VDOG_PRUNE_OLD_WHY_BUDGET          /* a metered face the call's ledger
+                                        * could not fund: an honest park     */
 } vdog_prune_old_why_t;
 
 /* The report the host reads back. Every figure is the card's own answer or a
@@ -98,6 +116,13 @@ typedef struct {
     uint64_t reserve_rows_seen, reserve_rows_emitted; /* D-9: <= 1          */
     uint64_t bytes_reclaimed;      /* volume-delta only, §5.4               */
     uint32_t driver_ops_last;      /* card ops the last call was charged    */
+    uint32_t meta_ops_last;        /* [R1-#9] the metadata faces WITHIN that
+                                    * price: opens/writes/closes folded into
+                                    * one face each, the two renames, the
+                                    * unlinks and every metered stat. Reported
+                                    * as the act pays them, so a refusal that
+                                    * parked mid-section still says what it
+                                    * cost                                    */
 } vdog_prune_old_report_t;
 
 #ifdef __cplusplus

@@ -547,30 +547,107 @@ typedef struct {
      * keeps sizeof(vdog_pruner_t) < 4096 so the shipped T-14 pin holds. */
     uint8_t  rot_phase;        /* vdog_prune_old_phase_t                     */
     uint8_t  rot_why;          /* vdog_prune_old_why_t of the last refusal   */
-    uint8_t  rot_settled;      /* 1 once the four-tuple has been inspected   */
+    uint8_t  rot_settled;      /* 1 only once the four-tuple is RESOLVED: an */
     uint8_t  rot_armed;        /* 1 while a build is in flight across calls  */
     uint8_t  rot_tail_done;    /* 1 once D-9's trailing reserve row is on the
-                               * scratch, so a resumed build cannot re-emit it*/
-    uint64_t rot_scan_off;     /* the build/promote cursor (scan_lines_from's
-                                * *io_offset). ONE of the two is ever in
-                                * flight: a build needs catalog.jsonl present,
-                                * a promote needs it absent.                  */
+                                * scratch, so a resumed build cannot re-emit
+                                * it                                         */
+    uint8_t  rot_cur_after_res;/* [R1-#3] a line landed AFTER a reserve row,
+                                * so that reserve is not trailing: damage    */
+    uint8_t  rot_cur_res;      /* [R1-#3] reserve rows the CURRENT VERIFY
+                                * scan accepted: at most one, nothing after
+                                * it. Deliberately NOT rot_res_rows, which
+                                * counts the JOURNAL's reserve rows for the
+                                * report and for po_tail_reserve(): a verify
+                                * that rewrote that figure rewrote the act's
+                                * own arithmetic (dead_rows_dropped read 66
+                                * where the card had 64)                     */
+    uint8_t  rot_settle_scan;  /* [R1-#2][R1-#6] the armed cold verification,
+                                * and the ONLY armed flag it needs: a scan is
+                                * armed exactly when it stands on a file, so
+                                * 0 = none, 1 = catalog.jsonl (E-3 verifies
+                                * the record against the INCUMBENT), 2 =
+                                * catalog.jsonl.old (E-4, E-6, E-6a). The
+                                * four-tuple decides the target on every
+                                * entry: a card that moved a parked scan's
+                                * file out from under it re-arms from byte 0
+                                * on the file the CURRENT four-tuple names,
+                                * and the same target under the same record
+                                * RESUMES its own cursor instead of re-paying
+                                * the grant.                                  */
+    uint8_t  rot_verify_armed; /* [R1-#2] 1 while the S2 verification is in
+                                * flight across calls: it is what separates a
+                                * FRESH leg (cursor and witnesses start over)
+                                * from a RESUMED one (both keep what the park
+                                * left behind). The phase field cannot tell
+                                * them apart because po_mark() reports it on
+                                * every answer, refusal or success alike.   */
+    uint64_t rot_scan_off;     /* the ONE scan cursor (scan_lines_from's
+                                * *io_offset). The scanning phases are
+                                * MUTUALLY EXCLUSIVE - S1 reads catalog.jsonl
+                                * (needs it present), S2 the scratch and the
+                                * cold promote the `.old` (each needs what it
+                                * scans to stand) - so ONE cursor serves them
+                                * all. It is reset at a phase TRANSITION and
+                                * never on a resumed call [R1-#2].           */
     uint64_t rot_scratch_bytes;/* bytes the scratch holds across a pause     */
     uint64_t rot_src_size;     /* catalog.jsonl size S1 stat'd, AND the
                                 * intent's pre_bytes: one fact, one field    */
-    uint64_t rot_pre_rows;     /* the intent's pre_rows                      */
-    uint64_t rot_new_clip_rows;/* clip rows on the scratch; the intent's
+    uint32_t rot_pre_rows;     /* the intent's pre_rows. Every row counter
+                                * here counts LINES THIS UNIT PARSED out of a
+                                * file whose size the card ANSWERED; a count
+                                * that reaches UINT32_MAX is refused, never
+                                * wrapped [R1-#8].                          */
+    uint32_t rot_new_clip_rows;/* clip rows on the scratch; the intent's
                                 * new_rows is this plus D-9's one trailing
                                 * reserve row, so it is never stored twice   */
-    uint64_t rot_max_reserve_order; /* D-9: highest reserve row's order      */
-    uint64_t rot_res_rows;     /* reserve rows the build saw (report figure) */
-    uint64_t rot_max_kept_order;    /* D-9: highest KEPT clip row's order    */
-    char     rot_last_clip_id[VDOG_SEG_ID_CHARS + 1u]; /* the token's binding */
+    uint32_t rot_res_rows;     /* reserve rows the BUILD read out of the
+                                * JOURNAL: the report's reserve_rows_seen and
+                                * po_tail_reserve()'s "is anything owed". The
+                                * verify keeps its own count in rot_cur_res,
+                                * so a scan can never disagree with itself
+                                * [R1-#3]                                    */
+    uint32_t rot_scan_rows;    /* [R1-#2] rows the CURRENT scan ACCEPTED,
+                                * kept across a budget park so one scan can
+                                * span calls and still answer its own witness.
+                                * TWO mutually exclusive scans share it: the
+                                * S2 verify counts the scratch's clip rows
+                                * (a settle never runs while a build is
+                                * armed) and the cold verify counts a
+                                * candidate's trusted rows against the
+                                * record's pre_rows. Each arms by zeroing it
+                                * and no scan reads the other's figure.      */
+    uint64_t rot_max_kept_order; /* [R1-#1][R1-#3] D-9's other half:
+                                  * max_kept_clip_order. The trailing row is
+                                  * owed only while rot_max_seen_order beats
+                                  * it, and po_verify_cb re-asks BOTH
+                                  * witnesses of the scratch, so D-9 is a
+                                  * checked property of the file, never an
+                                  * assumption about the writer.             */
+    uint64_t rot_max_seen_order; /* [R1-#1] the Lead's ruling: the HIGHEST
+                                  * capture_order of EVERY trusted clip row
+                                  * the build read out of the journal - kept
+                                  * AND dropped alike. A dropped clip's order
+                                  * is burned just the same (1.7 reserves
+                                  * above the journal's maximum, and a pruned
+                                  * clip's intent carried its order), so the
+                                  * trailing reserve row must stand above the
+                                  * whole pre-compaction history, not merely
+                                  * above the survivors. Folded at the same
+                                  * place rot_res_rows is, counted only on
+                                  * consumption [R1-#8].                     */
+    char     rot_last_clip_id[VDOG_SEG_ID_CHARS + 1u]; /* the token's binding
+                                * and, while no build is armed, the cold
+                                * `.old` scan's identity witness: the act and
+                                * the cold verify never run in one call, so
+                                * ONE field honestly serves both [R1-#2].   */
     uint64_t rot_last_order;   /* the PRE-state file's last clip row, with
                                 * rot_last_clip_id: the identity the intent
                                 * binds, and the witness an E-6 promote is
                                 * judged by (§5.3) */
-    uint64_t rot_pre_alloc;    /* allocated_bytes at S0: the credit window   */
+    uint64_t rot_pre_alloc;    /* allocated_bytes at S0: the credit window.
+                                * [R1-#7] written ONCE when a build is armed
+                                * and kept across every resume of THAT act. */
 } vdog_pruner_t;
 
 /* ---- lifecycle + accounting (§4, §5.1) --------------------------------- */

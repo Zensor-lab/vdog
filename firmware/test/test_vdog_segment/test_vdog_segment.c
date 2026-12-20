@@ -973,6 +973,27 @@ void test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves(void);
 void test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes(
     void);
 void test_po_the_instance_and_the_report_fit_the_frozen_budgets(void);
+void test_po_the_archive_is_verified_at_the_old_path_before_any_rename(void);
+void test_po_an_incumbent_journal_is_verified_at_its_own_path(void);
+void test_po_a_residue_with_no_journal_and_no_archive_removes_nothing(void);
+void test_po_the_record_denies_the_archive_and_the_archive_stands(void);
+void test_po_a_clip_the_module_holds_claims_for_is_never_dropped(void);
+void test_po_a_refused_flush_or_close_renames_nothing(void);
+void test_po_no_call_boundary_keeps_a_driver_handle_open(void);
+void test_po_the_credit_is_the_card_answer_and_nothing_else(void);
+void test_po_a_row_the_card_takes_back_is_kept(void);
+void test_po_the_kept_rows_are_the_renderers_own_bytes(void);
+void test_po_twelve_rotations_on_one_card_leave_nothing_behind(void);
+void test_po_the_settle_before_the_boot_is_the_order_that_works(void);
+void test_po_a_journal_that_grew_between_calls_is_built_afresh(void);
+void test_po_e1_e2_the_settle_reclaims_nothing_it_did_not_delete(void);
+void test_po_a_pass_pays_no_stat_and_a_refused_stat_publishes_nothing(void);
+void test_po_the_dead_byte_account_is_the_cards_own_sum_across_a_resume(void);
+void test_po_the_byte_figures_move_neither_the_count_nor_the_verdict(void);
+void test_po_the_ruler_on_the_journal_name_counts_only_the_journal(void);
+void test_po_a_non_canonical_record_licenses_nothing(void);
+void test_po_a_thousand_clips_compact_down_and_leave_nothing_behind(void);
+void test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted(void);
 #endif /* !ESP_PLATFORM */
 void test_pru_cpp_smoke(void);
 
@@ -1108,6 +1129,27 @@ void test_pru_cpp_smoke(void);
     X(test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves) \
     X(test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes) \
     X(test_po_the_instance_and_the_report_fit_the_frozen_budgets) \
+    X(test_po_the_archive_is_verified_at_the_old_path_before_any_rename) \
+    X(test_po_an_incumbent_journal_is_verified_at_its_own_path) \
+    X(test_po_a_residue_with_no_journal_and_no_archive_removes_nothing) \
+    X(test_po_the_record_denies_the_archive_and_the_archive_stands) \
+    X(test_po_a_clip_the_module_holds_claims_for_is_never_dropped) \
+    X(test_po_a_refused_flush_or_close_renames_nothing) \
+    X(test_po_no_call_boundary_keeps_a_driver_handle_open) \
+    X(test_po_the_credit_is_the_card_answer_and_nothing_else) \
+    X(test_po_a_row_the_card_takes_back_is_kept) \
+    X(test_po_the_kept_rows_are_the_renderers_own_bytes) \
+    X(test_po_twelve_rotations_on_one_card_leave_nothing_behind) \
+    X(test_po_the_settle_before_the_boot_is_the_order_that_works) \
+    X(test_po_a_journal_that_grew_between_calls_is_built_afresh) \
+    X(test_po_e1_e2_the_settle_reclaims_nothing_it_did_not_delete) \
+    X(test_po_a_pass_pays_no_stat_and_a_refused_stat_publishes_nothing) \
+    X(test_po_the_dead_byte_account_is_the_cards_own_sum_across_a_resume) \
+    X(test_po_the_byte_figures_move_neither_the_count_nor_the_verdict) \
+    X(test_po_the_ruler_on_the_journal_name_counts_only_the_journal) \
+    X(test_po_a_non_canonical_record_licenses_nothing) \
+    X(test_po_a_thousand_clips_compact_down_and_leave_nothing_behind) \
+    X(test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted) \
     SEG_HOST_PRUNER_TAIL(X)
 #define SEG_HOST_PRUNER_TAIL(X)
 #endif /* ESP_PLATFORM */
