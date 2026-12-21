@@ -5794,7 +5794,7 @@ void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void)
         FFS_fail_path = NULL;
         FFS_fail_at_path[FFS_OP_REMOVE] = -1;
         {
-            char db[200];
+            char db[384];
             char jd[140];
             long jn = po_bytes(PO_J, pre_buf, sizeof(pre_buf));
 
@@ -5809,7 +5809,7 @@ void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void)
             }
             (void)snprintf(db, sizeof(db),
                            "(b) rc=%d ph=%u why=%u unrep=%u comp=%u O=%d"
-                           " I=%d T=%d J=%d jn=%ld tail=[%s]",
+                           " I=%d T=%d J=%d jn=%ld tail=[%.120s]",
                            rc2, (unsigned)rep_big.phase_last,
                            (unsigned)rep_big.why,
                            (unsigned)rep_big.reclaim_unreported,
