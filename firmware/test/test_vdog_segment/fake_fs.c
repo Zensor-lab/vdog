@@ -73,6 +73,13 @@ int FFS_fail_at_path[FFS_OP_COUNT];
 static int FFS_path_seen[FFS_OP_COUNT];
 const char *FFS_count_path; /* [R5-7] when set, FFS_count_hits[op] counts
                              * calls whose path holds this substring       */
+/* [R1-#10 / T-R2] The WHOLE-NAME twin of that ruler. `catalog.jsonl.old` and
+ * `catalog.jsonl.old.intent` are two artifacts, and the substring ruler above
+ * cannot tell an operation on one from an operation on the other - which is
+ * precisely the 1.7 R6-9 lesson. A case that has to know WHICH artifact the
+ * card was told to touch arms this one instead, and the product's names are
+ * then separated by strcmp, exactly as the module separates them.          */
+const char *FFS_count_path_exact;
 unsigned FFS_count_hits[FFS_OP_COUNT];
 
 static int ffs_path_gate(int op, const char *path)
@@ -82,6 +89,10 @@ static int ffs_path_gate(int op, const char *path)
     }
     if (FFS_count_path != NULL && strstr(path, FFS_count_path) != NULL) {
         FFS_count_hits[op]++;
+    }
+    if (FFS_count_path_exact != NULL &&
+        strcmp(path, FFS_count_path_exact) == 0) {
+        FFS_count_hits[op]++; /* [T-R2] whole names only, never a prefix     */
     }
     if (FFS_fail_path != NULL && strstr(path, FFS_fail_path) != NULL) {
         FFS_path_seen[op]++;
@@ -110,9 +121,24 @@ void ffs_path_arm(const char *fail_sub, int fail_at_open,
     }
     FFS_fail_path = fail_sub;
     FFS_count_path = count_sub;
+    FFS_count_path_exact = NULL; /* [T-R2] the two rulers are armed apart    */
     if (fail_sub != NULL && fail_at_open > 0) {
         FFS_fail_at_path[FFS_OP_OPEN] = fail_at_open;
     }
+}
+
+/* [T-R2] Arm the WHOLE-NAME counting ruler and nothing else: an op counts only
+ * when its path IS this string. Passing NULL gives it back. The two rulers are
+ * independent, and every existing case arms the substring one, so no case that
+ * exists today moves.                                                        */
+void ffs_path_arm_exact(const char *count_exact)
+{
+    unsigned i;
+
+    for (i = 0u; i < (unsigned)FFS_OP_COUNT; ++i) {
+        FFS_count_hits[i] = 0u;
+    }
+    FFS_count_path_exact = count_exact;
 }
 
 static uint8_t s_big_arena[2][FFS_BIG_CAP]; /* [R4-2]: a ground-truth
@@ -120,6 +146,7 @@ static uint8_t s_big_arena[2][FFS_BIG_CAP]; /* [R4-2]: a ground-truth
 #else /* ESP_PLATFORM: the path-injection ruler is host-only; the
        * compile/link test-app keeps the hooks present and inert.        */
 const char *FFS_count_path;
+const char *FFS_count_path_exact; /* [T-R2] present and inert on the target  */
 unsigned FFS_count_hits[FFS_OP_COUNT];
 
 static int ffs_path_gate(int op, const char *path)
@@ -135,6 +162,11 @@ void ffs_path_arm(const char *fail_sub, int fail_at_open,
     (void)fail_sub;
     (void)fail_at_open;
     (void)count_sub;
+}
+
+void ffs_path_arm_exact(const char *count_exact)
+{
+    (void)count_exact;
 }
 #endif
 

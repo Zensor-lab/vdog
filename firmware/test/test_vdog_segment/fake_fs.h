@@ -170,6 +170,9 @@ extern const char *FFS_count_path;
 extern unsigned FFS_count_hits[FFS_OP_COUNT];
 void ffs_path_arm(const char *fail_sub, int fail_at_open,
                   const char *count_sub);
+/* [T-R2] Whole-name counting ruler: an op counts only when its path IS this
+ * string, never when it merely begins with it. NULL gives it back.          */
+void ffs_path_arm_exact(const char *count_exact);
 
 extern unsigned FFS_media_reads; /* driver reads of those paths             */
 extern unsigned FFS_dir_mutate_violations; /* rename/remove under open dir  */

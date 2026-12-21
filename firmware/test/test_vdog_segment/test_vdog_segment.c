@@ -945,6 +945,86 @@ void test_pru_unpin_releases_the_receipt_not_the_cards_latest_word(void);
 void test_pru_a_damaged_record_can_still_give_its_name_back(void);
 void test_pru_a_lease_and_a_deletion_never_both_happen_to_one_clip(void);
 void test_pru_a_hostile_listing_pays_for_what_the_card_examined(void);
+/* The WP-1 battery is HOST-ONLY for the same reason the 95 instance-driving
+ * test_pru_* rows above it are: each pose drives a `static vdog_pruner_t` of
+ * its own against the fake card, and under ESP_PLATFORM the pruner pool is
+ * the null pointer (Round 8's [M6]). The embedded environment here is a
+ * COMPILE-AND-LINK qualification whose app_main() never runs, so registering
+ * cases that could only dereference null there would be a trap, not a gate. */
+#ifndef ESP_PLATFORM
+void test_po_a_bad_argument_is_answered_before_the_card_is_asked(
+    void);
+void test_po_every_gate_refusal_costs_zero_driver_ops_and_creates_no_file(void);
+void test_po_init_refuses_a_line_cap_it_cannot_honour(void);
+void test_po_a_quiet_card_is_not_reported_as_a_residue(void);
+void test_po_an_orphan_scratch_goes_when_the_journal_stands(void);
+void test_po_residue_without_the_token_touches_nothing(void);
+void test_po_a_token_that_does_not_seal_its_own_bytes_licenses_nothing(void);
+void test_po_the_token_that_describes_both_files_clears_both(void);
+void test_po_a_token_that_disagrees_with_either_file_removes_nothing(void);
+void test_po_the_journal_is_promoted_only_from_a_file_the_token_describes(void);
+void test_po_the_settle_is_metadata_only_and_bounded(void);
+void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
+    void);
+void test_po_a_zero_order_journal_still_buys_its_reserve_row(void);
+void test_po_a_settle_asked_mid_build_leaves_the_act_alone(void);
+void test_po_a_journal_the_act_cannot_stat_arms_nothing(void);
+void test_po_a_commit_park_resumes_the_commit_it_parked_on(void);
+void test_po_a_token_left_behind_a_completed_swap_reconciles(void);
+void test_po_a_token_of_an_unknown_version_licenses_nothing(void);
+void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void);
+void test_po_a_cold_unlink_the_grant_refuses_parks_and_lands(void);
+void test_po_a_token_retirement_the_grant_refuses_parks_and_lands(void);
+void test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly(void);
+void test_po_the_act_bills_the_card_s_own_price_not_a_memory(void);
+void test_po_a_line_too_long_to_judge_refuses_as_a_boundary_not_a_fault(void);
+void test_po_a_bad_row_before_a_torn_tail_refuses_instead_of_parking(void);
+void test_po_a_tail_row_at_the_emission_cap_parks_and_lands_next_call(void);
+void test_po_a_refused_intent_flush_or_close_renames_nothing(void);
+void test_po_a_token_that_never_shrank_the_file_retires_nothing(void);
+void test_po_e1_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e2_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e3_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e4_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e5_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e6_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e6a_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e6b_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e7_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e8_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e9_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e10_card_state_boots_cold_through_the_pinned_order(void);
+void test_po_e11_card_state_boots_cold_through_the_pinned_order(void);
+
+void test_po_the_act_drops_every_dead_row_and_rewrites_the_journal(void);
+void test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation(
+    void);
+void test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves(void);
+void test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes(
+    void);
+void test_po_the_instance_and_the_report_fit_the_frozen_budgets(void);
+void test_po_the_archive_is_verified_at_the_old_path_before_any_rename(void);
+void test_po_an_incumbent_journal_is_verified_at_its_own_path(void);
+void test_po_a_residue_with_no_journal_and_no_archive_removes_nothing(void);
+void test_po_the_record_denies_the_archive_and_the_archive_stands(void);
+void test_po_a_clip_the_module_holds_claims_for_is_never_dropped(void);
+void test_po_a_refused_flush_or_close_renames_nothing(void);
+void test_po_no_call_boundary_keeps_a_driver_handle_open(void);
+void test_po_the_credit_is_the_card_answer_and_nothing_else(void);
+void test_po_a_row_the_card_takes_back_is_kept(void);
+void test_po_the_kept_rows_are_the_renderers_own_bytes(void);
+void test_po_twelve_rotations_on_one_card_leave_nothing_behind(void);
+void test_po_the_settle_before_the_boot_is_the_order_that_works(void);
+void test_po_a_journal_that_grew_between_calls_is_built_afresh(void);
+void test_po_e1_e2_the_settle_reclaims_nothing_it_did_not_delete(void);
+void test_po_a_pass_pays_no_stat_and_a_refused_stat_publishes_nothing(void);
+void test_po_the_dead_byte_account_is_the_cards_own_sum_across_a_resume(void);
+void test_po_the_byte_figures_move_neither_the_count_nor_the_verdict(void);
+void test_po_the_ruler_on_the_journal_name_counts_only_the_journal(void);
+void test_po_a_non_canonical_record_licenses_nothing(void);
+void test_po_a_thousand_clips_compact_down_and_leave_nothing_behind(void);
+void test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted(void);
+#endif /* !ESP_PLATFORM */
 void test_pru_cpp_smoke(void);
 
 /* ---- runner ---------------------------------------------------------------- */
@@ -1062,6 +1142,73 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_lifecycle_door_while_a_pass_runs_changes_nothing) \
     X(test_pru_a_lifecycle_close_the_session_cannot_honour_is_not_kept) \
     X(test_pru_a_hostile_listing_pays_for_what_the_card_examined) \
+    X(test_po_a_bad_argument_is_answered_before_the_card_is_asked) \
+    X(test_po_every_gate_refusal_costs_zero_driver_ops_and_creates_no_file) \
+    X(test_po_init_refuses_a_line_cap_it_cannot_honour) \
+    X(test_po_a_quiet_card_is_not_reported_as_a_residue) \
+    X(test_po_an_orphan_scratch_goes_when_the_journal_stands) \
+    X(test_po_residue_without_the_token_touches_nothing) \
+    X(test_po_a_token_that_does_not_seal_its_own_bytes_licenses_nothing) \
+    X(test_po_the_token_that_describes_both_files_clears_both) \
+    X(test_po_a_token_that_disagrees_with_either_file_removes_nothing) \
+    X(test_po_the_journal_is_promoted_only_from_a_file_the_token_describes) \
+    X(test_po_the_settle_is_metadata_only_and_bounded) \
+    X(test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers) \
+    X(test_po_a_zero_order_journal_still_buys_its_reserve_row) \
+    X(test_po_a_settle_asked_mid_build_leaves_the_act_alone) \
+    X(test_po_a_journal_the_act_cannot_stat_arms_nothing) \
+    X(test_po_a_commit_park_resumes_the_commit_it_parked_on) \
+    X(test_po_a_token_left_behind_a_completed_swap_reconciles) \
+    X(test_po_a_token_of_an_unknown_version_licenses_nothing) \
+    X(test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything) \
+    X(test_po_a_cold_unlink_the_grant_refuses_parks_and_lands) \
+    X(test_po_a_token_retirement_the_grant_refuses_parks_and_lands) \
+    X(test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly) \
+    X(test_po_the_act_bills_the_card_s_own_price_not_a_memory) \
+    X(test_po_a_line_too_long_to_judge_refuses_as_a_boundary_not_a_fault) \
+    X(test_po_a_bad_row_before_a_torn_tail_refuses_instead_of_parking) \
+    X(test_po_a_tail_row_at_the_emission_cap_parks_and_lands_next_call) \
+    X(test_po_a_refused_intent_flush_or_close_renames_nothing) \
+    X(test_po_the_act_drops_every_dead_row_and_rewrites_the_journal) \
+    X(test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation) \
+    X(test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves) \
+    X(test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes) \
+    X(test_po_the_instance_and_the_report_fit_the_frozen_budgets) \
+    X(test_po_the_archive_is_verified_at_the_old_path_before_any_rename) \
+    X(test_po_an_incumbent_journal_is_verified_at_its_own_path) \
+    X(test_po_a_residue_with_no_journal_and_no_archive_removes_nothing) \
+    X(test_po_the_record_denies_the_archive_and_the_archive_stands) \
+    X(test_po_a_clip_the_module_holds_claims_for_is_never_dropped) \
+    X(test_po_a_refused_flush_or_close_renames_nothing) \
+    X(test_po_no_call_boundary_keeps_a_driver_handle_open) \
+    X(test_po_the_credit_is_the_card_answer_and_nothing_else) \
+    X(test_po_a_row_the_card_takes_back_is_kept) \
+    X(test_po_the_kept_rows_are_the_renderers_own_bytes) \
+    X(test_po_twelve_rotations_on_one_card_leave_nothing_behind) \
+    X(test_po_the_settle_before_the_boot_is_the_order_that_works) \
+    X(test_po_a_journal_that_grew_between_calls_is_built_afresh) \
+    X(test_po_e1_e2_the_settle_reclaims_nothing_it_did_not_delete) \
+    X(test_po_a_pass_pays_no_stat_and_a_refused_stat_publishes_nothing) \
+    X(test_po_the_dead_byte_account_is_the_cards_own_sum_across_a_resume) \
+    X(test_po_the_byte_figures_move_neither_the_count_nor_the_verdict) \
+    X(test_po_the_ruler_on_the_journal_name_counts_only_the_journal) \
+    X(test_po_a_non_canonical_record_licenses_nothing) \
+    X(test_po_a_thousand_clips_compact_down_and_leave_nothing_behind) \
+    X(test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted) \
+    X(test_po_a_token_that_never_shrank_the_file_retires_nothing) \
+    X(test_po_e1_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e2_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e3_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e4_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e5_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e6_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e6a_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e6b_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e7_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e8_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e9_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e10_card_state_boots_cold_through_the_pinned_order) \
+    X(test_po_e11_card_state_boots_cold_through_the_pinned_order) \
     SEG_HOST_PRUNER_TAIL(X)
 #define SEG_HOST_PRUNER_TAIL(X)
 #endif /* ESP_PLATFORM */

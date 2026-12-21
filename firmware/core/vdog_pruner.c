@@ -32,6 +32,9 @@
 #include "vdog_hash.h" /* CRC-32 for the record, SHA-256 for its name */
 #include "vdog_salvage.h" /* the ONE tombstone writer (§6.2) [M4] */
 #include "vdog_pruner.h"
+#include "vdog_pruner_internal.h" /* the rotator's seam: the pru_* authorities
+                                   * this unit shares with vdog_prune_old.c
+                                   * (1.8B §3.5). Not a published header.    */
 
 /* ---- the one latch (§5.1, §8 [H1]) -------------------------------------
  * One word: a door is inside or none is. A nested call is a bug that must be
@@ -80,7 +83,7 @@ static int pru_add_u64(uint64_t a, uint64_t b, uint64_t *out)
     return 0;
 }
 
-static uint64_t pru_sub_saturating(uint64_t a, uint64_t b)
+uint64_t pru_sub_saturating(uint64_t a, uint64_t b)
 {
     return (a > b) ? (a - b) : 0ull;
 }
@@ -424,7 +427,7 @@ static int pru_error_is_card_fact(int rc)
 
 /* <root><rel> through the catalog's ONE derivation (never a hand-built
  * path); the card's own recording gate then judges the result. */
-static int pru_path(const vdog_catalog_t *cat, const char *rel, char *out,
+int pru_path(const vdog_catalog_t *cat, const char *rel, char *out,
                     size_t cap)
 {
     return (vdog_catalog_rel_path(cat, rel, out, cap) == 0) ? 0 : -1;
@@ -516,17 +519,16 @@ static int pru_tomb_file(const vdog_pruner_t *p, const char *clip_id,
  * re-look); the card's counter settled it.                                   */
 #define PRU_DELETE_MIN_STATS VDOG_PRUNER_DELETE_MIN_STATS
 
-typedef struct {
-    uint32_t stats_left;
-    uint32_t stats_used;
-} pru_budget_t;
+/* pru_budget_t itself now lives in vdog_pruner_internal.h (1.8B §3.5), so the
+ * rotator can open a ledger and hand it to the shared proof/stat authorities:
+ * the shape is unchanged, ONE definition for both translation units. */
 
 /* [R2-F6] ONE grant per CALL: a section may never spend more than
  * cfg.stat_budget driver stats, and neither may the CALL as a whole, so a
  * section's local budget is the smaller of the two. stats_lease is UINT32_MAX
  * outside a door (a helper used by no door is then bounded only by its own
  * budget); a door takes it in pru_enter() and settles it in pru_leave().    */
-static void pru_budget_start(const vdog_pruner_t *p, pru_budget_t *b)
+void pru_budget_start(const vdog_pruner_t *p, pru_budget_t *b)
 {
     uint32_t room = p->cfg.stat_budget;
 
@@ -542,7 +544,7 @@ static void pru_budget_start(const vdog_pruner_t *p, pru_budget_t *b)
     b->stats_used = 0u;
 }
 
-static int pru_stat(vdog_pruner_t *p, pru_budget_t *b, const char *path,
+int pru_stat(vdog_pruner_t *p, pru_budget_t *b, const char *path,
                     uint8_t *exists, uint8_t *is_dir, uint64_t *size)
 {
     vdog_sd_stat_t st;
@@ -571,6 +573,55 @@ static int pru_stat(vdog_pruner_t *p, pru_budget_t *b, const char *path,
     return VDOG_OK;
 }
 
+/* [R1-#9] The unlink, the rename and the file visit are card work like a
+ * stat. They used to be reached straight through, which left the rotator's
+ * price figure understated by exactly the removals and swaps it performed
+ * and let an artifact be deleted after the call's allowance had run out.
+ * Same two ledgers, same lease check, same p->stats_spent stamp as pru_stat.*/
+int pru_remove(vdog_pruner_t *p, pru_budget_t *b, const char *path)
+{
+    if (b->stats_left < 1u || pru_lease_allows(p, 1u) == 0) {
+        return VDOG_ERR_PRUNER_BUDGET; /* BOTH ledgers must agree to ask     */
+    }
+    b->stats_left--;
+    b->stats_used++;
+    p->stats_spent++;
+    return vdog_sd_remove(p->sd, path);
+}
+
+int pru_rename(vdog_pruner_t *p, pru_budget_t *b,
+               const char *from, const char *to)
+{
+    if (b->stats_left < 1u || pru_lease_allows(p, 1u) == 0) {
+        return VDOG_ERR_PRUNER_BUDGET; /* BOTH ledgers must agree to ask     */
+    }
+    b->stats_left--;
+    b->stats_used++;
+    p->stats_spent++;
+    return vdog_sd_rename(p->sd, from, to);
+}
+
+int pru_meta_face(vdog_pruner_t *p, pru_budget_t *b)
+{
+    if (b->stats_left < 1u || pru_lease_allows(p, 1u) == 0) {
+        return VDOG_ERR_PRUNER_BUDGET; /* BOTH ledgers must agree to ask     */
+    }
+    b->stats_left--;
+    b->stats_used++;
+    p->stats_spent++;
+    return VDOG_OK;
+}
+
+/* [R2-#7] Stamp the card calls a scan already made onto the ONE price the
+ * doors report. This is BILLING, not admission: the scanner has asked the
+ * card by the time it hands the count back, so the figure that belongs to
+ * driver_ops_last is folded in after the fact - and the act's BUDGET parks
+ * answer honestly for the walk they actually paid for. */
+void pru_bill_scan_ops(vdog_pruner_t *p, uint32_t ops)
+{
+    p->stats_spent += ops;
+}
+
 /* ---- pru_prove_clip() [H4]: the ONE "is this a clip?" authority ----------
  *
  * vdog_catalog_manifest_probe() alone only PARSES manifest.json: unlike the
@@ -596,7 +647,7 @@ static int pru_stat(vdog_pruner_t *p, pru_budget_t *b, const char *path,
  * allocated figure uses, so the buckets reconcile against the card instead
  * of drifting. It stays a PROJECTION: the only figure ever credited as
  * reclaimed is what the card reports afterwards (§5.2 T4). */
-static int pru_prove_clip(vdog_pruner_t *p, pru_budget_t *b,
+int pru_prove_clip(vdog_pruner_t *p, pru_budget_t *b,
                           const char *clip_id, uint8_t row_is_claim,
                           uint64_t row_order,
                           const vdog_catalog_entry_t *row,
@@ -885,6 +936,9 @@ static void pru_buckets_reset(vdog_pruner_t *p)
     p->overhead_bytes = 0ull;
     p->sum_unprotected_duration_us = 0ull;
     p->dead_rows = 0ull;
+    p->dead_bytes = 0ull;
+    p->dead_fold_off = PRU_DEAD_FOLD_NONE;
+    p->journal_bytes = 0ull; /* measured only by a pass that reaches EOF   */
     p->active_clip_bytes = 0ull;
     p->order_collisions_seen = 0u;
     p->scanned_lines = 0u;
@@ -999,6 +1053,11 @@ static void pru_register_insert(vdog_pruner_t *p, const char *clip_id,
 
 /* ---- Phase A: the resumable walk (§5.2, §6.3) ------------------------- */
 
+/* "no dead row is waiting to be folded". UINT64_MAX is not an offset the
+ * scanner can hand back (a journal cannot be 2^64 bytes), so one word carries
+ * both the fact and the position (§7). */
+#define PRU_DEAD_FOLD_NONE UINT64_MAX
+
 typedef struct {
     vdog_pruner_t *p;
     pru_budget_t *b;
@@ -1018,6 +1077,22 @@ static int pru_line_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
 
     (void)stop;
     w->lines++;
+    /* [§7] The row that ended where THIS row begins is charged here, because
+     * the scanner has already advanced *io_offset past the row before it and
+     * has NOT yet advanced past this one: inside a callback, p->scan_offset IS
+     * the current line's start. A dead row's byte count is therefore exactly
+     * (this offset - the offset it was seen at), which is a difference of two
+     * offsets the scanner itself published - never an estimate of a line. */
+    if (p->dead_fold_off != PRU_DEAD_FOLD_NONE) {
+        if (p->scan_offset < p->dead_fold_off) {
+            return VDOG_ERR_PRUNER_RANGE;
+        }
+        if (pru_add_u64(p->dead_bytes, p->scan_offset - p->dead_fold_off,
+                        &p->dead_bytes) != 0) {
+            return VDOG_ERR_PRUNER_RANGE;
+        }
+        p->dead_fold_off = PRU_DEAD_FOLD_NONE;
+    }
     if (trusted == 0u || is_reserve != 0u) {
         return VDOG_OK; /* a reserve row prices nothing; junk claims nothing */
     }
@@ -1033,6 +1108,13 @@ static int pru_line_cb(void *arg, uint8_t trusted, uint8_t is_reserve,
     }
     if (alloc == 0ull) {
         p->dead_rows++; /* a row the card no longer stands behind (§6.3)     */
+        /* The size is not knowable here: a row that ends the file has no next
+         * row to bound it, and the offset advances only after this callback
+         * returns OK. So the START is recorded and folded by the next row or
+         * by the EOF flush in pru_walk(). A row the callback REFUSES never
+         * reaches here, and the scanner does not move past it: no pending
+         * state can be left behind for a row a later call re-delivers.      */
+        p->dead_fold_off = p->scan_offset;
         return VDOG_OK;
     }
     pinned = pru_is_pinned(p, entry->clip_id);
@@ -1103,6 +1185,22 @@ static int pru_walk(vdog_pruner_t *p, pru_budget_t *b, uint8_t *eof)
             return rc;
         }
         if (got_eof != 0u) {
+            /* The last line of the journal may be the dead one, and no further
+             * callback will ever bound it: at eof the scanner has published the
+            * file's own length as the offset, so that is the row's end. Without
+            * this flush a trailing dead row would be counted as a ROW and never
+             * as BYTES, which is the asymmetry §7 exists to close. */
+            if (p->dead_fold_off != PRU_DEAD_FOLD_NONE) {
+                if (p->scan_offset < p->dead_fold_off) {
+                    return VDOG_ERR_PRUNER_RANGE;
+                }
+                if (pru_add_u64(p->dead_bytes,
+                                p->scan_offset - p->dead_fold_off,
+                                &p->dead_bytes) != 0) {
+                    return VDOG_ERR_PRUNER_RANGE;
+                }
+                p->dead_fold_off = PRU_DEAD_FOLD_NONE;
+            }
             *eof = 1u;
             return VDOG_OK;
         }
@@ -1163,6 +1261,12 @@ static int pru_pass(vdog_pruner_t *p, pru_budget_t *b, uint8_t *eof)
      * rescanning for ever.                                                   */
     p->rescan_owed = 0u;
     p->deleted_since_scan = 0u; /* [R5-#5] the same single clearing point   */
+    /* [§7] The journal's size is what the walk MEASURED, not a remembered
+     * stat: at eof the scanner's published offset is the byte count of every
+     * line it consumed, which is precisely the denominator §4.5's ratio is
+     * taken against. It is taken BEFORE the offset below is cleared, and the
+     * trigger never reads it while accounting_valid is clear.               */
+    p->journal_bytes = p->scan_offset;
     /* A closed pass leaves no parked offset behind: the next pass starts at
      * the beginning of the journal, and a status read never shows a byte
      * position for a pass that has finished. */
@@ -1213,7 +1317,7 @@ static int pru_ask_volume(vdog_pruner_t *p)
  * describes the card [M2]: the numbers stay in the instance for reporting,
  * and nothing may act on them until a pass completes again. Both doors
  * (eval and admit) behave identically because both ask through here. */
-static int pru_read_volume(vdog_pruner_t *p)
+int pru_read_volume(vdog_pruner_t *p)
 {
     const int rc = pru_ask_volume(p);
 
@@ -1235,7 +1339,7 @@ static int pru_read_volume(vdog_pruner_t *p)
  * Pool, allocated, headroom, need and the applied protection limit, all
  * through the checked primitives; then the identity check that turns a card
  * lie or an over-committed book into a refusal instead of a silent zero. */
-static int pru_derive(vdog_pruner_t *p)
+int pru_derive(vdog_pruner_t *p)
 {
     uint64_t bundle;
     uint64_t sum = 0ull;
@@ -1326,6 +1430,15 @@ static void pru_fill_status(const vdog_pruner_t *p, vdog_pruner_status_t *out)
     out->fault_code = (p->state == VDOG_PRUNER_FULL)
         ? VDOG_PRUNER_FAULT_NO_EVICTABLE : NULL;
     out->dead_rows = p->dead_rows;
+    /* [§4.2] The two trigger figures travel exactly as dead_rows does: they
+     * MEAN something only while accounting_valid stands, and the bit beside
+     * them says so (interfaces.md §4). compaction_needed keeps the shipped
+     * definition - a journal with dead rows is worth a rotation - and the
+     * byte ratio is the rotator's own gate, not this face's. */
+    out->dead_bytes = p->dead_bytes;
+    out->journal_bytes = p->journal_bytes;
+    out->rotation_phase = (uint8_t)p->rot_phase;
+    out->compaction_why = (uint8_t)p->rot_why;
     out->compaction_needed = (p->dead_rows != 0ull) ? 1u : 0u;
     out->scan_offset = p->scan_offset;
     out->scanned_lines = p->scanned_lines;
@@ -1355,7 +1468,7 @@ static void pru_fill_status(const vdog_pruner_t *p, vdog_pruner_status_t *out)
  * vdog_pruner_lease_release(), vdog_pruner_set_active(p, NULL, gen), and
  * vdog_pruner_card_removed() for the card itself (firmware.md §2: every
  * lease dies with it, at zero card ops).                            */
-static uint8_t pru_holds_claims(const vdog_pruner_t *q)
+uint8_t pru_holds_claims(const vdog_pruner_t *q)
 {
     uint32_t i;
 
@@ -1491,6 +1604,16 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
     if (cfg->max_deletions > 64u) {
         return VDOG_ERR_INVALID_ARG;
     }
+    /* 1.8B §4.4: the rotation's own line grant. 0 selects the frozen default;
+     * anything else must be a number of lines a single resumed call may
+     * re-render, and a larger value would let one latch section hold the
+     * section for a whole 10,000-row journal, which is the starvation this
+     * bound exists to prevent. Refused HERE, pure arithmetic, latch still
+     * closed - the same rule as every other budget above [R4-F2].          */
+    if (cfg->old_lines_per_call != 0u &&
+        cfg->old_lines_per_call > (uint32_t)VDOG_PRUNE_OLD_LINES_PER_CALL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
     if (cfg->stat_budget != 0u && cfg->stat_budget < PRU_DELETE_MIN_STATS) {
         return VDOG_ERR_INVALID_ARG;
     }
@@ -1607,6 +1730,9 @@ int vdog_pruner_init(vdog_pruner_t *p, vdog_sd_t *sd, vdog_catalog_t *cat,
     }
     if (p->cfg.default_lease_s == 0u) {
         p->cfg.default_lease_s = VDOG_PRUNER_LEASE_DEFAULT_S;
+    }
+    if (p->cfg.old_lines_per_call == 0u) {
+        p->cfg.old_lines_per_call = VDOG_PRUNE_OLD_LINES_PER_CALL;
     }
     p->state = VDOG_PRUNER_IDLE;
     do {
@@ -3838,7 +3964,7 @@ int vdog_pruner_unpin(vdog_pruner_t *p, const char *event_id,
  * ask per row without paying the card. A lease counts while its slot is live;
  * whether its ttl has ELAPSED is answered by lease_check with the caller's
  * clock, because this face has no clock argument by design (section 5.1). */
-static int pru_protected_answer(const vdog_pruner_t *p, const char *clip_id)
+int pru_protected_answer(const vdog_pruner_t *p, const char *clip_id)
 {
     if (clip_id == NULL || vdog_catalog_id_ok(clip_id) != 1) {
         return 0;
@@ -4367,6 +4493,43 @@ int vdog_pruner_card_removed(vdog_pruner_t *p)
         }
     }
     p->downloaders = 0u;
+    /* 1.8B §5.7: the rotation's progress is a claim about THIS card too. A
+     * half-built scratch, a parked cursor or an armed settle names bytes on a
+     * volume that has left, so the next card must not inherit them; the phase
+     * and why stay as REPORTING (what this instance last did), the resume
+     * state does not. An interrupted act leaves its artifacts on the old card
+     * for §6 to answer on a later mount, which is the whole point of the
+     * intent record - nothing here pretends to have finished it.            */
+    p->rot_scan_off = 0ull;
+    p->rot_scratch_bytes = 0ull;
+    p->rot_src_size = 0ull;
+    p->rot_armed = 0u;
+    /* [R1-#5] Every OTHER resume fact is just as much a claim about the card
+     * that left: an armed verification, an armed settle scan, and the row
+     * witnesses and order watermarks they were built from. Inheriting them
+     * would let a scan parked on the old volume answer its own witness on
+     * the new one, so they all die here too - and the reconcile reopens,
+     * because nothing has ever asked THIS card the four questions.          */
+    p->rot_verify_armed = 0u;
+    p->rot_verified = 0u; /* [R2-#3] a verified leg names bytes on the volume
+                           * that left: the next card re-verifies from zero  */
+    p->rot_settle_scan = 0u;
+    p->rot_scan_rows = 0u;
+    p->rot_cur_after_res = 0u;
+    p->rot_res_rows = 0u;
+    p->rot_pre_rows = 0u;
+    p->rot_new_clip_rows = 0u;
+    p->rot_cur_res = 0u;
+    p->rot_max_kept_order = 0ull;
+    p->rot_max_seen_order = 0ull; /* [R1-#1] the ruling's watermark dies too */
+    p->rot_seen_any = 0u;     /* [R2-#1] with the watermarks: owed-ness is
+                               * judged from all three witnesses together    */
+    p->rot_kept_any = 0u;
+    p->rot_last_clip_id[0] = '\0';
+    p->rot_last_order = 0ull;
+    p->rot_pre_alloc = 0ull;
+    p->rot_tail_done = 0u;
+    p->rot_settled = 0u;
     /* [R9-#1] And the writer's active clip goes with the card. The claim
      * names a clip being recorded ON THIS CARD: when the card leaves, the
      * clip leaves with it, so on whatever is mounted next the claim protects
@@ -5034,4 +5197,116 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
         }
         return VDOG_ERR_PRUNER_BUDGET;
     }
+}
+
+/* ---- the three rotation doors (§4.9) -----------------------------------
+ *
+ * These are the ONLY published way into vdog_prune_old.c, and they exist so
+ * the rotator never owns a latch of its own: the section is what makes
+ * pru_read_volume() an observation instead of a race, and what makes the
+ * S4..S9 commit block indivisible (Q8). Neither door is called by any shipped
+ * face - run(), eval(), headroom_cb(), admit_segment(), pin() and the lease
+ * doors keep the ZERO-driver-ops contract they ship with today (Q1/D-2) - so a
+ * host that wants a compaction asks for one, and a card that never gets asked
+ * is untouched by this stage entirely.
+ *
+ * The two writers map the enter refusal THEMSELVES, exactly as the shipped
+ * vdog_pruner_set_active() does: -1 is BUSY ("a pass is inside, ask again")
+ * and -2/-3 is INVALID_ARG ("this is not the instance this module publishes").
+ * They must never answer through pru_refusal(), whose -1 is
+ * VDOG_ERR_PRUNER_STATE (-140) - a code 1.8A also uses for "this instance is
+ * not usable", so a caller that retries on it retries forever on a card that
+ * will never change (verdict V2-M1-1; T-G1 pins -156, T-G2 the split). */
+int vdog_pruner_compact(vdog_pruner_t *p, vdog_prune_old_report_t *out)
+{
+    int rc;
+
+    if (p == NULL || out == NULL) { /* the ONLY pre-latch tests              */
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    {
+        const int e = pru_enter(p);
+
+        if (e == -1) {
+            return VDOG_ERR_PRUNER_BUSY; /* nothing read, nothing created    */
+        }
+        if (e != 0) {
+            return VDOG_ERR_INVALID_ARG; /* [R7-#3]'s split, held here too   */
+        }
+    }
+    rc = vdog_prune_old_run(p, out);
+    pru_leave(p);
+    return rc;
+}
+
+/* The boot reconciler. The host calls this BEFORE vdog_salvage_boot() (§5.6):
+ * a leftover catalog.jsonl.old is a name 1.7's sal_journal_probe() watches, so
+ * a rotation that completed cleanly must leave nothing, and one that was
+ * interrupted must be settled by the only unit allowed to remove these two
+ * artifacts - otherwise the next boot pays a whole rebuild and a
+ * catalog.damaged-0.jsonl for a swap that had already finished. */
+int vdog_pruner_compact_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
+{
+    int rc;
+
+    if (p == NULL || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    {
+        const int e = pru_enter(p);
+
+        if (e == -1) {
+            return VDOG_ERR_PRUNER_BUSY;
+        }
+        if (e != 0) {
+            return VDOG_ERR_INVALID_ARG;
+        }
+    }
+    rc = vdog_prune_old_settle(p, out);
+    pru_leave(p);
+    return rc;
+}
+
+/* The read door. It asks NO driver question and takes no stat ledger: both
+ * figures it answers are already the instance's own record of the last act or
+ * refusal, which is what lets a host ask "why did the last compaction refuse"
+ * while a pass is inside gets a BUSY rather than a half-assembled answer. It
+ * therefore joins the shipped read family (vdog_pruner_protected(),
+ * vdog_pruner_mark_page()) and answers through pru_read_refusal(), which
+ * already maps -1 to BUSY and the other two to INVALID_ARG. */
+int vdog_pruner_rotation_state(const vdog_pruner_t *p, uint8_t *out_phase,
+                               uint8_t *out_why)
+{
+    uint8_t phase;
+    uint8_t why;
+
+    if (p == NULL) { /* [R6-#3] the ONLY pre-latch test: the read family reads
+                      * the authority's own word, so it must never be handed a
+                      * null pointer to read it from                       */
+        return VDOG_ERR_INVALID_ARG;
+    }
+    {
+        /* pru_read_refusal() translates a REFUSAL only: it is called on the
+         * non-zero answer, exactly as vdog_pruner_protected() and
+         * vdog_pruner_mark_page() call it. Handing it 0 asks it to name a
+         * refusal for an entry that succeeded, and it answers INVALID_ARG,
+         * so the door would fail its own success AND leave the latch held. */
+        const int e = pru_read_enter(p);
+
+        if (e != 0) {
+            return pru_read_refusal(e);
+        }
+    }
+    phase = p->rot_phase;
+    why = p->rot_why;
+    pru_read_leave();
+    if (out_phase != NULL) {
+        *out_phase = phase;
+    }
+    if (out_why != NULL) {
+        *out_why = why;
+    }
+    return VDOG_OK;
 }

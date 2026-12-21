@@ -3971,6 +3971,7 @@ void test_pru_an_answered_batch_never_becomes_the_whole_card(void)
  * build-only [M6]. */
 #ifndef ESP_PLATFORM
 #include <pthread.h>
+#include <sched.h> /* sched_yield(): spins hand the quantum back [WP-2]      */
 
 typedef struct {
     vdog_pruner_t *p;
@@ -8939,6 +8940,9 @@ static volatile unsigned r7_wrong_row;  /* "not protected" for a pinned clip  */
 static volatile unsigned r7_ok_after;   /* OK after the retirement: never     */
 static volatile unsigned r7_answers_after;
 static volatile unsigned r7_parked;     /* phase 1 done: waiting to observe   */
+static volatile unsigned r7_phase1;     /* phase-1 asks: names WHICH starvation
+                                         * a failed non-vacuity guard came from
+                                         * [WP-2, reported never asserted]    */
 
 #define R7_READER_MAX 20000u /* bounded by construction: a lost join costs
                              * spins, never the run                         */
@@ -8948,8 +8952,12 @@ static volatile unsigned r7_parked;     /* phase 1 done: waiting to observe   */
                                  * never as a hung run                       */
 
 /* One verdict, classified. Shared by the racing phase and the post-retirement
- * phase so the two ask the IDENTICAL question and only the flag differs.    */
-static void r7_reader_ask(unsigned retired)
+ * phase so the two ask the IDENTICAL question and only the flag differs.
+ * It RETURNS the verdict [WP-2] because the caller has to know whether it was
+ * refused by the latch: burning a 20,000-attempt bound on VDOG_ERR_PRUNER_BUSY
+ * inside one preempted driver call is what made this rig flaky, and only the
+ * thread that is being refused can hand the quantum back.                    */
+static int r7_reader_ask(unsigned retired)
 {
     uint8_t bit;
     int rc;
@@ -8975,6 +8983,7 @@ static void r7_reader_ask(unsigned retired)
     } else {
         __atomic_add_fetch(&r7_illegal, 1u, __ATOMIC_RELAXED);
     }
+    return rc;
 }
 
 static void *r7_reader_worker(void *arg)
@@ -8984,11 +8993,24 @@ static void *r7_reader_worker(void *arg)
 
     (void)arg;
     __atomic_store_n(&r7_live, 1u, __ATOMIC_RELEASE);
-    /* Phase 1 - race the update: as many verdicts as the bound allows.     */
+    /* Phase 1 - race the update: as many verdicts as the bound allows.
+     * [WP-2] A BUSY answer means main holds the latch inside one of its own
+     * latched doors; this loop has no other way to wait, and a driver call
+     * under the latch is shorter than a scheduling quantum, so without the
+     * yield all 20,000 attempts can burn on BUSY inside the single preempted
+     * call (the measured ok=0 busy=20000 flake). Yielding on the refusal -
+     * and only on it - hands the quantum over, the door comes back, and a
+     * later attempt answers VDOG_OK. The bound and the guard are unchanged:
+     * this waits for a real answer, never for a clock.                       */
     for (n = 0u; n < R7_READER_MAX &&
                 __atomic_load_n(&r7_stop, __ATOMIC_ACQUIRE) == 0u;
          ++n) {
-        r7_reader_ask(__atomic_load_n(&r7_retired, __ATOMIC_ACQUIRE));
+        const int rc_ = r7_reader_ask(__atomic_load_n(&r7_retired,
+                                                       __ATOMIC_ACQUIRE));
+        __atomic_add_fetch(&r7_phase1, 1u, __ATOMIC_RELAXED);
+        if (rc_ == VDOG_ERR_PRUNER_BUSY) {
+            sched_yield();
+        }
     }
     /* Phase 2 - PARK on the retirement instead of exiting. The answer this
      * thread gives AFTER the instance is given back is the point of the
@@ -9008,7 +9030,7 @@ static void *r7_reader_worker(void *arg)
         for (n = 0u; n < R7_READER_MAX &&
                     __atomic_load_n(&r7_stop, __ATOMIC_ACQUIRE) == 0u;
              ++n) {
-            r7_reader_ask(1u);
+            (void)r7_reader_ask(1u);
         }
     }
     __atomic_store_n(&r7_live, 0u, __ATOMIC_RELEASE);
@@ -9215,6 +9237,7 @@ void test_pru_a_reader_never_answers_while_a_pass_is_inside(void)
     __atomic_store_n(&r7_ok_after, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&r7_answers_after, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&r7_parked, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r7_phase1, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&r7_read_target, (const vdog_pruner_t *)r7_inst,
                      __ATOMIC_RELEASE);
     rc = pthread_create(&th, NULL, r7_reader_worker, NULL);
@@ -9253,6 +9276,10 @@ void test_pru_a_reader_never_answers_while_a_pass_is_inside(void)
         if (vdog_pruner_protected(r7_inst, r7_read_id, &is_prot) == VDOG_OK) {
             break;
         }
+        if ((probe_churn & 4095u) == 0u) { /* [WP-2] a spin this long is a
+                                            * starvation risk, not a wait     */
+            sched_yield();
+        }
     }
     /* The transition: retire the instance the reader is asking. A deinit
      * that meets the reader inside the section answers BUSY or STATE - the
@@ -9269,6 +9296,11 @@ void test_pru_a_reader_never_answers_while_a_pass_is_inside(void)
         if (__atomic_load_n(&r7_parked, __ATOMIC_ACQUIRE) != 0u) {
             break;
         }
+        /* [WP-2] let the reader RUN to its park: a quantum spent here
+         * spinning buys the reader no CPU. */
+        if ((park_spins & 4095u) == 0u) {
+            sched_yield();
+        }
     }
     for (deinit_spins = 0u; deinit_spins < 300000u; ++deinit_spins) {
         rc_deinit = vdog_pruner_deinit(r7_inst);
@@ -9282,6 +9314,9 @@ void test_pru_a_reader_never_answers_while_a_pass_is_inside(void)
         if (__atomic_load_n(&r7_answers_after, __ATOMIC_RELAXED) > 0u) {
             break;
         }
+        if ((after_spins & 4095u) == 0u) { /* [WP-2] same reason [R7-#2](b)   */
+            sched_yield();
+        }
     }
     __atomic_store_n(&r7_stop, 1u, __ATOMIC_RELEASE);
     TEST_ASSERT_EQUAL_INT(0, pthread_join(th, NULL));
@@ -9289,7 +9324,7 @@ void test_pru_a_reader_never_answers_while_a_pass_is_inside(void)
     (void)snprintf(rm, sizeof(rm),
                    "deinit=%d ok=%u busy=%u invalid=%u after=%u ok_after=%u"
                    " wrong=%u illegal=%u pins=%u free=%u churn=%u dspin=%u"
-                   " park=%u apin=%u",
+                   " park=%u apin=%u phase1=%u",
                    rc_deinit,
                    (unsigned)__atomic_load_n(&r7_ok_before, __ATOMIC_RELAXED),
                    (unsigned)__atomic_load_n(&r7_busy_before,
@@ -9302,7 +9337,9 @@ void test_pru_a_reader_never_answers_while_a_pass_is_inside(void)
                    (unsigned)__atomic_load_n(&r7_wrong_row, __ATOMIC_RELAXED),
                    (unsigned)__atomic_load_n(&r7_illegal, __ATOMIC_RELAXED),
                    (unsigned)pins_refused, probe_open, probe_churn,
-                   deinit_spins, park_spins, after_spins);
+                   deinit_spins, park_spins, after_spins,
+                   (unsigned)__atomic_load_n(&r7_phase1,
+                                             __ATOMIC_RELAXED));
     TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc_deinit, rm);
     TEST_ASSERT_TRUE_MESSAGE(
         __atomic_load_n(&r7_answers_after, __ATOMIC_RELAXED) > 0u, rm);

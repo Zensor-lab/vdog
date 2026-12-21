@@ -342,6 +342,19 @@ int vdog_catalog_scan_lines_from(vdog_sd_t *sd, const vdog_catalog_t *cat,
                                  uint32_t max_lines, uint8_t *out_eof,
                                  vdog_catalog_line_fn cb, void *arg);
 
+/* [R2-#7] The SAME walk with the card's billing handed back: *out_ops counts
+ * every vdog_sd_* call this scan issued (open, each refill seek and read,
+ * the offset seek, the close). It is written on every answer the walk can
+ * give once the stream exists, so a parked walk prices its own partial work
+ * honestly. out_ops may be NULL, which makes this identical in behaviour to
+ * the face above; this file implements the walk exactly once and the face
+ * above is a call into it, so the two can never disagree. */
+int vdog_catalog_scan_lines_from_ops(vdog_sd_t *sd, const vdog_catalog_t *cat,
+                                     const char *path, uint64_t *io_offset,
+                                     uint32_t max_lines, uint8_t *out_eof,
+                                     vdog_catalog_line_fn cb, void *arg,
+                                     uint32_t *out_ops);
+
 /* The manifest facts a proven clip declares (plan §4.1 deep verification
  * input; the SAME canonical matcher the pages use — one parser per
  * grammar). ok==0 + rc==VDOG_OK == "not a canonical manifest" (a miss is
