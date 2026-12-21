@@ -664,7 +664,15 @@ static int po_stat_of(po_act_t *a, const char *path, uint8_t *exists,
 {
     const int rc = pru_stat(a->p, &a->b, path, exists, is_dir, size);
 
-    po_price(a);
+    /* [R3-#4] A face is priced where it is PAID. pru_stat() refuses an
+     * unfundable ask BEFORE the card is ever consulted, and a refusal that
+     * priced itself told the caller the act had asked a question it never
+     * asked - the same rule po_remove() and po_rename() have kept since
+     * round 1, applied to this face at last. A driver's own error still
+     * belongs to the act: the card WAS asked and answered.                  */
+    if (rc != VDOG_ERR_PRUNER_BUDGET) {
+        po_price(a); /* what the ledger refused to fund was never asked       */
+    }
     return rc;
 }
 
@@ -1397,6 +1405,18 @@ static void po_discard(po_act_t *a, const char *scratch, const char *intent)
      * budget refusal) never comes through here - it keeps both the scratch
      * and the arm, because a later call is meant to resume it. */
     p->rot_armed = 0u;
+    /* [R3-#3] The price is published AFTER the cleanup it includes, not
+     * before it. Every refusal door stamps po_mark() first - the phase and
+     * the reason must be in place whatever the card then says - but this
+     * discard asks the card too (the scratch, and sometimes the intent, go
+     * through po_remove_ok()), and a figure published before those faces
+     * were paid truncated the very window it claimed to report: the refusal
+     * window was smaller than the driver traffic that produced it, with no
+     * path that reconciles the two. The phase and the reason stay exactly
+     * where po_mark() put them; only the act's own account is finished.    */
+    if (a->out != NULL) {
+        a->out->driver_ops_last = p->stats_spent;
+    }
 }
 
 /* ------------------------- E-3 / E-4 / E-6 / E-6a: verify by scan, at rest */
@@ -1586,13 +1606,11 @@ static int po_cold_scan(po_act_t *a, uint8_t kind, const char *path,
  * the act, applied around THIS unlink, so a settled byte is the card's own
  * answer and never a memory of one. A refused unlink leaves the bytes OWED
  * (reclaim_unreported), and so does a refused re-read - the debt travels,
- * it is never silently zeroed. [R2-#5] The BEFORE side must be a figure the
- * card actually answered: the settle has asked no capacity question by the
- * time the first cold unlink lands, so an allocated_bytes of 0 there is not
- * "everything free", it is "nobody asked". A cold settle therefore refreshes
- * the pair BEFORE the unlink whenever it holds no figure yet - and a refresh
- * the card refuses makes the credit UNREPORTED rather than reporting a
- * difference against a remembered zero. */
+ * it is never silently zeroed. [R2-#5] [R3-#2] The BEFORE side is a figure
+ * THIS call asked for, before its first removal: the settle refreshes the
+ * pair BEFORE every unlink - not only when its cache looks empty - and a
+ * refresh the card refuses makes that unlink's credit UNREPORTED rather
+ * than reporting a difference against a remembered, or stale, figure. */
 static int po_cold_unlink(po_act_t *a, vdog_prune_old_report_t *out,
                           const char *path, uint8_t *touched)
 {
@@ -1605,14 +1623,21 @@ static int po_cold_unlink(po_act_t *a, vdog_prune_old_report_t *out,
         return VDOG_ERR_PRUNER_BUDGET; /* the frozen cap parks, ask again    */
     }
     before_valid = 1u;
-    if (p->allocated_bytes == 0ull) {
-        /* [R2-#5] "0" with no capacity answer behind it is not a number, so
-         * the card is asked BEFORE the unlink can move anything: after the
-         * unlink there is no way back to the before-state. */
-        if (pru_read_volume(p) != VDOG_OK || pru_derive(p) != VDOG_OK) {
-            before_valid = 0u; /* the before side has no witness: whatever
-                                * moves below is owed, never claimed         */
-        }
+    /* [R2-#5] [R3-#2] The card is asked BEFORE the unlink can move
+     * anything - ALWAYS, not only when the cached figure looks unusable. A
+     * stale NONZERO allocated_bytes is exactly as unowned a witness as a
+     * remembered zero: whoever answered capacity earlier in this boot (any
+     * door, any pass) did not answer for THIS reconcile's before-state, and
+     * the difference it leaves behind is a reclaim this call never
+     * performed - in E-6a the file under judgement may not even stand, so
+     * the unlink removes nothing and the "credit" is pure drift between two
+     * unrelated moments. A refresh the card refuses is decided before the
+     * first destructive call too: no witness, no claim - what moves under
+     * an unwitnessed window travels as owed (reclaim_unreported), never as
+     * reclaimed. */
+    if (pru_read_volume(p) != VDOG_OK || pru_derive(p) != VDOG_OK) {
+        before_valid = 0u; /* the before side has no witness: whatever
+                            * moves below is owed, never claimed             */
     }
     before = p->allocated_bytes;
     rc = po_remove(a, path);
@@ -1772,9 +1797,15 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
         return VDOG_ERR_PRUNER_BUDGET;
     }
     /* D-9's one trailing reserve row, after the journal's own EOF and inside
-     * the same emission cap. */
+     * the SAME per-call emission cap (§4.7). [R3-#5] The spent count is
+     * RETAINED, not reset: w.emitted is the call's emission account, and the
+     * tail row is an emission like any other. Zeroing it here handed the
+     * tail a second allowance - a last source row that consumed
+     * old_lines_per_call left the call one line from its cap, and owing a
+     * trailing watermark then wrote cap+1 rows in one call. The tail now
+     * parks (po_tail_reserve()'s own cap check answers BUDGET, arms kept,
+     * cursor intact) and the NEXT call lands it before anything commits. */
     if (p->rot_tail_done == 0u) {
-        w.emitted = 0u;
         rc = po_scratch_open(&w, a->tp);
         if (rc == VDOG_ERR_PRUNER_BUDGET) {
             po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
@@ -1801,7 +1832,7 @@ static int po_build(vdog_pruner_t *p, po_act_t *a, uint8_t *done)
         if (rc != VDOG_OK) {
             po_mark(p, a->out, VDOG_PRUNE_OLD_BUILD,
                     VDOG_PRUNE_OLD_WHY_CARD_FAULT);
-        po_discard(a, a->tp, NULL);
+            po_discard(a, a->tp, NULL);
             return VDOG_ERR_PRUNER_CARD;
         }
     }
@@ -2059,7 +2090,26 @@ static int po_commit(vdog_pruner_t *p, po_act_t *a, uint64_t new_bytes)
      * the next call re-walk the scratch it had just proven, which is the
      * repeated verification this finding retired.                            */
     p->rot_phase = VDOG_PRUNE_OLD_COMMIT;
-    if (a->b.stats_left < VDOG_PRUNE_OLD_COMMIT_OPS) {
+    /* [R3-#1] BOTH ledgers must fund the section before its first byte, not
+     * just this leg's own page. a->b.stats_left is the budget THIS call
+     * started; p->stats_lease/p->stats_spent is the grant the whole call is
+     * running under (the same pair pru_stat()/pru_remove()/pru_rename()
+     * consult face by face, via pru_lease_allows()). A resumed final
+     * verification arrives here with its local page nearly full but its
+     * call-wide balance nearly spent - the walk and the driver re-proofs
+     * charged it, not this leg - so checking the page alone let the gate
+     * promise the very faces the next pru_* call would refuse: the swap
+     * would open mid-section, past the point of no return. The call-wide
+     * reserve mirrors the face rule exactly: a lease of 0 means no door
+     * opened one, and only the section's own bound applies. What this gate
+     * reserves is the latched S4..S9 section's own COMMIT_OPS faces; the
+     * resume leg's source/scratch re-asks are funded from the same
+     * call-wide balance and each answers BUDGET (a park, arms kept) BEFORE
+     * its driver call, so no face is ever asked past the grant - only the
+     * SECTION may never start and strand.                                   */
+    if (a->b.stats_left < VDOG_PRUNE_OLD_COMMIT_OPS ||
+        (p->stats_lease != 0u &&
+         p->stats_spent + VDOG_PRUNE_OLD_COMMIT_OPS > p->stats_lease)) {
         po_mark(p, a->out, VDOG_PRUNE_OLD_COMMIT, VDOG_PRUNE_OLD_WHY_NONE);
         return VDOG_ERR_PRUNER_BUDGET;
     }

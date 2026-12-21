@@ -975,6 +975,9 @@ void test_po_a_token_of_an_unknown_version_licenses_nothing(void);
 void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void);
 void test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly(void);
 void test_po_the_act_bills_the_card_s_own_price_not_a_memory(void);
+void test_po_a_line_too_long_to_judge_refuses_as_a_boundary_not_a_fault(void);
+void test_po_a_bad_row_before_a_torn_tail_refuses_instead_of_parking(void);
+void test_po_a_tail_row_at_the_emission_cap_parks_and_lands_next_call(void);
 void test_po_a_refused_intent_flush_or_close_renames_nothing(void);
 void test_po_a_token_that_never_shrank_the_file_retires_nothing(void);
 void test_po_e1_card_state_boots_cold_through_the_pinned_order(void);
@@ -1158,6 +1161,9 @@ void test_pru_cpp_smoke(void);
     X(test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything) \
     X(test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly) \
     X(test_po_the_act_bills_the_card_s_own_price_not_a_memory) \
+    X(test_po_a_line_too_long_to_judge_refuses_as_a_boundary_not_a_fault) \
+    X(test_po_a_bad_row_before_a_torn_tail_refuses_instead_of_parking) \
+    X(test_po_a_tail_row_at_the_emission_cap_parks_and_lands_next_call) \
     X(test_po_a_refused_intent_flush_or_close_renames_nothing) \
     X(test_po_the_act_drops_every_dead_row_and_rewrites_the_journal) \
     X(test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation) \
