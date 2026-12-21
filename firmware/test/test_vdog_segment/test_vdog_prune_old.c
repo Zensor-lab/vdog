@@ -5000,11 +5000,17 @@ parked:
                              " gate parks there on its own, so the"
                              " divergence the finding names is not posed");
 
-    /* (c) the resume: the NEXT door, same grant, takes the commit branch -
+    /* (c) the resume: the NEXT door, same arms, takes the commit branch -
      * the arms and rot_verified are what make it re-ask the journal and
-     * NOTHING else - and completes the swap with the section's own ten
-     * faces. Every kept line is still written exactly once across the whole
-     * rotation: the park bought no rebuild.                                */
+     * NOTHING else - and completes the swap with the section's own faces.
+     * Every kept line is still written exactly once across the whole
+     * rotation: the park bought no rebuild.
+     * [R4-#2-tight] the resume runs on a FIXED lease the case NAMES - ten
+     * faces, a legal grant above the frozen eight-face section - not on
+     * the probe-found grant: a carried commit must finish under a fixed
+     * grant, the same bounded-convergence rule the cold unlink's park
+     * obeys in its own case.                                                */
+    s_po.cfg.stat_budget = 10u; /* the FIXED ten-face grant the resume pays   */
     rc = vdog_pruner_compact(&s_po, &rep_big);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
                                    "the resumed commit ended with a handle"
@@ -5013,6 +5019,13 @@ parked:
                                   "the commit parked at S4 could not be"
                                   " resumed under the same grant");
     TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    /* [R4-#2-tight] and the fixed lease is still EXACTLY ten faces after
+     * the call: the door that passed its funding gate did not quietly
+     * widen its own grant to do it.                                         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(10u, (unsigned)s_po.cfg.stat_budget,
+                                   "the completed commit did not run on the"
+                                   " fixed ten-face grant: the section"
+                                   " figure below prices another window");
     /* MEASURED at this head: the call that carries the resumed commit pays
      * SIX metered faces - the archive unlink and the token retirement, the
      * two renames' cards already paid by the parked window's own ledger.
@@ -5732,10 +5745,17 @@ void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void)
                                    "the cold reconcile's published price is"
                                    " not the card's billing: its metadata"
                                    " faces plus the scan pass it owed");
-    TEST_ASSERT_TRUE_MESSAGE((unsigned)rep_big.driver_ops_last + 2u >= census,
-                             "the published price fell more than the two"
-                             " volume asks behind the card's census: a whole"
-                             " leg stopped being billed");
+    /* [R4-#2-tight] TWO-SIDED: the published price is the census minus
+     * exactly the volume asks - never a bare ceiling that a leg could hide
+     * behind by under-asking. The 13u above and this equality together pin
+     * fifteen card calls and no more, so no face can go unbilled AND no
+     * face can be invented.                                                  */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(census,
+                                   (unsigned)rep_big.driver_ops_last + 2u,
+                                   "the cold reconcile's published price is"
+                                   " not the card's census behind its two"
+                                   " volume asks: a leg is unbilled or the"
+                                   " figure prices asks the card never saw");
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_capacity_refresh(seg_sd()));
     TEST_ASSERT_EQUAL_INT_MESSAGE(1, vdog_sd_capacity(seg_sd(), &cap),
                                   "the card would not name its free bytes"
@@ -5855,14 +5875,16 @@ void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void)
             for (oc = 0u; oc < (unsigned)FFS_OP_COUNT; ++oc) {
                 census_b += FFS_calls[oc] - snap[oc];
             }
-            /* The published price stays honest against the card's census:
-             * the volume's own asks are not ledger visits, everything else
-             * is.                                                          */
-            TEST_ASSERT_TRUE_MESSAGE((unsigned)rep_big.driver_ops_last + 2u
-                                         >= census_b,
-                                     "(b) the warm reconcile's published"
-                                     " price fell behind the card's census"
-                                     " by more than the two volume asks");
+            /* [R4-#2-tight] the same two-sided rule on the warm leg: the
+             * published price IS the census behind the volume asks, to the
+             * call.                                                          */
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(census_b,
+                                           (unsigned)rep_big.driver_ops_last
+                                               + 2u,
+                                           "(b) the warm reconcile's"
+                                           " published price is not the"
+                                           " card's census behind its two"
+                                           " volume asks");
         }
         TEST_ASSERT_EQUAL_UINT64_MESSAGE(want, rep_big.bytes_reclaimed,
                                          "(b) the warm settle did not credit"
@@ -5970,6 +5992,122 @@ void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void)
     TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_I),
                                   "the faulted settle retired the licence it"
                                   " could not pay for");
+    po_down(&s_po);
+}
+
+/* [R4-#1] An unlink the LEDGER refused is a park, never a card verdict.
+ * The E-3 fixture meters eleven faces before its two removals, so under a
+ * legal fixed ten-face grant the very unlink the reconcile exists to
+ * perform is refused BEFORE the card is ever asked. That pre-driver refusal
+ * used to be mapped to CARD with the bytes carried as reclaim_unreported -
+ * a verdict no card gave for a removal no card saw - and the matched scan
+ * disarmed behind it, so every retry re-bought the whole walk it had
+ * already answered and starved the unlink again: no card error, no
+ * progress. Now the park answers BUDGET claiming nothing, the licence
+ * stays armed at its cursor, and the SAME unlink is attempted (and lands)
+ * on the next call: bounded convergence under a fixed grant.              */
+void test_po_a_cold_unlink_the_grant_refuses_parks_and_lands(void)
+{
+    char before[4096];
+    char now[4096];
+    char again[4096];
+    char lid[VDOG_SEG_ID_CHARS + 1u];
+    uint64_t unit;
+    long jlen, jb0, jb1;
+    unsigned snap_c[FFS_OP_COUNT];
+    unsigned calls;
+    unsigned cen = 0u;
+    unsigned oc;
+    int rc = VDOG_ERR_PRUNER_BUDGET;
+
+    po_up(&s_po, 0u); /* FIRST: the health pose warms the volume cache the
+                       * honest way (no force-zero), as the finding's did   */
+    unit = (uint64_t)FFS_sec_per_clus * 512ull; /* the card's cluster       */
+    po_seed_journal(PO_J, 6u, 5ull);
+    po_write(PO_T, "{\"op\":\"clip\"}\n{\"op\":\"clip\"}\n");
+    jlen = po_bytes(PO_J, before, sizeof(before));
+    TEST_ASSERT_TRUE(jlen > 0);
+    po_id(lid, 5u);
+    po_token(PO_I, (uint64_t)jlen, 6ull, ((uint64_t)jlen / 2ull) + 1ull,
+             3ull, lid, 10ull, 0);
+    jb0 = po_bytes(PO_J, now, sizeof(now));
+    TEST_ASSERT_EQUAL_INT((int)jlen, (int)jb0);
+    /* The finding's legal grant: a FIXED ten-face lease, the same number
+     * the commit park's resume obeys - well under a fresh boot's appetite
+     * and above the frozen section, so parks are the grant's, not luck.    */
+    s_po.cfg.stat_budget = 10u;
+
+    for (calls = 0u; calls < 16u; ++calls) {
+        ffs_counters_snapshot(snap_c);
+        rc = vdog_pruner_compact_settle(&s_po, &rep_big);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
+                                       "a settle call ended with a directory"
+                                       " handle still open");
+        cen = 0u;
+        for (oc = 0u; oc < (unsigned)FFS_OP_COUNT; ++oc) {
+            cen += FFS_calls[oc] - snap_c[oc];
+        }
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+        if ((uint8_t)rep_big.why != (uint8_t)VDOG_PRUNE_OLD_WHY_NONE) {
+            break; /* a BUDGET that NAMES a reason is a verdict, not a park */
+        }
+        /* A park defers the question; it decides nothing and owes nothing.
+         * Under the parent the first unlink-park lands here RED: CARD with
+         * the bytes the card never saw carried as an unreported debt.      */
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, rep_big.reclaim_unreported,
+                                        "the grant-refused unlink travelled"
+                                        " as an unreported debt: nothing was"
+                                        " removed, so no bytes are owed a"
+                                        " figure");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, rep_big.completed,
+                                        "a parked reconcile called itself"
+                                        " complete");
+        TEST_ASSERT_TRUE_MESSAGE(
+            (unsigned)rep_big.driver_ops_last > 0u,
+            "a parked settle call that asked the card reported paying"
+            " nothing");
+        TEST_ASSERT_TRUE_MESSAGE(
+            (unsigned)rep_big.driver_ops_last <= cen,
+            "a parked settle call billed above the card's own census for"
+            " it: the published price may never exceed what the card"
+            " counted");
+        /* The licence stands through the park: same files, same bytes.     */
+        TEST_ASSERT_EQUAL_INT(1, po_exists(PO_T));
+        TEST_ASSERT_EQUAL_INT(1, po_exists(PO_I));
+        TEST_ASSERT_EQUAL_INT(1, po_exists(PO_J));
+    }
+    TEST_ASSERT_TRUE_MESSAGE(calls < 16u,
+                             "the cold reconcile never converged under a"
+                             " legal fixed ten-face grant: the walk that"
+                             " licenses the unlink is re-bought every call");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the budget-parked cold unlink never"
+                                  " landed on a later call");
+    /* (No completed==1 here BY DESIGN: the reconciler is not the act -
+     * (a) shows a settling cold reconcile completes with the flag down.
+     * The removals themselves, pinned below, are what completion means.)  */
+    TEST_ASSERT_EQUAL_UINT8(0u, rep_big.reclaim_unreported);
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(unit, rep_big.bytes_reclaimed,
+                                     "the landed reconcile does not credit"
+                                     " EXACTLY the scratch's cluster");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    TEST_ASSERT_EQUAL_INT(1, po_exists(PO_J));
+    jb1 = po_bytes(PO_J, again, sizeof(again));
+    TEST_ASSERT_EQUAL_INT((int)jb0, (int)jb1);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(now, again, (size_t)jb0),
+                                  "the reconcile that returned from a park"
+                                  " touched the promoted journal");
+    TEST_ASSERT_TRUE_MESSAGE((unsigned)rep_big.driver_ops_last <= cen,
+                             "the deciding call billed above the card's"
+                             " own census for it");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(10u, (unsigned)s_po.cfg.stat_budget,
+                                   "a settle call widened the fixed"
+                                   " ten-face grant it was given");
+    po_no_handles_open("the budget-parked reconcile kept a handle open");
+    s_po.cfg.stat_budget = 0u;
     po_down(&s_po);
 }
 
@@ -6132,10 +6270,27 @@ void test_po_the_act_bills_the_card_s_own_price_not_a_memory(void)
                                        "(b) the refusal published the price"
                                        " it stamped BEFORE cleanup paid for"
                                        " the scratch removal it performed");
-        TEST_ASSERT_TRUE_MESSAGE((unsigned)rep_big.driver_ops_last <=
-                                     census_b,
-                                 "(b) the published price exceeds even the"
-                                 " card's own census for the deciding call");
+        /* [R4-#2-tight] TWO-SIDED, exact, against the independent census.
+         * The card counted THIRTY calls for the deciding call. Every one is
+         * either a metered ledger face (STAT 7 + SIZE 1 + CLOSE 5 + the
+         * cleanup REMOVE 1 = the published FOURTEEN) or the catalog reader's
+         * own file opens (5) and streamed reads (11) that the walk buys and
+         * the ledger bills separately. So the published price plus those two
+         * named unmetered classes IS the census - no more, no less. Under
+         * the arm that publishes before po_discard's cleanup the removal
+         * leaves the price and this comes out BELOW by the removal's own
+         * call, which is exactly the underbilling the finding names.       */
+        {
+            unsigned opens = FFS_calls[FFS_OP_OPEN] - snap_c[FFS_OP_OPEN];
+            unsigned reads = FFS_calls[FFS_OP_READ] - snap_c[FFS_OP_READ];
+
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(
+                census_b,
+                (unsigned)rep_big.driver_ops_last + opens + reads,
+                "(b) the refusal's published price plus its reader opens and"
+                " streamed reads is not the card's whole census: a leg"
+                " (cleanup removal included) stopped being billed");
+        }
         po_no_handles_open("(b) the refused act kept a handle standing");
         po_down(&s_po);
     }
@@ -6341,9 +6496,13 @@ void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
         unsigned parked = 0u;
         unsigned traffic_a = 999u;
         unsigned traffic_b = 999u;
+        unsigned traffic_rs = 999u;
         unsigned c0, c1;
+        uint8_t rs_phase = 0xEEu;
+        uint8_t rs_why = 0xDDu;
         int rc_a = 0;
         int rc_b = 0;
+        int rc_rs = 0;
         int rc_create;
 
         memset(&gw, 0, sizeof(gw));
@@ -6372,6 +6531,14 @@ void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
         rc_b = vdog_pruner_compact_settle(&s_po, &rep_big);
         c1 = po_census_total();
         traffic_b = c1 - c0;
+        /* [R4-#2] the read family's door beside the SAME parked pass: it
+         * shares the latch with the two above, and its BUSY face belongs to
+         * pru_read_enter()/pru_read_refusal(). Sentinels ride in: a refusal
+         * writes no out-params. Asserted only after the join.               */
+        c0 = po_census_total();
+        rc_rs = vdog_pruner_rotation_state(&s_po, &rs_phase, &rs_why);
+        c1 = po_census_total();
+        traffic_rs = c1 - c0;
         __atomic_store_n(&FFS_stat_gate_arm, 0u, __ATOMIC_RELEASE);
         if (rc_create == 0) {
             pthread_join(tg, NULL);
@@ -6403,6 +6570,28 @@ void test_po_a_pass_inside_the_latch_busy_and_a_bad_argument_are_two_answers(
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, traffic_b,
                                        "the BUSY settle still asked the"
                                        " card");
+        /* [R4-#2] rotation_state() is the third door over the same latch.
+         * Its refusal comes from pru_read_enter() through
+         * pru_read_refusal()'s BUSY face; a door that skipped the check
+         * would read rot_phase/rot_why MID-PASS (a torn verdict about an
+         * act between phases) and never name the contention.                */
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUSY, rc_rs,
+                                      "rotation_state() beside a pass"
+                                      " PROVABLY inside the driver did not"
+                                      " answer BUSY: the read family left"
+                                      " pru_read_refusal()'s BUSY face");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, traffic_rs,
+                                       "the BUSY rotation_state still asked"
+                                       " the card: a contended read door"
+                                       " carries zero driver traffic");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0xEEu, (unsigned)rs_phase,
+                                       "the refused rotation_state wrote its"
+                                       " phase out-param: a BUSY answer"
+                                       " claims no state");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0xDDu, (unsigned)rs_why,
+                                       "the refused rotation_state wrote its"
+                                       " why out-param: a BUSY answer names"
+                                       " no reason");
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, gw.ran,
                                        "the gated worker never came back");
         TEST_ASSERT_TRUE_MESSAGE(gw.rc == VDOG_ERR_PRUNER_BUDGET ||

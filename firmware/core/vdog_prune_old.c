@@ -1596,7 +1596,18 @@ static int po_cold_scan(po_act_t *a, uint8_t kind, const char *path,
                                    * and the report must not say more.     */
         return VDOG_OK; /* judged and not the record's file: remove nothing  */
     }
-    p->rot_settle_scan = PO_COLD_NONE;
+    /* [R4-#1] A MATCH keeps the scan armed: the verified licence is the
+     * fact the pending removal stands on, and the removal it licenses may
+     * still park on a pre-driver grant. Disarming here made every retry
+     * re-buy the whole walk it had already answered (11 faces at E-3's
+     * fixture) and re-starve the unlink it was supposed to reach - the
+     * settle stalled forever on a legal stat_budget. The armed fact still
+     * describes the QUESTION (same target, same record, same size at
+     * :1522 and :1536), so the resume re-reads nothing it trusted before:
+     * the cursor sits AT the size, the walk meets EOF at once, and the
+     * tallies re-answer from what the card already showed. Only a
+     * DISARMED question is unasked: every judged-no path above disarms,
+     * and settle_done() clears the arm when the licensed work lands.    */
     *match = 1u;
     return VDOG_OK;
 }
@@ -1641,8 +1652,20 @@ static int po_cold_unlink(po_act_t *a, vdog_prune_old_report_t *out,
     }
     before = p->allocated_bytes;
     rc = po_remove(a, path);
+    if (rc == VDOG_ERR_PRUNER_BUDGET) {
+        /* [R4-#1] A refusal BEFORE the driver saw the unlink is a grant
+         * park, not a card fault and not a debt: nothing was removed, so
+         * nothing is owed a credit (reclaim_unreported would report bytes
+         * this call never freed), and turning it into CARD made the settle
+         * answer a verdict a legal stat_budget has only postponed. BUDGET
+         * travels unchanged - the matched scan stays armed at :1599's
+         * rule, and the next call re-answers the licence at the cursor
+         * and attempts THIS unlink again.                                   */
+        return VDOG_ERR_PRUNER_BUDGET;
+    }
     if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
-        out->reclaim_unreported = 1u; /* the bytes stay owed, not reclaimed   */
+        out->reclaim_unreported = 1u; /* the card refused the removal: the
+                                       * bytes stay owed, not reclaimed       */
         return VDOG_ERR_PRUNER_CARD;
     }
     *touched = 1u;
