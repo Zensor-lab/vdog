@@ -6111,6 +6111,157 @@ void test_po_a_cold_unlink_the_grant_refuses_parks_and_lands(void)
     po_down(&s_po);
 }
 
+/* [R5-#1] The token retirement is a face like every other face, and the
+ * grant may refuse it BEFORE the card is ever asked. The pose is the
+ * finding's own recovery state: no `.old`, no scratch, a COMPLETE journal in
+ * the 1,025..1,536-byte band (well below the shipped scan row cap), and a
+ * PRE intent whose four figures the standing journal answers - so the settle
+ * walks the journal, MATCHES, and the only face left is the token's own
+ * unlink. Under the finding's fixed ten-face grant that last is the face
+ * the ledger refuses pre-driver, and the answer is a park: BUDGET, no
+ * reason named, ZERO removal calls on the card's own census, licence and
+ * journal byte-identical, and the verified scan stays armed at its cursor
+ * ([R4-#1]) so the retry re-asks this ONE face instead of re-buying the
+ * walk. Under the parent the same call is CARD (-152) with the reconcile
+ * buried, and it never lands.                                               */
+void test_po_a_token_retirement_the_grant_refuses_parks_and_lands(void)
+{
+    char before[4096];
+    char now[4096];
+    char again[4096];
+    char tok0[512];
+    char tok1[512];
+    char lid[VDOG_SEG_ID_CHARS + 1u];
+    long jlen, tb0, tb1;
+    unsigned snap_c[FFS_OP_COUNT];
+    unsigned calls;
+    unsigned cen = 0u;
+    unsigned rem = 0u;
+    unsigned rem0 = 0u;
+    unsigned oc;
+    int rc = VDOG_ERR_PRUNER_BUDGET;
+
+    po_up(&s_po, 0u); /* shipped defaults; the case names its own grant below */
+    po_seed_journal(PO_J, 4u, 5ull); /* four clip rows: ~1,252 B, inside the
+                                      * finding's complete-file band and far
+                                      * below the shipped 64-row scan cap   */
+    jlen = po_bytes(PO_J, before, sizeof(before));
+    memcpy(now, before, (size_t)jlen);
+    TEST_ASSERT_TRUE_MESSAGE(jlen >= 1025L && jlen <= 1536L,
+                             "the pose's journal is not the finding's"
+                             " complete 1,025..1,536-byte file");
+    po_id(lid, 3u);
+    po_token(PO_I, (uint64_t)jlen, 4ull, ((uint64_t)jlen / 2ull) + 1ull,
+             2ull, lid, 8ull, 0);
+    /* The finding's card: journal + token and NOTHING else. No `.old`, no
+     * scratch: the swap never landed and the last face owed is I's.        */
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_O));
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_T));
+    tb0 = po_bytes(PO_I, tok0, sizeof(tok0));
+    TEST_ASSERT_TRUE_MESSAGE(tb0 > 0, "the pose could not put the licence"
+                                      " on the card");
+    rem0 = FFS_calls[FFS_OP_REMOVE]; /* the card's own tally from HERE: the
+                                      * pose's own writes unlinked before
+                                      * writing, and the counters are shared  */
+
+    s_po.cfg.stat_budget = 10u; /* the finding's fixed ten-face grant        */
+    for (calls = 0u; calls < 16u; ++calls) {
+        ffs_counters_snapshot(snap_c);
+        rc = vdog_pruner_compact_settle(&s_po, &rep_big);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, vdog_sd_dir_open_count(seg_sd()),
+                                       "a settle call ended with a directory"
+                                       " handle still open");
+        cen = 0u;
+        rem = 0u;
+        for (oc = 0u; oc < (unsigned)FFS_OP_COUNT; ++oc) {
+            cen += FFS_calls[oc] - snap_c[oc];
+            if (oc == (unsigned)FFS_OP_REMOVE) {
+                rem = FFS_calls[oc] - snap_c[oc];
+            }
+        }
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+        if ((uint8_t)rep_big.why != (uint8_t)VDOG_PRUNE_OLD_WHY_NONE) {
+            break; /* a BUDGET that NAMES a reason is a verdict, not a park */
+        }
+        /* The park is the TOKEN face, not the walk: the scan already
+         * MATCHED, and an armed tally of every row is the witness.         */
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(4u, s_po.rot_scan_rows,
+                                       "the grant-refused token unlink did"
+                                       " not park behind a COMPLETE verified"
+                                       " scan");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, rem,
+                                       "the budget-parked token retirement"
+                                       " asked the card to remove anything:"
+                                       " the ledger refused it pre-driver");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, rep_big.reclaim_unreported,
+                                        "the grant-refused retirement"
+                                        " travelled as an unreported debt:"
+                                        " nothing was removed, nothing owed");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, rep_big.completed,
+                                        "a parked reconcile called itself"
+                                        " complete");
+        TEST_ASSERT_TRUE_MESSAGE(
+            (unsigned)rep_big.driver_ops_last > 0u,
+            "a parked settle call that asked the card reported paying"
+            " nothing");
+        TEST_ASSERT_TRUE_MESSAGE(
+            (unsigned)rep_big.driver_ops_last <= cen,
+            "a parked settle call billed above the card's own census for"
+            " it: the published price may never exceed what the card"
+            " counted");
+        /* The licence stands through every park, byte for byte.            */
+        tb1 = po_bytes(PO_I, tok1, sizeof(tok1));
+        TEST_ASSERT_EQUAL_INT_MESSAGE((int)tb0, (int)tb1,
+                                      "a parked settle changed the licence's"
+                                      " length");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(tok0, tok1, (size_t)tb0),
+                                      "a parked settle changed the licence's"
+                                      " bytes");
+        tb1 = po_bytes(PO_J, again, sizeof(again));
+        TEST_ASSERT_EQUAL_INT_MESSAGE((int)jlen, (int)tb1,
+                                      "a parked settle moved the journal's"
+                                      " cursor");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(before, again, (size_t)jlen),
+                                      "a parked settle touched the journal");
+    }
+    TEST_ASSERT_TRUE_MESSAGE(calls < 16u,
+                             "the token retirement never landed under a"
+                             " legal fixed ten-face grant: the verified"
+                             " scan was re-bought instead of re-asked");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "the budget-parked token retirement never"
+                                  " landed on a later call");
+    TEST_ASSERT_EQUAL_UINT8(0u, rep_big.reclaim_unreported);
+    TEST_ASSERT_EQUAL_UINT64_MESSAGE(0ull, rep_big.bytes_reclaimed,
+                                     "a bare licence unlink credited clusters"
+                                     " the volume was never asked about");
+    TEST_ASSERT_EQUAL_INT(0, po_exists(PO_I));
+    TEST_ASSERT_EQUAL_INT(1, po_exists(PO_J));
+    tb1 = po_bytes(PO_J, again, sizeof(again));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)jlen, (int)tb1,
+                                  "the settle that retired the licence moved"
+                                  " the journal");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(now, again, (size_t)jlen),
+                                  "the settle that retired the licence"
+                                  " touched the journal's bytes");
+    TEST_ASSERT_TRUE_MESSAGE((unsigned)rep_big.driver_ops_last <= cen,
+                             "the deciding call billed above the card's own"
+                             " census for it");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, FFS_calls[FFS_OP_REMOVE] - rem0,
+                                   "the reconcile that landed the licence"
+                                   " asked the card to remove exactly one"
+                                   " file - the token - and nothing else");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(10u, (unsigned)s_po.cfg.stat_budget,
+                                   "a settle call widened the fixed"
+                                   " ten-face grant it was given");
+    po_no_handles_open("the budget-parked token retirement kept a handle"
+                       " open");
+    s_po.cfg.stat_budget = 0u;
+    po_down(&s_po);
+}
+
 /* [R2-#6] §4.8's restart, answered as a park: the scratch vanished behind a
  * parked build (a repair pass, a removal nobody licensed), and the build
  * that meets its absence RESTARTS the attempt - it does not append at the

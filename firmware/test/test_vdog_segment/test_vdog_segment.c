@@ -974,6 +974,7 @@ void test_po_a_token_left_behind_a_completed_swap_reconciles(void);
 void test_po_a_token_of_an_unknown_version_licenses_nothing(void);
 void test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything(void);
 void test_po_a_cold_unlink_the_grant_refuses_parks_and_lands(void);
+void test_po_a_token_retirement_the_grant_refuses_parks_and_lands(void);
 void test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly(void);
 void test_po_the_act_bills_the_card_s_own_price_not_a_memory(void);
 void test_po_a_line_too_long_to_judge_refuses_as_a_boundary_not_a_fault(void);
@@ -1161,6 +1162,7 @@ void test_pru_cpp_smoke(void);
     X(test_po_a_token_of_an_unknown_version_licenses_nothing) \
     X(test_po_a_cold_reconcile_prices_its_unlink_before_it_moves_anything) \
     X(test_po_a_cold_unlink_the_grant_refuses_parks_and_lands) \
+    X(test_po_a_token_retirement_the_grant_refuses_parks_and_lands) \
     X(test_po_a_scratch_that_vanished_mid_build_restarts_the_act_cleanly) \
     X(test_po_the_act_bills_the_card_s_own_price_not_a_memory) \
     X(test_po_a_line_too_long_to_judge_refuses_as_a_boundary_not_a_fault) \

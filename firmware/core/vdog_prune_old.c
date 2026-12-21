@@ -3026,6 +3026,19 @@ int vdog_prune_old_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
             return VDOG_ERR_PRUNER_BUDGET; /* the frozen cap parks, ask again */
         }
         rc = po_remove(&a, ip);
+        if (rc == VDOG_ERR_PRUNER_BUDGET) {
+            /* [R5-#1] A grant that cannot fund the LAST face is not the
+             * card's answer, and CARD would be doubly wrong here: no card
+             * was asked (the ledger refused pre-driver, so the REMOVE never
+             * reached it), and naming the card buries the one true reason
+             * the retry is cheap - the verified scan above already MATCHED
+             * and stays armed at its cursor ([R4-#1]), so the next call
+             * re-asks THIS face, not the walk. Park like every other face
+             * the grant refuses: BUDGET travels unmapped, the licence
+             * stands, nothing is decided, and ask again.                   */
+            po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_NONE);
+            return VDOG_ERR_PRUNER_BUDGET;
+        }
         if (rc != VDOG_OK && rc != VDOG_ERR_SD_NOT_FOUND) {
             /* [R1-#6] The licence outlives its work on purpose: a token the
              * card would not remove keeps the reconcile OPEN, because the
