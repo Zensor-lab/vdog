@@ -51,6 +51,12 @@ void fake_sb_full(int on);
  * the latch. */
 void fake_sb_crash_after(long n);
 
+/* [R2-F11a] Same freeze pose, but counting ALL NINE acts (store,
+ * erase AND commit in protocol order 1..9; refused acts uncounted):
+ * fake_sb_crash_after9(k) accepts acts 1..k and refuses 9-k+1..9,
+ * mutating nothing. k < 0 clears; k = 0 refuses everything. */
+void fake_sb_crash_after9(long n);
+
 /* Per-(op, key) call census (op 0=load 1=store 2=erase 3=commit), for
  * the zero-write pins; key idx 0..2, key idx 3 counts all keys. */
 long fake_sb_ops(int op, int key_idx);

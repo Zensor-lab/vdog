@@ -915,6 +915,98 @@ static uint64_t sum10(const vdog_settings_metrics_t *m) {
     return t;
 }
 
+/* [R2-F6] The loader admits EXACTLY what the writer can emit: DEL
+ * (0x7F) and every byte above it are refused on BOTH faces and BOTH
+ * string fields - the patch door (RANGE, zero ops) and the load door
+ * (DAMAGE, zero writes). set_printable stops at 0x7E and
+ * set_render_doc escapes nothing above it, so one bar rules all.    */
+void test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    char act[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char act0[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char stg[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char ck[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char txt[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char *cut;
+    char *at;
+    uint8_t fa, fb, fc;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s)); /* virgin                     */
+    /* patch door: ssid DEL and 0x80 -> RANGE, zero ops                */
+    p = mk_default(&s);
+    p.has_network = 1;
+    p.network.mode = VDOG_SETTINGS_MODE_AP;
+    strcpy(p.network.ssid, "a\x80" "b");
+    fake_sb_ops_reset();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SETTINGS_RANGE,
+                          vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_INT(1, write_acts_zero());
+    p = mk_default(&s);
+    p.has_network = 1;
+    p.network.mode = VDOG_SETTINGS_MODE_AP;
+    strcpy(p.network.ssid, "a\x7f" "b");
+    fake_sb_ops_reset();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_RANGE,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "DEL never passes the patch door");
+    TEST_ASSERT_EQUAL_INT(1, write_acts_zero());
+    /* provision a real sta + password record to tamper with           */
+    p = mk_default(&s);
+    p.has_network = 1;
+    p.network.mode = VDOG_SETTINGS_MODE_STA;
+    strcpy(p.network.ssid, "net");
+    p.has_password = 1;
+    strcpy(p.password, "abcdefgh");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_update(&s, &p, &r));
+    fake_sb_state_snapshot(act, &fa, stg, &fb, ck, &fc); /* BEFORE the
+                                                          * tampers     */
+    /* patch door: password DEL and 0x80 -> RANGE, zero ops            */
+    p = mk_default(&s);
+    p.has_password = 1; /* effective mode stays sta                    */
+    strcpy(p.password, "abcdefg\x7f");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SETTINGS_RANGE,
+                          vdog_settings_update(&s, &p, &r));
+    p = mk_default(&s);
+    p.has_password = 1;
+    strcpy(p.password, "abcdefg\x80");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SETTINGS_RANGE,
+                          vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_UINT64(1ull, s.revision); /* the two refusals    */
+    /* load door: DEL and 0x80 inside the ssid are DAMAGE              */
+    judge_tamper("\"ssid\":null", "\"ssid\":\"a\x7f" "b\"",
+                 VDOG_ERR_SETTINGS_DAMAGE, "DEL in an ssid [R2-F6]");
+    judge_tamper("\"ssid\":null", "\"ssid\":\"a\x80" "b\"",
+                 VDOG_ERR_SETTINGS_DAMAGE, "0x80 in an ssid [R2-F6]");
+    /* load door: DEL inside the PASSWORD - splice the real record     */
+    strcpy(act0, act); /* keep the sealed pristine for the second leg  */
+    cut = strstr(act, ",\"crc32\":");
+    TEST_ASSERT_NOT_NULL(cut);
+    *cut = '\0';
+    at = strstr(act, "\"password\":\"abcdefgh\"");
+    TEST_ASSERT_NOT_NULL(at);
+    strcpy(at, "\"password\":\"abcd\x7f" "efgh\"");
+    seal_txt(act, txt);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_DAMAGE, boot(&s),
+                                  "DEL in a password [R2-F6]");
+    /* load door: 0x80 inside the PASSWORD - same splice on a FRESH
+     * snapshot of the untouched record.                               */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, act0)); /* restore */
+    cut = strstr(act0, ",\"crc32\":");
+    TEST_ASSERT_NOT_NULL(cut);
+    *cut = '\0';
+    at = strstr(act0, "\"password\":\"abcdefgh\"");
+    TEST_ASSERT_NOT_NULL(at);
+    strcpy(at, "\"password\":\"abcd\x80" "efgh\"");
+    seal_txt(act0, txt);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_DAMAGE, boot(&s),
+                                  "0x80 in a password [R2-F6]");
+}
+
 void test_set_m1_each_counter_moves_only_under_its_pose(void) {
     vdog_settings_t s;
     vdog_settings_patch_t p;
@@ -1054,10 +1146,22 @@ void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void) {
     char c[VDOG_SETTINGS_TEXT_MAX + 1u];
     uint8_t fa, fb, fc;
     int k;
-    /* presence of (act, stg, ck) after k accepted write ops          */
-    static const int want[6][3] = {
-        {1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 1, 1}, {1, 1, 0}, {1, 0, 0}
+    /* [R2-F11a] EVERY crash point of the NINE-ACT protocol, frozen by
+     * fake_sb_crash_after9: k = accepted acts (stores, erases AND
+     * commits in protocol order 1..9; refused acts uncounted), act
+     * k+1 refuses and mutates NOTHING. Rows: (act, stg, ck) presence
+     * after the freeze; reboot revision; 2.4/3.3 residue_cleaned;
+     * reboot preview. Protocol: 1 store(stg) 2 commit 3 store(ck)
+     * 4 commit 5 store(act) 6 commit 7 erase(ck) 8 erase(stg)
+     * 9 commit - the lead's Step-5/6 rollback erases are refused too
+     * while the freeze stands, exactly as a dead card refuses them. */
+    static const int want_s[10][3] = {
+        {1, 0, 0}, {1, 1, 0}, {1, 1, 0}, {1, 1, 1}, {1, 1, 1},
+        {1, 1, 1}, {1, 1, 1}, {1, 1, 0}, {1, 0, 0}, {1, 0, 0}
     };
+    static const int rev_s[10]  = {0, 0, 0, 0, 0, 1, 1, 1, 1, 1};
+    static const int res_s[10]  = {0, 1, 1, 1, 1, 1, 1, 1, 0, 0};
+    static const int prev_s[10] = {0, 0, 0, 0, 0, 1, 1, 1, 1, 1};
     /* first: the full success run to capture the candidate bytes     */
     fake_sb_init(&g_bk);
     seed_act_off(0ull);
@@ -1075,24 +1179,38 @@ void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void) {
         make_off_record(0ull, rec);
         seal_txt(rec, old);
     }
-    for (k = 0; k <= 5; k++) {
+    for (k = 0; k <= 9; k++) {
         fake_sb_init(&g_bk);
         seed_act_off(0ull);
         TEST_ASSERT_EQUAL_INT(0, boot(&s));
-        fake_sb_crash_after(k);
+        fake_sb_crash_after9(k);
         p = mk_default(&s);
         p.has_preview = 1;
         p.preview_enabled = 1u;
         r.applied = -1;
-        (void)vdog_settings_update(&s, &p, &r);
-        fake_sb_crash_after(-1);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(k == 9 ? VDOG_OK
+                                             : VDOG_ERR_SETTINGS_BACKEND,
+                                      vdog_settings_update(&s, &p, &r),
+                                      "the frozen point answers");
+        TEST_ASSERT_EQUAL_INT(k == 9 ? 1 : 0, r.applied);
+        if (k <= 4) {
+            /* lead refusal: the rollback ran inside the call and the
+             * RAM view stands at the loaded record [T-N1/T-N3].      */
+            TEST_ASSERT_EQUAL_UINT64(0ull, r.revision);
+            TEST_ASSERT_EQUAL_INT(0, s.preview_enabled);
+        } else {
+            /* tail refusal: act 5 made the record durable, so RAM
+             * keeps it while applied reports 0 (T-S4/S5/S6).         */
+            TEST_ASSERT_EQUAL_INT(1, s.preview_enabled);
+        }
+        fake_sb_crash_after9(-1);
         fake_sb_state_snapshot(a, &fa, b, &fb, c, &fc);
-        TEST_ASSERT_EQUAL_INT_MESSAGE(want[k][0], fa, "act presence");
-        TEST_ASSERT_EQUAL_INT_MESSAGE(want[k][1], fb, "stg presence");
-        TEST_ASSERT_EQUAL_INT_MESSAGE(want[k][2], fc, "ck presence");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(want_s[k][0], fa, "act presence");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(want_s[k][1], fb, "stg presence");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(want_s[k][2], fc, "ck presence");
         /* byte-compare against the legal prefix states [T-N2]        */
         if (fa) {
-            TEST_ASSERT_EQUAL_STRING(k >= 3 ? cand : old, a);
+            TEST_ASSERT_EQUAL_STRING(k >= 5 ? cand : old, a);
         }
         if (fb) {
             TEST_ASSERT_EQUAL_STRING(cand, b);
@@ -1100,29 +1218,27 @@ void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void) {
         if (fc) {
             TEST_ASSERT_EQUAL_STRING(ck_of_cand, c);
         }
-        /* R1-F10 reboot leg: a FRESH instance reads exactly what the
-         * frozen keyring says. Act legible (all k here) -> tree 2.4
-         * cleans any residue and publishes the ACT: rev 1 only once
-         * store(act) landed (k >= 3); residue_cleaned moves iff a
-         * residue key stood at boot (k = 1, 2, 3, 4).                */
+        /* reboot leg: a FRESH instance reads exactly what the frozen
+         * keyring says. The old act stays legible the whole way, so
+         * the load walks 2.4: residue (if any) goes, the ACT is the
+         * truth - rev 1 only once store(act) landed (k >= 5).         */
         {
             vdog_settings_t s2;
-            static const int res[6] = {0, 1, 1, 1, 1, 0};
             TEST_ASSERT_EQUAL_INT(0, boot(&s2));
-            TEST_ASSERT_EQUAL_UINT64_MESSAGE(k >= 3 ? 1ull : 0ull,
+            TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)rev_s[k],
                                              s2.revision,
                                              "the frozen act is the truth");
-            TEST_ASSERT_EQUAL_INT(k >= 3 ? 1 : 0, s2.preview_enabled);
-            TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)res[k],
+            TEST_ASSERT_EQUAL_INT(prev_s[k], s2.preview_enabled);
+            TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)res_s[k],
                                              s2.metrics.residue_cleaned,
                                              "2.4 cleaned exactly once");
             TEST_ASSERT_EQUAL_UINT64(0ull, s2.metrics.adopt_after_crash);
         }
     }
-    /* ---- R1-F10 twin: the SAME six interruption points on a VIRGIN
-     * card (provisioning writes, act ABSENT until store(act)). The
-     * licence pair without any act (k = 2) is tree 3.1 ADOPTION, so
-     * the reboot already publishes rev 1 there.                     */
+    /* ---- twin: the SAME ten interruption points on a VIRGIN card
+     * (provisioning writes, act ABSENT until store(act)). A licensed
+     * pair without any act (k = 3, 4) is tree 3.1 ADOPTION, so the
+     * reboot already publishes rev 1 there. [R2-F11a]                */
     fake_sb_init(&g_bk);
     TEST_ASSERT_EQUAL_INT(0, boot(&s)); /* virgin baseline for bytes  */
     p = mk_default(&s);
@@ -1133,23 +1249,30 @@ void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void) {
                                                         sizeof(cand)));
     vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)cand, strlen(cand)),
                       ck_of_cand);
-    for (k = 0; k <= 5; k++) {
+    for (k = 0; k <= 9; k++) {
         vdog_settings_t s2;
-        static const int want_v[6][3] = {
-            {0, 0, 0}, {0, 1, 0}, {0, 1, 1}, {1, 1, 1}, {1, 1, 0}, {1, 0, 0}
+        static const int want_v[10][3] = {
+            {0, 0, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 1}, {0, 1, 1},
+            {1, 1, 1}, {1, 1, 1}, {1, 1, 0}, {1, 0, 0}, {1, 0, 0}
         };
-        static const int rev_v[6] = {0, 0, 1, 1, 1, 1};
-        static const int adopt_v[6] = {0, 0, 1, 0, 0, 0};
-        static const int res_v[6] = {0, 1, 0, 1, 1, 0};
+        static const int rev_v[10]   = {0, 0, 0, 1, 1, 1, 1, 1, 1, 1};
+        static const int adopt_v[10] = {0, 0, 0, 1, 1, 0, 0, 0, 0, 0};
+        static const int res_v[10]   = {0, 1, 1, 0, 0, 1, 1, 1, 0, 0};
+        static const int prev_v[10]  = {0, 0, 0, 1, 1, 1, 1, 1, 1, 1};
         fake_sb_init(&g_bk); /* EMPTY card: provisioning from scratch  */
         TEST_ASSERT_EQUAL_INT(0, boot(&s));
-        fake_sb_crash_after(k);
+        fake_sb_crash_after9(k);
         p = mk_default(&s);
         p.has_preview = 1;
         p.preview_enabled = 1u;
         r.applied = -1;
-        (void)vdog_settings_update(&s, &p, &r);
-        fake_sb_crash_after(-1);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(k == 9 ? VDOG_OK
+                                             : VDOG_ERR_SETTINGS_BACKEND,
+                                      vdog_settings_update(&s, &p, &r),
+                                      "the frozen point answers");
+        TEST_ASSERT_EQUAL_INT(k == 9 ? 1 : 0, r.applied);
+        TEST_ASSERT_EQUAL_INT(k >= 5 ? 1 : 0, s.preview_enabled);
+        fake_sb_crash_after9(-1);
         fake_sb_state_snapshot(a, &fa, b, &fb, c, &fc);
         TEST_ASSERT_EQUAL_INT_MESSAGE(want_v[k][0], fa, "virgin act");
         TEST_ASSERT_EQUAL_INT_MESSAGE(want_v[k][1], fb, "virgin stg");
@@ -1166,6 +1289,7 @@ void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void) {
         TEST_ASSERT_EQUAL_INT(0, boot(&s2));
         TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)rev_v[k], s2.revision,
                                          "the provisioning prefix freezes");
+        TEST_ASSERT_EQUAL_INT(prev_v[k], s2.preview_enabled);
         TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)adopt_v[k],
                                          s2.metrics.adopt_after_crash,
                                          "3.1 adopts the licensed pair");
@@ -1173,6 +1297,42 @@ void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void) {
                                          s2.metrics.residue_cleaned,
                                          "3.3/2.4 cleanup per the tree");
     }
+}
+
+/* [R2-F11a] The pose the S family lacked: a VIRGIN update whose act-5
+ * store refuses AND whose rollback erase(ck) refuses once. The
+ * licence pair cannot survive to mislead anyone (3.1 needs BOTH
+ * keys); the orphan that DOES survive converges through the next
+ * boot's 3.3 cleanup with the card still virgin and ZERO adoption.  */
+void test_set_n2b_a_rollback_the_card_refuses_converges_next_boot(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    vdog_settings_t s2;
+    char a[VDOG_SETTINGS_TEXT_MAX + 1u], b[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char c[VDOG_SETTINGS_TEXT_MAX + 1u];
+    uint8_t fa, fb, fc;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s)); /* virgin                     */
+    fake_sb_fail_store(0, VDOG_ERR_SETTINGS_BACKEND); /* act 5 store  */
+    fake_sb_fail_erase(2, VDOG_ERR_SETTINGS_BACKEND); /* rollback ck  */
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SETTINGS_BACKEND,
+                          vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_INT(0, r.applied);
+    TEST_ASSERT_EQUAL_INT(0, s.preview_enabled); /* RAM never moved   */
+    fake_sb_state_snapshot(a, &fa, b, &fb, c, &fc);
+    TEST_ASSERT_EQUAL_INT(0, fa); /* store(act) never landed           */
+    TEST_ASSERT_EQUAL_INT(0, fb); /* the rollback's stg erase landed   */
+    TEST_ASSERT_EQUAL_INT(1, fc); /* the refused ck erase left the key */
+    TEST_ASSERT_EQUAL_INT(0, boot(&s2));
+    TEST_ASSERT_EQUAL_UINT64(0ull, s2.revision);
+    TEST_ASSERT_EQUAL_INT(0, s2.preview_enabled);
+    TEST_ASSERT_EQUAL_UINT64(1ull, s2.metrics.residue_cleaned); /* 3.3 */
+    TEST_ASSERT_EQUAL_UINT64(0ull, s2.metrics.adopt_after_crash);
 }
 
 /* full refusal maps AND rolls back; a commit refusal does not [T-N3] */
@@ -1515,6 +1675,41 @@ void test_set_o4_schema_ahead_erases_nothing(void) {
     TEST_ASSERT_EQUAL_STRING(want, a1);
 }
 
+/* [R2-F5] The repair the card refuses to KEEP is not a repair: a v0
+ * migration whose nine acts refuse (SETTINGS_FULL here - any refusal
+ * code) maps to BACKEND with loaded = 0, never the card's own code.
+ * The completed record would live only in RAM, so the card was NOT
+ * repaired. The adoption door's FULL mapping (T-N3) stays FULL - a
+ * different refusal face. The parent propagated the raw refusal.    */
+void test_set_o5_a_migration_the_card_refuses_to_keep_is_backend(void) {
+    vdog_settings_t s;
+    char v0[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char t1[VDOG_SETTINGS_TEXT_MAX + 1u];
+    fake_sb_init(&g_bk);
+    strcpy(v0, "{\"v\":1,\"rev\":3,\"profile\":{\"width\":640,"
+               "\"height\":480,\"fps\":15,\"jpeg_quality\":80},"
+               "\"network\":{\"mode\":\"ap\",\"ssid\":\"oldnet\"}}");
+    seal_txt(v0, t1);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, t1));
+    fake_sb_fail_store(1, VDOG_ERR_SETTINGS_FULL); /* act 1 store(stg) */
+    fake_sb_ops_reset();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_BACKEND, boot(&s),
+                                  "a repair that cannot land is BACKEND");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, s.loaded, "nothing is published");
+    TEST_ASSERT_EQUAL_UINT64(0ull, s.metrics.repairs);
+    TEST_ASSERT_EQUAL_UINT64(0ull, s.metrics.migrations);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, (unsigned)fake_sb_ops(2, 3),
+                                   "ZERO erases once the lead refuses");
+    /* the card still STANDS v0: an honest boot later migrates it once
+     * through the nine acts for real.                                 */
+    {
+        vdog_settings_t s2;
+        TEST_ASSERT_EQUAL_INT(0, boot(&s2));
+        TEST_ASSERT_EQUAL_UINT64(1ull, s2.metrics.migrations);
+        TEST_ASSERT_EQUAL_UINT64(3ull, s2.revision);
+    }
+}
+
 /* ---- family P: the CAS gate and the nine-act protocol ------------------ */
 
 void test_set_p1_stale_expected_revision_re_syncs_without_writes(void) {
@@ -1552,23 +1747,184 @@ void test_set_p1_stale_expected_revision_re_syncs_without_writes(void) {
     TEST_ASSERT_EQUAL_INT_MESSAGE(1, write_acts_zero(), "ZERO writes");
     TEST_ASSERT_EQUAL_UINT64_MESSAGE(3ull, s.revision,
                                      "published view unmoved");
-    /* R1-F2 second door: when the backend cannot answer the read AT
-     * ALL, RAM is the fallback base - the update proceeds on 3 and
-     * the protocol runs its nine acts. (The card still says 9; the
-     * re-read is what failed, so nothing may refuse forever.)        */
+    /* [R2-F10/F2a] second door: when the backend REFUSES the CAS read
+     * the update REFUSES with ZERO ops - RAM may not found a write
+     * the card could not state. The old "falls back to RAM" contract
+     * is gone: an unreadable card is never overwritten blind.         */
     fake_sb_fail_load(0, VDOG_ERR_SETTINGS_BACKEND);
     fake_sb_ops_reset();
-    p = mk_default(&s); /* expected == RAM 3 == the fallback base      */
+    p = mk_default(&s); /* expected == RAM 3; the card still says 9    */
     p.has_preview = 1;
     p.preview_enabled = 1u;
     r.applied = -1;
-    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_settings_update(&s, &p, &r),
-                                  "readless backend falls back to RAM");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(1, r.applied, "the update lands");
-    TEST_ASSERT_EQUAL_UINT64(4ull, r.revision);
-    TEST_ASSERT_EQUAL_UINT64(4ull, s.revision);
-    TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, s.metrics.cas_conflicts,
-                                     "the fallback is not a conflict");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_BACKEND,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "a refused CAS read refuses the update");
+    TEST_ASSERT_EQUAL_INT(0, r.applied);
+    TEST_ASSERT_EQUAL_UINT64(3ull, r.revision); /* RAM's own view only  */
+    TEST_ASSERT_EQUAL_UINT64(3ull, s.revision); /* the view stays put   */
+    TEST_ASSERT_EQUAL_INT(1, s.loaded); /* refusal is NOT damage        */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, write_acts_zero(), "ZERO ops");
+    TEST_ASSERT_EQUAL_UINT64(1ull, s.metrics.backend_failures); /* read */
+    /* BUFFER_TOO_SMALL on the same read answers the SAME way [R2-F10] */
+    fake_sb_fail_load(0, VDOG_ERR_BUFFER_TOO_SMALL);
+    fake_sb_ops_reset();
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_BUFFER_TOO_SMALL,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "a too-small read is not a free pass");
+    TEST_ASSERT_EQUAL_INT(0, r.applied);
+    TEST_ASSERT_EQUAL_UINT64(3ull, s.revision);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, write_acts_zero(), "ZERO ops");
+}
+
+/* [R2-F10] After a CONFLICT the retry names the DURABLE revision and
+ * the record it carries - not the stale RAM copy - is the document
+ * the patch is applied to: an unselected member that only the card
+ * knows (identity_ref "card-ref") travels byte-for-byte into rev 10
+ * and survives a reboot; RAM's stale null never overwrote it.        */
+void test_set_p1b_the_retry_builds_on_the_durable_record(void) {
+    vdog_settings_t s;
+    vdog_settings_t s2;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    char rec[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char txt[VDOG_SETTINGS_TEXT_MAX + 1u];
+
+    fake_sb_init(&g_bk);
+    seed_act_off(3ull);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    /* the card moves UNDER the instance: rev 9 AND its own ref.      */
+    sprintf(rec,
+            "{\"sv\":1,\"rev\":9,\"profile\":" PRO_JSON
+            ",\"network\":{\"mode\":\"off\",\"ssid\":null},"
+            "\"preview_enabled\":0,\"identity_ref\":\"card-ref\"}");
+    seal_txt(rec, txt);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
+    /* stale attempt first: -167, RAM unmoved (null ref still).       */
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SETTINGS_CONFLICT,
+                          vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_UINT64(9ull, r.revision);
+    TEST_ASSERT_EQUAL_INT(0, s.has_identity_ref);
+    fake_sb_ops_reset();
+    /* the retry builds on the DURABLE revision [R2-F10].             */
+    p = mk_default(&s);
+    p.expected_revision = 9ull;
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_UINT64(10ull, r.revision);
+    TEST_ASSERT_EQUAL_INT(1, r.applied);
+    TEST_ASSERT_EQUAL_INT(1, s.has_identity_ref); /* the CARD's bytes   */
+    TEST_ASSERT_EQUAL_STRING("card-ref", s.identity_ref);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s2));
+    TEST_ASSERT_EQUAL_UINT64(10ull, s2.revision);
+    TEST_ASSERT_EQUAL_INT(1, s2.has_identity_ref);
+    TEST_ASSERT_EQUAL_STRING("card-ref", s2.identity_ref);
+    TEST_ASSERT_EQUAL_INT(1, s2.preview_enabled);
+}
+
+/* [R2-F2a] An ABSENT act may found the base ONLY where RAM says
+ * nothing was ever provisioned: with rev > 0 (or provisioned) the
+ * contradiction is DAMAGE, judged BEFORE any act - zero ops and the
+ * fail-closed loaded = 0, never a silent re-provisioning.            */
+void test_set_p1c_a_vanished_act_beside_provisioned_ram_is_damage(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+
+    fake_sb_init(&g_bk);
+    seed_act_off(3ull);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    g_bk.erase(g_bk.ctx, "vdog", VDOG_SETTINGS_KEY_ACT); /* the theft  */
+    fake_sb_ops_reset();
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_DAMAGE,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "absent act, rev 3 RAM [R2-F2a]");
+    TEST_ASSERT_EQUAL_INT(0, r.applied);
+    TEST_ASSERT_EQUAL_INT(0, s.loaded); /* fail CLOSED                 */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SETTINGS_DAMAGE, s.err_code);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, write_acts_zero(), "ZERO ops");
+    TEST_ASSERT_EQUAL_UINT64(0ull, s.metrics.cas_conflicts);
+}
+
+/* [R2-F2b] The durable record's SCHEMA is enforced BEFORE any act:
+ * ahead-of-us sv answers UNSUPPORTED, behind answers MIGRATION, a
+ * schema-less v0 record answers DAMAGE (update NEVER migrates - that
+ * is the load door's job). Every leg: loaded = 0, ZERO ops.          */
+void test_set_p1d_the_durable_schema_refuses_before_any_act(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    char rec[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char txt[VDOG_SETTINGS_TEXT_MAX + 1u];
+
+    /* ahead of us: "sv":999 -> UNSUPPORTED                            */
+    fake_sb_init(&g_bk);
+    seed_act_off(3ull);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    sprintf(rec,
+            "{\"sv\":999,\"rev\":3,\"profile\":" PRO_JSON
+            ",\"network\":{\"mode\":\"off\",\"ssid\":null},"
+            "\"preview_enabled\":0,\"identity_ref\":null}");
+    seal_txt(rec, txt);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
+    fake_sb_ops_reset();
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_UNSUPPORTED,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "ahead of us [R2-F2b]");
+    TEST_ASSERT_EQUAL_INT(0, s.loaded);
+    TEST_ASSERT_EQUAL_INT(0, r.applied);
+    TEST_ASSERT_EQUAL_INT(1, write_acts_zero());
+    /* behind us: "sv":0 -> MIGRATION (the update never repairs)       */
+    fake_sb_init(&g_bk);
+    seed_act_off(3ull);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    sprintf(rec,
+            "{\"sv\":0,\"rev\":3,\"profile\":" PRO_JSON
+            ",\"network\":{\"mode\":\"off\",\"ssid\":null},"
+            "\"preview_enabled\":0,\"identity_ref\":null}");
+    seal_txt(rec, txt);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
+    fake_sb_ops_reset();
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_MIGRATION,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "behind us [R2-F2b]");
+    TEST_ASSERT_EQUAL_INT(0, s.loaded);
+    TEST_ASSERT_EQUAL_INT(1, write_acts_zero());
+    /* v0 (no sv at all): update does NOT migrate - DAMAGE             */
+    fake_sb_init(&g_bk);
+    seed_act_off(3ull);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    sprintf(rec,
+            "{\"rev\":3,\"profile\":" PRO_JSON
+            ",\"network\":{\"mode\":\"off\",\"ssid\":null},"
+            "\"preview_enabled\":0,\"identity_ref\":null}");
+    seal_txt(rec, txt);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
+    fake_sb_ops_reset();
+    p = mk_default(&s);
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_DAMAGE,
+                                  vdog_settings_update(&s, &p, &r),
+                                  "v0 mid-session is not ours to fix");
+    TEST_ASSERT_EQUAL_INT(0, s.loaded);
+    TEST_ASSERT_EQUAL_INT(1, write_acts_zero());
 }
 
 /* P2 sequence logger: wraps the double and records EVERY act in order. */
@@ -2424,11 +2780,16 @@ static vdog_clock_t s_io_clock; /* the V/W poses' one clock instance   */
 #define SET_BOOT_A "11111111111111111111111111111111"
 #define SET_BOOT_B "22222222222222222222222222222222"
 
-/* The suite's own monotonic sample: boot sits at 8 s, so a segment
- * started at frame t_us 5 000 000 projects PRE-anchor (signed path). */
+/* The suite's own monotonic sample: boot sits at 8 s by default, so a
+ * segment started at frame t_us 5 000 000 projects PRE-anchor (signed
+ * path). [R2-F10] T-U1 advances this variable between the 100 claims
+ * so no accept is taken at a frozen boot stamp; every other pose that
+ * shares the thunk sees the untouched 8 s default.                    */
+static uint64_t s_vw_boot_us = 8000000ull;
+
 static int vw_now(void *ctx, uint64_t *out_us) {
     (void)ctx;
-    *out_us = 8000000ull;
+    *out_us = s_vw_boot_us;
     return VDOG_OK;
 }
 
@@ -2729,6 +3090,10 @@ void test_set_u1_a_hundred_corrections_change_no_manifest_byte(void) {
          * 100 apply OUT-of-band - the true §6 close trigger. */
         for (i = 0u; i < 100u; ++i) {
             char utc[VDOG_SEG_CLOCK_UTC_CHARS + 1u];
+            /* [R2-F10] The injected boot ADVANCES 1 ms per claim: the
+             * 100 accepts ride 100 DISTINCT monotonic stamps — never
+             * the frozen-8 s pose artifact the row rejected.          */
+            s_vw_boot_us = 8000000ull + (uint64_t)i * 1000ull;
             TEST_ASSERT_EQUAL_INT(
                 VDOG_OK, vdog_clock_render_utc(
                              800000000000ull + ((i % 2u) == 0u ? 200000ull
@@ -2753,6 +3118,12 @@ void test_set_u1_a_hundred_corrections_change_no_manifest_byte(void) {
         }
         TEST_ASSERT_EQUAL_UINT64_MESSAGE(acc0 + 100ull, clk.accepted_count,
                                          "100 REAL corrections [T-U1]");
+        /* [R2-F10] the last accept rode the ADVANCED stamp, proving the
+         * loop never sat on one frozen boot time.                     */
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(8000000ull + 99ull * 1000ull,
+                                         clk.anchor_boot_us,
+                                         "the anchor rode the boot");
+        s_vw_boot_us = 8000000ull; /* hand the shared thunk back clean  */
     }
     /* the bytes the finalizer would write AGAIN are byte-exact against
      * what stands (it fails CLOSED otherwise), and a fresh driver read

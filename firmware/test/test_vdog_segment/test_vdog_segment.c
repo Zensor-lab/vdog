@@ -1246,6 +1246,7 @@ void test_clk_d6_the_worst_admitted_drift_is_linear(void);
 void test_clk_d7_a_backward_accept_widens_and_never_rewrites(void);
 void test_clk_d8_the_band_never_narrows_and_three_verdicts_are_made(void);
 void test_clk_d9_counters_are_attributable(void);
+void test_clk_d9b_the_same_epoch_sntp_then_phone_order_owns_the_source(void);
 void test_clk_d10_reinitialising_a_running_instance_is_a_clean_boot(void);
 void test_clk_e1_orders_never_reissue_across_reboots_while_unknown(void);
 void test_clk_e2_orders_survive_clock_jumps_and_a_reboot(void);
@@ -1267,6 +1268,7 @@ void test_clk_h3_the_band_boundary_is_exact_to_the_millisecond(void);
 void test_clk_h4_a_grown_band_is_unc_and_a_pre_anchor_start_is_signed(void);
 void test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing(void);
 void test_clk_h6_the_ask_is_read_only_and_the_verdict_travels(void);
+void test_clk_h7_a_wrapped_boot_pair_refuses_instead_of_judging(void);
 void test_clk_i1_an_unanchored_boot_records_clip_after_clip(void);
 void test_clk_i2_progression_crosses_the_leap_day_and_the_year_wall(void);
 void test_clk_i3_a_pre_anchor_projection_is_signed_and_symmetric(void);
@@ -1295,6 +1297,7 @@ void test_clk_cpp_smoke_links_the_clock_surface_for_c(void);
     X(test_clk_d7_a_backward_accept_widens_and_never_rewrites) \
     X(test_clk_d8_the_band_never_narrows_and_three_verdicts_are_made) \
     X(test_clk_d9_counters_are_attributable) \
+    X(test_clk_d9b_the_same_epoch_sntp_then_phone_order_owns_the_source) \
     X(test_clk_d10_reinitialising_a_running_instance_is_a_clean_boot) \
     X(test_clk_e1_orders_never_reissue_across_reboots_while_unknown) \
     X(test_clk_e2_orders_survive_clock_jumps_and_a_reboot) \
@@ -1316,6 +1319,7 @@ void test_clk_cpp_smoke_links_the_clock_surface_for_c(void);
     X(test_clk_h4_a_grown_band_is_unc_and_a_pre_anchor_start_is_signed) \
     X(test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing) \
     X(test_clk_h6_the_ask_is_read_only_and_the_verdict_travels) \
+    X(test_clk_h7_a_wrapped_boot_pair_refuses_instead_of_judging) \
     X(test_clk_i1_an_unanchored_boot_records_clip_after_clip) \
     X(test_clk_i2_progression_crosses_the_leap_day_and_the_year_wall) \
     X(test_clk_i3_a_pre_anchor_projection_is_signed_and_symmetric) \
@@ -1356,10 +1360,12 @@ void test_set_l5_password_pairing_refusals(void);
 void test_set_l6_mode_switches_preserve_the_credential(void);
 void test_set_l7_identity_ref_charset_one_door_roundtrips(void);
 void test_set_l8_unselected_hostile_buffers_are_never_read(void);
+void test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit(void);
 void test_set_m1_each_counter_moves_only_under_its_pose(void);
 void test_set_m2_the_internal_codec_is_not_a_secret_read(void);
 void test_set_n1_a_store_is_durable_without_any_commit_success(void);
 void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void);
+void test_set_n2b_a_rollback_the_card_refuses_converges_next_boot(void);
 void test_set_n3_full_refusal_maps_and_rolls_back_commit_refusal_does_not(void);
 void test_set_n4_a_damage_verdict_pays_its_exact_read_census(void);
 void test_set_n5_half_vtable_is_invalid_arg_never_unsupported(void);
@@ -1369,7 +1375,11 @@ void test_set_o1_v0_migrates_once_through_the_nine_acts(void);
 void test_set_o2_invalid_v0_is_damage_not_repair(void);
 void test_set_o3_explicit_sv_zero_mutates_nothing(void);
 void test_set_o4_schema_ahead_erases_nothing(void);
+void test_set_o5_a_migration_the_card_refuses_to_keep_is_backend(void);
 void test_set_p1_stale_expected_revision_re_syncs_without_writes(void);
+void test_set_p1b_the_retry_builds_on_the_durable_record(void);
+void test_set_p1c_a_vanished_act_beside_provisioned_ram_is_damage(void);
+void test_set_p1d_the_durable_schema_refuses_before_any_act(void);
 void test_set_p2_the_nine_acts_run_in_the_one_legal_order(void);
 void test_set_p3_refused_updates_leave_the_bytes_byte_identical(void);
 void test_set_p4_update_before_a_successful_load_refuses(void);
@@ -1422,10 +1432,12 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_set_l6_mode_switches_preserve_the_credential) \
     X(test_set_l7_identity_ref_charset_one_door_roundtrips) \
     X(test_set_l8_unselected_hostile_buffers_are_never_read) \
+    X(test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit) \
     X(test_set_m1_each_counter_moves_only_under_its_pose) \
     X(test_set_m2_the_internal_codec_is_not_a_secret_read) \
     X(test_set_n1_a_store_is_durable_without_any_commit_success) \
     X(test_set_n2_crash_after_each_act_freezes_a_legal_prefix) \
+    X(test_set_n2b_a_rollback_the_card_refuses_converges_next_boot) \
     X(test_set_n3_full_refusal_maps_and_rolls_back_commit_refusal_does_not) \
     X(test_set_n4_a_damage_verdict_pays_its_exact_read_census) \
     X(test_set_n5_half_vtable_is_invalid_arg_never_unsupported) \
@@ -1435,7 +1447,11 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_set_o2_invalid_v0_is_damage_not_repair) \
     X(test_set_o3_explicit_sv_zero_mutates_nothing) \
     X(test_set_o4_schema_ahead_erases_nothing) \
+    X(test_set_o5_a_migration_the_card_refuses_to_keep_is_backend) \
     X(test_set_p1_stale_expected_revision_re_syncs_without_writes) \
+    X(test_set_p1b_the_retry_builds_on_the_durable_record) \
+    X(test_set_p1c_a_vanished_act_beside_provisioned_ram_is_damage) \
+    X(test_set_p1d_the_durable_schema_refuses_before_any_act) \
     X(test_set_p2_the_nine_acts_run_in_the_one_legal_order) \
     X(test_set_p3_refused_updates_leave_the_bytes_byte_identical) \
     X(test_set_p4_update_before_a_successful_load_refuses) \

@@ -184,7 +184,12 @@ static int set_migrate_persist(vdog_settings_t *s, set_doc_t *d) {
         rc = set_acts_tail(s);
     }
     if (rc != VDOG_OK) {
-        return set_verdict(s, rc);
+        /* [R2-F5] Persistence of the repair (the double refusing on
+         * any card-full/refusal answer) is a BACKEND verdict with
+         * loaded = 0: the completed record lives only in RAM, so the
+         * card was NOT repaired. The adoption door's FULL mapping
+         * (§308) stays FULL - that is a different refusal face.     */
+        return set_verdict(s, VDOG_ERR_SETTINGS_BACKEND);
     }
     s->metrics.repairs++;
     s->metrics.migrations++;
@@ -201,6 +206,22 @@ static int set_ck_matches(const char *stg, const char *ck8) {
     vdog_crc32_to_hex(
         vdog_crc32_buf((const uint8_t *)stg, strlen(stg)), want);
     return memcmp(want, ck8, VDOG_CRC32_HEX_CHARS + 1u) == 0;
+}
+
+/* [R2-F2a] The pre-act CAS read REFUSED (any error, BUFFER_TOO_SMALL
+ * included): the update is refused with ZERO backend ops - no act is
+ * built on a base the card could not state. RAM keeps its loaded view
+ * (loaded untouched); the ORIGINAL code travels. The failed read is
+ * already counted as a backend failure by bk_load, and a read is not
+ * an act, so the nine-act ledger stays at zero. */
+static int set_reread_refuse(vdog_settings_t *s,
+                             vdog_settings_update_result_t *res,
+                             int code) {
+    res->revision = s->revision;
+    res->applied = 0;
+    res->changed_bits = 0u;
+    s->err_code = code;
+    return code;
 }
 
 /* Erase the residue pair + ONE commit; fail-closed (M2): any refusal ->
@@ -486,13 +507,10 @@ int vdog_settings_update(vdog_settings_t *s,
     if (patch->has_password && patch->clear_password) {
         return set_update_refuse(s, res); /* unknown combination        */
     }
-    eff_mode = patch->has_network ? patch->network.mode : s->mode;
-    if (eff_mode != VDOG_SETTINGS_MODE_STA &&
-        eff_mode != VDOG_SETTINGS_MODE_AP &&
-        eff_mode != VDOG_SETTINGS_MODE_OFF) {
-        return set_update_refuse(s, res);
-    }
-    eff_sta = (eff_mode == VDOG_SETTINGS_MODE_STA);
+    /* Patch-only SHAPE gates: these read nothing but the patch (plus
+     * the s->ssid bound the RAM fallback needs), so they answer before
+     * the card is asked. The DURABLE-dependent effective gates run
+     * after the CAS read, over the base document. [R2-F2b]           */
     if (patch->has_profile &&
         (patch->profile.width == 0u || patch->profile.width > 1600u ||
          patch->profile.height == 0u || patch->profile.height > 1600u ||
@@ -509,12 +527,75 @@ int vdog_settings_update(vdog_settings_t *s,
         !set_ref_ok(patch->identity_ref)) {
         return set_update_refuse(s, res);
     }
-    /* §5.6 B5-2: an EMPTY patch ssid means UNCHANGED, never an erase:
-     * the effective ssid is the patch's only when it actually names
-     * one; otherwise the stored ssid stays in force.                 */
+    /* CAS gate (D-13/Q9), R1-F2 closed by [R2-F2]: the DURABLE act
+     * record is the ONLY authority - a read the card REFUSES (any
+     * error, BUFFER_TOO_SMALL included) refuses the update with ZERO
+     * ops instead of quietly falling back to RAM, and RAM answers the
+     * base ONLY for a verified-absent act on a never-provisioned
+     * instance (an absent act beside RAM that says otherwise is
+     * DAMAGE). A legible record is also the base the effective values
+     * are validated over and the document the patch is applied to.    */
+    durable_ok = 0;
+    rc = bk_load(s, VDOG_SETTINGS_KEY_ACT, s->io_buf, &found);
+    if (rc != VDOG_OK) {
+        return set_reread_refuse(s, res, rc); /* [R2-F2a] ZERO ops     */
+    }
+    if (found != 0u) {
+        if (set_parse(s->io_buf, &d) == 0) {
+            /* A card that claims an act this grammar refuses is
+             * DAMAGE, judged BEFORE any act (zero ops).                */
+            return set_verdict(s, VDOG_ERR_SETTINGS_DAMAGE);
+        }
+        if (d.has_sv && d.sv > VDOG_SETTINGS_SCHEMA_VERSION) {
+            return set_verdict(s, VDOG_ERR_SETTINGS_UNSUPPORTED); /* [R2-F2b] */
+        }
+        if (d.has_sv && d.sv < VDOG_SETTINGS_SCHEMA_VERSION) {
+            return set_verdict(s, VDOG_ERR_SETTINGS_MIGRATION);   /* [R2-F2b] */
+        }
+        if (!d.has_sv) {
+            /* v0 mid-session: update NEVER migrates (T-O1 keeps that
+             * for the load door), so a schema-less record here is
+             * DAMAGE - zero ops. [R2-F2b]                              */
+            return set_verdict(s, VDOG_ERR_SETTINGS_DAMAGE);
+        }
+        durable_ok = 1;
+    } else if (s->revision != 0ull || s->provisioned != 0) {
+        /* [R2-F2a] "absent" is an ABSENCE, not an error: it may found
+         * the base ONLY where RAM agrees nothing was ever provisioned. */
+        return set_verdict(s, VDOG_ERR_SETTINGS_DAMAGE);
+    } else {
+        /* Verified virgin: RAM's empty defaults ARE the base
+         * document; the candidate below is built from them.           */
+        set_doc_of(s, &d);
+    }
+    base = (durable_ok != 0) ? d.rev : s->revision;
+    if (patch->expected_revision != base) {
+        s->metrics.cas_conflicts++;
+        res->revision = base; /* the CURRENT revision, T-P1/D-13        */
+        s->err_code = VDOG_ERR_SETTINGS_CONFLICT;
+        return VDOG_ERR_SETTINGS_CONFLICT;
+    }
+    if (base >= VDOG_SEG_UINT53_MAX) {
+        return set_update_refuse(s, res); /* R1-F3: exhaustion is RANGE   */
+    }                                    /* refused BEFORE any act        */
+    /* [R2-F2b] The effective values a patch produces are judged over
+     * the BASE DOCUMENT - the durable record when the card answered,
+     * the RAM copy (verified virgin) otherwise: eff_mode / eff_sta,
+     * the effective ssid (an EMPTY patch ssid means UNCHANGED, B5-2,
+     * never an erase), sta demanding ssid 1..32, a credential only in
+     * sta mode at 8..64 printable bytes, and clearing only outside
+     * sta. An unprovisioned card's stored password still forbids a
+     * non-sta effective mode.                                          */
+    eff_mode = patch->has_network ? patch->network.mode : (int)d.mode;
+    if (eff_mode != VDOG_SETTINGS_MODE_STA &&
+        eff_mode != VDOG_SETTINGS_MODE_AP &&
+        eff_mode != VDOG_SETTINGS_MODE_OFF) {
+        return set_update_refuse(s, res);
+    }
+    eff_sta = (eff_mode == VDOG_SETTINGS_MODE_STA);
     es = (patch->has_network && patch->network.ssid[0] != '\0')
              ? patch->network.ssid
-             : s->ssid; /* effective ssid                             */
+             : (d.ssid_is_null ? "" : d.ssid); /* effective ssid         */
     n = strlen(es);
     if (n > VDOG_SETTINGS_SSID_MAX || !set_printable(es) ||
         (eff_sta && n == 0u)) {
@@ -533,39 +614,9 @@ int vdog_settings_update(vdog_settings_t *s,
     if (patch->clear_password && eff_sta) {
         return set_update_refuse(s, res); /* clear only when ! sta      */
     }
-    /* CAS gate (D-13/Q9), R1-F2: the DURABLE act record is the
-     * authority - it is COMPARED, REPORTED on conflict, and is the
-     * predecessor of the new revision. RAM answers only when the
-     * backend cannot answer the read at all. The load is NOT an act:
-     * the nine-act ledger and the ZERO-write pins count only
-     * store/erase/commit, so this read cannot move them.              */
-    durable_ok = 0;
-    rc = bk_load(s, VDOG_SETTINGS_KEY_ACT, s->io_buf, &found);
-    if (rc == VDOG_OK && found != 0u) {
-        if (set_parse(s->io_buf, &d) != 0) {
-            durable_ok = 1;
-        } else {
-            /* A card that claims an act this grammar refuses is
-             * DAMAGE, judged BEFORE any act: fail CLOSED like the
-             * load door - no update proceeds over a record the
-             * instance cannot vouch for (zero ops).                   */
-            return set_verdict(s, VDOG_ERR_SETTINGS_DAMAGE);
-        }
-    }
-    base = (durable_ok != 0) ? d.rev : s->revision;
-    if (patch->expected_revision != base) {
-        s->metrics.cas_conflicts++;
-        res->revision = base; /* the CURRENT revision, T-P1/D-13        */
-        s->err_code = VDOG_ERR_SETTINGS_CONFLICT;
-        return VDOG_ERR_SETTINGS_CONFLICT;
-    }
-    if (base >= VDOG_SEG_UINT53_MAX) {
-        return set_update_refuse(s, res); /* R1-F3: exhaustion is RANGE   */
-    }                                    /* refused BEFORE any act        */
-    /* Candidate over the loaded record; unselected members travel
+    /* Candidate over the base record; unselected members travel
      * byte-for-byte (T-P5). changed_bits sets each bit ONLY on a real
      * delta (T-P5 independence).                                     */
-    set_doc_of(s, &d);
     new_rev = base + 1ull;
     d.rev = new_rev;
     if (patch->has_profile) {
@@ -852,7 +903,11 @@ static int sj_str(sj_t *j, char *out, size_t cap) {
     }
     while (j->p < j->end && *j->p != '"') {
         unsigned char c = (unsigned char)*j->p;
-        if (c < 0x20u || c > 0x7Fu) {
+        /* [R2-F6] The loader admits EXACTLY the writer's vocabulary:
+         * set_printable (patch side) and set_render_doc's escape rule
+         * both stop at 0x7E, so DEL (0x7F) and every byte above it are
+         * DAMAGE here too - one grammar, one bar. */
+        if (c < 0x20u || c > 0x7Eu) {
             /* R1-F6: the EXACT domain set_printable/update enforce —
              * bytes above 0x7E are outside the approved printable
              * ASCII range and make the record DAMAGE, never load.    */

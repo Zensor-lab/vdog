@@ -216,10 +216,23 @@ int vdog_clock_render_utc(uint64_t epoch_ms,
 
 /* ---- §4.3 the single arithmetic heart (pure, H3) ------------------------ */
 
+/* Signed boot delta (now_us - base_us) as an unsigned magnitude plus a
+ * direction, saturating the magnitude at INT64_MAX in BOTH directions so
+ * no pair of monotonic clocks can make the difference wrap [R2-F9].
+ * Returns 1 when now_us >= base_us (forward) and 0 when it ran back. */
+static int clk_delta_us(uint64_t now_us, uint64_t base_us, uint64_t *mag_us)
+{
+    uint64_t mag = (now_us >= base_us) ? (now_us - base_us)
+                                       : (base_us - now_us);
+    *mag_us = (mag > (uint64_t)INT64_MAX) ? (uint64_t)INT64_MAX : mag;
+    return (now_us >= base_us) ? 1 : 0;
+}
+
 static int clk_project(const vdog_clock_t *c, uint64_t at_boot_us,
                        uint64_t *out_utc_ms, uint64_t *out_unc_ms)
 {
     int64_t d_us;
+    uint64_t mag;
     int64_t shift_ms;
     uint64_t aus;
     uint64_t q;
@@ -228,21 +241,18 @@ static int clk_project(const vdog_clock_t *c, uint64_t at_boot_us,
     uint64_t unc;
     int64_t utc;
 
-    /* R1-F9: DIRECTION decided unsigned-first. Casting the wrapped
-     * uint64 difference to int64_t directly could flip sign for a
-     * magnitude over INT64_MAX (elapsed UINT64_MAX read as -1), which
-     * then projected BACKWARD one millisecond instead of saturating.
-     * The magnitude saturates at INT64_MAX (~292 years - no real boot
-     * pair spans it), so the calendar-wall check below answers the
-     * absurd elapsed with -158 and ZERO mutation (T-D6), never a
-     * wrapped value. */
-    if (at_boot_us >= c->anchor_boot_us) {
-        uint64_t mag = at_boot_us - c->anchor_boot_us;
-        d_us = (mag > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)mag;
+    /* R1-F9 (shared face [R2-F9]): DIRECTION decided unsigned-first in
+     * clk_delta_us. Casting the wrapped uint64 difference to int64_t
+     * directly could flip sign for a magnitude over INT64_MAX (elapsed
+     * UINT64_MAX read as -1), which then projected BACKWARD one
+     * millisecond instead of saturating.  The magnitude saturates at
+     * INT64_MAX (~292 years - no real boot pair spans it), so the
+     * calendar-wall check below answers the absurd elapsed with -158
+     * and ZERO mutation (T-D6), never a wrapped value. */
+    if (clk_delta_us(at_boot_us, c->anchor_boot_us, &mag)) {
+        d_us = (int64_t)mag;
     } else {
-        uint64_t mag = c->anchor_boot_us - at_boot_us;
-        d_us = (mag > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)mag;
-        d_us = -d_us; /* symmetric (T-I3): the same bar both directions   */
+        d_us = -(int64_t)mag; /* symmetric (T-I3): the bar runs both ways  */
     }
     shift_ms = clk_floor_div(d_us, 1000); /* floor toward -infinity (§4.2) */
     utc = (int64_t)c->anchor_utc_ms + shift_ms;
@@ -510,6 +520,7 @@ int vdog_clock_cutover_ask(const vdog_clock_t *c,
     uint64_t dist;
     uint64_t sum_bands;
     uint64_t parse_ms;
+    uint64_t amag;
     int64_t d_us;
     int rc;
 
@@ -554,7 +565,15 @@ int vdog_clock_cutover_ask(const vdog_clock_t *c,
     if (rc != VDOG_OK) {
         return rc;
     }
-    d_us = (int64_t)(now - active_start_boot_us); /* two's-complement diff */
+    /* [R2-F9] The active projection takes the SAME unsigned-first,
+     * INT64_MAX-saturating rule as clk_project: a wrapped boot pair
+     * (now far below active_start_boot_us) must never masquerade as a
+     * forward elapsed and land a legal verdict inside the walls. */
+    if (clk_delta_us(now, active_start_boot_us, &amag)) {
+        d_us = (int64_t)amag;
+    } else {
+        d_us = -(int64_t)amag;
+    }
     {
         int64_t ap = (int64_t)parse_ms + clk_floor_div(d_us, 1000);
         if (ap < (int64_t)VDOG_CLOCK_EPOCH_MS_MIN ||

@@ -24,6 +24,8 @@ static long s_commit_seen;    /* commits since the knob was armed      */
 static int s_full_on;
 static long s_acts;           /* accepted store+erase acts so far     */
 static long s_crash_n = -1;   /* freeze AFTER this many acts, -1 = off */
+static long s_acts9;          /* accepted NINE-ACT acts (incl commits) */
+static long s_crash9_n = -1;  /* freeze AFTER this many, -1 = off [R2] */
 static long s_ops[4][4];      /* op x key census; key 3 = all keys     */
 
 static int key_idx(const char *key) {
@@ -89,6 +91,9 @@ static int sb_store(void *ctx, const char *ns, const char *key,
         return VDOG_ERR_INVALID_ARG;
     }
     bill(1, idx);
+    if (s_crash9_n >= 0 && s_acts9 >= s_crash9_n) {
+        return VDOG_ERR_SETTINGS_BACKEND; /* [R2-F11a] nine-act freeze  */
+    }
     if (s_crash_n >= 0 && s_acts >= s_crash_n) {
         return VDOG_ERR_SETTINGS_BACKEND;
     }
@@ -106,6 +111,7 @@ static int sb_store(void *ctx, const char *ns, const char *key,
     strcpy(s_buf[idx], text); /* durable AT THE CALL (V2-B2) */
     s_present[idx] = 1u;
     s_acts++;
+    s_acts9++;
     return VDOG_OK;
 }
 
@@ -121,6 +127,9 @@ static int sb_erase(void *ctx, const char *ns, const char *key) {
         return VDOG_ERR_INVALID_ARG;
     }
     bill(2, idx);
+    if (s_crash9_n >= 0 && s_acts9 >= s_crash9_n) {
+        return VDOG_ERR_SETTINGS_BACKEND; /* [R2-F11a] nine-act freeze  */
+    }
     if (s_crash_n >= 0 && s_acts >= s_crash_n) {
         return VDOG_ERR_SETTINGS_BACKEND;
     }
@@ -132,6 +141,7 @@ static int sb_erase(void *ctx, const char *ns, const char *key) {
     s_buf[idx][0] = '\0'; /* idempotent: absent erases OK */
     s_present[idx] = 0u;
     s_acts++;
+    s_acts9++;
     return VDOG_OK;
 }
 
@@ -139,6 +149,9 @@ static int sb_commit(void *ctx, const char *ns) {
     (void)ctx;
     (void)ns;
     bill(3, 3);
+    if (s_crash9_n >= 0 && s_acts9 >= s_crash9_n) {
+        return VDOG_ERR_SETTINGS_BACKEND; /* [R2-F11a] nine-act freeze  */
+    }
     s_commit_seen++;
     if (s_commit_at > 0 && s_commit_seen == s_commit_at) {
         s_commit_at = 0; /* the Nth commit refuses ONCE (S-family)     */
@@ -149,6 +162,7 @@ static int sb_commit(void *ctx, const char *ns) {
         s_commit_rc = 0;
         return rc;
     }
+    s_acts9++; /* a commit is an ACT of the nine-act protocol [R2-F11a] */
     return VDOG_OK; /* the pinned no-op witness */
 }
 
@@ -165,6 +179,8 @@ void fake_sb_init(vdog_settings_backend_t *bk) {
     s_full_on = 0;
     s_acts = 0;
     s_crash_n = -1;
+    s_acts9 = 0;
+    s_crash9_n = -1;
     if (bk != NULL) {
         bk->load = sb_load;
         bk->store = sb_store;
@@ -200,6 +216,17 @@ void fake_sb_commit_fail_at(long n) {
 }
 void fake_sb_full(int on) { s_full_on = on; }
 void fake_sb_crash_after(long n) { s_crash_n = n; }
+
+/* [R2-F11a] Freeze the keyring exactly as it stood after N accepted
+ * NINE-ACT acts - store, erase AND commit, counted in protocol order
+ * 1..9 (later acts refuse VDOG_ERR_SETTINGS_BACKEND and mutate
+ * nothing): "crash immediately after THIS act" for EVERY one of the
+ * nine points, refused acts uncounted. n < 0 clears; n = 0 refuses
+ * from the very first act. */
+void fake_sb_crash_after9(long n) {
+    s_crash9_n = n;
+    s_acts9 = 0;
+}
 
 int fake_sb_poison(int idx, const char *text) {
     if (idx < 0 || idx >= (int)FAKE_SB_KEYS || text == NULL ||

@@ -232,8 +232,9 @@ void test_clk_b1_null_arguments_refuse_and_write_nothing(void)
     int jm = 0xEE;
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
-    was = c; /* R1: the REAL pre-call image of the instance every       */
-             /* non-NULL face below is handed.                          */
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image: struct         */
+                                   /* assignment leaves padding           */
+                                   /* unspecified, memcmp must see BYTES  */
     clk_floor_at(5000000ull);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_clock_init(NULL, 50u,
                                                                  1000ull));
@@ -323,7 +324,7 @@ void test_clk_b2_init_domain_refusals_leave_the_instance_unmoved(void)
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
     clk_anchor_at(&c, CLK_T0, 1000ull, VDOG_SEG_CLOCK_PHONE, 5000000ull);
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_clock_init(&c, VDOG_CLOCK_DRIFT_PPM_MAX + 1u,
                                           CLK_UNC_SMALL));
@@ -363,7 +364,7 @@ void test_clk_b4_argument_refusals_move_no_counters(void)
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
     clk_floor_at(5000000ull);
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_clock_accept(&c, CLK_T0, 1000ull,
                                             VDOG_SEG_CLOCK_UNKNOWN, clk_now,
@@ -415,7 +416,7 @@ void test_clk_c2_a_regressed_sample_clamps_and_moves_one_counter(void)
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_advance_floor(&c, 9000ull));
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     clamps = c.monotonic_clamps;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_CLOCK_JUMP,
                           vdog_clock_advance_floor(&c, 8999ull));
@@ -596,7 +597,7 @@ void test_clk_d3_non_canonical_text_refuses_minus_158(void)
         ap = -1;
         ch = -1;
         jm = -1;
-        was = c;
+        memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_CLOCK_FMT,
                                       vdog_clock_accept(&c, bad[i], 1000ull,
                                                         VDOG_SEG_CLOCK_PHONE,
@@ -628,7 +629,7 @@ void test_clk_d4_the_argument_gate_fires_before_any_sample(void)
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
     clk_floor_at(5000000ull);
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     ap = -1;
     ch = -1;
     jm = -1;
@@ -947,6 +948,54 @@ void test_clk_d9_counters_are_attributable(void)
     TEST_ASSERT_EQUAL_INT(0, jm);
     TEST_ASSERT_EQUAL_UINT64(3ull, c.accepted_count);
     TEST_ASSERT_EQUAL_UINT(VDOG_SEG_CLOCK_SNTP, (unsigned)c.src);
+}
+
+/* T-D9b [R2-F11] The mirror source order of D9's same-epoch flip (D9
+ * proved PHONE-first-then-SNTP): the identical 24 characters go in
+ * SNTP first, then PHONE. BOTH orders: the flip is an ACT (ap = 1,
+ * never the NO-OP face) and the LAST accept owns the source.         */
+void test_clk_d9b_the_same_epoch_sntp_then_phone_order_owns_the_source(void)
+{
+    vdog_clock_t c;
+    int ap;
+    int ch;
+    int jm;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
+    ap = ch = jm = -1;
+    clk_floor_at(5000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(&c, CLK_T5, 60000ull,
+                                                     VDOG_SEG_CLOCK_SNTP,
+                                                     clk_now, NULL, &ap,
+                                                     &ch, &jm));
+    TEST_ASSERT_EQUAL_INT(1, ap);
+    TEST_ASSERT_EQUAL_UINT(VDOG_SEG_CLOCK_SNTP, (unsigned)c.src);
+    TEST_ASSERT_EQUAL_UINT64(1ull, c.accepted_count);
+    /* same epoch, same projection, the OTHER source: an ACT — step 3
+     * needs the SAME src as well as the same projection.              */
+    ap = ch = jm = -1;
+    clk_floor_at(12000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(&c, CLK_T5, 60000ull,
+                                                     VDOG_SEG_CLOCK_PHONE,
+                                                     clk_now, NULL, &ap,
+                                                     &ch, &jm));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, ap, "another src is never a NO-OP");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_SEG_CLOCK_PHONE, (unsigned)c.src,
+                                   "the last accept owns the source");
+    TEST_ASSERT_EQUAL_UINT64(2ull, c.accepted_count);
+    /* and the same text from the SAME source now IS the NO-OP face:
+     * zero mutation, counters included (H4-2).                        */
+    ap = ch = jm = -1;
+    clk_floor_at(12000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(&c, CLK_T5, 60000ull,
+                                                     VDOG_SEG_CLOCK_PHONE,
+                                                     clk_now, NULL, &ap,
+                                                     &ch, &jm));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ap, "same src + same projection");
+    TEST_ASSERT_EQUAL_INT(0, ch);
+    TEST_ASSERT_EQUAL_INT(0, jm);
+    TEST_ASSERT_EQUAL_UINT(VDOG_SEG_CLOCK_PHONE, (unsigned)c.src);
+    TEST_ASSERT_EQUAL_UINT64(2ull, c.accepted_count);
 }
 
 /* T-D10 (D) init is idempotent: re-initing a running instance is a
@@ -1425,7 +1474,7 @@ void test_clk_g2_fifty_hook_calls_leave_the_clock_byte_identical(void)
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
     clk_anchor_at(&c, CLK_T0, 1000ull, VDOG_SEG_CLOCK_PHONE, 5000000ull);
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     for (i = 0u; i < 50u; ++i) {
         memset(&out, CLK_SENT, sizeof(out));
         TEST_ASSERT_EQUAL_INT(VDOG_OK,
@@ -1734,7 +1783,7 @@ void test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing(void)
     active.has_utc = 1u;
     active.uncertainty_ms = 1001ull;
     active.has_uncertainty = 1u;
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
 
     s_now_refuse = 1;
     reason = 0xA5A5A5A5u;
@@ -1801,7 +1850,7 @@ void test_clk_h6_the_ask_is_read_only_and_the_verdict_travels(void)
     seg_mkframe(frame, 401u, 4u);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(&w, frame, 401u,
                                                        7100000ull, &cut));
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     reason = 0u;
     clk_floor_at(9000000ull);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_cutover_ask(&c, &active,
@@ -1834,6 +1883,76 @@ void test_clk_h6_the_ask_is_read_only_and_the_verdict_travels(void)
     TEST_ASSERT_EQUAL_UINT64(1ull, c.accepted_count); /* accept answered
                                                        * nothing new      */
     TEST_ASSERT_EQUAL_UINT64(CLK_T0_MS, c.anchor_utc_ms);
+}
+
+/* T-H7 (D) [R2-F9] a wrapped boot pair is REFUSED, not judged: the
+ * active's boot stamp sits at UINT64_MAX while `now` is early, so the
+ * raw two's-complement difference WRAPS to a small positive elapsed and
+ * the parent answers a legal JUMP inside the walls. The shared
+ * unsigned-first, INT64_MAX-saturating delta turns that pair into the
+ * honest enormous BACKWARD distance, which dies at the low calendar
+ * wall with -158 — reason untouched, instance unmoved. */
+void test_clk_h7_a_wrapped_boot_pair_refuses_instead_of_judging(void)
+{
+    vdog_clock_t c;
+    vdog_clock_t was;
+    vdog_seg_clock_t active;
+    uint32_t reason;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
+    clk_anchor_at(&c, CLK_T0, 1000ull, VDOG_SEG_CLOCK_PHONE, 5000000ull);
+    memset(&active, 0, sizeof(active));
+    active.source = VDOG_SEG_CLOCK_PHONE;
+    strcpy(active.start_utc, CLK_T1);
+    active.has_utc = 1u;
+    active.uncertainty_ms = 3ull;
+    active.has_uncertainty = 1u;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
+
+    /* (a) the wrapped pair: UINT64_MAX start beside an early `now`.
+     * The parent WRAPS (rc OK, JUMP); the shared rule saturates the
+     * magnitude, keeps the honest backward direction, and the
+     * projection passes the LOW calendar wall check -> -158.         */
+    reason = 0xA5A5A5A5u;
+    clk_floor_at(9000000ull);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_CLOCK_FMT,
+                                  vdog_clock_cutover_ask(&c, &active,
+                                                         UINT64_MAX, clk_now,
+                                                         NULL, &reason),
+                                  "a wrapped boot pair is not a verdict");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0xA5A5A5A5u, reason,
+                                   "a refusal writes no reason (T-H5 face)");
+    clk_same(&was, &c, "the refusal asks nothing to be stored");
+
+    /* (b) the same ask with a LARGE BUT LEGAL delta (start at boot 0,
+     * below the saturation bar) keeps answering the verdict the raw
+     * difference answered on the parent: the rule is saturation, NOT
+     * a new refusal door. GREEN-at-parent lock.                       */
+    reason = 0u;
+    clk_floor_at(9000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_cutover_ask(&c, &active, 0ull,
+                                                          clk_now, NULL,
+                                                          &reason));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint32_t)VDOG_CLOCK_CUTOVER_JUMP, reason,
+                                   "a legal large distance still JUMPs");
+    clk_same(&was, &c, "and even the verdict is READ-ONLY");
+
+    /* (c) the FORWARD full-width pair: `now` itself at UINT64_MAX
+     * beside a legal active start. The shared saturating rule kills
+     * the ask's OWN projection at the high calendar wall with -158
+     * before any verdict (GREEN-at-parent: Round-1's clk_project
+     * saturation already answers here — a lock for the shared
+     * helper, [R2-F9]).                                               */
+    reason = 0xA5A5A5A5u;
+    clk_floor_at(UINT64_MAX);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_CLOCK_FMT,
+                                  vdog_clock_cutover_ask(&c, &active,
+                                                         6000000ull, clk_now,
+                                                         NULL, &reason),
+                                  "a full-width forward delta dies at the wall");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0xA5A5A5A5u, reason,
+                                   "the wall refusal writes no reason");
+    clk_same(&was, &c, "and stores nothing");
 }
 
 /* ---- I: UTC progression through the calendar (V2-B3/B8) --------------- */
@@ -2025,7 +2144,7 @@ void test_clk_i5_the_calendar_walls_are_the_exact_millisecond(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_render_utc(CLK_WALL_MS, buf));
     TEST_ASSERT_EQUAL_STRING(CLK_WALL_MAX, buf);
 
-    was = c;
+    memcpy(&was, &c, sizeof(was)); /* [R2-F12] byte image */
     ap = ch = jm = -1;
     clk_floor_at(5000000ull);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_CLOCK_FMT,
