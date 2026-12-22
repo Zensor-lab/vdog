@@ -51,6 +51,10 @@
 # HERE for exactly the same reasons — no boot hook or route references it
 # yet, so the release image extracts zero of its bytes, and a NEW component
 # would perturb the baseline link order.
+# Package 1.9 (plan §3.2): the wall-clock authority (core/vdog_clock.c)
+# registers HERE for exactly the same reasons — no route or boot hook
+# references it yet, so the release image extracts zero of its bytes, and
+# a NEW component would perturb the baseline link order.
 idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd_led.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_segment.c"
@@ -60,6 +64,7 @@ idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_salvage.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_pruner.c"
             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_prune_old.c"
+                            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_clock.c"
                             "vdog_sd_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
                        REQUIRES vdog_core vdog_board fatfs sdmmc

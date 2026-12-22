@@ -17,6 +17,7 @@
 #include "vdog_board.h"
 #include "vdog_capture.h"
 #include "vdog_catalog.h"
+#include "vdog_clock.h"
 #include "vdog_finalizer.h"
 #include "vdog_hash.h"
 #include "vdog_mem.h"
@@ -467,6 +468,15 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_PRUNER_BUSY, /* [R4-F1] the writer's door          */
         VDOG_ERR_PRUNER_CAPACITY, /* [R6-#2] the third instance    */
     };
+    /* [S1.9] the clock block claims its OWN reserved range -158..-159
+     * (docs/plans/1.9-assignment.md §8.2): EXACTLY two codes, UNKNOWN is
+     * NOT one of them (it is the successful absent-pair answer), and a
+     * domain violation is VDOG_ERR_INVALID_ARG. It must stay pairwise
+     * distinct from every code that landed before it.                    */
+    static const int clk[] = {
+        VDOG_ERR_CLOCK_FMT, /* -158 UTC not canonical / not derivable    */
+        VDOG_ERR_CLOCK_JUMP, /* -159 the monotonic floor was violated     */
+    };
     static const int owed = VDOG_ERR_SALVAGE_DEFER_FULL; /* -130, listed    */
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
@@ -474,6 +484,7 @@ void test_p_error_code_pairwise_distinct(void)
     const size_t nc = sizeof(cat) / sizeof(cat[0]);
     const size_t nv = sizeof(salv) / sizeof(salv[0]);
     const size_t npr = sizeof(pru) / sizeof(pru[0]);
+    const size_t nk = sizeof(clk) / sizeof(clk[0]);
     size_t i, j, k;
 
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
@@ -481,6 +492,7 @@ void test_p_error_code_pairwise_distinct(void)
     TEST_ASSERT_EQUAL_UINT(5u, (unsigned)nc);
     TEST_ASSERT_EQUAL_UINT(10u, (unsigned)nv); /* the ten codes in use       */
     TEST_ASSERT_EQUAL_UINT(18u, (unsigned)npr); /* -140..-157, all eighteen  */
+    TEST_ASSERT_EQUAL_UINT(2u, (unsigned)nk); /* -158/-159, and ONLY those  */
     for (i = 0u; i < ns; ++i) {
         TEST_ASSERT_TRUE(seg[i] <= -84);
         TEST_ASSERT_TRUE(seg[i] >= -97);
@@ -560,6 +572,36 @@ void test_p_error_code_pairwise_distinct(void)
             TEST_ASSERT_NOT_EQUAL(pru[i], pre[j]);
         }
     }
+    /* [S1.9] the clock block: exactly the two codes of §8.2, inside its
+     * own one-code-wide range on each side, and distinct from EVERY
+     * code that landed before it (the whole prior set is re-proven, the
+     * rule vdog_pruner.h:46-49 itself records).                          */
+    for (i = 0u; i < nk; ++i) {
+        TEST_ASSERT_TRUE(clk[i] <= -158);
+        TEST_ASSERT_TRUE(clk[i] >= -159);
+        for (j = i + 1u; j < nk; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], clk[j]);
+        }
+        TEST_ASSERT_NOT_EQUAL(owed, clk[i]); /* -130 stays unclaimed here   */
+        for (j = 0u; j < npr; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], pru[j]);
+        }
+        for (j = 0u; j < nv; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], salv[j]);
+        }
+        for (j = 0u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], cat[j]);
+        }
+        for (j = 0u; j < nf; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], fin[j]);
+        }
+        for (j = 0u; j < ns; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], seg[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(clk[i], pre[j]);
+        }
+    }
     /* the reserved gap -131..-139 stays unclaimed: a later stage must ask
      * for it, not quietly take it                                           */
     for (i = 0u; i < npr; ++i) {
@@ -630,6 +672,12 @@ void test_p_error_code_pairwise_distinct(void)
     }
     /* and the 1.6 headers are visible to THIS TU (the block is public API) */
     TEST_ASSERT_TRUE(VDOG_ERR_CAT_FULL < -99);
+    /* the frozen spellings of the [S1.9] clock block (§8.2): the operator
+     * runbook and the later status route map these two numbers, so a
+     * renumber is a contract break. The range guards above already prove
+     * the block claims NOTHING else in -131..-157.                        */
+    TEST_ASSERT_EQUAL_INT(-158, VDOG_ERR_CLOCK_FMT);
+    TEST_ASSERT_EQUAL_INT(-159, VDOG_ERR_CLOCK_JUMP);
 }
 
 void test_segment_cpp_smoke(void)

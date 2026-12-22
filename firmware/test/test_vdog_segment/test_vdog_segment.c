@@ -1213,6 +1213,119 @@ void test_pru_cpp_smoke(void);
 #define SEG_HOST_PRUNER_TAIL(X)
 #endif /* ESP_PLATFORM */
 
+/* ---- Stage 1.9 WP-1 clock battery (test_vdog_clock.c) -------------------
+ * Every case lives under #ifndef ESP_PLATFORM in its own file (§3.2 M2),
+ * so the embedded object of that TU is empty: registering the names there
+ * would name forty-eight symbols that do not exist in the binary the 13-
+ * suite qualification links. They are HOST registrations only, exactly in
+ * the shape SEG_HOST_PRUNER_TEST_LIST already sets. The C++ smoke case is
+ * host-registered too: its TU still COMPILES (and contributes zero .bss)
+ * on the embedded side, which is what §3.2 asks of a compile smoke.
+ */
+#ifdef ESP_PLATFORM
+#define SEG_HOST_CLOCK_TEST_LIST(X)
+#else
+void test_clk_a1_init_zeroes_the_instance_except_its_stamp(void);
+void test_clk_a2_init_twice_leaves_the_second_inits_policy(void);
+void test_clk_a3_the_instance_fits_the_frozen_budget(void);
+void test_clk_a4_two_instances_never_alias(void);
+void test_clk_b1_null_arguments_refuse_and_write_nothing(void);
+void test_clk_b2_init_domain_refusals_leave_the_instance_unmoved(void);
+void test_clk_b3_zero_drift_selects_the_fifty_ppm_default(void);
+void test_clk_b4_argument_refusals_move_no_counters(void);
+void test_clk_c1_a_forward_sample_advances_the_floor(void);
+void test_clk_c2_a_regressed_sample_clamps_and_moves_one_counter(void);
+void test_clk_c3_a_refused_read_is_a_failure_never_a_clamp(void);
+void test_clk_c4_a_thousand_clamps_never_lock_the_clock_out(void);
+void test_clk_d1_the_first_accept_anchors_exactly(void);
+void test_clk_d2_the_last_accept_wins(void);
+void test_clk_d3_non_canonical_text_refuses_minus_158(void);
+void test_clk_d4_the_argument_gate_fires_before_any_sample(void);
+void test_clk_d5_init_admits_exactly_its_closed_bounds(void);
+void test_clk_d6_the_worst_admitted_drift_is_linear(void);
+void test_clk_d7_a_backward_accept_widens_and_never_rewrites(void);
+void test_clk_d8_the_band_never_narrows_and_three_verdicts_are_made(void);
+void test_clk_d9_counters_are_attributable(void);
+void test_clk_d10_reinitialising_a_running_instance_is_a_clean_boot(void);
+void test_clk_e1_orders_never_reissue_across_reboots_while_unknown(void);
+void test_clk_e2_orders_survive_clock_jumps_and_a_reboot(void);
+void test_clk_f1_at_the_anchor_the_projection_is_the_instant(void);
+void test_clk_f2_unknown_is_answered_and_the_value_outs_stay(void);
+void test_clk_f3_drift_grows_the_band_and_never_shifts_utc(void);
+void test_clk_f4_the_band_grows_but_stops_at_the_cap(void);
+void test_clk_f5_a_projection_past_the_calendar_walls_refuses(void);
+void test_clk_f6_render_parse_round_trip_on_eight_vectors(void);
+void test_clk_f7_the_renderer_refuses_overflow_and_writes_nothing(void);
+void test_clk_f8_the_clock_family_is_exactly_two_codes(void);
+void test_clk_g1_the_writer_publishes_what_the_hook_answered(void);
+void test_clk_g2_fifty_hook_calls_leave_the_clock_byte_identical(void);
+void test_clk_g3_the_hook_is_pure_and_never_samples_the_clock(void);
+void test_clk_g4_a_writer_without_a_hook_never_reuses_a_stale_pair(void);
+void test_clk_h1_overlapping_bands_are_no_cutover(void);
+void test_clk_h2_the_source_gate_is_answered_first(void);
+void test_clk_h3_the_band_boundary_is_exact_to_the_millisecond(void);
+void test_clk_h4_a_grown_band_is_unc_and_a_pre_anchor_start_is_signed(void);
+void test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing(void);
+void test_clk_h6_the_ask_is_read_only_and_the_verdict_travels(void);
+void test_clk_i1_an_unanchored_boot_records_clip_after_clip(void);
+void test_clk_i2_progression_crosses_the_leap_day_and_the_year_wall(void);
+void test_clk_i3_a_pre_anchor_projection_is_signed_and_symmetric(void);
+void test_clk_i4_the_sub_millisecond_floor_is_pinned_both_ways(void);
+void test_clk_i5_the_calendar_walls_are_the_exact_millisecond(void);
+void test_clk_cpp_smoke_links_the_clock_surface_for_c(void);
+#define SEG_HOST_CLOCK_TEST_LIST(X) \
+    X(test_clk_a1_init_zeroes_the_instance_except_its_stamp) \
+    X(test_clk_a2_init_twice_leaves_the_second_inits_policy) \
+    X(test_clk_a3_the_instance_fits_the_frozen_budget) \
+    X(test_clk_a4_two_instances_never_alias) \
+    X(test_clk_b1_null_arguments_refuse_and_write_nothing) \
+    X(test_clk_b2_init_domain_refusals_leave_the_instance_unmoved) \
+    X(test_clk_b3_zero_drift_selects_the_fifty_ppm_default) \
+    X(test_clk_b4_argument_refusals_move_no_counters) \
+    X(test_clk_c1_a_forward_sample_advances_the_floor) \
+    X(test_clk_c2_a_regressed_sample_clamps_and_moves_one_counter) \
+    X(test_clk_c3_a_refused_read_is_a_failure_never_a_clamp) \
+    X(test_clk_c4_a_thousand_clamps_never_lock_the_clock_out) \
+    X(test_clk_d1_the_first_accept_anchors_exactly) \
+    X(test_clk_d2_the_last_accept_wins) \
+    X(test_clk_d3_non_canonical_text_refuses_minus_158) \
+    X(test_clk_d4_the_argument_gate_fires_before_any_sample) \
+    X(test_clk_d5_init_admits_exactly_its_closed_bounds) \
+    X(test_clk_d6_the_worst_admitted_drift_is_linear) \
+    X(test_clk_d7_a_backward_accept_widens_and_never_rewrites) \
+    X(test_clk_d8_the_band_never_narrows_and_three_verdicts_are_made) \
+    X(test_clk_d9_counters_are_attributable) \
+    X(test_clk_d10_reinitialising_a_running_instance_is_a_clean_boot) \
+    X(test_clk_e1_orders_never_reissue_across_reboots_while_unknown) \
+    X(test_clk_e2_orders_survive_clock_jumps_and_a_reboot) \
+    X(test_clk_f1_at_the_anchor_the_projection_is_the_instant) \
+    X(test_clk_f2_unknown_is_answered_and_the_value_outs_stay) \
+    X(test_clk_f3_drift_grows_the_band_and_never_shifts_utc) \
+    X(test_clk_f4_the_band_grows_but_stops_at_the_cap) \
+    X(test_clk_f5_a_projection_past_the_calendar_walls_refuses) \
+    X(test_clk_f6_render_parse_round_trip_on_eight_vectors) \
+    X(test_clk_f7_the_renderer_refuses_overflow_and_writes_nothing) \
+    X(test_clk_f8_the_clock_family_is_exactly_two_codes) \
+    X(test_clk_g1_the_writer_publishes_what_the_hook_answered) \
+    X(test_clk_g2_fifty_hook_calls_leave_the_clock_byte_identical) \
+    X(test_clk_g3_the_hook_is_pure_and_never_samples_the_clock) \
+    X(test_clk_g4_a_writer_without_a_hook_never_reuses_a_stale_pair) \
+    X(test_clk_h1_overlapping_bands_are_no_cutover) \
+    X(test_clk_h2_the_source_gate_is_answered_first) \
+    X(test_clk_h3_the_band_boundary_is_exact_to_the_millisecond) \
+    X(test_clk_h4_a_grown_band_is_unc_and_a_pre_anchor_start_is_signed) \
+    X(test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing) \
+    X(test_clk_h6_the_ask_is_read_only_and_the_verdict_travels) \
+    X(test_clk_i1_an_unanchored_boot_records_clip_after_clip) \
+    X(test_clk_i2_progression_crosses_the_leap_day_and_the_year_wall) \
+    X(test_clk_i3_a_pre_anchor_projection_is_signed_and_symmetric) \
+    X(test_clk_i4_the_sub_millisecond_floor_is_pinned_both_ways) \
+    X(test_clk_i5_the_calendar_walls_are_the_exact_millisecond) \
+    X(test_clk_cpp_smoke_links_the_clock_surface_for_c) \
+    SEG_HOST_CLOCK_TAIL(X)
+#define SEG_HOST_CLOCK_TAIL(X)
+#endif /* ESP_PLATFORM */
+
 #define SEG_TEST_LIST(X)                                                      \
     X(test_seg_begin_writes_zero_bytes)                                       \
     X(test_seg_happy_close_contract)                                          \
@@ -1549,6 +1662,7 @@ void test_pru_cpp_smoke(void);
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke) \
     SEG_HOST_PRUNER_TEST_LIST(X) \
+    SEG_HOST_CLOCK_TEST_LIST(X) \
     X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
     X(test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it) \
     X(test_sal_an_orphaned_listing_tells_the_session_that_parked_it) \
