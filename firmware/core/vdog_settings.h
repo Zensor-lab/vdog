@@ -14,6 +14,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Build-time pin primitive (Q10). GCC's C++ front end has no
+ * _Static_assert KEYWORD (Apple clang's does — the hosted g++ caught
+ * what every local build hid), so C++ TUs get the keyword-shaped
+ * static_assert and C11 keeps _Static_assert verbatim. */
+#if defined(__cplusplus)
+#define VDOG_SETTINGS_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define VDOG_SETTINGS_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -126,8 +136,8 @@ typedef struct {
     uint64_t secret_reads;       /* password() + render() successes     */
 } vdog_settings_metrics_t;
 
-_Static_assert(sizeof(vdog_settings_metrics_t) == 80u,
-               "settings metrics are ten uint64_t = 80 B (Q10)");
+VDOG_SETTINGS_STATIC_ASSERT(sizeof(vdog_settings_metrics_t) == 80u,
+                            "settings metrics are ten uint64_t = 80 B (Q10)");
 
 /* The caller-owned instance (§5.1/B4): it owns its ONLY scratch, the
  * 1025-byte io_buf. No function ever puts a char[1025] on the stack. */
