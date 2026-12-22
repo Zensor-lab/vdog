@@ -1949,7 +1949,7 @@ void test_clk_h7_a_wrapped_boot_pair_refuses_instead_of_judging(void)
                                   vdog_clock_cutover_ask(&c, &active,
                                                          6000000ull, clk_now,
                                                          NULL, &reason),
-                                  "a full-width forward delta dies at the wall");
+                                  "the forward full-width pair is refused");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0xA5A5A5A5u, reason,
                                    "the wall refusal writes no reason");
     clk_same(&was, &c, "and stores nothing");
