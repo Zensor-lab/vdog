@@ -905,6 +905,43 @@ void test_set_l8_unselected_hostile_buffers_are_never_read(void) {
 
 /* ---- family M: the ten-counter ledger (Q10) ---------------------------- */
 
+/* [R3-M1] load-door fixture for the PASSWORD field: copy the sealed
+ * record, strip its own seal, replace EXACTLY ONE byte at a fixed
+ * slot inside the "abcdefgh" value, then reseal the INTACT document.
+ * Every closing brace and required member (preview_enabled,
+ * identity_ref, ...) survives byte-identical, so DAMAGE can never
+ * arrive through a lost brace or a dropped member - only through
+ * sj_str's printable-ASCII gate. A printable control through the
+ * same slot answers for the whole shape.                              */
+static void judge_password_byte(const char *sealed, unsigned char byte,
+                                int expect, int want_loaded,
+                                const char *why) {
+    vdog_settings_t s;
+    char work[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char txt[VDOG_SETTINGS_TEXT_MAX + 1u];
+    char *cut;
+    char *at;
+    strcpy(work, sealed);
+    cut = strstr(work, ",\"crc32\":");
+    TEST_ASSERT_NOT_NULL_MESSAGE(cut, why);
+    *cut = '\0'; /* seal_txt recomputes it below                       */
+    at = strstr(work, "\"password\":\"abcdefgh\"");
+    TEST_ASSERT_NOT_NULL_MESSAGE(at, why);
+    at += 12u; /* first value byte, past the "password": member        */
+    TEST_ASSERT_EQUAL_CHAR_MESSAGE('e', at[4], why); /* ONE fixed slot  */
+    at[4] = (char)byte;
+    seal_txt(work, txt);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, fake_sb_poison(0, txt), why);
+    fake_sb_ops_reset();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(expect, boot(&s), why);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(want_loaded, s.loaded, why);
+    if (expect == VDOG_OK) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, s.has_password, why);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, write_acts_zero(),
+                                  "the load door pays ZERO writes");
+}
+
 static uint64_t sum10(const vdog_settings_metrics_t *m) {
     const uint64_t *v = (const uint64_t *)(const void *)m;
     uint64_t t = 0;
@@ -925,12 +962,8 @@ void test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit(void) {
     vdog_settings_patch_t p;
     vdog_settings_update_result_t r;
     char act[VDOG_SETTINGS_TEXT_MAX + 1u];
-    char act0[VDOG_SETTINGS_TEXT_MAX + 1u];
     char stg[VDOG_SETTINGS_TEXT_MAX + 1u];
     char ck[VDOG_SETTINGS_TEXT_MAX + 1u];
-    char txt[VDOG_SETTINGS_TEXT_MAX + 1u];
-    char *cut;
-    char *at;
     uint8_t fa, fb, fc;
 
     fake_sb_init(&g_bk);
@@ -980,31 +1013,18 @@ void test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit(void) {
                  VDOG_ERR_SETTINGS_DAMAGE, "DEL in an ssid [R2-F6]");
     judge_tamper("\"ssid\":null", "\"ssid\":\"a\x80" "b\"",
                  VDOG_ERR_SETTINGS_DAMAGE, "0x80 in an ssid [R2-F6]");
-    /* load door: DEL inside the PASSWORD - splice the real record     */
-    strcpy(act0, act); /* keep the sealed pristine for the second leg  */
-    cut = strstr(act, ",\"crc32\":");
-    TEST_ASSERT_NOT_NULL(cut);
-    *cut = '\0';
-    at = strstr(act, "\"password\":\"abcdefgh\"");
-    TEST_ASSERT_NOT_NULL(at);
-    strcpy(at, "\"password\":\"abcd\x7f" "efgh\"");
-    seal_txt(act, txt);
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
-    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_DAMAGE, boot(&s),
-                                  "DEL in a password [R2-F6]");
-    /* load door: 0x80 inside the PASSWORD - same splice on a FRESH
-     * snapshot of the untouched record.                               */
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, act0)); /* restore */
-    cut = strstr(act0, ",\"crc32\":");
-    TEST_ASSERT_NOT_NULL(cut);
-    *cut = '\0';
-    at = strstr(act0, "\"password\":\"abcdefgh\"");
-    TEST_ASSERT_NOT_NULL(at);
-    strcpy(at, "\"password\":\"abcd\x80" "efgh\"");
-    seal_txt(act0, txt);
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, fake_sb_poison(0, txt));
-    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SETTINGS_DAMAGE, boot(&s),
-                                  "0x80 in a password [R2-F6]");
+    /* load door: three byte-for-byte identical records whose password
+     * differs from the sealed one by a SINGLE byte at the same slot
+     * [R2-F6][R3-M1]: the printable control loads cleanly (loaded=1,
+     * has_password kept) while 0x7F (DEL) and 0x80 refuse as DAMAGE
+     * with loaded=0 - on an intact document the two verdicts can only
+     * differ by sj_str's 0x20..0x7E bar.                               */
+    judge_password_byte(act, '!', VDOG_OK, 1,
+                        "printable byte in that slot loads [R3-M1]");
+    judge_password_byte(act, 0x7Fu, VDOG_ERR_SETTINGS_DAMAGE, 0,
+                        "DEL in a password [R2-F6]");
+    judge_password_byte(act, 0x80u, VDOG_ERR_SETTINGS_DAMAGE, 0,
+                        "0x80 in a password [R2-F6]");
 }
 
 void test_set_m1_each_counter_moves_only_under_its_pose(void) {
