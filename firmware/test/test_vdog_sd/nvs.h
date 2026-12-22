@@ -5,8 +5,9 @@
  * components/vdog_sd/vdog_settings_idf.c compiles and links into the
  * NATIVE test binary against nvs_stub.c and is exercised on the host,
  * not modeled. Codes carry the pinned values (0x1100 family, nvs.h
- * line refs as §7.2 cites); ESP_ERR_NVS_FULL does NOT exist in the
- * pinned header and appears nowhere (§9.7 greps the diff to zero).
+ * line refs as §7.2 cites); the pinned header has NO aggregate
+ * full-space code - only the three §7.2 names exist - and the
+ * banned word appears nowhere in the diff (§9.6 greps it to zero).
  * Under ESP_PLATFORM the WHOLE content compiles out, so the embedded
  * compile-only battery never shadows the real IDF header (V2-B1).
  */

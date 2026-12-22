@@ -1389,6 +1389,13 @@ void test_set_s5_tail_erase_stg_refusal_leaves_lone_ck(void);
 void test_set_s6_trailing_commit_refusal_is_already_final(void);
 void test_set_s7_crash_after_act_5_adopts_the_new_act_not_residue(void);
 void test_set_s8_crash_mid_adoption_stays_adopted_once(void);
+void test_set_u1_a_hundred_corrections_change_no_manifest_byte(void);
+void test_set_v1_a_profile_change_rolls_the_segment_forward(void);
+void test_set_v2_the_drain_empties_the_queue_and_peeks_stably(void);
+void test_set_v4_a_spent_seq_space_rotates_the_boot_id(void);
+void test_set_w1_the_helper_judges_exactly_the_four_numerics(void);
+void test_set_w2_a_stale_artifact_never_certifies_the_new_profile(void);
+void test_set_w3_settings_metadata_never_moves_the_verdict(void);
 void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
 #define SEG_HOST_SETTINGS_TEST_LIST(X) \
     X(test_set_j1_valid_act_loads_exact_and_pays_zero_writes) \
@@ -1445,6 +1452,13 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_set_s6_trailing_commit_refusal_is_already_final) \
     X(test_set_s7_crash_after_act_5_adopts_the_new_act_not_residue) \
     X(test_set_s8_crash_mid_adoption_stays_adopted_once) \
+    X(test_set_u1_a_hundred_corrections_change_no_manifest_byte) \
+    X(test_set_v1_a_profile_change_rolls_the_segment_forward) \
+    X(test_set_v2_the_drain_empties_the_queue_and_peeks_stably) \
+    X(test_set_v4_a_spent_seq_space_rotates_the_boot_id) \
+    X(test_set_w1_the_helper_judges_exactly_the_four_numerics) \
+    X(test_set_w2_a_stale_artifact_never_certifies_the_new_profile) \
+    X(test_set_w3_settings_metadata_never_moves_the_verdict) \
     X(test_set_cpp_smoke_links_the_settings_surface_for_c)
 #endif /* ESP_PLATFORM */
 

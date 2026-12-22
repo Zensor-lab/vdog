@@ -1,7 +1,8 @@
 /*
  * vdog_settings - Stage 1.9 durable device settings (plan
- * docs/plans/1.9-assignment.md §5). WP-2a-1 skeleton: init/view/error/
- * password/render faces only; load/update land in WP-2a-2/3. ZERO
+ * docs/plans/1.9-assignment.md §5). COMPLETE module: the whole §5.5
+ * surface ships - init/load/update/view/password/render/error - with
+ * the nine-act staged write of §5.4 as the ONLY durable door. ZERO
  * file-scope mutable state (D-1); the instance owns its only scratch
  * (io_buf, B4) so no function ever stacks a char[1025].
  */

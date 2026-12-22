@@ -17,12 +17,15 @@
 #ifndef ESP_PLATFORM
 
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "fake_settings_backend.h"
 #include "unity.h"
 #include "vdog_clock.h"
 #include "vdog_core.h"
+#include "vdog_hash.h"
+#include "vdog_pub_fixture.h"
 #include "vdog_settings.h"
 
 static vdog_settings_backend_t g_bk;
@@ -2110,6 +2113,505 @@ void test_set_s8_crash_mid_adoption_stays_adopted_once(void) {
     TEST_ASSERT_EQUAL_UINT64_MESSAGE(3ull, s.revision,
                                      "value stable throughout");
     card_adopted_is(txt);
+}
+
+/* ---- families V/W: rollover & coherence (plan §6, WP-3) ---------------
+ * The §6.2 seven-step sequence is followed HERE BY THE SUITE (Q13): a
+ * settings profile change or a clock correction closes the ACTIVE
+ * segment, the caller reads PREV from the instance, the finalized
+ * queue is DRAINED before vdog_segment_init ever runs again, and the
+ * new config continues the seq space and installs the §4.1 map hook.
+ * vdog_segment.{c,h} is ZERO DIFF: everything below composes shipped
+ * faces only.                                                [T-V1..T-W3]
+ */
+
+static vdog_clock_t s_io_clock; /* the V/W poses' one clock instance   */
+
+#define SET_BOOT_A "11111111111111111111111111111111"
+#define SET_BOOT_B "22222222222222222222222222222222"
+
+/* The suite's own monotonic sample: boot sits at 8 s, so a segment
+ * started at frame t_us 5 000 000 projects PRE-anchor (signed path). */
+static int vw_now(void *ctx, uint64_t *out_us) {
+    (void)ctx;
+    *out_us = 8000000ull;
+    return VDOG_OK;
+}
+
+/* The ONE profile-vs-artifact verdict (§6.3, Q13): it lives HERE, in
+ * the suite, because "the continued stream still honours the profile
+ * it claims" is a caller-side truth, not a new recorder module. It
+ * compares EXACTLY the four numerics the writer records
+ * (vdog_segment.h:280-281) — nothing else may ever enter.    [T-W3]  */
+static int media_profile_matches_final(const vdog_segment_final_t *f,
+                                       const vdog_settings_profile_t *p) {
+    return (f->width == p->width && f->height == p->height &&
+            f->nominal_fps == p->fps && f->jpeg_quality == p->jpeg_quality)
+               ? 1
+               : 0;
+}
+
+/* Builds the NEXT writer config from the LOADED settings record per
+ * §6.2 steps 4-5: the four numerics come from the profile, seq space
+ * continues at `seq_start`, and the LIVE mapping is the §4.1 hook. */
+static void vw_cfg_from_settings(vdog_segment_config_t *c,
+                                 const vdog_settings_t *s,
+                                 const vdog_clock_t *clk, uint32_t seq_start)
+{
+    seg_default_cfg(c);
+    c->boot_id[0] = '\0';
+    c->width = (uint16_t)s->profile.width;
+    c->height = (uint16_t)s->profile.height;
+    c->nominal_fps = (uint16_t)s->profile.fps;
+    c->jpeg_quality = s->profile.jpeg_quality;
+    c->clip_seq_start = seq_start;
+    c->map_clock = vdog_clock_map_hook;
+    c->map_clock_ctx = (void *)clk;
+}
+
+/* §6.2 step 3, verbatim: harvest until the queue answers STATE. The
+ * return value is the DRAIN WITNESS — moving vdog_segment_init above
+ * this loop zeroes it (the tier-M arm T-V3).                        */
+static unsigned vw_drain(vdog_segment_t *w, vdog_segment_final_t *keep) {
+    vdog_segment_final_t f;
+    unsigned n = 0u;
+
+    while (vdog_segment_finalized(w, &f) == VDOG_OK) {
+        if (keep != NULL) {
+            *keep = f;
+        }
+        vdog_segment_finalized_consume(w);
+        n++;
+    }
+    return n;
+}
+
+/* One clean segment: begin, one frame, close with the caller's reason. */
+static void vw_one_segment(vdog_segment_t *w, vdog_seg_close_reason_t why) {
+    uint8_t *frame = seg_frame_buf();
+    uint8_t cut = 9u;
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(w));
+    seg_mkframe(frame, 400u, 7u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(w, frame, 400u,
+                                                       5000000ull, &cut));
+    TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_close(w, why));
+}
+
+/* T-V1 (D) the §6.2 sequence end-to-end: a profile change closes the
+ * segment, the drain lands, the re-init continues the seq space and
+ * the NEW clip carries the incremented %08X suffix.                 */
+void test_set_v1_a_profile_change_rolls_the_segment_forward(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    vdog_clock_t clk;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t f;
+    uint32_t prev;
+    unsigned harvested;
+    int ap = -1, ch = -1, jm = -1;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s)); /* EMPTY defaults 640x480@15 q80 */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&clk, 50u, 60000ull));
+    pub_up_root(NULL);
+    vw_cfg_from_settings(&cfg, &s, &clk, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS); /* §6.2 step 1         */
+    prev = w.next_seq;                           /* §6.2 step 2         */
+    TEST_ASSERT_EQUAL_UINT32(0u, prev);
+    harvested = vw_drain(&w, &f);                /* §6.2 step 3         */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, harvested, "the handoff landed");
+    TEST_ASSERT_EQUAL_UINT(640u, f.width);
+    TEST_ASSERT_EQUAL_UINT(480u, f.height);
+    TEST_ASSERT_EQUAL_UINT(15u, f.nominal_fps);
+    TEST_ASSERT_EQUAL_UINT(80u, f.jpeg_quality);
+
+    /* the settings delta: profile 320x240@10 q60 through the nine acts */
+    p = mk_default(&s);
+    p.has_profile = 1;
+    p.has_profile_id = 1;
+    p.profile.width = 320u;
+    p.profile.height = 240u;
+    p.profile.fps = 10u;
+    p.profile.jpeg_quality = 60u;
+    strcpy(p.profile_id, "320x240p10");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_UINT64(1ull, r.revision);
+
+    /* a clock correction is pending too: Q8 — CLOCK_CHANGE wins        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(&clk, "2026-12-22T10:"
+                                      "30:00.000Z", 1000ull,
+                                      VDOG_SEG_CLOCK_SNTP, vw_now, NULL,
+                                      &ap, &ch, &jm));
+    vw_cfg_from_settings(&cfg, &s, &clk, prev + 1u); /* §6.2 step 4     */
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, vdog_segment_init(&w, seg_sd(),
+                                                             &cfg),
+                                  "step 6 follows the drained step 3");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, cfg.map_clock == vdog_clock_map_hook,
+                                   "step 5: the LIVE mapping is the hook");
+    vw_one_segment(&w, VDOG_SEG_CLOSE_CLOCK_CHANGE);
+    memset(&f, 0xEE, sizeof(f));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&w, &f));
+    TEST_ASSERT_EQUAL_UINT(VDOG_SEG_ID_CHARS, strlen(f.clip_id));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("00000001", f.clip_id + 33u,
+                                     "the seq increments across re-init");
+    TEST_ASSERT_EQUAL_UINT(320u, f.width); /* the NEW profile applies    */
+    TEST_ASSERT_EQUAL_UINT(240u, f.height);
+    TEST_ASSERT_EQUAL_UINT(10u, f.nominal_fps);
+    TEST_ASSERT_EQUAL_UINT(60u, f.jpeg_quality);
+    /* the clock travelled through the hook verbatim: post-anchor the
+     * record is the projection, never a stale pair                     */
+    TEST_ASSERT_EQUAL_INT((int)VDOG_SEG_CLOCK_SNTP, (int)f.clock.source);
+    TEST_ASSERT_EQUAL_UINT(1u, f.clock.has_utc);
+    TEST_ASSERT_TRUE_MESSAGE(f.clock.uncertainty_ms >= 1000ull,
+                             "the band only ever grew from the accept");
+    /* step 7: the NEW instance's books carry NO residue of the
+     * predecessor — it counts exactly its own one begin. The handoff
+     * itself is pinned by the harvest above (the drain-before-init
+     * witness; the tier-M arm inverts the order and reddens it).     */
+    {
+        vdog_segment_metrics_t m;
+
+        memset(&m, 0xEE, sizeof(m));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&w, &m));
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(1ull, m.begins,
+                                         "no predecessor residue in the books");
+    }
+}
+
+/* T-V2 (D) the drain loop EMPTIES the queue: peek is stable until
+ * consumed, the harvest count equals the segments finalized, and the
+ * loop ends on VDOG_ERR_SEG_STATE exactly as the header demands.    */
+void test_set_v2_the_drain_empties_the_queue_and_peeks_stably(void) {
+    vdog_settings_t s;
+    vdog_clock_t clk;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t a;
+    vdog_segment_final_t b;
+    uint32_t prev;
+    unsigned harvested;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&clk, 50u, 60000ull));
+    pub_up_root(NULL);
+    vw_cfg_from_settings(&cfg, &s, &clk, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    memset(&a, 0xEE, sizeof(a));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&w, &a));
+    memset(&b, 0xDD, sizeof(b));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&w, &b));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(&a, &b, sizeof(a)),
+                                  "peek answers the SAME record twice");
+    prev = w.next_seq;
+    harvested = vw_drain(&w, NULL);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, harvested,
+                                   "one segment finalized, one harvested");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SEG_STATE,
+                                  vdog_segment_finalized(&w, &b),
+                                  "the drain ENDED empty [T-V2]");
+    vdog_segment_finalized_consume(&w); /* idempotent on an empty queue */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE, vdog_segment_finalized(&w, &b));
+    /* the second segment: same law, and the queue never carries over.  */
+    vw_cfg_from_settings(&cfg, &s, &clk, prev + 1u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_CLOCK_CHANGE);
+    harvested = vw_drain(&w, &b);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, harvested, "the second handoff");
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE, vdog_segment_finalized(&w, &b));
+    {
+        vdog_segment_metrics_t m;
+
+        memset(&m, 0xEE, sizeof(m));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&w, &m));
+        TEST_ASSERT_EQUAL_UINT64(0ull, m.final_evictions);
+    }
+}
+
+/* T-V4 (D) PREV == 0xFFFFFFFF: the caller rotates boot_id and restarts
+ * seq 0 — the shipped SEG_SEQ_EXHAUSTED contract answers the exhausted
+ * attempt, and NO id is ever reused.                                  */
+void test_set_v4_a_spent_seq_space_rotates_the_boot_id(void) {
+    vdog_settings_t s;
+    vdog_clock_t clk;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t f;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&clk, 50u, 60000ull));
+    pub_up_root(NULL);
+    vw_cfg_from_settings(&cfg, &s, &clk, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    /* the burned set has reached the last legal seq: that is exactly
+     * what the caller reads as PREV == 0xFFFFFFFF (§6.2 step 2).      */
+    w.next_seq = 0xFFFFFFFFu;
+    w.have_seq = 1u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_SEG_SEQ_EXHAUSTED,
+                                  vdog_segment_begin(&w),
+                                  "the exhausted attempt is refused");
+    /* the caller path: rotate boot_id, restart clip_seq_start = 0.    */
+    vw_cfg_from_settings(&cfg, &s, &clk, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_B);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    memset(&f, 0xEE, sizeof(f));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&w, &f));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(SET_BOOT_B, f.boot_id,
+                                     "the rotated identity is carried");
+    TEST_ASSERT_EQUAL_UINT(VDOG_SEG_ID_CHARS, strlen(f.clip_id));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("00000000", f.clip_id + 33u,
+                                     "seq restarts under the fresh ID");
+    TEST_ASSERT_TRUE_MESSAGE(memcmp(f.boot_id, SET_BOOT_A, 32u) != 0,
+                             "no id is reused under the old boot");
+}
+
+/* T-U1 (C) card-level byte identity: one finalized clip's published
+ * manifest survives 100 clock-correction rollovers UNTOUCHED — the
+ * "100 corrections change no finalized byte" pose of §4, measured
+ * through the driver, never through a remembered length.             */
+void test_set_u1_a_hundred_corrections_change_no_manifest_byte(void) {
+    vdog_settings_t s;
+    vdog_clock_t clk;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_publish_job_t job;
+    vdog_publish_result_t res;
+    uint8_t snap[2048];
+    uint8_t again[2048];
+    char path[VDOG_SD_PATH_MAX + 32u];
+    uint32_t prev = 0u;
+    int first;
+    int n;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&clk, 50u, 60000ull));
+    pub_up_root(&cat);
+    vw_cfg_from_settings(&cfg, &s, &clk, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    prev = w.next_seq;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, vw_drain(&w, &f), "A finalized");
+    pub_seed_handoff(&f, 1);
+    memset(&job, 0, sizeof(job));
+    job.final = &f;
+    job.firmware_version = "1.9.0";
+    job.hardware_revision = "sense-rev-b";
+    job.dropped_frames_total = f.dropped_frames;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_publish_clip(seg_sd(), &cat, &job,
+                                                     &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    pub_path(path, sizeof(path), f.clip_dir, "manifest.json");
+    n = ffs_read_back(path, snap, sizeof(snap));
+    TEST_ASSERT_TRUE_MESSAGE(n > 0, "the manifest exists on the card");
+    first = n;
+    /* 100 clock-correction rollovers on the SAME card: close, drain,
+     * continue the seq space, init — the §6.2 sequence on repeat.     */
+    {
+        int ap = -1, ch = -1, jm = -1;
+        unsigned i;
+
+        for (i = 0u; i < 100u; ++i) {
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(
+                                      &clk, "2026-12-22T10:30:00.000Z",
+                                      1000ull, VDOG_SEG_CLOCK_SNTP, vw_now,
+                                      NULL, &ap, &ch, &jm));
+            vw_cfg_from_settings(&cfg, &s, &clk, prev + 1u);
+            strcpy(cfg.boot_id, SET_BOOT_A);
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(),
+                                                             &cfg));
+            vw_one_segment(&w, VDOG_SEG_CLOSE_CLOCK_CHANGE);
+            prev = w.next_seq;
+            TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, vw_drain(&w, NULL),
+                                           "every rollover lands");
+        }
+    }
+    /* the bytes the finalizer would write AGAIN are byte-exact against
+     * what stands (it fails CLOSED otherwise), and a fresh driver read
+     * says the file itself never moved across the 100 corrections.    */
+    memset(&job, 0, sizeof(job));
+    job.final = &f;
+    job.firmware_version = "1.9.0";
+    job.hardware_revision = "sense-rev-b";
+    job.dropped_frames_total = f.dropped_frames;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_publish_clip(seg_sd(), &cat, &job,
+                                                     &res));
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    memset(again, 0x5A, sizeof(again));
+    n = ffs_read_back(path, again, sizeof(again));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(first, n, "the manifest kept its size");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(snap, again, (size_t)first),
+                                  "100 corrections changed no byte [T-U1]");
+    /* The row asks for the verdict DIGESTED (the T-U1 parenthetical):
+     * vdog_hash's own SHA-256, the manifest/checksums form, says the
+     * same thing the byte compare above already proved.               */
+    {
+        uint8_t d1[32], d2[32];
+        char h1[VDOG_SHA256_HEX_CHARS + 1u], h2[VDOG_SHA256_HEX_CHARS + 1u];
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_sha256_one_shot(snap, (size_t)first, d1));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_sha256_one_shot(again, (size_t)first, d2));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sha256_to_hex(d1, h1));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sha256_to_hex(d2, h2));
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(h1, h2,
+                                         "the digest never moved [T-U1]");
+    }
+}
+
+/* T-W1 (D) the coherence helper: all-equal answers 1 and EACH single
+ * numeric delta — and only a numeric — answers 0.                    */
+void test_set_w1_the_helper_judges_exactly_the_four_numerics(void) {
+    vdog_settings_t s;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t f;
+    vdog_settings_profile_t p;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&s_io_clock, 50u,
+                                                   60000ull));
+    pub_up_root(NULL);
+    vw_cfg_from_settings(&cfg, &s, &s_io_clock, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, vw_drain(&w, &f), "the artifact");
+    p = s.profile; /* the very profile the writer was configured from  */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, media_profile_matches_final(&f, &p),
+                                  "all-equal is a match [T-W1]");
+    p.width = 641u;
+    TEST_ASSERT_EQUAL_INT(0, media_profile_matches_final(&f, &p));
+    p = s.profile;
+    p.height = 481u;
+    TEST_ASSERT_EQUAL_INT(0, media_profile_matches_final(&f, &p));
+    p = s.profile;
+    p.fps = 16u;
+    TEST_ASSERT_EQUAL_INT(0, media_profile_matches_final(&f, &p));
+    p = s.profile;
+    p.jpeg_quality = 81u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, media_profile_matches_final(&f, &p),
+                                  "each single delta is a mismatch");
+}
+
+/* T-W2 (D) a pre-change finalized artifact can NEVER be certified
+ * against the post-change profile: the helper answers 0 across the
+ * rollover, and 1 only for the record the NEW profile actually wrote. */
+void test_set_w2_a_stale_artifact_never_certifies_the_new_profile(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t pre;
+    vdog_segment_final_t post;
+    uint32_t prev;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&s_io_clock, 50u,
+                                                   60000ull));
+    pub_up_root(NULL);
+    vw_cfg_from_settings(&cfg, &s, &s_io_clock, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    prev = w.next_seq;
+    TEST_ASSERT_EQUAL_UINT(1u, vw_drain(&w, &pre));
+    TEST_ASSERT_EQUAL_INT(1, media_profile_matches_final(&pre, &s.profile));
+    /* the profile change lands durably, then the next segment runs.   */
+    p = mk_default(&s);
+    p.has_profile = 1;
+    p.has_profile_id = 1;
+    p.profile.width = 320u;
+    p.profile.height = 240u;
+    p.profile.fps = 10u;
+    p.profile.jpeg_quality = 60u;
+    strcpy(p.profile_id, "320x240p10");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_update(&s, &p, &r));
+    vw_cfg_from_settings(&cfg, &s, &s_io_clock, prev + 1u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    TEST_ASSERT_EQUAL_UINT(1u, vw_drain(&w, &post));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, media_profile_matches_final(&pre,
+                                                                 &s.profile),
+                                  "stale bytes claim the old profile");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, media_profile_matches_final(&post,
+                                                                 &s.profile),
+                                  "the new record honours the new claim");
+}
+
+/* T-W3 (C) what the helper DELIBERATELY does not compare: profile_id
+ * is metadata and preview_enabled/identity_ref never reach the writer
+ * at all (Q7/Q6) — pinning this stops a future "fix" widening it.    */
+void test_set_w3_settings_metadata_never_moves_the_verdict(void) {
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t f;
+
+    fake_sb_init(&g_bk);
+    TEST_ASSERT_EQUAL_INT(0, boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&s_io_clock, 50u,
+                                                   60000ull));
+    pub_up_root(NULL);
+    vw_cfg_from_settings(&cfg, &s, &s_io_clock, 0u);
+    strcpy(cfg.boot_id, SET_BOOT_A);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    vw_one_segment(&w, VDOG_SEG_CLOSE_SETTINGS);
+    TEST_ASSERT_EQUAL_UINT(1u, vw_drain(&w, &f));
+    TEST_ASSERT_EQUAL_INT(1, media_profile_matches_final(&f, &s.profile));
+    /* settings-only metadata moves; the four judged numerics do not.  */
+    p = mk_default(&s);
+    p.has_profile_id = 1;
+    strcpy(p.profile_id, "brand-new-label-for-the-same-media");
+    p.has_preview = 1;
+    p.preview_enabled = 1u;
+    p.has_identity_ref = 1;
+    strcpy(p.identity_ref, "device-01:cam-A");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, media_profile_matches_final(&f,
+                                                                 &s.profile),
+                                  "metadata is NOT the media profile");
+    /* distinct-fact witness: the frozen record carries no profile_id,
+     * preview or identity field at all (Q7/Q6) — the compared region
+     * is exactly the four numerics, contiguous and nothing else.      */
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        sizeof(uint16_t),
+        offsetof(vdog_segment_final_t, height) -
+            offsetof(vdog_segment_final_t, width),
+        "height abuts width [T-W3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        sizeof(uint16_t),
+        offsetof(vdog_segment_final_t, nominal_fps) -
+            offsetof(vdog_segment_final_t, height),
+        "fps abuts height [T-W3]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        sizeof(uint16_t),
+        offsetof(vdog_segment_final_t, jpeg_quality) -
+            offsetof(vdog_segment_final_t, nominal_fps),
+        "quality abuts fps: nothing rides between them [T-W3]");
 }
 
 extern int vdog_settings_cpp_smoke(void);
