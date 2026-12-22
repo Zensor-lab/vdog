@@ -1354,6 +1354,8 @@ void test_set_l2_ssid_and_password_spans(void);
 void test_set_l3_quality_uint32_end_to_end(void);
 void test_set_l5_password_pairing_refusals(void);
 void test_set_l6_mode_switches_preserve_the_credential(void);
+void test_set_l7_identity_ref_charset_one_door_roundtrips(void);
+void test_set_l8_unselected_hostile_buffers_are_never_read(void);
 void test_set_m1_each_counter_moves_only_under_its_pose(void);
 void test_set_m2_the_internal_codec_is_not_a_secret_read(void);
 void test_set_n1_a_store_is_durable_without_any_commit_success(void);
@@ -1373,6 +1375,7 @@ void test_set_p3_refused_updates_leave_the_bytes_byte_identical(void);
 void test_set_p4_update_before_a_successful_load_refuses(void);
 void test_set_p5_unselected_members_keep_their_bytes(void);
 void test_set_p6_null_arguments_refuse_without_touching_the_backend(void);
+void test_set_p7_revision_exhaustion_refuses_before_any_op(void);
 void test_set_q1_render_carries_the_credential_view_does_not(void);
 void test_set_q2_password_face_exact_bytes_and_buffer_rules(void);
 void test_set_q3_failed_render_touches_nothing_and_counts_nothing(void);
@@ -1417,6 +1420,8 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_set_l3_quality_uint32_end_to_end) \
     X(test_set_l5_password_pairing_refusals) \
     X(test_set_l6_mode_switches_preserve_the_credential) \
+    X(test_set_l7_identity_ref_charset_one_door_roundtrips) \
+    X(test_set_l8_unselected_hostile_buffers_are_never_read) \
     X(test_set_m1_each_counter_moves_only_under_its_pose) \
     X(test_set_m2_the_internal_codec_is_not_a_secret_read) \
     X(test_set_n1_a_store_is_durable_without_any_commit_success) \
@@ -1436,6 +1441,7 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_set_p4_update_before_a_successful_load_refuses) \
     X(test_set_p5_unselected_members_keep_their_bytes) \
     X(test_set_p6_null_arguments_refuse_without_touching_the_backend) \
+    X(test_set_p7_revision_exhaustion_refuses_before_any_op) \
     X(test_set_q1_render_carries_the_credential_view_does_not) \
     X(test_set_q2_password_face_exact_bytes_and_buffer_rules) \
     X(test_set_q3_failed_render_touches_nothing_and_counts_nothing) \

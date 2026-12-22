@@ -228,10 +228,22 @@ static int clk_project(const vdog_clock_t *c, uint64_t at_boot_us,
     uint64_t unc;
     int64_t utc;
 
-    /* SIGNED delta taken as the two's-complement uint64 difference
-     * first: two boot timestamps never legitimately span INT64_MAX us
-     * (~292 years), and the unsigned subtraction is always defined. */
-    d_us = (int64_t)(at_boot_us - c->anchor_boot_us);
+    /* R1-F9: DIRECTION decided unsigned-first. Casting the wrapped
+     * uint64 difference to int64_t directly could flip sign for a
+     * magnitude over INT64_MAX (elapsed UINT64_MAX read as -1), which
+     * then projected BACKWARD one millisecond instead of saturating.
+     * The magnitude saturates at INT64_MAX (~292 years - no real boot
+     * pair spans it), so the calendar-wall check below answers the
+     * absurd elapsed with -158 and ZERO mutation (T-D6), never a
+     * wrapped value. */
+    if (at_boot_us >= c->anchor_boot_us) {
+        uint64_t mag = at_boot_us - c->anchor_boot_us;
+        d_us = (mag > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)mag;
+    } else {
+        uint64_t mag = c->anchor_boot_us - at_boot_us;
+        d_us = (mag > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)mag;
+        d_us = -d_us; /* symmetric (T-I3): the same bar both directions   */
+    }
     shift_ms = clk_floor_div(d_us, 1000); /* floor toward -infinity (§4.2) */
     utc = (int64_t)c->anchor_utc_ms + shift_ms;
     if (utc < (int64_t)VDOG_CLOCK_EPOCH_MS_MIN ||

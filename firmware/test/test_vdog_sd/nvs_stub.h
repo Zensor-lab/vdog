@@ -51,6 +51,11 @@ void nvs_stub_reset(void);
 /* Scripted refusals, sticky until reset (each pose asks one story).  */
 void nvs_stub_open_fail(esp_err_t e);            /* T-T2               */
 void nvs_stub_get_fail(const char *key, esp_err_t e); /* T-T5          */
+/* R1-F7: same scripted answer but fired ONLY on the READ pass (the
+ * nvs_get_str call that carries a caller buffer), so a pose can say
+ * "the probe answered, the read refused" - the face the adapter must
+ * map to BUFFER_TOO_SMALL, not BACKEND.                               */
+void nvs_stub_get_fail_read(const char *key, esp_err_t e);
 void nvs_stub_get_size(const char *key, size_t reported); /* T-T4      */
 void nvs_stub_set_fail(esp_err_t e);             /* T-T6               */
 void nvs_stub_erase_fail(esp_err_t e);           /* transport sibling  */

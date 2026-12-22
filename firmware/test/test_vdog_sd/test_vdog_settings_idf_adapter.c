@@ -162,6 +162,33 @@ void test_sad_invalid_length_is_too_small(void) {
                                   "pinned INVALID_LENGTH maps -2 [T-T5]");
 }
 
+/* ---- R1-F7: the READ pass alone refusing INVALID_LENGTH is ALSO -2.
+ * The probe answers with the size; the adapter then asks for the
+ * bytes and the card refuses - nvs.h:40 says that is the caller's
+ * short buffer, so BUFFER_TOO_SMALL, never BACKEND (-162).            */
+void test_sad_read_pass_invalid_length_is_too_small(void) {
+    vdog_settings_t s;
+    uint8_t found = 9u;
+    char txt[VDOG_SETTINGS_TEXT_MAX + 1u];
+    ad_setup(&s);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_idf_bind(&s));
+    nvs_stub_put(VDOG_SETTINGS_KEY_CK, "abcd1234");
+    nvs_stub_get_fail_read(VDOG_SETTINGS_KEY_CK,
+                           ESP_ERR_NVS_INVALID_LENGTH);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_BUFFER_TOO_SMALL,
+                                  s.backend.load(NULL, VDOG_SETTINGS_NAMESPACE,
+                                                 VDOG_SETTINGS_KEY_CK, txt,
+                                                 &found),
+                                  "read-pass refusal maps -2 [R1-F7]");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, nvs_stub_calls(NVS_STUB_GET_PROBE),
+                                   "the probe was asked and answered");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, nvs_stub_calls(NVS_STUB_GET_READ),
+                                   "the read was asked [R1-F7]");
+    /* A refusal reports NOTHING: the out-params stay exactly as the
+     * caller left them (the same face T-T5 pins for the probe).      */
+    TEST_ASSERT_EQUAL_UINT8(9u, found);
+}
+
 /* ---- T-T6: the three full-space codes map -166; other is -163 -------- */
 void test_sad_full_family_maps_sixteen_six(void) {
     vdog_settings_t s;
@@ -330,6 +357,7 @@ void test_sad_bind_not_initialized_is_backend_once(void) {}
 void test_sad_absent_key_is_ok_not_found(void) {}
 void test_sad_need_counts_nul_on_both_passes(void) {}
 void test_sad_invalid_length_is_too_small(void) {}
+void test_sad_read_pass_invalid_length_is_too_small(void) {}
 void test_sad_full_family_maps_sixteen_six(void) {}
 void test_sad_erase_absent_is_idempotent_ok(void) {}
 void test_sad_refused_commit_is_backend_once(void) {}

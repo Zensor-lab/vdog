@@ -394,17 +394,16 @@ static int set_id_ok(const char *s) { /* profile_id 1..40 [0-9A-Za-z._-] */
     return n >= 1u;
 }
 
-static int set_ref_ok(const char *s) { /* 1..64 printable; "" = null    */
-    size_t n = 0;
-    for (; s[n] != '\0'; n++) {
-        if (s[n] < 0x20 || s[n] > 0x7E) {
-            return 0;
-        }
-        if (n + 1u > VDOG_SETTINGS_REF_MAX) {
-            return 0;
-        }
-    }
-    return n >= 1u;
+static int charset_simple(const char *s, int allow_colon); /* fwd:878 */
+
+/* THE identity_ref validator, ONE face for patch validation AND load
+ * (plan :703, Q6 as amended: nullable, else 1..64 of [0-9A-Za-z._:-]).
+ * R1-F1: patch validation previously admitted any printable byte the
+ * loader at :1108 then refused, so an accepted update made the NEXT
+ * boot report DAMAGE; both doors now consult this one function.      */
+static int set_ref_ok(const char *s) {
+    size_t n = (size_t)charset_simple(s, 1);
+    return n >= 1u && n <= VDOG_SETTINGS_REF_MAX;
 }
 
 static int set_update_refuse(vdog_settings_t *s,
@@ -453,8 +452,10 @@ int vdog_settings_update(vdog_settings_t *s,
     int eff_mode;
     int eff_sta;
     int prov_first;
+    int durable_ok;
     uint32_t bits = 0u;
     uint64_t new_rev;
+    uint64_t base;
     uint8_t found = 0u;
     size_t n;
     int rc;
@@ -468,10 +469,18 @@ int vdog_settings_update(vdog_settings_t *s,
         s->err_code = VDOG_ERR_SETTINGS_NOT_LOADED; /* T-P4             */
         return VDOG_ERR_SETTINGS_NOT_LOADED;
     }
-    if (!set_cstr_ok(patch->profile_id, sizeof(patch->profile_id)) ||
-        !set_cstr_ok(patch->network.ssid, sizeof(patch->network.ssid)) ||
-        !set_cstr_ok(patch->password, sizeof(patch->password)) ||
-        !set_cstr_ok(patch->identity_ref, sizeof(patch->identity_ref))) {
+    /* R1-F5: only the arrays a has_* flag SELECTS are read below, so
+     * only those must be terminated; an unselected buffer's bytes
+     * travel nowhere and never reject an otherwise valid patch.      */
+    if ((patch->has_profile_id &&
+         !set_cstr_ok(patch->profile_id, sizeof(patch->profile_id))) ||
+        (patch->has_network &&
+         !set_cstr_ok(patch->network.ssid, sizeof(patch->network.ssid))) ||
+        (patch->has_password &&
+         !set_cstr_ok(patch->password, sizeof(patch->password))) ||
+        (patch->has_identity_ref &&
+         !set_cstr_ok(patch->identity_ref,
+                      sizeof(patch->identity_ref)))) {
         return set_update_refuse(s, res); /* hostile patch bytes        */
     }
     if (patch->has_password && patch->clear_password) {
@@ -524,25 +533,40 @@ int vdog_settings_update(vdog_settings_t *s,
     if (patch->clear_password && eff_sta) {
         return set_update_refuse(s, res); /* clear only when ! sta      */
     }
-    /* CAS gate (D-13/Q9). Mismatch: cas_conflicts++ ONLY and
-     * res->revision = the CURRENT DURABLE revision re-read with ZERO
-     * writes (T-P1); if that re-read itself fails, the instance's
-     * published base answers instead - no writes either way.         */
-    if (patch->expected_revision != s->revision) {
-        s->metrics.cas_conflicts++;
-        res->revision = s->revision;
-        rc = bk_load(s, VDOG_SETTINGS_KEY_ACT, s->io_buf, &found);
-        if (rc == VDOG_OK && found != 0u && set_parse(s->io_buf, &d)) {
-            res->revision = d.rev;
+    /* CAS gate (D-13/Q9), R1-F2: the DURABLE act record is the
+     * authority - it is COMPARED, REPORTED on conflict, and is the
+     * predecessor of the new revision. RAM answers only when the
+     * backend cannot answer the read at all. The load is NOT an act:
+     * the nine-act ledger and the ZERO-write pins count only
+     * store/erase/commit, so this read cannot move them.              */
+    durable_ok = 0;
+    rc = bk_load(s, VDOG_SETTINGS_KEY_ACT, s->io_buf, &found);
+    if (rc == VDOG_OK && found != 0u) {
+        if (set_parse(s->io_buf, &d) != 0) {
+            durable_ok = 1;
+        } else {
+            /* A card that claims an act this grammar refuses is
+             * DAMAGE, judged BEFORE any act: fail CLOSED like the
+             * load door - no update proceeds over a record the
+             * instance cannot vouch for (zero ops).                   */
+            return set_verdict(s, VDOG_ERR_SETTINGS_DAMAGE);
         }
+    }
+    base = (durable_ok != 0) ? d.rev : s->revision;
+    if (patch->expected_revision != base) {
+        s->metrics.cas_conflicts++;
+        res->revision = base; /* the CURRENT revision, T-P1/D-13        */
         s->err_code = VDOG_ERR_SETTINGS_CONFLICT;
         return VDOG_ERR_SETTINGS_CONFLICT;
     }
+    if (base >= VDOG_SEG_UINT53_MAX) {
+        return set_update_refuse(s, res); /* R1-F3: exhaustion is RANGE   */
+    }                                    /* refused BEFORE any act        */
     /* Candidate over the loaded record; unselected members travel
      * byte-for-byte (T-P5). changed_bits sets each bit ONLY on a real
      * delta (T-P5 independence).                                     */
     set_doc_of(s, &d);
-    new_rev = s->revision + 1ull;
+    new_rev = base + 1ull;
     d.rev = new_rev;
     if (patch->has_profile) {
         if (memcmp(&d.profile, &patch->profile, sizeof(d.profile)) != 0) {
@@ -611,7 +635,7 @@ int vdog_settings_update(vdog_settings_t *s,
         res->rollover_needed = 1; /* Q8: the profile delta rolls the    */
         res->rollover_reason = VDOG_SETTINGS_ROLLOVER_PROFILE; /* next  */
     }
-    prov_first = (s->revision == 0ull && s->provisioned == 0);
+    prov_first = (base == 0ull && s->provisioned == 0);
     rc = set_render_doc(&d, s->io_buf, sizeof(s->io_buf));
     if (rc != VDOG_OK) {
         s->err_code = rc; /* validated doc cannot overflow 1025;        */
@@ -662,12 +686,12 @@ int vdog_settings_view(const vdog_settings_t *s, vdog_settings_view_t *out) {
     memcpy(out->profile_id, s->profile_id, sizeof(out->profile_id));
     out->mode = s->mode;
     memcpy(out->ssid, s->ssid, sizeof(out->ssid));
-    /* T-L6 (§10, binding): the view reports a credential that is IN
-     * FORCE for the current mode - 0 while mode != sta - even though
-     * the record PRESERVES the member (§5.6), which render()/
-     * password() still carry from the raw presence bit. */
-    out->has_password = (s->has_password &&
-                         s->mode == VDOG_SETTINGS_MODE_STA) ? 1 : 0;
+    /* R1-F4 (Lead-approved Plan v3 fold-in 5): the projection reports
+     * the RAW stored presence bit - what the record CONTAINS - not a
+     * mode-filtered "in force" claim. render()/password() carry the
+     * same raw bit, so view(), render() and password() can never
+     * disagree about whether a credential exists.                     */
+    out->has_password = (s->has_password != 0) ? 1 : 0;
     out->preview_enabled = s->preview_enabled;
     memcpy(out->identity_ref, s->identity_ref, sizeof(out->identity_ref));
     out->has_identity_ref = s->has_identity_ref;
@@ -828,7 +852,10 @@ static int sj_str(sj_t *j, char *out, size_t cap) {
     }
     while (j->p < j->end && *j->p != '"') {
         unsigned char c = (unsigned char)*j->p;
-        if (c < 0x20u || c == 0x7Fu) {
+        if (c < 0x20u || c > 0x7Fu) {
+            /* R1-F6: the EXACT domain set_printable/update enforce —
+             * bytes above 0x7E are outside the approved printable
+             * ASCII range and make the record DAMAGE, never load.    */
             j->bad = 1;
             return 0;
         }
@@ -1105,8 +1132,8 @@ static int set_parse(const char *text, set_doc_t *d) {
         if (sj_is_null(&j)) {
             d->ref_is_null = 1;
         } else if (!sj_str(&j, d->identity_ref, sizeof(d->identity_ref)) ||
-                   !charset_simple(d->identity_ref, 1)) {
-            return 0;
+                   !set_ref_ok(d->identity_ref)) {
+            return 0; /* the SAME validator the patch gate applies     */
         }
         d->has_identity_ref = 1;
     }

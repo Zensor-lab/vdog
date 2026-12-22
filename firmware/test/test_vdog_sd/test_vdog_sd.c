@@ -134,6 +134,7 @@ extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
 extern void test_sad_invalid_length_is_too_small(void);
+extern void test_sad_read_pass_invalid_length_is_too_small(void);
 extern void test_sad_full_family_maps_sixteen_six(void);
 extern void test_sad_erase_absent_is_idempotent_ok(void);
 extern void test_sad_refused_commit_is_backend_once(void);
@@ -2833,6 +2834,7 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_sad_absent_key_is_ok_not_found);                      \
     RUN_TEST(test_sad_need_counts_nul_on_both_passes);                  \
     RUN_TEST(test_sad_invalid_length_is_too_small);                     \
+    RUN_TEST(test_sad_read_pass_invalid_length_is_too_small);           \
     RUN_TEST(test_sad_full_family_maps_sixteen_six);                    \
     RUN_TEST(test_sad_erase_absent_is_idempotent_ok);                   \
     RUN_TEST(test_sad_refused_commit_is_backend_once);                  \

@@ -23,6 +23,7 @@ typedef struct {
     size_t reported; /* scripted probe answer, 0 = strlen+1            */
     esp_err_t get_fail; /* 0 = unset                                   */
     int get_fail_armed;
+    int get_fail_read_only; /* 1 = fire on the READ pass only (R1-F7)   */
 } nvs_stub_slot_t;
 
 static nvs_stub_slot_t s_slots[NVS_STUB_KEYS];
@@ -110,6 +111,20 @@ void nvs_stub_get_fail(const char *key, esp_err_t e) {
     if (sl != NULL) {
         sl->get_fail = e;
         sl->get_fail_armed = 1;
+        sl->get_fail_read_only = 0;
+    }
+}
+
+/* R1-F7 companion of nvs_stub_get_fail: fires ONLY on the READ pass
+ * (nvs_get_str with a caller buffer), so a test can pose "the probe
+ * answered, the read refused" - the exact second-call face the
+ * adapter maps to BUFFER_TOO_SMALL.                                   */
+void nvs_stub_get_fail_read(const char *key, esp_err_t e) {
+    nvs_stub_slot_t *sl = find(key);
+    if (sl != NULL) {
+        sl->get_fail = e;
+        sl->get_fail_armed = 1;
+        sl->get_fail_read_only = 1;
     }
 }
 
@@ -159,6 +174,7 @@ void nvs_stub_put(const char *key, const char *value) {
         sl->value[NVS_STUB_VLEN - 1u] = '\0';
         sl->reported = 0u;
         sl->get_fail_armed = 0;
+        sl->get_fail_read_only = 0;
     }
 }
 
@@ -211,9 +227,10 @@ esp_err_t nvs_get_str(nvs_handle_t handle, const char *key, char *out_value,
     if (sl == NULL) {
         return ESP_ERR_NVS_NOT_FOUND; /* absent is an ANSWER            */
     }
-    if (sl->get_fail_armed != 0) {
-        return sl->get_fail; /* scripted: T-T5's INVALID_LENGTH         */
-    }
+    if (sl->get_fail_armed != 0 &&
+        (sl->get_fail_read_only == 0 || out_value != NULL)) {
+        return sl->get_fail; /* scripted: T-T5's INVALID_LENGTH; the    */
+    }                      /* read_only form waits for the second call */
     need = need_of(sl);
     if (out_value == NULL) {
         NVS_STUB.last_probe_need_in = (length != NULL) ? *length : 0u;

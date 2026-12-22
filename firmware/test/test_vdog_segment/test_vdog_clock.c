@@ -220,7 +220,7 @@ void test_clk_a4_two_instances_never_alias(void)
 void test_clk_b1_null_arguments_refuse_and_write_nothing(void)
 {
     vdog_clock_t c;
-    vdog_clock_t witness;
+    vdog_clock_t was;
     vdog_seg_clock_t out;
     uint64_t utc = 0xDEADBEEFull;
     uint64_t unc = 0xDEADBEEFull;
@@ -232,6 +232,8 @@ void test_clk_b1_null_arguments_refuse_and_write_nothing(void)
     int jm = 0xEE;
 
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, CLK_UNC_SMALL));
+    was = c; /* R1: the REAL pre-call image of the instance every       */
+             /* non-NULL face below is handed.                          */
     clk_floor_at(5000000ull);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_clock_init(NULL, 50u,
                                                                  1000ull));
@@ -296,9 +298,11 @@ void test_clk_b1_null_arguments_refuse_and_write_nothing(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_clock_error(NULL, &code));
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG, vdog_clock_error(&c, NULL));
 
-    /* No face above may touch the instance or its own out-arguments. */
-    memset(&witness, CLK_SENT, sizeof(witness));
-    clk_same(&witness, &witness, "the witness buffer is untouched");
+    /* No face above may touch the instance or its own out-arguments.
+     * R1: the witness self-compare proved nothing about the INSTANCE
+     * every non-NULL call below received - this is the whole-instance
+     * byte compare the row asks for.                                    */
+    clk_same(&was, &c, "the instance itself moved no byte");
     TEST_ASSERT_EQUAL_UINT64(0xDEADBEEFull, utc);
     TEST_ASSERT_EQUAL_UINT64(0xDEADBEEFull, unc);
     TEST_ASSERT_EQUAL_UINT(0xEEu, known);
@@ -696,6 +700,55 @@ void test_clk_d6_the_worst_admitted_drift_is_linear(void)
                                                   &known));
     TEST_ASSERT_EQUAL_UINT64(CLK_T0_MS + 1000ull, utc);
     TEST_ASSERT_EQUAL_UINT64(1000ull, unc);
+    /* R1-F9 (D) teeth: an absurd boot-to-boot distance saturates the
+     * signed distance and dies at the calendar wall with -158 and
+     * ZERO mutation. The naive (int64_t) cast of the unsigned
+     * difference reads the magnitude as a one-millisecond drift in
+     * the OPPOSITE direction and answers a bogus time: elapsed
+     * UINT64_MAX must project saturating, never wrap to -1.          */
+    utc = 7777ull;
+    unc = 8888ull;
+    known = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CLOCK_FMT,
+                          vdog_clock_map(&c, UINT64_MAX, &utc, &unc,
+                                         &known));
+    TEST_ASSERT_EQUAL_UINT64(7777ull, utc); /* outs untouched [T-F5]  */
+    TEST_ASSERT_EQUAL_UINT64(8888ull, unc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, known,
+                                   "anchored is known: the shipped "
+                                   "T-F5 keeps known = 1 past a wall "
+                                   "refusal");
+    /* the mirror: the ANCHOR stamp itself is the absurd one, so the
+     * sample reads BACKWARD by ~292 years - same bar both
+     * directions (T-I3), never a forward misread.                    */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u,
+                                                   VDOG_SEG_UINT53_MAX));
+    clk_anchor_at(&c, CLK_T0, 0ull, VDOG_SEG_CLOCK_PHONE, UINT64_MAX);
+    utc = 7777ull;
+    unc = 8888ull;
+    known = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_CLOCK_FMT,
+                          vdog_clock_map(&c, 0ull, &utc, &unc, &known));
+    TEST_ASSERT_EQUAL_UINT64(7777ull, utc);
+    TEST_ASSERT_EQUAL_UINT64(8888ull, unc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1u, known,
+                                   "same T-F5 semantics on the mirror");
+    /* (D continued) uncertainty saturates, it never wraps past
+     * UINT53: an anchor 1 ms under the cap plus the worst admitted
+     * hour of growth lands exactly ON the cap. Disclosed as a
+     * behavioural lock: here the saturation and the max_unc clamp
+     * answer the same number.                                        */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c,
+                                                   VDOG_CLOCK_DRIFT_PPM_MAX,
+                                                   VDOG_SEG_UINT53_MAX));
+    clk_anchor_at(&c, CLK_T0, VDOG_SEG_UINT53_MAX - 1ull,
+                  VDOG_SEG_CLOCK_PHONE, 0ull);
+    utc = 9ull;
+    unc = 9ull;
+    known = 9u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_map(&c, 3600000000ull, &utc,
+                                                  &unc, &known));
+    TEST_ASSERT_EQUAL_UINT64(VDOG_SEG_UINT53_MAX, unc);
 }
 
 /* T-D7 (D) a backward accept WIDENS the band and NEVER rewrites the
@@ -866,6 +919,34 @@ void test_clk_d9_counters_are_attributable(void)
     TEST_ASSERT_EQUAL_INT(1, ap);
     TEST_ASSERT_EQUAL_UINT64(2ull, c.accepted_count);
     TEST_ASSERT_EQUAL_INT(0, c.err_code);
+    /* R1 (same-epoch, different source): the identical 24 characters
+     * from the OTHER source are NOT the NO-OP face (step 3 needs the
+     * SAME src as well as the same projection), and the LAST accept
+     * owns the source - both faces report the new owner.               */
+    TEST_ASSERT_EQUAL_UINT(VDOG_SEG_CLOCK_PHONE, (unsigned)c.src);
+    ap = ch = jm = -1;
+    clk_floor_at(12000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(&c, CLK_T5, 60000ull,
+                                                     VDOG_SEG_CLOCK_SNTP,
+                                                     clk_now, NULL, &ap,
+                                                     &ch, &jm));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, ap, "another src is never a NO-OP");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_SEG_CLOCK_SNTP, (unsigned)c.src,
+                                   "the last accept owns the source");
+    TEST_ASSERT_EQUAL_UINT64(3ull, c.accepted_count);
+    /* same text, SAME source now, band already admitted: THAT is the
+     * NO-OP face - zero mutation, counters included (H4-2).            */
+    ap = ch = jm = -1;
+    clk_floor_at(12000000ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(&c, CLK_T5, 60000ull,
+                                                     VDOG_SEG_CLOCK_SNTP,
+                                                     clk_now, NULL, &ap,
+                                                     &ch, &jm));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, ap, "same src + same projection");
+    TEST_ASSERT_EQUAL_INT(0, ch);
+    TEST_ASSERT_EQUAL_INT(0, jm);
+    TEST_ASSERT_EQUAL_UINT64(3ull, c.accepted_count);
+    TEST_ASSERT_EQUAL_UINT(VDOG_SEG_CLOCK_SNTP, (unsigned)c.src);
 }
 
 /* T-D10 (D) init is idempotent: re-initing a running instance is a

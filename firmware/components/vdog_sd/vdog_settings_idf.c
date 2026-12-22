@@ -55,6 +55,12 @@ static int idf_load(void *ctx, const char *ns, const char *key,
         return VDOG_ERR_SETTINGS_BACKEND;
     }
     e = nvs_get_str(s_h, key, text_out, &need);
+    if (e == ESP_ERR_NVS_INVALID_LENGTH) {
+        /* R1-F7: the READ pass answers INVALID_LENGTH when the caller
+         * buffer cannot hold the value (nvs.h:40) - the SAME short-
+         * buffer verdict the probe face gives at :51, never BACKEND. */
+        return VDOG_ERR_BUFFER_TOO_SMALL;
+    }
     if (e != ESP_OK) {
         return VDOG_ERR_SETTINGS_BACKEND;
     }
