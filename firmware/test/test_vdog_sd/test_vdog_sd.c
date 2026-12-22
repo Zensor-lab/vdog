@@ -127,6 +127,22 @@ extern void test_dirs_parent_required_for_create(void);
 extern void test_dirs_hygiene_refuses_fatfs_alias_spellings(void);
 extern void test_adapter_dirs_seam_forwards_the_production_vtable(void);
 
+/* test_vdog_settings_idf_adapter.c (Stage 1.9 family T): the REAL
+ * vdog_settings_idf.c over the stub nvs face; bodies host-only.        */
+extern void test_sad_bind_opens_namespace_once(void);
+extern void test_sad_bind_not_initialized_is_backend_once(void);
+extern void test_sad_absent_key_is_ok_not_found(void);
+extern void test_sad_need_counts_nul_on_both_passes(void);
+extern void test_sad_invalid_length_is_too_small(void);
+extern void test_sad_full_family_maps_sixteen_six(void);
+extern void test_sad_erase_absent_is_idempotent_ok(void);
+extern void test_sad_refused_commit_is_backend_once(void);
+extern void test_sad_nine_acts_ordered_through_real_adapter(void);
+extern void test_sad_foreign_namespace_zero_calls_counts_once(void);
+extern void test_sad_unbound_thunks_refuse_without_card_traffic(void);
+extern void test_sad_bind_null_args_are_invalid_arg(void);
+extern void test_sad_rebind_same_namespace_is_noop(void);
+
 static vdog_sd_t SD;
 static vdog_sd_config_t CFG;
 
@@ -2811,7 +2827,20 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_adapter_enum_seam_forwards_the_production_vtable); \
     RUN_TEST(test_adapter_a_refused_dir_close_keeps_the_slot_for_the_retry); \
     RUN_TEST(test_adapter_enum_overlong_counts_through_vtable); \
-    RUN_TEST(test_adapter_dir_open_propagates_fatal_stat);
+    RUN_TEST(test_adapter_dir_open_propagates_fatal_stat);              \
+    RUN_TEST(test_sad_bind_opens_namespace_once);                       \
+    RUN_TEST(test_sad_bind_not_initialized_is_backend_once);            \
+    RUN_TEST(test_sad_absent_key_is_ok_not_found);                      \
+    RUN_TEST(test_sad_need_counts_nul_on_both_passes);                  \
+    RUN_TEST(test_sad_invalid_length_is_too_small);                     \
+    RUN_TEST(test_sad_full_family_maps_sixteen_six);                    \
+    RUN_TEST(test_sad_erase_absent_is_idempotent_ok);                   \
+    RUN_TEST(test_sad_refused_commit_is_backend_once);                  \
+    RUN_TEST(test_sad_nine_acts_ordered_through_real_adapter);          \
+    RUN_TEST(test_sad_foreign_namespace_zero_calls_counts_once);        \
+    RUN_TEST(test_sad_unbound_thunks_refuse_without_card_traffic);      \
+    RUN_TEST(test_sad_bind_null_args_are_invalid_arg);                  \
+    RUN_TEST(test_sad_rebind_same_namespace_is_noop);
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

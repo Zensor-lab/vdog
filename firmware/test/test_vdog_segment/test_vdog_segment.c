@@ -1326,6 +1326,128 @@ void test_clk_cpp_smoke_links_the_clock_surface_for_c(void);
 #define SEG_HOST_CLOCK_TAIL(X)
 #endif /* ESP_PLATFORM */
 
+/* ---- Stage 1.9 WP-2 settings battery (test_vdog_settings.c) ----------
+ * Same law as the clock block above (§3.2 M2): every case is
+ * #ifndef ESP_PLATFORM in its own TU, so the embedded object is empty
+ * and these are HOST registrations only - including the C++ smoke case,
+ * whose TU compiles (zero .bss) on the embedded side.
+ */
+#ifdef ESP_PLATFORM
+#define SEG_HOST_SETTINGS_TEST_LIST(X)
+#else
+void test_set_j1_valid_act_loads_exact_and_pays_zero_writes(void);
+void test_set_j2_virgin_load_is_empty_defaults_and_zero_writes(void);
+void test_set_j3_licensed_stg_outranks_a_corrupt_act(void);
+void test_set_j4_unlicensed_corrupt_act_is_damage_never_erased(void);
+void test_set_j5_one_flipped_char_breaks_the_licence(void);
+void test_set_j6_schema_ahead_refuses_queries_and_writes(void);
+void test_set_j7_explicit_old_schema_reaches_the_migration_door(void);
+void test_set_j8_valid_act_residue_goes_with_one_trailing_commit(void);
+void test_set_j9_refused_cleanup_fails_closed_never_serves(void);
+void test_set_j10_transport_refusal_on_act_is_backend(void);
+void test_set_k1_default_doc_round_trips_the_fixed_golden(void);
+void test_set_k2_escaping_both_ways_and_zero_u_decoding(void);
+void test_set_k3_hostile_docs_are_damage_without_mutation(void);
+void test_set_k4_numbers_are_canonical_decimal_only(void);
+void test_set_l1_numeric_extremes_and_id_lengths(void);
+void test_set_l2_ssid_and_password_spans(void);
+void test_set_l3_quality_uint32_end_to_end(void);
+void test_set_l5_password_pairing_refusals(void);
+void test_set_l6_mode_switches_preserve_the_credential(void);
+void test_set_m1_each_counter_moves_only_under_its_pose(void);
+void test_set_m2_the_internal_codec_is_not_a_secret_read(void);
+void test_set_n1_a_store_is_durable_without_any_commit_success(void);
+void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void);
+void test_set_n3_full_refusal_maps_and_rolls_back_commit_refusal_does_not(void);
+void test_set_n4_a_damage_verdict_pays_its_exact_read_census(void);
+void test_set_n5_half_vtable_is_invalid_arg_never_unsupported(void);
+void test_set_n6_the_answer_mapping_is_face_by_face(void);
+void test_set_n7_every_face_asks_the_one_namespace(void);
+void test_set_o1_v0_migrates_once_through_the_nine_acts(void);
+void test_set_o2_invalid_v0_is_damage_not_repair(void);
+void test_set_o3_explicit_sv_zero_mutates_nothing(void);
+void test_set_o4_schema_ahead_erases_nothing(void);
+void test_set_p1_stale_expected_revision_re_syncs_without_writes(void);
+void test_set_p2_the_nine_acts_run_in_the_one_legal_order(void);
+void test_set_p3_refused_updates_leave_the_bytes_byte_identical(void);
+void test_set_p4_update_before_a_successful_load_refuses(void);
+void test_set_p5_unselected_members_keep_their_bytes(void);
+void test_set_p6_null_arguments_refuse_without_touching_the_backend(void);
+void test_set_q1_render_carries_the_credential_view_does_not(void);
+void test_set_q2_password_face_exact_bytes_and_buffer_rules(void);
+void test_set_q3_failed_render_touches_nothing_and_counts_nothing(void);
+void test_set_q4_clear_password_removes_the_durable_member(void);
+void test_set_r1_view_requires_load_and_projects_every_member(void);
+void test_set_r2_one_refused_act_fails_the_whole_apply_with_rollback(void);
+void test_set_r6_every_settings_code_is_its_literal(void);
+void test_set_r7_undersized_buffers_answer_minus_two_untouched(void);
+void test_set_s1_first_store_refused_owes_no_rollback(void);
+void test_set_s2_commit_after_act_1_refuses_and_rolls_back(void);
+void test_set_s3_commit_after_act_3_refuses_with_the_same_shape(void);
+void test_set_s4_tail_erase_ck_refusal_reports_and_converges(void);
+void test_set_s5_tail_erase_stg_refusal_leaves_lone_ck(void);
+void test_set_s6_trailing_commit_refusal_is_already_final(void);
+void test_set_s7_crash_after_act_5_adopts_the_new_act_not_residue(void);
+void test_set_s8_crash_mid_adoption_stays_adopted_once(void);
+void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
+#define SEG_HOST_SETTINGS_TEST_LIST(X) \
+    X(test_set_j1_valid_act_loads_exact_and_pays_zero_writes) \
+    X(test_set_j2_virgin_load_is_empty_defaults_and_zero_writes) \
+    X(test_set_j3_licensed_stg_outranks_a_corrupt_act) \
+    X(test_set_j4_unlicensed_corrupt_act_is_damage_never_erased) \
+    X(test_set_j5_one_flipped_char_breaks_the_licence) \
+    X(test_set_j6_schema_ahead_refuses_queries_and_writes) \
+    X(test_set_j7_explicit_old_schema_reaches_the_migration_door) \
+    X(test_set_j8_valid_act_residue_goes_with_one_trailing_commit) \
+    X(test_set_j9_refused_cleanup_fails_closed_never_serves) \
+    X(test_set_j10_transport_refusal_on_act_is_backend) \
+    X(test_set_k1_default_doc_round_trips_the_fixed_golden) \
+    X(test_set_k2_escaping_both_ways_and_zero_u_decoding) \
+    X(test_set_k3_hostile_docs_are_damage_without_mutation) \
+    X(test_set_k4_numbers_are_canonical_decimal_only) \
+    X(test_set_l1_numeric_extremes_and_id_lengths) \
+    X(test_set_l2_ssid_and_password_spans) \
+    X(test_set_l3_quality_uint32_end_to_end) \
+    X(test_set_l5_password_pairing_refusals) \
+    X(test_set_l6_mode_switches_preserve_the_credential) \
+    X(test_set_m1_each_counter_moves_only_under_its_pose) \
+    X(test_set_m2_the_internal_codec_is_not_a_secret_read) \
+    X(test_set_n1_a_store_is_durable_without_any_commit_success) \
+    X(test_set_n2_crash_after_each_act_freezes_a_legal_prefix) \
+    X(test_set_n3_full_refusal_maps_and_rolls_back_commit_refusal_does_not) \
+    X(test_set_n4_a_damage_verdict_pays_its_exact_read_census) \
+    X(test_set_n5_half_vtable_is_invalid_arg_never_unsupported) \
+    X(test_set_n6_the_answer_mapping_is_face_by_face) \
+    X(test_set_n7_every_face_asks_the_one_namespace) \
+    X(test_set_o1_v0_migrates_once_through_the_nine_acts) \
+    X(test_set_o2_invalid_v0_is_damage_not_repair) \
+    X(test_set_o3_explicit_sv_zero_mutates_nothing) \
+    X(test_set_o4_schema_ahead_erases_nothing) \
+    X(test_set_p1_stale_expected_revision_re_syncs_without_writes) \
+    X(test_set_p2_the_nine_acts_run_in_the_one_legal_order) \
+    X(test_set_p3_refused_updates_leave_the_bytes_byte_identical) \
+    X(test_set_p4_update_before_a_successful_load_refuses) \
+    X(test_set_p5_unselected_members_keep_their_bytes) \
+    X(test_set_p6_null_arguments_refuse_without_touching_the_backend) \
+    X(test_set_q1_render_carries_the_credential_view_does_not) \
+    X(test_set_q2_password_face_exact_bytes_and_buffer_rules) \
+    X(test_set_q3_failed_render_touches_nothing_and_counts_nothing) \
+    X(test_set_q4_clear_password_removes_the_durable_member) \
+    X(test_set_r1_view_requires_load_and_projects_every_member) \
+    X(test_set_r2_one_refused_act_fails_the_whole_apply_with_rollback) \
+    X(test_set_r6_every_settings_code_is_its_literal) \
+    X(test_set_r7_undersized_buffers_answer_minus_two_untouched) \
+    X(test_set_s1_first_store_refused_owes_no_rollback) \
+    X(test_set_s2_commit_after_act_1_refuses_and_rolls_back) \
+    X(test_set_s3_commit_after_act_3_refuses_with_the_same_shape) \
+    X(test_set_s4_tail_erase_ck_refusal_reports_and_converges) \
+    X(test_set_s5_tail_erase_stg_refusal_leaves_lone_ck) \
+    X(test_set_s6_trailing_commit_refusal_is_already_final) \
+    X(test_set_s7_crash_after_act_5_adopts_the_new_act_not_residue) \
+    X(test_set_s8_crash_mid_adoption_stays_adopted_once) \
+    X(test_set_cpp_smoke_links_the_settings_surface_for_c)
+#endif /* ESP_PLATFORM */
+
 #define SEG_TEST_LIST(X)                                                      \
     X(test_seg_begin_writes_zero_bytes)                                       \
     X(test_seg_happy_close_contract)                                          \
@@ -1663,6 +1785,7 @@ void test_clk_cpp_smoke_links_the_clock_surface_for_c(void);
     X(test_catalog_cpp_smoke) \
     SEG_HOST_PRUNER_TEST_LIST(X) \
     SEG_HOST_CLOCK_TEST_LIST(X) \
+    SEG_HOST_SETTINGS_TEST_LIST(X) \
     X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
     X(test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it) \
     X(test_sal_an_orphaned_listing_tells_the_session_that_parked_it) \

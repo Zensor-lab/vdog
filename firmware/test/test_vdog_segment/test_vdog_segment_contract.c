@@ -19,6 +19,7 @@
 #include "vdog_catalog.h"
 #include "vdog_clock.h"
 #include "vdog_finalizer.h"
+#include "vdog_settings.h"
 #include "vdog_hash.h"
 #include "vdog_mem.h"
 #include "vdog_pruner.h"
@@ -477,6 +478,21 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_CLOCK_FMT, /* -158 UTC not canonical / not derivable    */
         VDOG_ERR_CLOCK_JUMP, /* -159 the monotonic floor was violated     */
     };
+    /* [S1.9] the settings block claims its OWN reserved range -160..-169
+     * (docs/plans/1.9-assignment.md §8.4): EIGHT codes, -160 and -169
+     * stay reserved-unused, and a half vtable is VDOG_ERR_INVALID_ARG,
+     * never -164 (V2-H5). It must stay pairwise distinct from every
+     * code that landed before it, the clock pair included.                */
+    static const int stg[] = {
+        VDOG_ERR_SETTINGS_DAMAGE, /* -161 record illegible past repair   */
+        VDOG_ERR_SETTINGS_NOT_LOADED, /* -162 face asked before load     */
+        VDOG_ERR_SETTINGS_BACKEND, /* -163 a backend op refused          */
+        VDOG_ERR_SETTINGS_UNSUPPORTED, /* -164 sv ahead of this build    */
+        VDOG_ERR_SETTINGS_MIGRATION, /* -165 v0->v1 migration refused    */
+        VDOG_ERR_SETTINGS_FULL, /* -166 the backend says no room          */
+        VDOG_ERR_SETTINGS_CONFLICT, /* -167 CAS saw a newer revision     */
+        VDOG_ERR_SETTINGS_RANGE, /* -168 a figure left its contract bound */
+    };
     static const int owed = VDOG_ERR_SALVAGE_DEFER_FULL; /* -130, listed    */
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
@@ -485,6 +501,7 @@ void test_p_error_code_pairwise_distinct(void)
     const size_t nv = sizeof(salv) / sizeof(salv[0]);
     const size_t npr = sizeof(pru) / sizeof(pru[0]);
     const size_t nk = sizeof(clk) / sizeof(clk[0]);
+    const size_t nst = sizeof(stg) / sizeof(stg[0]);
     size_t i, j, k;
 
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
@@ -600,6 +617,38 @@ void test_p_error_code_pairwise_distinct(void)
         }
         for (j = 0u; j < np; ++j) {
             TEST_ASSERT_NOT_EQUAL(clk[i], pre[j]);
+        }
+    }
+    /* [S1.9] the settings block: exactly the eight codes of §8.4, inside
+     * its own reserved range on each side, and distinct from EVERY code
+     * that landed before it - the clock pair included.                     */
+    for (i = 0u; i < nst; ++i) {
+        TEST_ASSERT_TRUE(stg[i] <= -161);
+        TEST_ASSERT_TRUE(stg[i] >= -168);
+        for (j = i + 1u; j < nst; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], stg[j]);
+        }
+        TEST_ASSERT_NOT_EQUAL(owed, stg[i]); /* -130 stays unclaimed here   */
+        for (j = 0u; j < nk; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], clk[j]);
+        }
+        for (j = 0u; j < npr; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], pru[j]);
+        }
+        for (j = 0u; j < nv; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], salv[j]);
+        }
+        for (j = 0u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], cat[j]);
+        }
+        for (j = 0u; j < nf; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], fin[j]);
+        }
+        for (j = 0u; j < ns; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], seg[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(stg[i], pre[j]);
         }
     }
     /* the reserved gap -131..-139 stays unclaimed: a later stage must ask

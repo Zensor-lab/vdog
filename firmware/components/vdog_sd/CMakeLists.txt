@@ -55,6 +55,11 @@
 # registers HERE for exactly the same reasons — no route or boot hook
 # references it yet, so the release image extracts zero of its bytes, and
 # a NEW component would perturb the baseline link order.
+# Package 1.9 (plan §3.2/§7.4): the durable settings core
+# (core/vdog_settings.c) and its key-value adapter (vdog_settings_idf.c)
+# register HERE for the same reasons; nothing references the bind face
+# yet, so the release image extracts zero of their bytes and gc-sections
+# drops the adapter (and the store with it) — the §9.5 nm gate proves it.
 idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd_led.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_segment.c"
@@ -65,8 +70,11 @@ idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_pruner.c"
             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_prune_old.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_clock.c"
+            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_settings.c"
                             "vdog_sd_idf.c"
+                            "vdog_settings_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
+                       PRIV_REQUIRES nvs_flash
                        REQUIRES vdog_core vdog_board fatfs sdmmc
                                 esp_driver_sdspi esp_driver_spi esp_timer
                                 esp_hw_support esp_driver_gpio)
