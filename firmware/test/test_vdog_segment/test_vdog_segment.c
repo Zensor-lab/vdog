@@ -1484,6 +1484,166 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_set_cpp_smoke_links_the_settings_surface_for_c)
 #endif /* ESP_PLATFORM */
 
+#ifdef ESP_PLATFORM
+#define SEG_HOST_SUPERVISOR_TEST_LIST(X)
+#else
+void test_sup_a1_init_zeroes_the_instance_except_its_stamp(void);
+void test_sup_a2_init_twice_leaves_the_second_inits_policy(void);
+void test_sup_a3_the_instance_fits_the_frozen_budget(void);
+void test_sup_a4_null_hook_in_any_slot_refuses_config(void);
+void test_sup_a5_bad_retry_bounds_refuse_config(void);
+void test_sup_b1_happy_path_boot_order_is_pinned(void);
+void test_sup_b2_settle_precedes_salvage(void);
+void test_sup_b3_settings_failure_stops_boot(void);
+void test_sup_b4_clock_failure_stops_boot(void);
+void test_sup_b5_entropy_exhaustion_latches_boot_id(void);
+void test_sup_b6_entropy_error_or_all_zero_refuses(void);
+void test_sup_b7_salvage_budget_resumes(void);
+void test_sup_b8_salvage_refusal_is_recovery_required(void);
+void test_sup_b9_salvage_pass_exhaustion_latches(void);
+void test_sup_b10_cam_exhaustion_and_tick_recovery(void);
+void test_sup_b11_no_headroom_maps_to_storage_full(void);
+void test_sup_b12_tick_before_deadline_does_no_work(void);
+void test_sup_b13_sd_mount_truthful_split(void);
+void test_sup_b14_settings_codes_never_minus_162(void);
+void test_sup_b15_ten_cold_boots_distinct_ids(void);
+void test_sup_c1_snapshot_before_settings_load(void);
+void test_sup_c2_persisted_flag_is_truthful(void);
+void test_sup_c3_unmounted_storage_is_null(void);
+void test_sup_c4_measured_zero_free_is_zero(void);
+void test_sup_c5_unknown_utc_keeps_clock_known_zero(void);
+void test_sup_c6_clip_id_only_when_recording(void);
+void test_sup_c7_fault_code_none_when_healthy(void);
+void test_sup_d1_shutdown_close_and_bounded_drain(void);
+void test_sup_d2_drain_failure_latches_fault(void);
+void test_sup_d3_shutdown_empty_queue_is_clean(void);
+void test_sup_d4_double_shutdown_idempotent(void);
+void test_sup_d5_low_power_close_sets_fault_code(void);
+void test_sup_d6_shutdown_non_recording_skips_close(void);
+void test_sup_d7_request_fault_latches_and_readable(void);
+void test_sup_d8_card_pull_and_reinsertion(void);
+void test_sup_d9_storage_full_auto_resume(void);
+void test_sup_e1_radio_enable_keeps_recording(void);
+void test_sup_e2_radio_events_call_no_segment_hooks(void);
+void test_sup_e3_radio_refusal_maps_minus_177(void);
+void test_sup_e4_radio_off_by_default(void);
+void test_sup_g1_absent_power_yields_null_status(void);
+void test_sup_g2_power_refusal_does_not_fake(void);
+void test_pow_f1_absent_stays_absent(void);
+void test_pow_f2_mv_domain_refused(void);
+void test_pow_f3_external_is_supply_only(void);
+void test_pow_f4_uncalibrated_never_low(void);
+void test_pow_f5_calibrated_at_threshold(void);
+void test_pow_f6_no_percent_surface(void);
+void test_pow_f7_calibrated_without_mv_not_low(void);
+void test_ind_h1_every_state_has_distinct_pattern(void);
+void test_ind_h2_unpersisted_recording_is_off(void);
+void test_ind_h3_update_recomputes_each_tick(void);
+void test_ind_h4_begin_refusal_suppresses(void);
+void test_ind_h5_sd_owned_pad_suppresses_write(void);
+void test_ind_h6_no_direct_acquire_led(void);
+void test_ind_h7_bracket_is_per_write(void);
+void test_ind_i1_bounce_yields_no_event(void);
+void test_ind_i2_short_press_on_release(void);
+void test_ind_i3_long_press_once(void);
+void test_ind_i4_no_pin_claim(void);
+void test_ind_i5_release_after_long_is_release(void);
+void test_ind_i6_invalid_config_and_non_monotonic(void);
+void test_diag_j1_format_contains_only_safe_fields(void);
+void test_diag_j2_bad_hex_id_refuses_untouched(void);
+void test_diag_j3_invalid_enum_refuses_minus_175(void);
+void test_diag_j4_over_uint53_refuses_minus_175(void);
+void test_diag_j5_undersized_buffer_untouched(void);
+void test_diag_j6_no_secret_api_surface(void);
+void test_diag_j7_unknown_error_name(void);
+void test_diag_k1_metrics_are_eighty_bytes(void);
+void test_diag_k2_named_events_only(void);
+extern int vdog_supervisor_cpp_smoke(void);
+extern int vdog_power_cpp_smoke(void);
+extern int vdog_indication_cpp_smoke(void);
+extern int vdog_diag_cpp_smoke(void);
+void test_sup_cpp_smoke(void);
+void test_pow_cpp_smoke(void);
+void test_ind_cpp_smoke(void);
+void test_diag_cpp_smoke(void);
+#define SEG_HOST_SUPERVISOR_TEST_LIST(X) \
+    X(test_sup_a1_init_zeroes_the_instance_except_its_stamp) \
+    X(test_sup_a2_init_twice_leaves_the_second_inits_policy) \
+    X(test_sup_a3_the_instance_fits_the_frozen_budget) \
+    X(test_sup_a4_null_hook_in_any_slot_refuses_config) \
+    X(test_sup_a5_bad_retry_bounds_refuse_config) \
+    X(test_sup_b1_happy_path_boot_order_is_pinned) \
+    X(test_sup_b2_settle_precedes_salvage) \
+    X(test_sup_b3_settings_failure_stops_boot) \
+    X(test_sup_b4_clock_failure_stops_boot) \
+    X(test_sup_b5_entropy_exhaustion_latches_boot_id) \
+    X(test_sup_b6_entropy_error_or_all_zero_refuses) \
+    X(test_sup_b7_salvage_budget_resumes) \
+    X(test_sup_b8_salvage_refusal_is_recovery_required) \
+    X(test_sup_b9_salvage_pass_exhaustion_latches) \
+    X(test_sup_b10_cam_exhaustion_and_tick_recovery) \
+    X(test_sup_b11_no_headroom_maps_to_storage_full) \
+    X(test_sup_b12_tick_before_deadline_does_no_work) \
+    X(test_sup_b13_sd_mount_truthful_split) \
+    X(test_sup_b14_settings_codes_never_minus_162) \
+    X(test_sup_b15_ten_cold_boots_distinct_ids) \
+    X(test_sup_c1_snapshot_before_settings_load) \
+    X(test_sup_c2_persisted_flag_is_truthful) \
+    X(test_sup_c3_unmounted_storage_is_null) \
+    X(test_sup_c4_measured_zero_free_is_zero) \
+    X(test_sup_c5_unknown_utc_keeps_clock_known_zero) \
+    X(test_sup_c6_clip_id_only_when_recording) \
+    X(test_sup_c7_fault_code_none_when_healthy) \
+    X(test_sup_d1_shutdown_close_and_bounded_drain) \
+    X(test_sup_d2_drain_failure_latches_fault) \
+    X(test_sup_d3_shutdown_empty_queue_is_clean) \
+    X(test_sup_d4_double_shutdown_idempotent) \
+    X(test_sup_d5_low_power_close_sets_fault_code) \
+    X(test_sup_d6_shutdown_non_recording_skips_close) \
+    X(test_sup_d7_request_fault_latches_and_readable) \
+    X(test_sup_d8_card_pull_and_reinsertion) \
+    X(test_sup_d9_storage_full_auto_resume) \
+    X(test_sup_e1_radio_enable_keeps_recording) \
+    X(test_sup_e2_radio_events_call_no_segment_hooks) \
+    X(test_sup_e3_radio_refusal_maps_minus_177) \
+    X(test_sup_e4_radio_off_by_default) \
+    X(test_sup_g1_absent_power_yields_null_status) \
+    X(test_sup_g2_power_refusal_does_not_fake) \
+    X(test_pow_f1_absent_stays_absent) \
+    X(test_pow_f2_mv_domain_refused) \
+    X(test_pow_f3_external_is_supply_only) \
+    X(test_pow_f4_uncalibrated_never_low) \
+    X(test_pow_f5_calibrated_at_threshold) \
+    X(test_pow_f6_no_percent_surface) \
+    X(test_pow_f7_calibrated_without_mv_not_low) \
+    X(test_ind_h1_every_state_has_distinct_pattern) \
+    X(test_ind_h2_unpersisted_recording_is_off) \
+    X(test_ind_h3_update_recomputes_each_tick) \
+    X(test_ind_h4_begin_refusal_suppresses) \
+    X(test_ind_h5_sd_owned_pad_suppresses_write) \
+    X(test_ind_h6_no_direct_acquire_led) \
+    X(test_ind_h7_bracket_is_per_write) \
+    X(test_ind_i1_bounce_yields_no_event) \
+    X(test_ind_i2_short_press_on_release) \
+    X(test_ind_i3_long_press_once) \
+    X(test_ind_i4_no_pin_claim) \
+    X(test_ind_i5_release_after_long_is_release) \
+    X(test_ind_i6_invalid_config_and_non_monotonic) \
+    X(test_diag_j1_format_contains_only_safe_fields) \
+    X(test_diag_j2_bad_hex_id_refuses_untouched) \
+    X(test_diag_j3_invalid_enum_refuses_minus_175) \
+    X(test_diag_j4_over_uint53_refuses_minus_175) \
+    X(test_diag_j5_undersized_buffer_untouched) \
+    X(test_diag_j6_no_secret_api_surface) \
+    X(test_diag_j7_unknown_error_name) \
+    X(test_diag_k1_metrics_are_eighty_bytes) \
+    X(test_diag_k2_named_events_only) \
+    X(test_sup_cpp_smoke) \
+    X(test_pow_cpp_smoke) \
+    X(test_ind_cpp_smoke) \
+    X(test_diag_cpp_smoke)
+#endif /* ESP_PLATFORM */
+
 #define SEG_TEST_LIST(X)                                                      \
     X(test_seg_begin_writes_zero_bytes)                                       \
     X(test_seg_happy_close_contract)                                          \
@@ -1821,6 +1981,7 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
     X(test_catalog_cpp_smoke) \
     SEG_HOST_PRUNER_TEST_LIST(X) \
     SEG_HOST_CLOCK_TEST_LIST(X) \
+    SEG_HOST_SUPERVISOR_TEST_LIST(X) \
     SEG_HOST_SETTINGS_TEST_LIST(X) \
     X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
     X(test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it) \
