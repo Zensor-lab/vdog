@@ -16,5 +16,7 @@ typedef enum {
 } gpio_pullup_t;
 
 esp_err_t gpio_set_pull_mode(gpio_num_t gpio, gpio_pullup_t pull);
+esp_err_t gpio_set_level(gpio_num_t gpio_num, uint32_t level);
+int gpio_get_level(gpio_num_t gpio_num);
 #endif
 #endif
