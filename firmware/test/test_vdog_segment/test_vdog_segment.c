@@ -1213,6 +1213,277 @@ void test_pru_cpp_smoke(void);
 #define SEG_HOST_PRUNER_TAIL(X)
 #endif /* ESP_PLATFORM */
 
+/* ---- Stage 1.9 WP-1 clock battery (test_vdog_clock.c) -------------------
+ * Every case lives under #ifndef ESP_PLATFORM in its own file (§3.2 M2),
+ * so the embedded object of that TU is empty: registering the names there
+ * would name forty-eight symbols that do not exist in the binary the 13-
+ * suite qualification links. They are HOST registrations only, exactly in
+ * the shape SEG_HOST_PRUNER_TEST_LIST already sets. The C++ smoke case is
+ * host-registered too: its TU still COMPILES (and contributes zero .bss)
+ * on the embedded side, which is what §3.2 asks of a compile smoke.
+ */
+#ifdef ESP_PLATFORM
+#define SEG_HOST_CLOCK_TEST_LIST(X)
+#else
+void test_clk_a1_init_zeroes_the_instance_except_its_stamp(void);
+void test_clk_a2_init_twice_leaves_the_second_inits_policy(void);
+void test_clk_a3_the_instance_fits_the_frozen_budget(void);
+void test_clk_a4_two_instances_never_alias(void);
+void test_clk_b1_null_arguments_refuse_and_write_nothing(void);
+void test_clk_b2_init_domain_refusals_leave_the_instance_unmoved(void);
+void test_clk_b3_zero_drift_selects_the_fifty_ppm_default(void);
+void test_clk_b4_argument_refusals_move_no_counters(void);
+void test_clk_c1_a_forward_sample_advances_the_floor(void);
+void test_clk_c2_a_regressed_sample_clamps_and_moves_one_counter(void);
+void test_clk_c3_a_refused_read_is_a_failure_never_a_clamp(void);
+void test_clk_c4_a_thousand_clamps_never_lock_the_clock_out(void);
+void test_clk_d1_the_first_accept_anchors_exactly(void);
+void test_clk_d2_the_last_accept_wins(void);
+void test_clk_d3_non_canonical_text_refuses_minus_158(void);
+void test_clk_d4_the_argument_gate_fires_before_any_sample(void);
+void test_clk_d5_init_admits_exactly_its_closed_bounds(void);
+void test_clk_d6_the_worst_admitted_drift_is_linear(void);
+void test_clk_d7_a_backward_accept_widens_and_never_rewrites(void);
+void test_clk_d8_the_band_never_narrows_and_three_verdicts_are_made(void);
+void test_clk_d9_counters_are_attributable(void);
+void test_clk_d9b_the_same_epoch_sntp_then_phone_order_owns_the_source(void);
+void test_clk_d10_reinitialising_a_running_instance_is_a_clean_boot(void);
+void test_clk_e1_orders_never_reissue_across_reboots_while_unknown(void);
+void test_clk_e2_orders_survive_clock_jumps_and_a_reboot(void);
+void test_clk_f1_at_the_anchor_the_projection_is_the_instant(void);
+void test_clk_f2_unknown_is_answered_and_the_value_outs_stay(void);
+void test_clk_f3_drift_grows_the_band_and_never_shifts_utc(void);
+void test_clk_f4_the_band_grows_but_stops_at_the_cap(void);
+void test_clk_f5_a_projection_past_the_calendar_walls_refuses(void);
+void test_clk_f6_render_parse_round_trip_on_eight_vectors(void);
+void test_clk_f7_the_renderer_refuses_overflow_and_writes_nothing(void);
+void test_clk_f8_the_clock_family_is_exactly_two_codes(void);
+void test_clk_g1_the_writer_publishes_what_the_hook_answered(void);
+void test_clk_g2_fifty_hook_calls_leave_the_clock_byte_identical(void);
+void test_clk_g3_the_hook_is_pure_and_never_samples_the_clock(void);
+void test_clk_g4_a_writer_without_a_hook_never_reuses_a_stale_pair(void);
+void test_clk_h1_overlapping_bands_are_no_cutover(void);
+void test_clk_h2_the_source_gate_is_answered_first(void);
+void test_clk_h3_the_band_boundary_is_exact_to_the_millisecond(void);
+void test_clk_h4_a_grown_band_is_unc_and_a_pre_anchor_start_is_signed(void);
+void test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing(void);
+void test_clk_h6_the_ask_is_read_only_and_the_verdict_travels(void);
+void test_clk_h7_a_wrapped_boot_pair_refuses_instead_of_judging(void);
+void test_clk_i1_an_unanchored_boot_records_clip_after_clip(void);
+void test_clk_i2_progression_crosses_the_leap_day_and_the_year_wall(void);
+void test_clk_i3_a_pre_anchor_projection_is_signed_and_symmetric(void);
+void test_clk_i4_the_sub_millisecond_floor_is_pinned_both_ways(void);
+void test_clk_i5_the_calendar_walls_are_the_exact_millisecond(void);
+void test_clk_cpp_smoke_links_the_clock_surface_for_c(void);
+#define SEG_HOST_CLOCK_TEST_LIST(X) \
+    X(test_clk_a1_init_zeroes_the_instance_except_its_stamp) \
+    X(test_clk_a2_init_twice_leaves_the_second_inits_policy) \
+    X(test_clk_a3_the_instance_fits_the_frozen_budget) \
+    X(test_clk_a4_two_instances_never_alias) \
+    X(test_clk_b1_null_arguments_refuse_and_write_nothing) \
+    X(test_clk_b2_init_domain_refusals_leave_the_instance_unmoved) \
+    X(test_clk_b3_zero_drift_selects_the_fifty_ppm_default) \
+    X(test_clk_b4_argument_refusals_move_no_counters) \
+    X(test_clk_c1_a_forward_sample_advances_the_floor) \
+    X(test_clk_c2_a_regressed_sample_clamps_and_moves_one_counter) \
+    X(test_clk_c3_a_refused_read_is_a_failure_never_a_clamp) \
+    X(test_clk_c4_a_thousand_clamps_never_lock_the_clock_out) \
+    X(test_clk_d1_the_first_accept_anchors_exactly) \
+    X(test_clk_d2_the_last_accept_wins) \
+    X(test_clk_d3_non_canonical_text_refuses_minus_158) \
+    X(test_clk_d4_the_argument_gate_fires_before_any_sample) \
+    X(test_clk_d5_init_admits_exactly_its_closed_bounds) \
+    X(test_clk_d6_the_worst_admitted_drift_is_linear) \
+    X(test_clk_d7_a_backward_accept_widens_and_never_rewrites) \
+    X(test_clk_d8_the_band_never_narrows_and_three_verdicts_are_made) \
+    X(test_clk_d9_counters_are_attributable) \
+    X(test_clk_d9b_the_same_epoch_sntp_then_phone_order_owns_the_source) \
+    X(test_clk_d10_reinitialising_a_running_instance_is_a_clean_boot) \
+    X(test_clk_e1_orders_never_reissue_across_reboots_while_unknown) \
+    X(test_clk_e2_orders_survive_clock_jumps_and_a_reboot) \
+    X(test_clk_f1_at_the_anchor_the_projection_is_the_instant) \
+    X(test_clk_f2_unknown_is_answered_and_the_value_outs_stay) \
+    X(test_clk_f3_drift_grows_the_band_and_never_shifts_utc) \
+    X(test_clk_f4_the_band_grows_but_stops_at_the_cap) \
+    X(test_clk_f5_a_projection_past_the_calendar_walls_refuses) \
+    X(test_clk_f6_render_parse_round_trip_on_eight_vectors) \
+    X(test_clk_f7_the_renderer_refuses_overflow_and_writes_nothing) \
+    X(test_clk_f8_the_clock_family_is_exactly_two_codes) \
+    X(test_clk_g1_the_writer_publishes_what_the_hook_answered) \
+    X(test_clk_g2_fifty_hook_calls_leave_the_clock_byte_identical) \
+    X(test_clk_g3_the_hook_is_pure_and_never_samples_the_clock) \
+    X(test_clk_g4_a_writer_without_a_hook_never_reuses_a_stale_pair) \
+    X(test_clk_h1_overlapping_bands_are_no_cutover) \
+    X(test_clk_h2_the_source_gate_is_answered_first) \
+    X(test_clk_h3_the_band_boundary_is_exact_to_the_millisecond) \
+    X(test_clk_h4_a_grown_band_is_unc_and_a_pre_anchor_start_is_signed) \
+    X(test_clk_h5_a_refused_ask_writes_no_reason_and_moves_nothing) \
+    X(test_clk_h6_the_ask_is_read_only_and_the_verdict_travels) \
+    X(test_clk_h7_a_wrapped_boot_pair_refuses_instead_of_judging) \
+    X(test_clk_i1_an_unanchored_boot_records_clip_after_clip) \
+    X(test_clk_i2_progression_crosses_the_leap_day_and_the_year_wall) \
+    X(test_clk_i3_a_pre_anchor_projection_is_signed_and_symmetric) \
+    X(test_clk_i4_the_sub_millisecond_floor_is_pinned_both_ways) \
+    X(test_clk_i5_the_calendar_walls_are_the_exact_millisecond) \
+    X(test_clk_cpp_smoke_links_the_clock_surface_for_c) \
+    SEG_HOST_CLOCK_TAIL(X)
+#define SEG_HOST_CLOCK_TAIL(X)
+#endif /* ESP_PLATFORM */
+
+/* ---- Stage 1.9 WP-2 settings battery (test_vdog_settings.c) ----------
+ * Same law as the clock block above (§3.2 M2): every case is
+ * #ifndef ESP_PLATFORM in its own TU, so the embedded object is empty
+ * and these are HOST registrations only - including the C++ smoke case,
+ * whose TU compiles (zero .bss) on the embedded side.
+ */
+#ifdef ESP_PLATFORM
+#define SEG_HOST_SETTINGS_TEST_LIST(X)
+#else
+void test_set_j1_valid_act_loads_exact_and_pays_zero_writes(void);
+void test_set_j2_virgin_load_is_empty_defaults_and_zero_writes(void);
+void test_set_j3_licensed_stg_outranks_a_corrupt_act(void);
+void test_set_j4_unlicensed_corrupt_act_is_damage_never_erased(void);
+void test_set_j5_one_flipped_char_breaks_the_licence(void);
+void test_set_j6_schema_ahead_refuses_queries_and_writes(void);
+void test_set_j7_explicit_old_schema_reaches_the_migration_door(void);
+void test_set_j8_valid_act_residue_goes_with_one_trailing_commit(void);
+void test_set_j9_refused_cleanup_fails_closed_never_serves(void);
+void test_set_j10_transport_refusal_on_act_is_backend(void);
+void test_set_k1_default_doc_round_trips_the_fixed_golden(void);
+void test_set_k2_escaping_both_ways_and_zero_u_decoding(void);
+void test_set_k3_hostile_docs_are_damage_without_mutation(void);
+void test_set_k4_numbers_are_canonical_decimal_only(void);
+void test_set_l1_numeric_extremes_and_id_lengths(void);
+void test_set_l2_ssid_and_password_spans(void);
+void test_set_l3_quality_uint32_end_to_end(void);
+void test_set_l5_password_pairing_refusals(void);
+void test_set_l6_mode_switches_preserve_the_credential(void);
+void test_set_l7_identity_ref_charset_one_door_roundtrips(void);
+void test_set_l8_unselected_hostile_buffers_are_never_read(void);
+void test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit(void);
+void test_set_m1_each_counter_moves_only_under_its_pose(void);
+void test_set_m2_the_internal_codec_is_not_a_secret_read(void);
+void test_set_n1_a_store_is_durable_without_any_commit_success(void);
+void test_set_n2_crash_after_each_act_freezes_a_legal_prefix(void);
+void test_set_n2b_a_rollback_the_card_refuses_converges_next_boot(void);
+void test_set_n3_full_refusal_maps_and_rolls_back_commit_refusal_does_not(void);
+void test_set_n4_a_damage_verdict_pays_its_exact_read_census(void);
+void test_set_n5_half_vtable_is_invalid_arg_never_unsupported(void);
+void test_set_n6_the_answer_mapping_is_face_by_face(void);
+void test_set_n7_every_face_asks_the_one_namespace(void);
+void test_set_o1_v0_migrates_once_through_the_nine_acts(void);
+void test_set_o2_invalid_v0_is_damage_not_repair(void);
+void test_set_o3_explicit_sv_zero_mutates_nothing(void);
+void test_set_o4_schema_ahead_erases_nothing(void);
+void test_set_o5_a_migration_the_card_refuses_to_keep_is_backend(void);
+void test_set_p1_stale_expected_revision_re_syncs_without_writes(void);
+void test_set_p1b_the_retry_builds_on_the_durable_record(void);
+void test_set_p1c_a_vanished_act_beside_provisioned_ram_is_damage(void);
+void test_set_p1d_the_durable_schema_refuses_before_any_act(void);
+void test_set_p2_the_nine_acts_run_in_the_one_legal_order(void);
+void test_set_p3_refused_updates_leave_the_bytes_byte_identical(void);
+void test_set_p4_update_before_a_successful_load_refuses(void);
+void test_set_p5_unselected_members_keep_their_bytes(void);
+void test_set_p6_null_arguments_refuse_without_touching_the_backend(void);
+void test_set_p7_revision_exhaustion_refuses_before_any_op(void);
+void test_set_q1_render_carries_the_credential_view_does_not(void);
+void test_set_q2_password_face_exact_bytes_and_buffer_rules(void);
+void test_set_q3_failed_render_touches_nothing_and_counts_nothing(void);
+void test_set_q4_clear_password_removes_the_durable_member(void);
+void test_set_r1_view_requires_load_and_projects_every_member(void);
+void test_set_r2_one_refused_act_fails_the_whole_apply_with_rollback(void);
+void test_set_r6_every_settings_code_is_its_literal(void);
+void test_set_r7_undersized_buffers_answer_minus_two_untouched(void);
+void test_set_s1_first_store_refused_owes_no_rollback(void);
+void test_set_s2_commit_after_act_1_refuses_and_rolls_back(void);
+void test_set_s3_commit_after_act_3_refuses_with_the_same_shape(void);
+void test_set_s4_tail_erase_ck_refusal_reports_and_converges(void);
+void test_set_s5_tail_erase_stg_refusal_leaves_lone_ck(void);
+void test_set_s6_trailing_commit_refusal_is_already_final(void);
+void test_set_s7_crash_after_act_5_adopts_the_new_act_not_residue(void);
+void test_set_s8_crash_mid_adoption_stays_adopted_once(void);
+void test_set_u1_a_hundred_corrections_change_no_manifest_byte(void);
+void test_set_v1_a_profile_change_rolls_the_segment_forward(void);
+void test_set_v2_the_drain_empties_the_queue_and_peeks_stably(void);
+void test_set_v4_a_spent_seq_space_rotates_the_boot_id(void);
+void test_set_w1_the_helper_judges_exactly_the_four_numerics(void);
+void test_set_w2_a_stale_artifact_never_certifies_the_new_profile(void);
+void test_set_w3_settings_metadata_never_moves_the_verdict(void);
+void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
+#define SEG_HOST_SETTINGS_TEST_LIST(X) \
+    X(test_set_j1_valid_act_loads_exact_and_pays_zero_writes) \
+    X(test_set_j2_virgin_load_is_empty_defaults_and_zero_writes) \
+    X(test_set_j3_licensed_stg_outranks_a_corrupt_act) \
+    X(test_set_j4_unlicensed_corrupt_act_is_damage_never_erased) \
+    X(test_set_j5_one_flipped_char_breaks_the_licence) \
+    X(test_set_j6_schema_ahead_refuses_queries_and_writes) \
+    X(test_set_j7_explicit_old_schema_reaches_the_migration_door) \
+    X(test_set_j8_valid_act_residue_goes_with_one_trailing_commit) \
+    X(test_set_j9_refused_cleanup_fails_closed_never_serves) \
+    X(test_set_j10_transport_refusal_on_act_is_backend) \
+    X(test_set_k1_default_doc_round_trips_the_fixed_golden) \
+    X(test_set_k2_escaping_both_ways_and_zero_u_decoding) \
+    X(test_set_k3_hostile_docs_are_damage_without_mutation) \
+    X(test_set_k4_numbers_are_canonical_decimal_only) \
+    X(test_set_l1_numeric_extremes_and_id_lengths) \
+    X(test_set_l2_ssid_and_password_spans) \
+    X(test_set_l3_quality_uint32_end_to_end) \
+    X(test_set_l5_password_pairing_refusals) \
+    X(test_set_l6_mode_switches_preserve_the_credential) \
+    X(test_set_l7_identity_ref_charset_one_door_roundtrips) \
+    X(test_set_l8_unselected_hostile_buffers_are_never_read) \
+    X(test_set_l9_the_loader_admits_no_byte_the_writer_cannot_emit) \
+    X(test_set_m1_each_counter_moves_only_under_its_pose) \
+    X(test_set_m2_the_internal_codec_is_not_a_secret_read) \
+    X(test_set_n1_a_store_is_durable_without_any_commit_success) \
+    X(test_set_n2_crash_after_each_act_freezes_a_legal_prefix) \
+    X(test_set_n2b_a_rollback_the_card_refuses_converges_next_boot) \
+    X(test_set_n3_full_refusal_maps_and_rolls_back_commit_refusal_does_not) \
+    X(test_set_n4_a_damage_verdict_pays_its_exact_read_census) \
+    X(test_set_n5_half_vtable_is_invalid_arg_never_unsupported) \
+    X(test_set_n6_the_answer_mapping_is_face_by_face) \
+    X(test_set_n7_every_face_asks_the_one_namespace) \
+    X(test_set_o1_v0_migrates_once_through_the_nine_acts) \
+    X(test_set_o2_invalid_v0_is_damage_not_repair) \
+    X(test_set_o3_explicit_sv_zero_mutates_nothing) \
+    X(test_set_o4_schema_ahead_erases_nothing) \
+    X(test_set_o5_a_migration_the_card_refuses_to_keep_is_backend) \
+    X(test_set_p1_stale_expected_revision_re_syncs_without_writes) \
+    X(test_set_p1b_the_retry_builds_on_the_durable_record) \
+    X(test_set_p1c_a_vanished_act_beside_provisioned_ram_is_damage) \
+    X(test_set_p1d_the_durable_schema_refuses_before_any_act) \
+    X(test_set_p2_the_nine_acts_run_in_the_one_legal_order) \
+    X(test_set_p3_refused_updates_leave_the_bytes_byte_identical) \
+    X(test_set_p4_update_before_a_successful_load_refuses) \
+    X(test_set_p5_unselected_members_keep_their_bytes) \
+    X(test_set_p6_null_arguments_refuse_without_touching_the_backend) \
+    X(test_set_p7_revision_exhaustion_refuses_before_any_op) \
+    X(test_set_q1_render_carries_the_credential_view_does_not) \
+    X(test_set_q2_password_face_exact_bytes_and_buffer_rules) \
+    X(test_set_q3_failed_render_touches_nothing_and_counts_nothing) \
+    X(test_set_q4_clear_password_removes_the_durable_member) \
+    X(test_set_r1_view_requires_load_and_projects_every_member) \
+    X(test_set_r2_one_refused_act_fails_the_whole_apply_with_rollback) \
+    X(test_set_r6_every_settings_code_is_its_literal) \
+    X(test_set_r7_undersized_buffers_answer_minus_two_untouched) \
+    X(test_set_s1_first_store_refused_owes_no_rollback) \
+    X(test_set_s2_commit_after_act_1_refuses_and_rolls_back) \
+    X(test_set_s3_commit_after_act_3_refuses_with_the_same_shape) \
+    X(test_set_s4_tail_erase_ck_refusal_reports_and_converges) \
+    X(test_set_s5_tail_erase_stg_refusal_leaves_lone_ck) \
+    X(test_set_s6_trailing_commit_refusal_is_already_final) \
+    X(test_set_s7_crash_after_act_5_adopts_the_new_act_not_residue) \
+    X(test_set_s8_crash_mid_adoption_stays_adopted_once) \
+    X(test_set_u1_a_hundred_corrections_change_no_manifest_byte) \
+    X(test_set_v1_a_profile_change_rolls_the_segment_forward) \
+    X(test_set_v2_the_drain_empties_the_queue_and_peeks_stably) \
+    X(test_set_v4_a_spent_seq_space_rotates_the_boot_id) \
+    X(test_set_w1_the_helper_judges_exactly_the_four_numerics) \
+    X(test_set_w2_a_stale_artifact_never_certifies_the_new_profile) \
+    X(test_set_w3_settings_metadata_never_moves_the_verdict) \
+    X(test_set_cpp_smoke_links_the_settings_surface_for_c)
+#endif /* ESP_PLATFORM */
+
 #define SEG_TEST_LIST(X)                                                      \
     X(test_seg_begin_writes_zero_bytes)                                       \
     X(test_seg_happy_close_contract)                                          \
@@ -1549,6 +1820,8 @@ void test_pru_cpp_smoke(void);
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke) \
     SEG_HOST_PRUNER_TEST_LIST(X) \
+    SEG_HOST_CLOCK_TEST_LIST(X) \
+    SEG_HOST_SETTINGS_TEST_LIST(X) \
     X(test_sal_a_refused_handover_leaves_the_buffers_with_their_owner) \
     X(test_sal_a_refused_close_stays_askable_and_cells_do_not_share_it) \
     X(test_sal_an_orphaned_listing_tells_the_session_that_parked_it) \

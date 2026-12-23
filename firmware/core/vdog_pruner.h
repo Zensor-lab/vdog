@@ -42,7 +42,10 @@ extern "C" {
 #endif
 
 /* ---- Disjoint Stage 1.8 error block (§4.6) -----------------------------
- * -140 .. -157. -131..-139 and -158..-159 stay reserved for later stages.
+ * -140 .. -157. -131..-139 stays reserved for later stages; -158/-159 are
+ * the Stage 1.9 clock block (VDOG_ERR_CLOCK_FMT / VDOG_ERR_CLOCK_JUMP in
+ * vdog_clock.h), -160..-169 the Stage 1.9 settings block, and -170..-175
+ * are FREE (claimed by nobody: a later stage asks, it does not take).
  * The block joins the pairwise-distinctness case in
  * test_vdog_segment_contract.c, which must keep listing every earlier code
  * INCLUDING -130 VDOG_ERR_SALVAGE_DEFER_FULL, so the block is proven distinct
