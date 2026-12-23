@@ -314,8 +314,8 @@ int vdog_sup_tick(vdog_supervisor_t *s)
     }
     if (s->state == SUP_SHUTTING_DOWN || s->state == SUP_RECORDING) {
         /* Power cadence: at most once per recovery period. */
-        if (!s->has_last_power ||
-            (sup_now(s, &now) == VDOG_OK &&
+        if (sup_now(s, &now) == VDOG_OK &&
+            (!s->has_last_power ||
              now - s->last_power_us >= s->cfg.cam_recovery_period_us)) {
             vdog_power_sample_t sample;
             if (s->hooks.power_sample(s->hooks.power_ctx, &sample) ==
