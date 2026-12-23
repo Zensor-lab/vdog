@@ -715,6 +715,29 @@ void test_sup_e4_radio_off_by_default(void)
     TEST_ASSERT_EQUAL_UINT32(0, f.radio_calls);
 }
 
+void test_sup_f8_power_sample_only_on_cadence(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    /* Boot never samples power; tick samples at most once
+     * per cam_recovery_period_us (1 s). */
+    TEST_ASSERT_EQUAL_UINT32(0, f.power_calls);
+    f.now_us = 1100000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.power_calls);
+    f.now_us = 1500000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.power_calls);
+    f.now_us = 2200000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(2, f.power_calls);
+}
+
 void test_sup_g1_absent_power_yields_null_status(void)
 {
     fake_sup_t f;

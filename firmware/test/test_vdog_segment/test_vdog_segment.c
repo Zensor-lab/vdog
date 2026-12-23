@@ -1527,6 +1527,7 @@ void test_sup_e1_radio_enable_keeps_recording(void);
 void test_sup_e2_radio_events_call_no_segment_hooks(void);
 void test_sup_e3_radio_refusal_maps_minus_177(void);
 void test_sup_e4_radio_off_by_default(void);
+void test_sup_f8_power_sample_only_on_cadence(void);
 void test_sup_g1_absent_power_yields_null_status(void);
 void test_sup_g2_power_refusal_does_not_fake(void);
 void test_pow_f1_absent_stays_absent(void);
@@ -1607,6 +1608,7 @@ void test_diag_cpp_smoke(void);
     X(test_sup_e2_radio_events_call_no_segment_hooks) \
     X(test_sup_e3_radio_refusal_maps_minus_177) \
     X(test_sup_e4_radio_off_by_default) \
+    X(test_sup_f8_power_sample_only_on_cadence) \
     X(test_sup_g1_absent_power_yields_null_status) \
     X(test_sup_g2_power_refusal_does_not_fake) \
     X(test_pow_f1_absent_stays_absent) \
