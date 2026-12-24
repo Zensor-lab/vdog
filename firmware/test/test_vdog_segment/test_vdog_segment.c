@@ -1551,6 +1551,10 @@ void test_sup_r2_shutdown_close_failure_clears_recording(void);
 void test_sup_r2_shutdown_drain_failure_clears_recording(void);
 void test_sup_r2_terminal_shutdown_absorbs_late_card_events(void);
 void test_sup_r2_terminal_low_power_shutdown_absorbs_events(void);
+void test_sup_r3_late_cam_fault_after_normal_shutdown_absorbed(void);
+void test_sup_r3_late_cam_fault_after_low_power_shutdown_absorbed(void);
+void test_sup_r3_cam_fault_while_no_card_stays_unmounted(void);
+void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void);
 void test_pow_f1_absent_stays_absent(void);
 void test_pow_f2_mv_domain_refused(void);
 void test_pow_f3_external_is_supply_only(void);
@@ -1662,6 +1666,10 @@ void test_diag_cpp_smoke(void);
     X(test_sup_r2_shutdown_drain_failure_clears_recording) \
     X(test_sup_r2_terminal_shutdown_absorbs_late_card_events) \
     X(test_sup_r2_terminal_low_power_shutdown_absorbs_events) \
+    X(test_sup_r3_late_cam_fault_after_normal_shutdown_absorbed) \
+    X(test_sup_r3_late_cam_fault_after_low_power_shutdown_absorbed) \
+    X(test_sup_r3_cam_fault_while_no_card_stays_unmounted) \
+    X(test_sup_r3_same_card_reinsert_real_segment_distinct_clip) \
     X(test_pow_f1_absent_stays_absent) \
     X(test_pow_f2_mv_domain_refused) \
     X(test_pow_f3_external_is_supply_only) \

@@ -38,6 +38,32 @@ static void sup_park(vdog_supervisor_t *s, uint64_t now)
     s->next_retry_us = now + s->cfg.retry_backoff_us;
 }
 
+/* Increment the 32-hex boot_id as a big-endian hex
+ * integer. Same-boot card reinitialization re-runs
+ * segment_init, and the frozen writer restarts its
+ * clip sequence at clip_seq_start, so reusing the
+ * boot_id would reissue suffix 00000000 and collide
+ * with the previous mount's clip. Rotating the id by
+ * one makes every reinitialization's clip IDs
+ * distinct from every earlier mount's. */
+static void sup_rotate_boot_id(vdog_supervisor_t *s)
+{
+    int32_t i;
+
+    for (i = 31; i >= 0; --i) {
+        char c = s->boot_id[i];
+        if (c >= '0' && c < '9') {
+            s->boot_id[i] = (char)(c + 1);
+            return;
+        }
+        if (c >= 'a' && c < 'f') {
+            s->boot_id[i] = (char)(c + 1);
+            return;
+        }
+        s->boot_id[i] = '0';
+    }
+}
+
 /* Close only if a writer is owned; ownership clears
  * only on success, so a later shutdown can retry. */
 static int sup_writer_close(vdog_supervisor_t *s,
@@ -290,14 +316,20 @@ static int sup_run(vdog_supervisor_t *s)
             return rc;
         }
         case 10: {
-            int rc = s->hooks.segment_init(s->hooks.segment_ctx,
-                                           s->boot_id);
+            int rc;
+
+            if (s->segment_init_seen) {
+                sup_rotate_boot_id(s);
+            }
+            rc = s->hooks.segment_init(s->hooks.segment_ctx,
+                                       s->boot_id);
             if (rc != VDOG_OK) {
                 sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
                           VDOG_ERR_SUP_CONFIG);
                 return VDOG_ERR_SUP_CONFIG;
             }
             s->segment_initialized = 1;
+            s->segment_init_seen = 1;
             s->next_step = 11u;
             break;
         }
@@ -422,6 +454,9 @@ int vdog_sup_tick(vdog_supervisor_t *s)
         return VDOG_OK;
     }
     if (s->state == SUP_STORAGE_FULL) {
+        if (!s->mounted) {
+            return VDOG_OK;
+        }
         if (now < s->next_retry_us) {
             return VDOG_OK;
         }
@@ -446,6 +481,12 @@ int vdog_sup_tick(vdog_supervisor_t *s)
         return rc;
     }
     if (s->state == SUP_CAM_FAULT) {
+        /* Camera recovery may call segment_begin only
+         * after storage recovery has completed: with no
+         * card mounted, stay latched and run no hooks. */
+        if (!s->mounted) {
+            return VDOG_OK;
+        }
         if (sup_now(s, &now) != VDOG_OK) {
             return VDOG_ERR_SUP_STATE;
         }
@@ -530,11 +571,25 @@ int vdog_sup_request_fault(vdog_supervisor_t *s,
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
     }
+    if (s->state == SUP_SHUTTING_DOWN) {
+        /* Completed shutdown is terminal and absorbing:
+         * late faults run no hooks and change no state. */
+        return VDOG_ERR_SUP_STATE;
+    }
     int rc = VDOG_OK;
 
     if (fault_code == VDOG_SUP_FAULT_NONE ||
         fault_code > VDOG_SUP_FAULT_RECOVERY_REQUIRED) {
         return VDOG_ERR_SUP_CONFIG;
+    }
+    /* A camera fault is recoverable only over a mounted,
+     * segment-initialized writer. In NO_CARD or any
+     * other unmounted state, refuse it instead of
+     * latching SUP_CAM_FAULT, which tick would then
+     * drive into segment_begin while mounted == 0. */
+    if (fault_code == VDOG_SUP_FAULT_CAM_INIT &&
+        (!s->mounted || !s->segment_initialized)) {
+        return VDOG_ERR_SUP_STATE;
     }
     s->recording = 0;
     switch (fault_code) {
@@ -667,7 +722,7 @@ int vdog_sup_radio_set_enabled(vdog_supervisor_t *s, int enabled)
 {
     int rc;
 
-    if (!sup_valid(s)) {
+    if (!sup_valid(s) || s->state == SUP_SHUTTING_DOWN) {
         return VDOG_ERR_SUP_STATE;
     }
     rc = s->hooks.radio_set_enabled(s->hooks.radio_ctx, enabled ? 1 : 0);
@@ -680,7 +735,7 @@ int vdog_sup_radio_set_enabled(vdog_supervisor_t *s, int enabled)
 
 int vdog_sup_radio_activity(vdog_supervisor_t *s, uint64_t now_us)
 {
-    if (!sup_valid(s)) {
+    if (!sup_valid(s) || s->state == SUP_SHUTTING_DOWN) {
         return VDOG_ERR_SUP_STATE;
     }
     return s->hooks.radio_activity(s->hooks.radio_act_ctx, now_us);
@@ -690,7 +745,7 @@ int vdog_sup_radio_idle_expired(vdog_supervisor_t *s)
 {
     uint64_t now = 0;
 
-    if (!sup_valid(s)) {
+    if (!sup_valid(s) || s->state == SUP_SHUTTING_DOWN) {
         return VDOG_ERR_SUP_STATE;
     }
     if (sup_now(s, &now) != VDOG_OK) {

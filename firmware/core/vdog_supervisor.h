@@ -222,6 +222,12 @@ typedef struct {
     /* Segment init succeeded: final_q may hold clips
      * even when no segment is open. */
     uint8_t segment_initialized;
+    /* A segment_init has succeeded before: the next
+     * segment_init (same-boot card reinitialization)
+     * rotates boot_id so the frozen writer, whose
+     * sequence restarts at clip_seq_start, never
+     * reissues a clip ID from the previous mount. */
+    uint8_t segment_init_seen;
     uint8_t have_deadline;
     uint64_t next_retry_us;
     uint64_t cam_recovery_next_us;
