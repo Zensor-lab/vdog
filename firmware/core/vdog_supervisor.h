@@ -219,15 +219,17 @@ typedef struct {
     /* Writer ownership survives fault latching until
      * close or abort actually succeeds. */
     uint8_t writer_active;
-    /* Segment init succeeded: final_q may hold clips
-     * even when no segment is open. */
-    uint8_t segment_initialized;
-    /* A segment_init has succeeded before: the next
-     * segment_init (same-boot card reinitialization)
-     * rotates boot_id so the frozen writer, whose
-     * sequence restarts at clip_seq_start, never
-     * reissues a clip ID from the previous mount. */
-    uint8_t segment_init_seen;
+    /* Current-mount readiness: 1 ONLY after Step 10
+     * (segment_init) succeeds for this mount. Cleared
+     * on unmount, on re-entry, and on any failed
+     * Step 10. final_q may hold clips only when set. */
+    uint8_t segment_ready;
+    /* Sticky history: 1 once segment_init has ever
+     * run. Used strictly to trigger boot_id rotation
+     * on subsequent mounts, so the frozen writer,
+     * whose sequence restarts at clip_seq_start,
+     * never reissues a clip ID from a previous mount. */
+    uint8_t segment_ever_inited;
     uint8_t have_deadline;
     uint64_t next_retry_us;
     uint64_t cam_recovery_next_us;

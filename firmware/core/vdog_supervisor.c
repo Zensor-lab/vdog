@@ -46,22 +46,44 @@ static void sup_park(vdog_supervisor_t *s, uint64_t now)
  * with the previous mount's clip. Rotating the id by
  * one makes every reinitialization's clip IDs
  * distinct from every earlier mount's. */
-static void sup_rotate_boot_id(vdog_supervisor_t *s)
+/* Returns 1 on a successful increment, 0 when every
+ * nibble is 'f' (exhaustion). The all-'f' case is
+ * detected before any nibble is written, so the
+ * boot_id is never wrapped to zero or left
+ * non-advancing. True lowercase hex: '0'..'8' step
+ * by one, '9' carries to 'a', 'a'..'e' step by one,
+ * 'f' becomes '0' and carries to the next nibble. */
+static int sup_rotate_boot_id(vdog_supervisor_t *s)
 {
     int32_t i;
+    int all_f = 1;
 
+    for (i = 0; i < 32; ++i) {
+        if (s->boot_id[i] != 'f') {
+            all_f = 0;
+            break;
+        }
+    }
+    if (all_f) {
+        return 0;
+    }
     for (i = 31; i >= 0; --i) {
         char c = s->boot_id[i];
-        if (c >= '0' && c < '9') {
+        if (c >= '0' && c <= '8') {
             s->boot_id[i] = (char)(c + 1);
-            return;
+            return 1;
         }
-        if (c >= 'a' && c < 'f') {
+        if (c == '9') {
+            s->boot_id[i] = 'a';
+            return 1;
+        }
+        if (c >= 'a' && c <= 'e') {
             s->boot_id[i] = (char)(c + 1);
-            return;
+            return 1;
         }
-        s->boot_id[i] = '0';
+        s->boot_id[i] = '0'; /* 'f' carries */
     }
+    return 0;
 }
 
 /* Close only if a writer is owned; ownership clears
@@ -223,7 +245,11 @@ static int sup_run(vdog_supervisor_t *s)
             break;
         }
         case 4: {
-            int rc = s->hooks.sd_mount(s->hooks.sd_ctx);
+            int rc;
+            /* Storage re-init begins: no current-mount
+             * segment readiness survives it. */
+            s->segment_ready = 0;
+            rc = s->hooks.sd_mount(s->hooks.sd_ctx);
             if (rc == VDOG_OK) {
                 s->mounted = 1;
                 s->next_step = 5u;
@@ -317,24 +343,41 @@ static int sup_run(vdog_supervisor_t *s)
         }
         case 10: {
             int rc;
+            int rotate;
 
-            if (s->segment_init_seen) {
-                sup_rotate_boot_id(s);
+            rotate = s->segment_ever_inited;
+            s->segment_ever_inited = 1;
+            s->segment_ready = 0;
+            if (rotate && !sup_rotate_boot_id(s)) {
+                /* All-'f' exhaustion: refuse before
+                 * segment_init, latch BOOT_INIT with
+                 * the existing sequence-exhausted code,
+                 * boot_id left unchanged. */
+                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
+                          VDOG_ERR_SEG_SEQ_EXHAUSTED);
+                return VDOG_ERR_SEG_SEQ_EXHAUSTED;
             }
             rc = s->hooks.segment_init(s->hooks.segment_ctx,
                                        s->boot_id);
             if (rc != VDOG_OK) {
+                s->segment_ready = 0;
                 sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
                           VDOG_ERR_SUP_CONFIG);
                 return VDOG_ERR_SUP_CONFIG;
             }
-            s->segment_initialized = 1;
-            s->segment_init_seen = 1;
+            s->segment_ready = 1;
             s->next_step = 11u;
             break;
         }
         case 11: {
-            int rc = s->hooks.segment_begin(s->hooks.begin_ctx);
+            int rc;
+
+            if (!s->mounted || !s->segment_ready) {
+                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
+                          VDOG_ERR_SUP_STATE);
+                return VDOG_ERR_SUP_STATE;
+            }
+            rc = s->hooks.segment_begin(s->hooks.begin_ctx);
             if (rc == VDOG_OK) {
                 s->state = SUP_RECORDING;
                 s->recording = 1;
@@ -454,7 +497,7 @@ int vdog_sup_tick(vdog_supervisor_t *s)
         return VDOG_OK;
     }
     if (s->state == SUP_STORAGE_FULL) {
-        if (!s->mounted) {
+        if (!s->mounted || !s->segment_ready) {
             return VDOG_OK;
         }
         if (now < s->next_retry_us) {
@@ -503,10 +546,11 @@ int vdog_sup_tick(vdog_supervisor_t *s)
         if (s->writer_active) {
             return VDOG_OK;
         }
-        /* Already mounted and segment-initialized: resume at
-         * segment_begin only. Re-running segment_init would
-         * discard the final_q queue and reset the sequence. */
-        s->next_step = s->segment_initialized ? 11u : 10u;
+        /* Only a ready current mount may resume at
+         * segment_begin. Without segment_ready, Step 10
+         * must re-run first; Step 11 re-checks both
+         * mounted and segment_ready before any begin. */
+        s->next_step = s->segment_ready ? 11u : 10u;
         s->step_attempts = 0;
         return sup_run(s);
     }
@@ -548,7 +592,7 @@ int vdog_sup_request_shutdown(vdog_supervisor_t *s, int low_power)
             return rc;
         }
     }
-    if (s->mounted && s->segment_initialized) {
+    if (s->mounted && s->segment_ready) {
         rc = sup_publish_drain(s);
         if (rc != VDOG_OK) {
             return rc;
@@ -583,12 +627,20 @@ int vdog_sup_request_fault(vdog_supervisor_t *s,
         return VDOG_ERR_SUP_CONFIG;
     }
     /* A camera fault is recoverable only over a mounted,
-     * segment-initialized writer. In NO_CARD or any
-     * other unmounted state, refuse it instead of
-     * latching SUP_CAM_FAULT, which tick would then
+     * segment-ready writer. In NO_CARD or any other
+     * unmounted / pre-Step-10 state, refuse it instead
+     * of latching SUP_CAM_FAULT, which tick would then
      * drive into segment_begin while mounted == 0. */
     if (fault_code == VDOG_SUP_FAULT_CAM_INIT &&
-        (!s->mounted || !s->segment_initialized)) {
+        (!s->mounted || !s->segment_ready)) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    /* NO_EVICTABLE needs an initialized writer to close
+     * and a ready mount to retry segment_begin on. A
+     * pre-Step-10 (segment_ready == 0) report is refused
+     * with no hooks and no latch. */
+    if (fault_code == VDOG_SUP_FAULT_NO_EVICTABLE &&
+        (!s->mounted || !s->segment_ready)) {
         return VDOG_ERR_SUP_STATE;
     }
     s->recording = 0;
@@ -623,7 +675,7 @@ int vdog_sup_request_fault(vdog_supervisor_t *s,
         sup_latch(s, SUP_STORAGE_FAULT, fault_code, VDOG_ERR_SUP_INIT);
         if (fault_code == VDOG_SUP_FAULT_NO_CARD) {
             s->mounted = 0;
-            s->segment_initialized = 0;
+            s->segment_ready = 0;
         }
     } else {
         sup_latch(s, SUP_FAULT, fault_code, VDOG_ERR_SUP_INIT);
@@ -659,7 +711,7 @@ int vdog_sup_on_card_removed(vdog_supervisor_t *s)
     }
     s->recording = 0;
     s->mounted = 0;
-    s->segment_initialized = 0;
+    s->segment_ready = 0;
     s->next_step = 4u;
     s->step_attempts = 0;
     s->salvage_passes = 0;
@@ -708,6 +760,10 @@ int vdog_sup_on_card_inserted(vdog_supervisor_t *s)
             return VDOG_ERR_SUP_STATE;
         }
     }
+    /* Re-entry begins: invalidate the old mount until
+     * Step 4 remounts and Step 10 re-initializes. */
+    s->mounted = 0;
+    s->segment_ready = 0;
     s->next_step = 4u;
     s->step_attempts = 0;
     s->salvage_passes = 0;

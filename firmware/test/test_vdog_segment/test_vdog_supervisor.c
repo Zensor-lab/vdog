@@ -904,7 +904,7 @@ void test_sup_r1_shutdown_drains_inactive_mounted_queue(void)
     make_sup(&f, &s, &hooks, &cfg);
     f.seg_begin_rc[0] = VDOG_ERR_SEG_NO_HEADROOM;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_NO_HEADROOM, vdog_sup_boot(&s));
-    TEST_ASSERT_EQUAL_UINT8(1, s.segment_initialized);
+    TEST_ASSERT_EQUAL_UINT8(1, s.segment_ready);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_request_shutdown(&s, 0));
     TEST_ASSERT_EQUAL_UINT32(0, f.seg_close_calls);
     TEST_ASSERT_EQUAL_UINT32(2, f.drain_calls);
@@ -1105,7 +1105,7 @@ void test_sup_r2_cam_recovery_resumes_at_begin_when_initialized(void)
     TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
     TEST_ASSERT_EQUAL_UINT32(1, f.seg_init_calls);
     TEST_ASSERT_EQUAL_UINT32(2, f.seg_begin_calls);
-    TEST_ASSERT_EQUAL_UINT8(1, s.segment_initialized);
+    TEST_ASSERT_EQUAL_UINT8(1, s.segment_ready);
     TEST_ASSERT_EQUAL_UINT8(1, s.writer_active);
 }
 
@@ -1146,6 +1146,25 @@ static int rs_seg_abort(void *ctx)
 {
     rs_ctx_t *c = (rs_ctx_t *)ctx;
     return vdog_segment_abort(c->w);
+}
+
+static int rs_sd_mount(void *ctx)
+{
+    rs_ctx_t *c = (rs_ctx_t *)ctx;
+    return vdog_sd_mount(c->sd);
+}
+
+/* Card-local reservation cursor: lives outside the
+ * writer, so segment_init cannot reset it. Each
+ * begin takes the next strictly larger order. */
+static uint64_t rs_card_order;
+
+static int rs_reserve_order(void *ctx, uint64_t *out)
+{
+    (void)ctx;
+    rs_card_order += 1u;
+    *out = rs_card_order;
+    return VDOG_OK;
 }
 
 static int rs_drain(void *ctx)
@@ -1576,7 +1595,7 @@ void test_sup_r3_cam_fault_while_no_card_stays_unmounted(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_removed(&s));
     TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
     TEST_ASSERT_EQUAL_UINT8(0, s.mounted);
-    TEST_ASSERT_EQUAL_UINT8(0, s.segment_initialized);
+    TEST_ASSERT_EQUAL_UINT8(0, s.segment_ready);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_STATE,
                           vdog_sup_request_fault(&s,
                                                  VDOG_SUP_FAULT_CAM_INIT));
@@ -1608,6 +1627,9 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     char pre_id[VDOG_SEG_ID_CHARS + 1u];
     char post_id[VDOG_SEG_ID_CHARS + 1u];
     char dir[VDOG_SD_PATH_MAX + 1u];
+    char pre_dir[VDOG_SD_PATH_MAX + 1u];
+    uint64_t pre_order = 0;
+    uint64_t post_order = 0;
 
     ffs_scenario_fat32(4u * 1024u * 1024u);
     (void)vdog_sd_shutdown(&rs_sd);
@@ -1623,8 +1645,12 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     sd_cfg.now_ctx = NULL;
     sd_cfg.drv = fake_fs_driver();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&rs_sd, &sd_cfg));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&rs_sd));
+    /* No manual mount: the supervisor Step 4 hook
+     * mounts the fake-driver card. */
     vdog_segment_config_default(&rs_cfg);
+    rs_cfg.reserve_order = rs_reserve_order;
+    rs_cfg.reserve_ctx = &rs;
+    rs_card_order = 40u;
     strcpy(rs_cfg.device_id, "0123456789abcdef0123456789abcdef");
     strcpy(rs_cfg.boot_id, "00000000000000000000000000000000");
     rs_cfg.width = 64u;
@@ -1643,6 +1669,8 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     fake_sup_init(&f);
     fake_sup_bind(&f, &hooks);
     fake_sup_set_cfg(&cfg);
+    hooks.sd_mount = rs_sd_mount;
+    hooks.sd_ctx = &rs;
     hooks.segment_init = rs_seg_init;
     hooks.segment_ctx = &rs;
     hooks.segment_begin = rs_seg_begin;
@@ -1660,6 +1688,7 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(
                                   &rs_w, pre_id, dir));
+    strcpy(pre_dir, dir);
     rs_mkframe(frame, 256u, 3u);
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_segment_append(&rs_w, frame, 256u,
@@ -1669,11 +1698,28 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&rs_w, &fin));
     TEST_ASSERT_EQUAL_STRING(pre_id, fin.clip_id);
     TEST_ASSERT_EQUAL_UINT32(1, fin.frame_count);
+    pre_order = fin.capture_order;
+    TEST_ASSERT_TRUE(ffs_find(pre_dir) != NULL);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_removed(&s));
     TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
     TEST_ASSERT_EQUAL_UINT8(0, s.mounted);
+    TEST_ASSERT_EQUAL_UINT8(0, s.segment_ready);
+    /* True fake-driver unmount: first clip files
+     * survive on the fake filesystem. The fake
+     * driver's quiesce hook never drops the SD
+     * pad token, so the session is shut down and
+     * re-initialized on the same card before
+     * remount; the filesystem itself is untouched. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_unmount(&rs_sd));
+    TEST_ASSERT_TRUE(ffs_find(pre_dir) != NULL);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&rs_sd));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&rs_sd, &sd_cfg));
+    TEST_ASSERT_TRUE(ffs_find(pre_dir) != NULL);
+    /* Remount goes through the supervisor Step 4
+     * hook, which re-qualifies the same card. */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_inserted(&s));
     TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    TEST_ASSERT_TRUE(ffs_find(pre_dir) != NULL);
     TEST_ASSERT_EQUAL_UINT32(2, rs_init_calls);
     TEST_ASSERT_EQUAL_UINT32(2, rs_begin_calls);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(
@@ -1692,9 +1738,176 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&rs_w, &fin));
     TEST_ASSERT_EQUAL_STRING(post_id, fin.clip_id);
     TEST_ASSERT_TRUE(fin.frame_count >= 1u);
+    post_order = fin.capture_order;
+    /* Card-local reservation survives re-init:
+     * post-reinsertion order strictly exceeds the
+     * pre-removal order (fallback seed would reset). */
+    TEST_ASSERT_TRUE(post_order > pre_order);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_request_shutdown(&s, 0));
     TEST_ASSERT_EQUAL_UINT32(0, rs_w.final_q_len);
     TEST_ASSERT_EQUAL_UINT32(2, rs_init_calls);
+}
+
+static void r4_rotate_case(uint8_t last, const char *want)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.entropy_bytes[15] = last;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_removed(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_inserted(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_STRING(want, f.seg_init_boot_id);
+    TEST_ASSERT_EQUAL_STRING(want, s.boot_id);
+}
+
+void test_sup_r4_boot_id_09_rotates_to_0a(void)
+{
+    r4_rotate_case(0x09u, "112131415161718191a1b1c1d1e1f10a");
+}
+
+void test_sup_r4_boot_id_19_rotates_to_1a(void)
+{
+    r4_rotate_case(0x19u, "112131415161718191a1b1c1d1e1f11a");
+}
+
+void test_sup_r4_boot_id_0f_rotates_to_10(void)
+{
+    r4_rotate_case(0x0fu, "112131415161718191a1b1c1d1e1f110");
+}
+
+void test_sup_r4_boot_id_all_f_exhaustion_refuses_reinit(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+    vdog_sup_snapshot_t snap;
+    int code = 0;
+    uint32_t i;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    for (i = 0u; i < 16u; ++i) {
+        f.entropy_bytes[i] = 0xFFu;
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_removed(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SEQ_EXHAUSTED,
+                          vdog_sup_on_card_inserted(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_FAULT, s.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_snapshot(&s, &snap));
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_BOOT_INIT, snap.fault_code);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_error(&s, &code));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SEQ_EXHAUSTED, code);
+    TEST_ASSERT_EQUAL_UINT32(1, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_STRING("ffffffffffffffffffffffffffffffff",
+                             s.boot_id);
+    TEST_ASSERT_EQUAL_UINT8(0, s.segment_ready);
+    TEST_ASSERT_EQUAL_UINT8(1, s.segment_ever_inited);
+}
+
+void test_sup_r4_reinsert_cam_failure_runs_step10(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    f.cam_rc[1] = -1;
+    f.cam_rc[2] = -1;
+    f.cam_rc[3] = -1;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_request_fault(
+                                &s, VDOG_SUP_FAULT_SD_IO));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT,
+                          vdog_sup_on_card_inserted(&s));
+    f.now_us = 2000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_tick(&s));
+    f.now_us = 3000000ull;
+    TEST_ASSERT_EQUAL_INT(-1, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_CAM_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(1, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT8(0, s.segment_ready);
+    f.now_us = 4000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_UINT32(2, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT8(1, s.segment_ready);
+}
+
+void test_sup_r4_reinsert_failed_step10_blocks_cam_recovery(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    f.seg_init_rc[1] = VDOG_ERR_INVALID_ARG;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_request_fault(
+                                &s, VDOG_SUP_FAULT_SD_IO));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_CONFIG,
+                          vdog_sup_on_card_inserted(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT8(0, s.segment_ready);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_STATE, vdog_sup_request_fault(
+                                &s, VDOG_SUP_FAULT_CAM_INIT));
+    {
+        uint32_t cam_before = f.cam_calls;
+        f.now_us = 9000000ull;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+        TEST_ASSERT_EQUAL_UINT32(cam_before, f.cam_calls);
+    }
+    TEST_ASSERT_EQUAL_INT(SUP_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.seg_init_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.seg_begin_calls);
+    TEST_ASSERT_TRUE(s.state != SUP_RECORDING);
+}
+
+void test_sup_r4_no_evictable_before_step10_refused(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.cam_rc[0] = -1;
+    f.cam_rc[1] = -1;
+    f.cam_rc[2] = -1;
+    f.cam_rc[3] = -1;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
+    f.now_us = 2000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_tick(&s));
+    f.now_us = 3000000ull;
+    TEST_ASSERT_EQUAL_INT(-1, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_CAM_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT8(1, s.mounted);
+    TEST_ASSERT_EQUAL_UINT8(0, s.segment_ready);
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_STATE, vdog_sup_request_fault(
+                                &s, VDOG_SUP_FAULT_NO_EVICTABLE));
+    TEST_ASSERT_EQUAL_INT(SUP_CAM_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(0, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT32(0, f.seg_close_calls);
+    TEST_ASSERT_EQUAL_UINT32(0, f.seg_init_calls);
+    f.now_us = 4000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_CAM_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(0, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT32(0, f.seg_init_calls);
+    TEST_ASSERT_TRUE(s.state != SUP_RECORDING);
 }
 
 #endif /* ESP_PLATFORM */

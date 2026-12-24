@@ -1555,6 +1555,13 @@ void test_sup_r3_late_cam_fault_after_normal_shutdown_absorbed(void);
 void test_sup_r3_late_cam_fault_after_low_power_shutdown_absorbed(void);
 void test_sup_r3_cam_fault_while_no_card_stays_unmounted(void);
 void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void);
+void test_sup_r4_boot_id_09_rotates_to_0a(void);
+void test_sup_r4_boot_id_19_rotates_to_1a(void);
+void test_sup_r4_boot_id_0f_rotates_to_10(void);
+void test_sup_r4_boot_id_all_f_exhaustion_refuses_reinit(void);
+void test_sup_r4_reinsert_cam_failure_runs_step10(void);
+void test_sup_r4_reinsert_failed_step10_blocks_cam_recovery(void);
+void test_sup_r4_no_evictable_before_step10_refused(void);
 void test_pow_f1_absent_stays_absent(void);
 void test_pow_f2_mv_domain_refused(void);
 void test_pow_f3_external_is_supply_only(void);
@@ -1670,6 +1677,13 @@ void test_diag_cpp_smoke(void);
     X(test_sup_r3_late_cam_fault_after_low_power_shutdown_absorbed) \
     X(test_sup_r3_cam_fault_while_no_card_stays_unmounted) \
     X(test_sup_r3_same_card_reinsert_real_segment_distinct_clip) \
+    X(test_sup_r4_boot_id_09_rotates_to_0a) \
+    X(test_sup_r4_boot_id_19_rotates_to_1a) \
+    X(test_sup_r4_boot_id_0f_rotates_to_10) \
+    X(test_sup_r4_boot_id_all_f_exhaustion_refuses_reinit) \
+    X(test_sup_r4_reinsert_cam_failure_runs_step10) \
+    X(test_sup_r4_reinsert_failed_step10_blocks_cam_recovery) \
+    X(test_sup_r4_no_evictable_before_step10_refused) \
     X(test_pow_f1_absent_stays_absent) \
     X(test_pow_f2_mv_domain_refused) \
     X(test_pow_f3_external_is_supply_only) \
