@@ -424,12 +424,25 @@ void test_ind_r1_interrupted_press_candidate_resets(void)
     vdog_gesture_t g = VDOG_GESTURE_NONE;
 
     make_ind(&ind, &led, &btn);
-    press_at(&ind, &btn, 1, 1ull, &g);
-    press_at(&ind, &btn, 0, 2ull, &g);
-    press_at(&ind, &btn, 1, 30ull, &g);
+    press_at(&ind, &btn, 1, 0ull, &g);
+    press_at(&ind, &btn, 0, 1000ull, &g);
+    press_at(&ind, &btn, 1, 2000ull, &g);
+    /* Stale deadline (0 + 20000) has passed but the
+     * restarted deadline (2000 + 20000) has not: the
+     * stale timestamp must not accept the press. */
+    press_at(&ind, &btn, 1, 21000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
-    press_at(&ind, &btn, 1, 30000ull, &g);
+    TEST_ASSERT_EQUAL_UINT8(0, ind.accepted_level);
+    TEST_ASSERT_EQUAL_UINT8(0, ind.pressed);
+    press_at(&ind, &btn, 1, 21999ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    TEST_ASSERT_EQUAL_UINT8(0, ind.accepted_level);
+    TEST_ASSERT_EQUAL_UINT8(0, ind.pressed);
+    /* Restarted deadline reached: accept exactly now. */
+    press_at(&ind, &btn, 1, 22000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.accepted_level);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.pressed);
     press_at(&ind, &btn, 0, 40000ull, &g);
     press_at(&ind, &btn, 0, 70000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_SHORT, g);
@@ -448,9 +461,79 @@ void test_ind_r1_interrupted_release_candidate_resets(void)
     press_at(&ind, &btn, 0, 40000ull, &g);
     press_at(&ind, &btn, 1, 41000ull, &g);
     press_at(&ind, &btn, 0, 50000ull, &g);
+    /* Stale deadline (40000 + 20000) has passed but
+     * the restarted deadline (50000 + 20000) has not:
+     * the stale timestamp must not accept the release. */
+    press_at(&ind, &btn, 0, 61000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
-    press_at(&ind, &btn, 0, 80000ull, &g);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.accepted_level);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.pressed);
+    press_at(&ind, &btn, 0, 69999ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.accepted_level);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.pressed);
+    /* Restarted deadline reached: release exactly now. */
+    press_at(&ind, &btn, 0, 70000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_SHORT, g);
+    TEST_ASSERT_EQUAL_UINT8(0, ind.accepted_level);
+    TEST_ASSERT_EQUAL_UINT8(0, ind.pressed);
+}
+
+void test_ind_r2_sparse_release_below_long_is_short(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+    vdog_gesture_t g = VDOG_GESTURE_NONE;
+
+    make_ind(&ind, &led, &btn);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    TEST_ASSERT_EQUAL_UINT8(1, ind.pressed);
+    /* No intermediate poll: release candidate, then
+     * acceptance at elapsed 999999 (< 1000000). */
+    press_at(&ind, &btn, 0, 1009999ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    press_at(&ind, &btn, 0, 1029999ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_SHORT, g);
+    press_at(&ind, &btn, 0, 1039999ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+}
+
+void test_ind_r2_sparse_release_at_long_is_long(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+    vdog_gesture_t g = VDOG_GESTURE_NONE;
+
+    make_ind(&ind, &led, &btn);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    press_at(&ind, &btn, 0, 1010000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    press_at(&ind, &btn, 0, 1030000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_LONG, g);
+    press_at(&ind, &btn, 0, 1040000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+}
+
+void test_ind_r2_sparse_release_above_long_is_long(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+    vdog_gesture_t g = VDOG_GESTURE_NONE;
+
+    make_ind(&ind, &led, &btn);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    press_at(&ind, &btn, 0, 1010001ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    press_at(&ind, &btn, 0, 1030001ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_LONG, g);
+    press_at(&ind, &btn, 0, 1040001ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
 }
 
 #endif /* ESP_PLATFORM */

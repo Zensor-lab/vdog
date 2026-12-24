@@ -58,7 +58,7 @@ typedef struct {
     int ind_rc;
     uint32_t ind_calls;
     int abort_calls;
-    int seg_abort_rc;
+    int seg_abort_rc[FAKE_SUP_MAX_SCRIPT];
     uint8_t writer_open;
     uint32_t drain_pending;
     int card_removed_calls;

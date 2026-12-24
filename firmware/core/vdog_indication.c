@@ -188,8 +188,19 @@ int vdog_indication_poll_button(vdog_indication_t *ind,
         }
         if (ind->pressed) {
             ind->pressed = 0;
-            *out = ind->emitted_long ? VDOG_GESTURE_RELEASE
-                                     : VDOG_GESTURE_SHORT;
+            if (!ind->emitted_long &&
+                now - ind->press_start_us >= ind->long_press_us) {
+                /* Sparse poll: no intermediate tick emitted
+                 * LONG, so this release acceptance emits
+                 * LONG only, never SHORT. No RELEASE
+                 * follows; RELEASE is only for a release
+                 * after LONG was already emitted. */
+                ind->emitted_long = 1;
+                *out = VDOG_GESTURE_LONG;
+            } else {
+                *out = ind->emitted_long ? VDOG_GESTURE_RELEASE
+                                         : VDOG_GESTURE_SHORT;
+            }
             return VDOG_OK;
         }
         return VDOG_OK;

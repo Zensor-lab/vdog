@@ -121,7 +121,16 @@ int vdog_indication_update(vdog_indication_t *ind,
  * pressed/active. Any hardware inversion lives in the
  * target GPIO adapter, never here. Returns VDOG_OK
  * with *out set, or VDOG_ERR_SUP_INDICATION on
- * non-monotonic now_us (state unchanged). */
+ * non-monotonic now_us (state unchanged).
+ * LONG vs RELEASE: at most one gesture per tick. A
+ * held press emits LONG once on an intermediate poll
+ * at or after long_press_us from press acceptance;
+ * its later release emits RELEASE, never SHORT. If
+ * no intermediate poll occurs, release acceptance
+ * checks now_us - press acceptance against
+ * long_press_us: at or above it, that single tick
+ * emits LONG (never SHORT) and no RELEASE follows;
+ * below it the tick emits SHORT. */
 int vdog_indication_poll_button(vdog_indication_t *ind,
                                 vdog_gesture_t *out);
 

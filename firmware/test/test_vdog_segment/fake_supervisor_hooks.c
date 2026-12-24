@@ -163,9 +163,13 @@ static int fake_seg_close(void *ctx, vdog_seg_close_reason_t reason)
 static int fake_abort(void *ctx)
 {
     fake_sup_t *f = (fake_sup_t *)ctx;
+    uint32_t idx = (uint32_t)f->abort_calls;
+    int rc;
+
     f->abort_calls += 1;
-    if (f->seg_abort_rc != 0) {
-        return f->seg_abort_rc;
+    rc = idx < FAKE_SUP_MAX_SCRIPT ? f->seg_abort_rc[idx] : VDOG_OK;
+    if (rc != 0) {
+        return rc;
     }
     f->writer_open = 0;
     return VDOG_OK;
@@ -290,6 +294,7 @@ void fake_sup_init(fake_sup_t *f)
         f->seg_init_rc[i] = VDOG_OK;
         f->seg_begin_rc[i] = VDOG_OK;
         f->seg_close_rc[i] = VDOG_OK;
+        f->seg_abort_rc[i] = VDOG_OK;
         f->drain_rc[i] = VDOG_OK;
         f->power_rc[i] = VDOG_OK;
     }

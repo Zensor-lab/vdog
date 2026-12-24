@@ -1543,6 +1543,14 @@ void test_sup_r1_early_card_handlers_are_refused(void);
 void test_sup_r1_power_cache_and_snapshot_never_samples(void);
 void test_sup_r1_low_power_close_and_drain(void);
 void test_sup_r1_power_sampled_in_fault_state(void);
+void test_sup_r2_cam_recovery_resumes_at_begin_when_initialized(void);
+void test_sup_r2_cam_recovery_real_segment_preserves_queue(void);
+void test_sup_r2_card_insert_after_failed_close_aborts_first(void);
+void test_sup_r2_card_insert_after_failed_abort_refuses_until_released(void);
+void test_sup_r2_shutdown_close_failure_clears_recording(void);
+void test_sup_r2_shutdown_drain_failure_clears_recording(void);
+void test_sup_r2_terminal_shutdown_absorbs_late_card_events(void);
+void test_sup_r2_terminal_low_power_shutdown_absorbs_events(void);
 void test_pow_f1_absent_stays_absent(void);
 void test_pow_f2_mv_domain_refused(void);
 void test_pow_f3_external_is_supply_only(void);
@@ -1568,6 +1576,9 @@ void test_ind_r1_shutdown_pulse_is_finite_and_off_writes(void);
 void test_ind_r1_distinct_counts_and_cadences(void);
 void test_ind_r1_interrupted_press_candidate_resets(void);
 void test_ind_r1_interrupted_release_candidate_resets(void);
+void test_ind_r2_sparse_release_below_long_is_short(void);
+void test_ind_r2_sparse_release_at_long_is_long(void);
+void test_ind_r2_sparse_release_above_long_is_long(void);
 void test_diag_j1_format_contains_only_safe_fields(void);
 void test_diag_j2_bad_hex_id_refuses_untouched(void);
 void test_diag_j3_invalid_enum_refuses_minus_175(void);
@@ -1643,6 +1654,14 @@ void test_diag_cpp_smoke(void);
     X(test_sup_r1_power_cache_and_snapshot_never_samples) \
     X(test_sup_r1_low_power_close_and_drain) \
     X(test_sup_r1_power_sampled_in_fault_state) \
+    X(test_sup_r2_cam_recovery_resumes_at_begin_when_initialized) \
+    X(test_sup_r2_cam_recovery_real_segment_preserves_queue) \
+    X(test_sup_r2_card_insert_after_failed_close_aborts_first) \
+    X(test_sup_r2_card_insert_after_failed_abort_refuses_until_released) \
+    X(test_sup_r2_shutdown_close_failure_clears_recording) \
+    X(test_sup_r2_shutdown_drain_failure_clears_recording) \
+    X(test_sup_r2_terminal_shutdown_absorbs_late_card_events) \
+    X(test_sup_r2_terminal_low_power_shutdown_absorbs_events) \
     X(test_pow_f1_absent_stays_absent) \
     X(test_pow_f2_mv_domain_refused) \
     X(test_pow_f3_external_is_supply_only) \
@@ -1668,6 +1687,9 @@ void test_diag_cpp_smoke(void);
     X(test_ind_r1_distinct_counts_and_cadences) \
     X(test_ind_r1_interrupted_press_candidate_resets) \
     X(test_ind_r1_interrupted_release_candidate_resets) \
+    X(test_ind_r2_sparse_release_below_long_is_short) \
+    X(test_ind_r2_sparse_release_at_long_is_long) \
+    X(test_ind_r2_sparse_release_above_long_is_long) \
     X(test_diag_j1_format_contains_only_safe_fields) \
     X(test_diag_j2_bad_hex_id_refuses_untouched) \
     X(test_diag_j3_invalid_enum_refuses_minus_175) \

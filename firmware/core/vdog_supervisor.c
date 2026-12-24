@@ -459,7 +459,13 @@ int vdog_sup_tick(vdog_supervisor_t *s)
                 now + s->cfg.cam_recovery_period_us;
             return VDOG_OK;
         }
-        s->next_step = 10u;
+        if (s->writer_active) {
+            return VDOG_OK;
+        }
+        /* Already mounted and segment-initialized: resume at
+         * segment_begin only. Re-running segment_init would
+         * discard the final_q queue and reset the sequence. */
+        s->next_step = s->segment_initialized ? 11u : 10u;
         s->step_attempts = 0;
         return sup_run(s);
     }
@@ -488,6 +494,9 @@ int vdog_sup_request_shutdown(vdog_supervisor_t *s, int low_power)
         return VDOG_OK;
     }
     s->state = SUP_SHUTTING_DOWN;
+    /* Leave recording now; writer ownership is tracked
+     * separately in writer_active until close completes. */
+    s->recording = 0;
     s->metrics.shutdown_requests += 1u;
     s->fault_code = (uint8_t)(low_power ? VDOG_SUP_FAULT_LOW_POWER
                                         : VDOG_SUP_FAULT_NONE);
@@ -512,7 +521,6 @@ int vdog_sup_request_shutdown(vdog_supervisor_t *s, int low_power)
             (void)s->hooks.ind_update(s->hooks.ind_ctx, &snap);
         }
     }
-    s->recording = 0;
     return VDOG_OK;
 }
 
@@ -575,6 +583,11 @@ int vdog_sup_on_card_removed(vdog_supervisor_t *s)
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
     }
+    /* Completed shutdown is terminal and absorbing: late
+     * card events run no hooks and change no state. */
+    if (s->state == SUP_SHUTTING_DOWN) {
+        return VDOG_OK;
+    }
     /* Early removal: Steps 1-3 have not completed, so
      * Step 4 is unreachable and no hook may run. */
     if (s->next_step < 4u) {
@@ -610,6 +623,10 @@ int vdog_sup_on_card_inserted(vdog_supervisor_t *s)
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
     }
+    /* Completed shutdown is terminal and absorbing. */
+    if (s->state == SUP_SHUTTING_DOWN) {
+        return VDOG_ERR_SUP_STATE;
+    }
     if (s->state != SUP_STORAGE_FAULT &&
         s->state != SUP_STORAGE_FULL) {
         return VDOG_ERR_SUP_STATE;
@@ -626,6 +643,14 @@ int vdog_sup_on_card_inserted(vdog_supervisor_t *s)
         }
         if (now < s->next_retry_us) {
             return VDOG_OK;
+        }
+    }
+    /* Never enter storage init while a writer is still
+     * owned. Abort it first; if ownership is not released
+     * the reinsertion is refused with no init calls. */
+    if (s->writer_active) {
+        if (sup_writer_abort(s) != VDOG_OK || s->writer_active) {
+            return VDOG_ERR_SUP_STATE;
         }
     }
     s->next_step = 4u;
