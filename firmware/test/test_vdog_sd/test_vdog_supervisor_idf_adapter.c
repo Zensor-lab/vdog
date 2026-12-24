@@ -16,9 +16,34 @@
 #include "fake_sd.h"
 #include "fake_supervisor_idf.h"
 #include "../../components/vdog_sd/vdog_sd_idf.h"
+#include "vdog_indication.h"
 #include "vdog_straps.h"
 
 #include "../../components/vdog_sd/vdog_supervisor_idf.c"
+
+static int r1_led_begin(void *ctx, vdog_sd_led_effect_t effect,
+                        uint32_t *out_token)
+{
+    (void)ctx;
+    (void)effect;
+    *out_token = 7u;
+    return VDOG_OK;
+}
+
+static int r1_led_write(void *ctx, uint32_t token, int level)
+{
+    (void)ctx;
+    (void)token;
+    (void)level;
+    return VDOG_OK;
+}
+
+static int r1_led_end(void *ctx, uint32_t token)
+{
+    (void)ctx;
+    (void)token;
+    return VDOG_OK;
+}
 
 static vdog_sd_idf_t A;
 
@@ -54,9 +79,10 @@ void test_sup_idf_n1_timer_negative_maps_minus_170(void)
                           vdog_supervisor_idf_now_us(NULL, &out));
     TEST_ASSERT_EQUAL_UINT64(777ull, out);
     esp_sd_stub_set_timer_override(NULL);
+    esp_sd_stub_set_now_us(1234567ull);
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_supervisor_idf_now_us(NULL, &out));
-    TEST_ASSERT_TRUE(out >= 0ull);
+    TEST_ASSERT_EQUAL_UINT64(1234567ull, out);
 }
 
 void test_sup_idf_n1_timer_positive_passes_through(void)
@@ -172,7 +198,41 @@ void test_sup_idf_n5_power_face_absent(void)
                           vdog_supervisor_idf_power_sample(NULL, NULL));
 }
 
+void test_sup_idf_r1_unbound_button_no_long_event(void)
+{
+    vdog_indication_t ind;
+    vdog_led_adapter_t la;
+    vdog_button_adapter_t ba;
+    vdog_gesture_t g = VDOG_GESTURE_NONE;
+    uint32_t i;
+
+    sup_idf_reset();
+    esp_sd_stub_reset();
+    esp_sd_stub_set_now_us(0ull);
+    FAKE_STEP_US = 300000u;
+    memset(&la, 0, sizeof(la));
+    la.begin_effect = r1_led_begin;
+    la.pad_write = r1_led_write;
+    la.end_effect = r1_led_end;
+    memset(&ba, 0, sizeof(ba));
+    ba.poll = vdog_supervisor_idf_button_poll;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_indication_init(
+                               &ind, &la, &ba, 20000ull, 1000000ull));
+    for (i = 0u; i < 5u; ++i) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_indication_poll_button(&ind, &g));
+        TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, sup_idf_gpio_set_level_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_STRAPS_REJECT,
+                          vdog_straps_check_claim(0,
+                                                  VDOG_STRAPS_CLAIM_GENERAL,
+                                                  NULL));
+    FAKE_STEP_US = 1000u;
+}
+
 #else /* ESP_PLATFORM */
+void test_sup_idf_r1_unbound_button_no_long_event(void) {}
 void test_sup_idf_n1_timer_negative_maps_minus_170(void) {}
 void test_sup_idf_n1_timer_positive_passes_through(void) {}
 void test_sup_idf_n2_entropy_bracket_order(void) {}

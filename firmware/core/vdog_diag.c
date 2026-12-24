@@ -9,6 +9,9 @@
 
 #include <string.h>
 
+#include "vdog_salvage.h"
+#include "vdog_settings.h"
+
 static const char *const k_state_names[] = {
     "booting", "recovering", "recording", "storage_fault",
     "cam_fault", "storage_full", "shutting_down", "fault"
@@ -16,7 +19,7 @@ static const char *const k_state_names[] = {
 
 static const char *const k_fault_names[] = {
     "none", "no_card", "unsupported_fs", "sd_io", "cam_init",
-    "no_evictable", "low_power", "recovery_required"
+    "no_evictable", "low_power", "recovery_required", "BOOT_INIT"
 };
 
 static int diag_valid(const vdog_diag_t *d)
@@ -65,7 +68,7 @@ static int diag_record_ok(const vdog_diag_record_t *rec)
 {
     if (rec == NULL || rec->state > SUP_FAULT ||
         rec->fault_code < 0 ||
-        rec->fault_code > (int)VDOG_SUP_FAULT_RECOVERY_REQUIRED ||
+        rec->fault_code > (int)VDOG_SUP_FAULT_BOOT_INIT ||
         rec->uptime_ms > VDOG_SEG_UINT53_MAX ||
         rec->frames_persisted > VDOG_SEG_UINT53_MAX ||
         rec->dropped_frames > VDOG_SEG_UINT53_MAX ||
@@ -111,7 +114,7 @@ int vdog_diag_init(vdog_diag_t *d)
 
 int vdog_diag_record_event(vdog_diag_t *d, vdog_diag_event_t event)
 {
-    if (!diag_valid(d) || event > VDOG_DIAG_REFUSAL) {
+    if (!diag_valid(d) || event > VDOG_DIAG_INIT_RETRIES) {
         return VDOG_ERR_INVALID_ARG;
     }
     switch (event) {
@@ -141,6 +144,9 @@ int vdog_diag_record_event(vdog_diag_t *d, vdog_diag_event_t event)
         break;
     case VDOG_DIAG_REFUSAL:
         d->metrics.diag_refusals += 1u;
+        break;
+    case VDOG_DIAG_INIT_RETRIES:
+        d->metrics.init_retries += 1u;
         break;
     default:
         return VDOG_ERR_INVALID_ARG;
@@ -229,6 +235,102 @@ const char *vdog_diag_error_name(int code)
         return "invalid argument";
     case VDOG_ERR_BUFFER_TOO_SMALL:
         return "buffer too small";
+    case VDOG_ERR_SETTINGS_DAMAGE:
+        return "settings damage";
+    case VDOG_ERR_SETTINGS_NOT_LOADED:
+        return "settings not loaded";
+    case VDOG_ERR_SETTINGS_BACKEND:
+        return "settings backend";
+    case VDOG_ERR_SETTINGS_UNSUPPORTED:
+        return "settings unsupported";
+    case VDOG_ERR_SETTINGS_MIGRATION:
+        return "settings migration";
+    case VDOG_ERR_SETTINGS_FULL:
+        return "settings full";
+    case VDOG_ERR_SETTINGS_CONFLICT:
+        return "settings conflict";
+    case VDOG_ERR_SETTINGS_RANGE:
+        return "settings range";
+    case VDOG_ERR_SD_STATE:
+        return "sd state";
+    case VDOG_ERR_SD_NOT_QUALIFIED:
+        return "sd not qualified";
+    case VDOG_ERR_SD_HANDLE:
+        return "sd handle";
+    case VDOG_ERR_SD_PINMAP:
+        return "sd pinmap";
+    case VDOG_ERR_SD_RANGE:
+        return "sd range";
+    case VDOG_ERR_SD_CAPACITY:
+        return "sd capacity";
+    case VDOG_ERR_SD_NO_CARD:
+        return "sd no card";
+    case VDOG_ERR_SD_UNSUPPORTED:
+        return "sd unsupported";
+    case VDOG_ERR_SD_CORRUPT:
+        return "sd corrupt";
+    case VDOG_ERR_SD_READ_ONLY:
+        return "sd read only";
+    case VDOG_ERR_SD_IO:
+        return "sd io";
+    case VDOG_ERR_SD_STALL:
+        return "sd stall";
+    case VDOG_ERR_SD_OUT_OF_SPACE:
+        return "sd out of space";
+    case VDOG_ERR_SD_NOT_FOUND:
+        return "sd not found";
+    case VDOG_ERR_SD_EXISTS:
+        return "sd exists";
+    case VDOG_ERR_SD_DENIED:
+        return "sd denied";
+    case VDOG_ERR_SD_LOCK:
+        return "sd lock";
+    case VDOG_ERR_SD_NO_ENTRY:
+        return "sd no entry";
+    case VDOG_ERR_SEG_STATE:
+        return "segment state";
+    case VDOG_ERR_SEG_NO_HEADROOM:
+        return "segment no headroom";
+    case VDOG_ERR_SEG_ORDER:
+        return "segment order";
+    case VDOG_ERR_SEG_SEQ_EXHAUSTED:
+        return "segment sequence exhausted";
+    case VDOG_ERR_SEG_ACTIVE_PUBLISH:
+        return "segment active publish";
+    case VDOG_ERR_SEG_WRITE:
+        return "segment write";
+    case VDOG_ERR_SEG_SYNC:
+        return "segment sync";
+    case VDOG_ERR_SEG_FAULTED:
+        return "segment faulted";
+    case VDOG_ERR_SEG_CONFIG:
+        return "segment config";
+    case VDOG_ERR_SEG_CLOCK:
+        return "segment clock";
+    case VDOG_ERR_SEG_ID_EXISTS:
+        return "segment id exists";
+    case VDOG_ERR_SALVAGE_BUDGET:
+        return "salvage budget";
+    case VDOG_ERR_SALVAGE_NO_PREFIX:
+        return "salvage no prefix";
+    case VDOG_ERR_SALVAGE_BAD_HEADER:
+        return "salvage bad header";
+    case VDOG_ERR_SALVAGE_FRAME:
+        return "salvage frame";
+    case VDOG_ERR_SALVAGE_INDEX:
+        return "salvage index";
+    case VDOG_ERR_SALVAGE_QUARANTINE_FULL:
+        return "salvage quarantine full";
+    case VDOG_ERR_SALVAGE_NO_SPACE:
+        return "salvage no space";
+    case VDOG_ERR_SALVAGE_PUBLISH:
+        return "salvage publish";
+    case VDOG_ERR_SALVAGE_JOURNAL:
+        return "salvage journal";
+    case VDOG_ERR_SALVAGE_NOT_READY:
+        return "salvage not ready";
+    case VDOG_ERR_SALVAGE_DEFER_FULL:
+        return "salvage defer full";
     default:
         return "unknown error";
     }

@@ -93,7 +93,10 @@ typedef enum {
     VDOG_SUP_FAULT_CAM_INIT,
     VDOG_SUP_FAULT_NO_EVICTABLE,
     VDOG_SUP_FAULT_LOW_POWER,
-    VDOG_SUP_FAULT_RECOVERY_REQUIRED
+    VDOG_SUP_FAULT_RECOVERY_REQUIRED,
+    /* Internal only: exhausted Steps 1-3 or 10. The
+     * original negative error stays in err_code. */
+    VDOG_SUP_FAULT_BOOT_INIT
 } vdog_sup_fault_code_t;
 
 typedef enum {
@@ -213,11 +216,22 @@ typedef struct {
     uint32_t salvage_passes;
     uint8_t mounted;
     uint8_t recording;
+    /* Writer ownership survives fault latching until
+     * close or abort actually succeeds. */
+    uint8_t writer_active;
+    /* Segment init succeeded: final_q may hold clips
+     * even when no segment is open. */
+    uint8_t segment_initialized;
     uint8_t have_deadline;
     uint64_t next_retry_us;
     uint64_t cam_recovery_next_us;
     uint64_t last_power_us;
     uint8_t has_last_power;
+    /* Latest validated sample, read by snapshot()
+     * without calling power_sample. */
+    vdog_power_sample_t cached_power;
+    vdog_power_status_t cached_power_status;
+    uint8_t have_power;
     char boot_id[VDOG_SEG_ID_HEX_CHARS + 1u];
     uint8_t has_settings_revision;
     uint64_t settings_revision;

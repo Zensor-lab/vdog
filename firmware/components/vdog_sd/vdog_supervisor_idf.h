@@ -54,8 +54,10 @@ int vdog_supervisor_idf_entropy(void *ctx, uint8_t out[16]);
 int vdog_supervisor_idf_power_sample(void *ctx,
                                      vdog_power_sample_t *out);
 
-/* Button face: unbound in Part A - returns level 0 and
- * makes no GPIO call. */
+/* Button face: unbound in Part A - returns level 0
+ * (active-high released/inactive) and makes no GPIO
+ * call. Any GPIO inversion lives in a Stage 2.2 pin
+ * adapter, never in this face. */
 int vdog_supervisor_idf_button_poll(void *ctx, uint8_t *level,
                                     uint64_t *now_us);
 

@@ -85,6 +85,11 @@ typedef struct {
     uint64_t press_start_us;
     uint64_t last_now_us;
     uint8_t have_last_now;
+    /* Pattern phase anchored to snapshot uptime_ms;
+     * last_level is the last pad level actually written. */
+    uint64_t pattern_start_ms;
+    uint8_t have_pattern;
+    uint8_t last_level;
 } vdog_indication_t;
 
 int vdog_indication_init(vdog_indication_t *ind,
@@ -100,13 +105,23 @@ vdog_indication_pattern_t vdog_indication_pattern_for(
 /* Refresh from a snapshot: one atomic bracket
  * (begin -> one pad write -> end) inside this call.
  * A begin refusal suppresses the write, increments
- * suppressed_count, and returns the adapter's code. */
+ * suppressed_count, and returns the adapter's code.
+ * Level is a function of snapshot uptime_ms since the
+ * pattern was entered: boot double 400 ms, recover
+ * 1000 ms, heartbeat 2000 ms, storage triple 900 ms,
+ * cam quad 1000 ms, full triple then 1500 ms pause,
+ * shutdown one finite 200 ms pulse then off, fault
+ * five then 2000 ms pause. A level change, including
+ * to OFF, is written explicitly. */
 int vdog_indication_update(vdog_indication_t *ind,
                            const vdog_sup_snapshot_t *snap);
 
-/* Debounced gesture poll. Returns VDOG_OK with *out
- * set, or VDOG_ERR_SUP_INDICATION on non-monotonic
- * now_us (state unchanged). */
+/* Debounced gesture poll. Button levels are active-
+ * high at this boundary: 0 = released/inactive, 1 =
+ * pressed/active. Any hardware inversion lives in the
+ * target GPIO adapter, never here. Returns VDOG_OK
+ * with *out set, or VDOG_ERR_SUP_INDICATION on
+ * non-monotonic now_us (state unchanged). */
 int vdog_indication_poll_button(vdog_indication_t *ind,
                                 vdog_gesture_t *out);
 

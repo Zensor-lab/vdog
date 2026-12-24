@@ -26,8 +26,10 @@ int vdog_indication_init(vdog_indication_t *ind,
     ind->button = *button;
     ind->debounce_us = debounce_us;
     ind->long_press_us = long_press_us;
-    ind->accepted_level = 1;
-    ind->candidate_level = 1;
+    /* Active-high: released/inactive is the resting level. */
+    ind->accepted_level = 0;
+    ind->candidate_level = 0;
+    ind->last_level = 0;
     return VDOG_OK;
 }
 
@@ -59,19 +61,79 @@ vdog_indication_pattern_t vdog_indication_pattern_for(
     }
 }
 
+/* Blinks start every 200 ms, 100 ms on. Pauses are
+ * the OFF tail of each cycle. Shutdown is finite:
+ * one 200 ms pulse, then off for the rest of the
+ * pattern, with no modulo wrap. */
+static int ind_pattern_level(vdog_indication_pattern_t pattern,
+                             uint64_t elapsed_ms)
+{
+    switch (pattern) {
+    case VDOG_IND_BOOT_DOUBLE:
+        return ((elapsed_ms % 400ull) < 100ull ||
+                ((elapsed_ms % 400ull) >= 200ull &&
+                 (elapsed_ms % 400ull) < 300ull)) ? 1 : 0;
+    case VDOG_IND_RECOVER_SLOW:
+        return (elapsed_ms % 1000ull) < 200ull ? 1 : 0;
+    case VDOG_IND_RECORD_HEARTBEAT:
+        return (elapsed_ms % 2000ull) < 200ull ? 1 : 0;
+    case VDOG_IND_STORAGE_TRIPLE:
+        return ((elapsed_ms % 900ull) < 100ull ||
+                ((elapsed_ms % 900ull) >= 200ull &&
+                 (elapsed_ms % 900ull) < 300ull) ||
+                ((elapsed_ms % 900ull) >= 400ull &&
+                 (elapsed_ms % 900ull) < 500ull)) ? 1 : 0;
+    case VDOG_IND_CAM_QUAD:
+        return ((elapsed_ms % 1000ull) < 100ull ||
+                ((elapsed_ms % 1000ull) >= 200ull &&
+                 (elapsed_ms % 1000ull) < 300ull) ||
+                ((elapsed_ms % 1000ull) >= 400ull &&
+                 (elapsed_ms % 1000ull) < 500ull) ||
+                ((elapsed_ms % 1000ull) >= 600ull &&
+                 (elapsed_ms % 1000ull) < 700ull)) ? 1 : 0;
+    case VDOG_IND_FULL_TRIPLE_LONG:
+        return ((elapsed_ms % 2000ull) < 100ull ||
+                ((elapsed_ms % 2000ull) >= 200ull &&
+                 (elapsed_ms % 2000ull) < 300ull) ||
+                ((elapsed_ms % 2000ull) >= 400ull &&
+                 (elapsed_ms % 2000ull) < 500ull)) ? 1 : 0;
+    case VDOG_IND_SHUTDOWN_SINGLE:
+        return elapsed_ms < 200ull ? 1 : 0;
+    case VDOG_IND_FAULT_FIVE:
+        return ((elapsed_ms % 2900ull) < 100ull ||
+                ((elapsed_ms % 2900ull) >= 200ull &&
+                 (elapsed_ms % 2900ull) < 300ull) ||
+                ((elapsed_ms % 2900ull) >= 400ull &&
+                 (elapsed_ms % 2900ull) < 500ull) ||
+                ((elapsed_ms % 2900ull) >= 600ull &&
+                 (elapsed_ms % 2900ull) < 700ull) ||
+                ((elapsed_ms % 2900ull) >= 800ull &&
+                 (elapsed_ms % 2900ull) < 900ull)) ? 1 : 0;
+    default:
+        return 0;
+    }
+}
+
 int vdog_indication_update(vdog_indication_t *ind,
                            const vdog_sup_snapshot_t *snap)
 {
     vdog_indication_pattern_t pattern;
     uint32_t token = 0;
+    int level;
     int rc;
 
     if (ind == NULL || snap == NULL || ind->magic != VDOG_IND_MAGIC) {
         return VDOG_ERR_INVALID_ARG;
     }
     pattern = vdog_indication_pattern_for(snap);
+    if (!ind->have_pattern || ind->last_pattern != (uint8_t)pattern) {
+        ind->pattern_start_ms = snap->uptime_ms;
+        ind->have_pattern = 1;
+    }
     ind->last_pattern = (uint8_t)pattern;
-    if (pattern == VDOG_IND_OFF) {
+    level = ind_pattern_level(pattern,
+                              snap->uptime_ms - ind->pattern_start_ms);
+    if (level == (int)ind->last_level) {
         return VDOG_OK;
     }
     rc = ind->led.begin_effect(ind->led.ctx, VDOG_SD_LED_EFFECT_BLINK,
@@ -80,8 +142,11 @@ int vdog_indication_update(vdog_indication_t *ind,
         ind->suppressed_count += 1u;
         return rc;
     }
-    rc = ind->led.pad_write(ind->led.ctx, token, 1);
+    rc = ind->led.pad_write(ind->led.ctx, token, level);
     (void)ind->led.end_effect(ind->led.ctx, token);
+    if (rc == VDOG_OK) {
+        ind->last_level = (uint8_t)level;
+    }
     return rc;
 }
 
@@ -115,7 +180,7 @@ int vdog_indication_poll_button(vdog_indication_t *ind,
             return VDOG_OK;
         }
         ind->accepted_level = level;
-        if (level == 0u) {
+        if (level == 1u) {
             ind->pressed = 1;
             ind->emitted_long = 0;
             ind->press_start_us = now;
@@ -129,6 +194,10 @@ int vdog_indication_poll_button(vdog_indication_t *ind,
         }
         return VDOG_OK;
     }
+    /* Back at the accepted level: any pending candidate
+     * is interrupted, not merely paused. */
+    ind->candidate_level = ind->accepted_level;
+    ind->candidate_since_us = now;
     if (ind->pressed && !ind->emitted_long &&
         now - ind->press_start_us >= ind->long_press_us) {
         ind->emitted_long = 1;

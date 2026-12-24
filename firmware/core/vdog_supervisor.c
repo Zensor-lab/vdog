@@ -7,6 +7,7 @@
 
 #include <string.h>
 
+#include "vdog_pruner.h"  /* VDOG_ERR_PRUNER_NO_EVICTABLE */
 #include "vdog_salvage.h" /* VDOG_ERR_SALVAGE_BUDGET */
 
 #define SUP_STEP_DONE 12u
@@ -35,6 +36,86 @@ static void sup_park(vdog_supervisor_t *s, uint64_t now)
 {
     s->have_deadline = 1;
     s->next_retry_us = now + s->cfg.retry_backoff_us;
+}
+
+/* Close only if a writer is owned; ownership clears
+ * only on success, so a later shutdown can retry. */
+static int sup_writer_close(vdog_supervisor_t *s,
+                            vdog_seg_close_reason_t reason)
+{
+    int rc;
+
+    if (!s->writer_active) {
+        return VDOG_OK;
+    }
+    rc = s->hooks.segment_close(s->hooks.close_ctx, reason);
+    if (rc == VDOG_OK) {
+        s->writer_active = 0;
+    }
+    return rc;
+}
+
+static int sup_writer_abort(vdog_supervisor_t *s)
+{
+    int rc;
+
+    if (!s->writer_active) {
+        return VDOG_OK;
+    }
+    rc = s->hooks.segment_abort(s->hooks.abort_ctx);
+    if (rc == VDOG_OK) {
+        s->writer_active = 0;
+    }
+    return rc;
+}
+
+/* Drain a mounted, initialized final queue whether or
+ * not a segment is open. SEG_STATE means empty. */
+static int sup_publish_drain(vdog_supervisor_t *s)
+{
+    uint32_t i;
+
+    for (i = 0u; i < VDOG_SEG_FINAL_Q_DEPTH; ++i) {
+        int rc = s->hooks.publish_drain(s->hooks.drain_ctx);
+        if (rc == VDOG_ERR_SEG_STATE) {
+            return VDOG_OK;
+        }
+        if (rc != VDOG_OK) {
+            sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
+            return rc;
+        }
+    }
+    return VDOG_OK;
+}
+
+/* Cadence-gated sampling. The cadence anchor moves on
+ * every attempt, success or failure. Returns OK unless
+ * a low-power verdict starts a shutdown. */
+static int sup_maybe_sample_power(vdog_supervisor_t *s, uint64_t now)
+{
+    vdog_power_sample_t sample;
+    vdog_power_status_t status;
+
+    if (s->has_last_power &&
+        now - s->last_power_us < s->cfg.cam_recovery_period_us) {
+        return VDOG_OK;
+    }
+    s->last_power_us = now;
+    s->has_last_power = 1;
+    if (s->hooks.power_sample(s->hooks.power_ctx, &sample) != VDOG_OK) {
+        return VDOG_OK;
+    }
+    if (vdog_power_to_status(&sample, &status) != VDOG_OK) {
+        return VDOG_OK;
+    }
+    s->cached_power = sample;
+    s->cached_power_status = status;
+    s->have_power = 1;
+    if (vdog_power_is_low_power(&sample, s->cfg.low_power_mv) == 1) {
+        s->metrics.low_power_events += 1u;
+        return vdog_sup_request_shutdown(s, 1);
+    }
+    return VDOG_OK;
 }
 
 static int sup_all_zero16(const uint8_t bytes[16])
@@ -88,7 +169,7 @@ static int sup_run(vdog_supervisor_t *s)
                 sup_park(s, now);
                 return VDOG_ERR_SUP_INIT;
             }
-            sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_NONE,
+            sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
                       VDOG_ERR_SUP_BOOT_ID);
             return VDOG_ERR_SUP_BOOT_ID;
         }
@@ -96,7 +177,7 @@ static int sup_run(vdog_supervisor_t *s)
             uint64_t rev = 0;
             int rc = s->hooks.settings_load(s->hooks.settings_ctx, &rev);
             if (rc != VDOG_OK) {
-                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_NONE, rc);
+                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT, rc);
                 return rc;
             }
             s->settings_revision = rev;
@@ -108,7 +189,7 @@ static int sup_run(vdog_supervisor_t *s)
         case 3: {
             int rc = s->hooks.clock_init(s->hooks.clock_ctx);
             if (rc != VDOG_OK) {
-                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_NONE, rc);
+                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT, rc);
                 return rc;
             }
             s->next_step = 4u;
@@ -212,10 +293,11 @@ static int sup_run(vdog_supervisor_t *s)
             int rc = s->hooks.segment_init(s->hooks.segment_ctx,
                                            s->boot_id);
             if (rc != VDOG_OK) {
-                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_NONE,
+                sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
                           VDOG_ERR_SUP_CONFIG);
                 return VDOG_ERR_SUP_CONFIG;
             }
+            s->segment_initialized = 1;
             s->next_step = 11u;
             break;
         }
@@ -224,7 +306,9 @@ static int sup_run(vdog_supervisor_t *s)
             if (rc == VDOG_OK) {
                 s->state = SUP_RECORDING;
                 s->recording = 1;
+                s->writer_active = 1;
                 s->fault_code = (uint8_t)VDOG_SUP_FAULT_NONE;
+                s->err_code = 0;
                 s->next_step = SUP_STEP_DONE;
                 return VDOG_OK;
             }
@@ -297,8 +381,20 @@ int vdog_supervisor_init(vdog_supervisor_t *s,
 
 int vdog_sup_boot(vdog_supervisor_t *s)
 {
-    if (!sup_valid(s)) {
+    uint64_t now = 0;
+
+    if (!sup_valid(s) || s->state != SUP_BOOTING) {
         return VDOG_ERR_SUP_STATE;
+    }
+    if (s->have_deadline) {
+        if (sup_now(s, &now) != VDOG_OK) {
+            return VDOG_ERR_SUP_STATE;
+        }
+        if (now < s->next_retry_us) {
+            return VDOG_OK;
+        }
+        s->have_deadline = 0;
+        s->metrics.steps_resumed += 1u;
     }
     s->metrics.boot_attempts += 1u;
     return sup_run(s);
@@ -312,32 +408,20 @@ int vdog_sup_tick(vdog_supervisor_t *s)
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
     }
-    if (s->state == SUP_SHUTTING_DOWN || s->state == SUP_RECORDING) {
-        /* Power cadence: at most once per recovery period. */
-        if (sup_now(s, &now) == VDOG_OK &&
-            (!s->has_last_power ||
-             now - s->last_power_us >= s->cfg.cam_recovery_period_us)) {
-            vdog_power_sample_t sample;
-            if (s->hooks.power_sample(s->hooks.power_ctx, &sample) ==
-                VDOG_OK) {
-                s->last_power_us = now;
-                s->has_last_power = 1;
-                if (vdog_power_is_low_power(&sample,
-                                            s->cfg.low_power_mv) == 1) {
-                    s->metrics.low_power_events += 1u;
-                    return vdog_sup_request_shutdown(s, 1);
-                }
-            }
-        }
-        if (s->state == SUP_RECORDING) {
-            return VDOG_OK;
-        }
+    if (s->state == SUP_SHUTTING_DOWN) {
+        return VDOG_OK;
+    }
+    if (sup_now(s, &now) != VDOG_OK) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    rc = sup_maybe_sample_power(s, now);
+    if (rc != VDOG_OK || s->state == SUP_SHUTTING_DOWN) {
+        return rc;
+    }
+    if (s->state == SUP_RECORDING) {
         return VDOG_OK;
     }
     if (s->state == SUP_STORAGE_FULL) {
-        if (sup_now(s, &now) != VDOG_OK) {
-            return VDOG_ERR_SUP_STATE;
-        }
         if (now < s->next_retry_us) {
             return VDOG_OK;
         }
@@ -345,12 +429,21 @@ int vdog_sup_tick(vdog_supervisor_t *s)
         if (rc == VDOG_OK) {
             s->state = SUP_RECORDING;
             s->recording = 1;
+            s->writer_active = 1;
             s->fault_code = (uint8_t)VDOG_SUP_FAULT_NONE;
+            s->err_code = 0;
             s->next_step = SUP_STEP_DONE;
             return VDOG_OK;
         }
-        s->next_retry_us = now + s->cfg.retry_backoff_us;
-        return VDOG_OK;
+        if (rc == VDOG_ERR_SEG_NO_HEADROOM ||
+            rc == VDOG_ERR_PRUNER_NO_EVICTABLE) {
+            s->fault_code = (uint8_t)VDOG_SUP_FAULT_NO_EVICTABLE;
+            s->err_code = rc;
+            s->next_retry_us = now + s->cfg.retry_backoff_us;
+            return VDOG_OK;
+        }
+        sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
+        return rc;
     }
     if (s->state == SUP_CAM_FAULT) {
         if (sup_now(s, &now) != VDOG_OK) {
@@ -398,27 +491,17 @@ int vdog_sup_request_shutdown(vdog_supervisor_t *s, int low_power)
     s->metrics.shutdown_requests += 1u;
     s->fault_code = (uint8_t)(low_power ? VDOG_SUP_FAULT_LOW_POWER
                                         : VDOG_SUP_FAULT_NONE);
-    if (s->recording && s->mounted) {
-        rc = s->hooks.segment_close(s->hooks.close_ctx,
-                                    VDOG_SEG_CLOSE_SHUTDOWN);
+    if (s->writer_active) {
+        rc = sup_writer_close(s, VDOG_SEG_CLOSE_SHUTDOWN);
         if (rc != VDOG_OK) {
             sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
             return rc;
         }
-        {
-            uint32_t i;
-            for (i = 0u; i < VDOG_SEG_FINAL_Q_DEPTH; ++i) {
-                rc = s->hooks.publish_drain(s->hooks.drain_ctx);
-                if (rc == VDOG_ERR_SEG_STATE) {
-                    rc = VDOG_OK;
-                    break;
-                }
-                if (rc != VDOG_OK) {
-                    sup_latch(s, SUP_STORAGE_FAULT,
-                              VDOG_SUP_FAULT_SD_IO, rc);
-                    return rc;
-                }
-            }
+    }
+    if (s->mounted && s->segment_initialized) {
+        rc = sup_publish_drain(s);
+        if (rc != VDOG_OK) {
+            return rc;
         }
     }
     /* Radio off and indication off: best effort, no rail act. */
@@ -439,6 +522,8 @@ int vdog_sup_request_fault(vdog_supervisor_t *s,
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
     }
+    int rc = VDOG_OK;
+
     if (fault_code == VDOG_SUP_FAULT_NONE ||
         fault_code > VDOG_SUP_FAULT_RECOVERY_REQUIRED) {
         return VDOG_ERR_SUP_CONFIG;
@@ -446,33 +531,67 @@ int vdog_sup_request_fault(vdog_supervisor_t *s,
     s->recording = 0;
     switch (fault_code) {
     case VDOG_SUP_FAULT_NO_EVICTABLE:
-        sup_latch(s, SUP_STORAGE_FULL, fault_code, VDOG_ERR_SUP_INIT);
-        break;
     case VDOG_SUP_FAULT_CAM_INIT:
-        sup_latch(s, SUP_CAM_FAULT, fault_code, VDOG_ERR_SUP_INIT);
+        rc = sup_writer_close(s, VDOG_SEG_CLOSE_STORAGE_FAULT);
         break;
     case VDOG_SUP_FAULT_NO_CARD:
     case VDOG_SUP_FAULT_UNSUPPORTED_FS:
     case VDOG_SUP_FAULT_SD_IO:
     case VDOG_SUP_FAULT_RECOVERY_REQUIRED:
-        sup_latch(s, SUP_STORAGE_FAULT, fault_code, VDOG_ERR_SUP_INIT);
+        rc = sup_writer_abort(s);
         break;
     default:
-        sup_latch(s, SUP_FAULT, fault_code, VDOG_ERR_SUP_INIT);
+        rc = sup_writer_abort(s);
         break;
+    }
+    if (rc != VDOG_OK) {
+        sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
+        return rc;
+    }
+    if (fault_code == VDOG_SUP_FAULT_NO_EVICTABLE) {
+        sup_latch(s, SUP_STORAGE_FULL, fault_code, VDOG_ERR_SUP_INIT);
+    } else if (fault_code == VDOG_SUP_FAULT_CAM_INIT) {
+        s->cam_recovery_next_us = 0;
+        sup_latch(s, SUP_CAM_FAULT, fault_code, VDOG_ERR_SUP_INIT);
+    } else if (fault_code == VDOG_SUP_FAULT_NO_CARD ||
+               fault_code == VDOG_SUP_FAULT_UNSUPPORTED_FS ||
+               fault_code == VDOG_SUP_FAULT_SD_IO ||
+               fault_code == VDOG_SUP_FAULT_RECOVERY_REQUIRED) {
+        sup_latch(s, SUP_STORAGE_FAULT, fault_code, VDOG_ERR_SUP_INIT);
+        if (fault_code == VDOG_SUP_FAULT_NO_CARD) {
+            s->mounted = 0;
+            s->segment_initialized = 0;
+        }
+    } else {
+        sup_latch(s, SUP_FAULT, fault_code, VDOG_ERR_SUP_INIT);
     }
     return VDOG_OK;
 }
 
 int vdog_sup_on_card_removed(vdog_supervisor_t *s)
 {
+    uint8_t was_mounted = s != NULL ? s->mounted : 0;
+
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
     }
-    (void)s->hooks.segment_abort(s->hooks.abort_ctx);
-    (void)s->hooks.pruner_card_removed(s->hooks.card_removed_ctx);
+    /* Early removal: Steps 1-3 have not completed, so
+     * Step 4 is unreachable and no hook may run. */
+    if (s->next_step < 4u) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    if (!s->mounted && !s->writer_active &&
+        s->state == SUP_STORAGE_FAULT &&
+        s->fault_code == (uint8_t)VDOG_SUP_FAULT_NO_CARD) {
+        return VDOG_OK;
+    }
+    (void)sup_writer_abort(s);
+    if (was_mounted) {
+        (void)s->hooks.pruner_card_removed(s->hooks.card_removed_ctx);
+    }
     s->recording = 0;
     s->mounted = 0;
+    s->segment_initialized = 0;
     s->next_step = 4u;
     s->step_attempts = 0;
     s->salvage_passes = 0;
@@ -486,14 +605,35 @@ int vdog_sup_on_card_removed(vdog_supervisor_t *s)
 
 int vdog_sup_on_card_inserted(vdog_supervisor_t *s)
 {
+    uint64_t now = 0;
+
     if (!sup_valid(s)) {
         return VDOG_ERR_SUP_STATE;
+    }
+    if (s->state != SUP_STORAGE_FAULT &&
+        s->state != SUP_STORAGE_FULL) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    /* Steps 1-3 must already be complete: boot_id and
+     * a loaded settings revision must exist. */
+    if (s->next_step < 4u || !s->has_settings_revision ||
+        s->boot_id[0] == '\0') {
+        return VDOG_ERR_SUP_STATE;
+    }
+    if (s->have_deadline) {
+        if (sup_now(s, &now) != VDOG_OK) {
+            return VDOG_ERR_SUP_STATE;
+        }
+        if (now < s->next_retry_us) {
+            return VDOG_OK;
+        }
     }
     s->next_step = 4u;
     s->step_attempts = 0;
     s->salvage_passes = 0;
     s->state = SUP_BOOTING;
     s->fault_code = (uint8_t)VDOG_SUP_FAULT_NONE;
+    s->err_code = 0;
     s->have_deadline = 0;
     return sup_run(s);
 }
@@ -538,7 +678,6 @@ int vdog_sup_snapshot(const vdog_supervisor_t *s,
                       vdog_sup_snapshot_t *out)
 {
     uint64_t now = 0;
-    vdog_power_sample_t sample;
 
     if (s == NULL || out == NULL) {
         return VDOG_ERR_INVALID_ARG;
@@ -563,8 +702,8 @@ int vdog_sup_snapshot(const vdog_supervisor_t *s,
             out->has_storage = 1;
         }
     }
-    if (s->hooks.power_sample(s->hooks.power_ctx, &sample) == VDOG_OK) {
-        (void)vdog_power_to_status(&sample, &out->power);
+    if (s->have_power) {
+        out->power = s->cached_power_status;
     }
     if (s->recording) {
         uint32_t persisted = 0;

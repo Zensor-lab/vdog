@@ -13,6 +13,8 @@ typedef struct {
     uint32_t end_calls;
     uint32_t last_token;
     int last_level;
+    int levels[32];
+    uint32_t level_count;
 } fake_led_t;
 
 static int fake_led_begin(void *ctx, vdog_sd_led_effect_t effect,
@@ -35,6 +37,9 @@ static int fake_led_write(void *ctx, uint32_t token, int level)
     f->writes += 1u;
     f->last_token = token;
     f->last_level = level;
+    if (f->level_count < 32u) {
+        f->levels[f->level_count++] = level;
+    }
     return VDOG_OK;
 }
 
@@ -73,7 +78,7 @@ static void make_ind(vdog_indication_t *ind, fake_led_t *led,
 
     memset(led, 0, sizeof(*led));
     memset(btn, 0, sizeof(*btn));
-    btn->level = 1;
+    btn->level = 0; /* Active-high: released is the resting level. */
     la.begin_effect = fake_led_begin;
     la.pad_write = fake_led_write;
     la.end_effect = fake_led_end;
@@ -231,9 +236,9 @@ void test_ind_i1_bounce_yields_no_event(void)
     vdog_gesture_t g = VDOG_GESTURE_NONE;
 
     make_ind(&ind, &led, &btn);
-    press_at(&ind, &btn, 0, 1000ull, &g);
+    press_at(&ind, &btn, 1, 1000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
-    press_at(&ind, &btn, 1, 2000ull, &g);
+    press_at(&ind, &btn, 0, 2000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
 }
 
@@ -245,10 +250,10 @@ void test_ind_i2_short_press_on_release(void)
     vdog_gesture_t g = VDOG_GESTURE_NONE;
 
     make_ind(&ind, &led, &btn);
-    press_at(&ind, &btn, 0, 1000ull, &g);
-    press_at(&ind, &btn, 0, 30000ull, &g);
-    press_at(&ind, &btn, 1, 40000ull, &g);
-    press_at(&ind, &btn, 1, 70000ull, &g);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    press_at(&ind, &btn, 0, 40000ull, &g);
+    press_at(&ind, &btn, 0, 70000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_SHORT, g);
 }
 
@@ -260,11 +265,11 @@ void test_ind_i3_long_press_once(void)
     vdog_gesture_t g = VDOG_GESTURE_NONE;
 
     make_ind(&ind, &led, &btn);
-    press_at(&ind, &btn, 0, 1000ull, &g);
-    press_at(&ind, &btn, 0, 30000ull, &g);
-    press_at(&ind, &btn, 0, 1100000ull, &g);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    press_at(&ind, &btn, 1, 1100000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_LONG, g);
-    press_at(&ind, &btn, 0, 1200000ull, &g);
+    press_at(&ind, &btn, 1, 1200000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
 }
 
@@ -276,7 +281,7 @@ void test_ind_i4_no_pin_claim(void)
     vdog_gesture_t g = VDOG_GESTURE_NONE;
 
     make_ind(&ind, &led, &btn);
-    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 0, 1000ull, &g);
     TEST_ASSERT_EQUAL_UINT32(1, btn.calls);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
 }
@@ -289,12 +294,12 @@ void test_ind_i5_release_after_long_is_release(void)
     vdog_gesture_t g = VDOG_GESTURE_NONE;
 
     make_ind(&ind, &led, &btn);
-    press_at(&ind, &btn, 0, 1000ull, &g);
-    press_at(&ind, &btn, 0, 30000ull, &g);
-    press_at(&ind, &btn, 0, 1100000ull, &g);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    press_at(&ind, &btn, 1, 1100000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_LONG, g);
-    press_at(&ind, &btn, 1, 1200000ull, &g);
-    press_at(&ind, &btn, 1, 1300000ull, &g);
+    press_at(&ind, &btn, 0, 1200000ull, &g);
+    press_at(&ind, &btn, 0, 1300000ull, &g);
     TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_RELEASE, g);
 }
 
@@ -323,12 +328,129 @@ void test_ind_i6_invalid_config_and_non_monotonic(void)
                                                20000ull));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_indication_init(
                                &ind, &la, &ba, 20000ull, 1000000ull));
-    btn.level = 1;
+    btn.level = 0;
     btn.now_us = 5000ull;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_indication_poll_button(&ind, &g));
     btn.now_us = 4000ull;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INDICATION,
                           vdog_indication_poll_button(&ind, &g));
+}
+
+static void update_at(vdog_indication_t *ind, fake_led_t *led,
+                      uint8_t state, uint32_t persisted, uint64_t ms)
+{
+    vdog_sup_snapshot_t s = snap_for(state, persisted);
+    s.uptime_ms = ms;
+    (void)led;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_indication_update(ind, &s));
+}
+
+void test_ind_r1_fault_five_waveform(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+    uint32_t i;
+
+    make_ind(&ind, &led, &btn);
+    update_at(&ind, &led, SUP_FAULT, 0, 0ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 150ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 250ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 350ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 450ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 550ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 650ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 750ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 850ull);
+    update_at(&ind, &led, SUP_FAULT, 0, 950ull);
+    TEST_ASSERT_EQUAL_UINT32(10, led.level_count);
+    for (i = 0u; i < 10u; ++i) {
+        TEST_ASSERT_EQUAL_INT(i % 2u == 0u ? 1 : 0, led.levels[i]);
+    }
+}
+
+void test_ind_r1_shutdown_pulse_is_finite_and_off_writes(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+
+    make_ind(&ind, &led, &btn);
+    update_at(&ind, &led, SUP_SHUTTING_DOWN, 0, 1000ull);
+    TEST_ASSERT_EQUAL_UINT32(1, led.level_count);
+    TEST_ASSERT_EQUAL_INT(1, led.levels[0]);
+    update_at(&ind, &led, SUP_SHUTTING_DOWN, 0, 1150ull);
+    TEST_ASSERT_EQUAL_UINT32(1, led.level_count);
+    update_at(&ind, &led, SUP_SHUTTING_DOWN, 0, 1250ull);
+    TEST_ASSERT_EQUAL_UINT32(2, led.level_count);
+    TEST_ASSERT_EQUAL_INT(0, led.levels[1]);
+    update_at(&ind, &led, SUP_SHUTTING_DOWN, 0, 3000ull);
+    TEST_ASSERT_EQUAL_UINT32(2, led.level_count);
+    update_at(&ind, &led, SUP_RECORDING, 0, 3100ull);
+    TEST_ASSERT_EQUAL_UINT32(2, led.level_count);
+}
+
+void test_ind_r1_distinct_counts_and_cadences(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+
+    make_ind(&ind, &led, &btn);
+    update_at(&ind, &led, SUP_BOOTING, 0, 0ull);
+    update_at(&ind, &led, SUP_BOOTING, 0, 150ull);
+    update_at(&ind, &led, SUP_BOOTING, 0, 250ull);
+    update_at(&ind, &led, SUP_BOOTING, 0, 350ull);
+    TEST_ASSERT_EQUAL_UINT32(4, led.level_count);
+    TEST_ASSERT_EQUAL_INT(1, led.levels[0]);
+    TEST_ASSERT_EQUAL_INT(0, led.levels[1]);
+    TEST_ASSERT_EQUAL_INT(1, led.levels[2]);
+    TEST_ASSERT_EQUAL_INT(0, led.levels[3]);
+    make_ind(&ind, &led, &btn);
+    update_at(&ind, &led, SUP_RECOVERING, 0, 0ull);
+    update_at(&ind, &led, SUP_RECOVERING, 0, 250ull);
+    update_at(&ind, &led, SUP_RECOVERING, 0, 1100ull);
+    TEST_ASSERT_EQUAL_UINT32(3, led.level_count);
+    TEST_ASSERT_EQUAL_INT(1, led.levels[0]);
+    TEST_ASSERT_EQUAL_INT(0, led.levels[1]);
+    TEST_ASSERT_EQUAL_INT(1, led.levels[2]);
+}
+
+void test_ind_r1_interrupted_press_candidate_resets(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+    vdog_gesture_t g = VDOG_GESTURE_NONE;
+
+    make_ind(&ind, &led, &btn);
+    press_at(&ind, &btn, 1, 1ull, &g);
+    press_at(&ind, &btn, 0, 2ull, &g);
+    press_at(&ind, &btn, 1, 30ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    press_at(&ind, &btn, 0, 40000ull, &g);
+    press_at(&ind, &btn, 0, 70000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_SHORT, g);
+}
+
+void test_ind_r1_interrupted_release_candidate_resets(void)
+{
+    vdog_indication_t ind;
+    fake_led_t led;
+    fake_button_t btn;
+    vdog_gesture_t g = VDOG_GESTURE_NONE;
+
+    make_ind(&ind, &led, &btn);
+    press_at(&ind, &btn, 1, 1000ull, &g);
+    press_at(&ind, &btn, 1, 30000ull, &g);
+    press_at(&ind, &btn, 0, 40000ull, &g);
+    press_at(&ind, &btn, 1, 41000ull, &g);
+    press_at(&ind, &btn, 0, 50000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_NONE, g);
+    press_at(&ind, &btn, 0, 80000ull, &g);
+    TEST_ASSERT_EQUAL_INT(VDOG_GESTURE_SHORT, g);
 }
 
 #endif /* ESP_PLATFORM */

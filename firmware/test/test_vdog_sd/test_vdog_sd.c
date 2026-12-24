@@ -151,6 +151,7 @@ extern void test_sup_idf_n3_led_routes_through_sd_idf_pair(void);
 extern void test_sup_idf_n3_unbound_led_refuses(void);
 extern void test_sup_idf_n4_button_unbound_returns_zero(void);
 extern void test_sup_idf_n5_power_face_absent(void);
+extern void test_sup_idf_r1_unbound_button_no_long_event(void);
 
 static vdog_sd_t SD;
 static vdog_sd_config_t CFG;
@@ -2636,6 +2637,7 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_sup_idf_n3_unbound_led_refuses);                     \
     RUN_TEST(test_sup_idf_n4_button_unbound_returns_zero);             \
     RUN_TEST(test_sup_idf_n5_power_face_absent);                     \
+    RUN_TEST(test_sup_idf_r1_unbound_button_no_long_event);          \
     RUN_TEST(test_pin_map_reviewed_passes);                                     \
     RUN_TEST(test_pin_map_null_refused);                                        \
     RUN_TEST(test_pin_map_negative_battery);                                    \

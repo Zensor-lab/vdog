@@ -1530,6 +1530,19 @@ void test_sup_e4_radio_off_by_default(void);
 void test_sup_f8_power_sample_only_on_cadence(void);
 void test_sup_g1_absent_power_yields_null_status(void);
 void test_sup_g2_power_refusal_does_not_fake(void);
+void test_sup_r1_no_evictable_fault_closes_writer(void);
+void test_sup_r1_sd_io_fault_aborts_writer(void);
+void test_sup_r1_cam_fault_closes_writer(void);
+void test_sup_r1_failed_close_keeps_ownership_for_shutdown(void);
+void test_sup_r1_shutdown_drains_inactive_mounted_queue(void);
+void test_sup_r1_storage_full_defers_only_no_headroom(void);
+void test_sup_r1_storage_full_propagates_other_failures(void);
+void test_sup_r1_segment_init_failure_is_boot_init(void);
+void test_sup_r1_repeat_boot_respects_deadline(void);
+void test_sup_r1_early_card_handlers_are_refused(void);
+void test_sup_r1_power_cache_and_snapshot_never_samples(void);
+void test_sup_r1_low_power_close_and_drain(void);
+void test_sup_r1_power_sampled_in_fault_state(void);
 void test_pow_f1_absent_stays_absent(void);
 void test_pow_f2_mv_domain_refused(void);
 void test_pow_f3_external_is_supply_only(void);
@@ -1550,6 +1563,11 @@ void test_ind_i3_long_press_once(void);
 void test_ind_i4_no_pin_claim(void);
 void test_ind_i5_release_after_long_is_release(void);
 void test_ind_i6_invalid_config_and_non_monotonic(void);
+void test_ind_r1_fault_five_waveform(void);
+void test_ind_r1_shutdown_pulse_is_finite_and_off_writes(void);
+void test_ind_r1_distinct_counts_and_cadences(void);
+void test_ind_r1_interrupted_press_candidate_resets(void);
+void test_ind_r1_interrupted_release_candidate_resets(void);
 void test_diag_j1_format_contains_only_safe_fields(void);
 void test_diag_j2_bad_hex_id_refuses_untouched(void);
 void test_diag_j3_invalid_enum_refuses_minus_175(void);
@@ -1559,6 +1577,7 @@ void test_diag_j6_no_secret_api_surface(void);
 void test_diag_j7_unknown_error_name(void);
 void test_diag_k1_metrics_are_eighty_bytes(void);
 void test_diag_k2_named_events_only(void);
+void test_diag_r1_boot_init_renders(void);
 extern int vdog_supervisor_cpp_smoke(void);
 extern int vdog_power_cpp_smoke(void);
 extern int vdog_indication_cpp_smoke(void);
@@ -1611,6 +1630,19 @@ void test_diag_cpp_smoke(void);
     X(test_sup_f8_power_sample_only_on_cadence) \
     X(test_sup_g1_absent_power_yields_null_status) \
     X(test_sup_g2_power_refusal_does_not_fake) \
+    X(test_sup_r1_no_evictable_fault_closes_writer) \
+    X(test_sup_r1_sd_io_fault_aborts_writer) \
+    X(test_sup_r1_cam_fault_closes_writer) \
+    X(test_sup_r1_failed_close_keeps_ownership_for_shutdown) \
+    X(test_sup_r1_shutdown_drains_inactive_mounted_queue) \
+    X(test_sup_r1_storage_full_defers_only_no_headroom) \
+    X(test_sup_r1_storage_full_propagates_other_failures) \
+    X(test_sup_r1_segment_init_failure_is_boot_init) \
+    X(test_sup_r1_repeat_boot_respects_deadline) \
+    X(test_sup_r1_early_card_handlers_are_refused) \
+    X(test_sup_r1_power_cache_and_snapshot_never_samples) \
+    X(test_sup_r1_low_power_close_and_drain) \
+    X(test_sup_r1_power_sampled_in_fault_state) \
     X(test_pow_f1_absent_stays_absent) \
     X(test_pow_f2_mv_domain_refused) \
     X(test_pow_f3_external_is_supply_only) \
@@ -1631,6 +1663,11 @@ void test_diag_cpp_smoke(void);
     X(test_ind_i4_no_pin_claim) \
     X(test_ind_i5_release_after_long_is_release) \
     X(test_ind_i6_invalid_config_and_non_monotonic) \
+    X(test_ind_r1_fault_five_waveform) \
+    X(test_ind_r1_shutdown_pulse_is_finite_and_off_writes) \
+    X(test_ind_r1_distinct_counts_and_cadences) \
+    X(test_ind_r1_interrupted_press_candidate_resets) \
+    X(test_ind_r1_interrupted_release_candidate_resets) \
     X(test_diag_j1_format_contains_only_safe_fields) \
     X(test_diag_j2_bad_hex_id_refuses_untouched) \
     X(test_diag_j3_invalid_enum_refuses_minus_175) \
@@ -1640,6 +1677,7 @@ void test_diag_cpp_smoke(void);
     X(test_diag_j7_unknown_error_name) \
     X(test_diag_k1_metrics_are_eighty_bytes) \
     X(test_diag_k2_named_events_only) \
+    X(test_diag_r1_boot_init_renders) \
     X(test_sup_cpp_smoke) \
     X(test_pow_cpp_smoke) \
     X(test_ind_cpp_smoke) \

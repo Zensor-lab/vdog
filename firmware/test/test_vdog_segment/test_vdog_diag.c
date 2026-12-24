@@ -5,6 +5,8 @@
 #include "unity.h"
 
 #include "vdog_diag.h"
+#include "vdog_salvage.h"
+#include "vdog_settings.h"
 
 static vdog_diag_record_t good_record(void)
 {
@@ -110,6 +112,44 @@ void test_diag_j7_unknown_error_name(void)
     TEST_ASSERT_EQUAL_STRING("unknown error", vdog_diag_error_name(4242));
     TEST_ASSERT_EQUAL_STRING("supervisor state",
                              vdog_diag_error_name(VDOG_ERR_SUP_STATE));
+    TEST_ASSERT_EQUAL_STRING("settings damage",
+                              vdog_diag_error_name(VDOG_ERR_SETTINGS_DAMAGE));
+    TEST_ASSERT_EQUAL_STRING("settings backend",
+                              vdog_diag_error_name(VDOG_ERR_SETTINGS_BACKEND));
+    TEST_ASSERT_EQUAL_STRING("settings unsupported",
+        vdog_diag_error_name(VDOG_ERR_SETTINGS_UNSUPPORTED));
+    TEST_ASSERT_EQUAL_STRING("settings migration",
+        vdog_diag_error_name(VDOG_ERR_SETTINGS_MIGRATION));
+    TEST_ASSERT_EQUAL_STRING("settings full",
+                              vdog_diag_error_name(VDOG_ERR_SETTINGS_FULL));
+    TEST_ASSERT_EQUAL_STRING("sd no card",
+                              vdog_diag_error_name(VDOG_ERR_SD_NO_CARD));
+    TEST_ASSERT_EQUAL_STRING("sd unsupported",
+                              vdog_diag_error_name(VDOG_ERR_SD_UNSUPPORTED));
+    TEST_ASSERT_EQUAL_STRING("sd io",
+                              vdog_diag_error_name(VDOG_ERR_SD_IO));
+    TEST_ASSERT_EQUAL_STRING("salvage budget",
+                              vdog_diag_error_name(VDOG_ERR_SALVAGE_BUDGET));
+    TEST_ASSERT_EQUAL_STRING("salvage no prefix",
+                              vdog_diag_error_name(VDOG_ERR_SALVAGE_NO_PREFIX));
+    TEST_ASSERT_EQUAL_STRING("segment no headroom",
+                              vdog_diag_error_name(VDOG_ERR_SEG_NO_HEADROOM));
+    TEST_ASSERT_EQUAL_STRING("segment write",
+                              vdog_diag_error_name(VDOG_ERR_SEG_WRITE));
+}
+
+void test_diag_r1_boot_init_renders(void)
+{
+    vdog_diag_t d;
+    vdog_diag_record_t r = good_record();
+    char buf[512];
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_diag_init(&d));
+    r.state = SUP_FAULT;
+    r.fault_code = VDOG_SUP_FAULT_BOOT_INIT;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_format_status(&d, &r, buf, sizeof(buf)));
+    TEST_ASSERT_TRUE(strstr(buf, "fault=BOOT_INIT") != NULL);
 }
 
 void test_diag_k1_metrics_are_eighty_bytes(void)
@@ -128,10 +168,33 @@ void test_diag_k2_named_events_only(void)
                           vdog_diag_record_event(&d, VDOG_DIAG_BOOT));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_diag_record_event(&d, VDOG_DIAG_FAULT));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_PERSISTED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_DROPPED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_RADIO));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_SUPPRESSED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_LOW_POWER));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_REFUSAL));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_diag_record_event(&d, VDOG_DIAG_INIT_RETRIES));
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_diag_metrics(&d, &m));
     TEST_ASSERT_EQUAL_UINT64(1, m.boot_attempts);
     TEST_ASSERT_EQUAL_UINT64(1, m.faults_latched);
-    TEST_ASSERT_EQUAL_UINT64(0, m.frames_persisted);
+    TEST_ASSERT_EQUAL_UINT64(1, m.frames_persisted);
+    TEST_ASSERT_EQUAL_UINT64(1, m.dropped_frames);
+    TEST_ASSERT_EQUAL_UINT64(1, m.radio_transitions);
+    TEST_ASSERT_EQUAL_UINT64(1, m.indication_suppressed);
+    TEST_ASSERT_EQUAL_UINT64(1, m.low_power_events);
+    TEST_ASSERT_EQUAL_UINT64(1, m.shutdown_requests);
+    TEST_ASSERT_EQUAL_UINT64(1, m.init_retries);
+    TEST_ASSERT_EQUAL_UINT64(1, m.diag_refusals);
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_diag_record_event(&d, (vdog_diag_event_t)99));
 }

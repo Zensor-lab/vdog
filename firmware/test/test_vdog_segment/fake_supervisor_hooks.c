@@ -128,22 +128,46 @@ static int fake_seg_init(void *ctx, const char boot_id[33])
 static int fake_seg_begin(void *ctx)
 {
     fake_sup_t *f = (fake_sup_t *)ctx;
+    int rc;
+
     fake_log(f, FAKE_STEP_SEG_BEGIN);
-    return fake_next(f->seg_begin_rc, &f->seg_begin_calls, VDOG_OK);
+    if (f->writer_open) {
+        f->seg_begin_calls += 1u;
+        return VDOG_ERR_SEG_STATE;
+    }
+    rc = fake_next(f->seg_begin_rc, &f->seg_begin_calls, VDOG_OK);
+    if (rc == VDOG_OK) {
+        f->writer_open = 1;
+    }
+    return rc;
 }
 
 static int fake_seg_close(void *ctx, vdog_seg_close_reason_t reason)
 {
     fake_sup_t *f = (fake_sup_t *)ctx;
+    int rc;
+
     (void)reason;
     fake_log(f, FAKE_STEP_SEG_CLOSE);
-    return fake_next(f->seg_close_rc, &f->seg_close_calls, VDOG_OK);
+    if (!f->writer_open) {
+        f->seg_close_calls += 1u;
+        return VDOG_ERR_SEG_STATE;
+    }
+    rc = fake_next(f->seg_close_rc, &f->seg_close_calls, VDOG_OK);
+    if (rc == VDOG_OK) {
+        f->writer_open = 0;
+    }
+    return rc;
 }
 
 static int fake_abort(void *ctx)
 {
     fake_sup_t *f = (fake_sup_t *)ctx;
     f->abort_calls += 1;
+    if (f->seg_abort_rc != 0) {
+        return f->seg_abort_rc;
+    }
+    f->writer_open = 0;
     return VDOG_OK;
 }
 
@@ -157,8 +181,14 @@ static int fake_card_removed(void *ctx)
 static int fake_drain(void *ctx)
 {
     fake_sup_t *f = (fake_sup_t *)ctx;
+    int rc;
+
     fake_log(f, FAKE_STEP_DRAIN);
-    return fake_next(f->drain_rc, &f->drain_calls, VDOG_OK);
+    rc = fake_next(f->drain_rc, &f->drain_calls, VDOG_OK);
+    if (rc == VDOG_OK && f->drain_pending > 0u) {
+        f->drain_pending -= 1u;
+    }
+    return rc;
 }
 
 static int fake_storage(void *ctx, vdog_sd_capacity_t *out)
@@ -265,6 +295,7 @@ void fake_sup_init(fake_sup_t *f)
     }
     f->settings_rev = 7u;
     f->now_us = 1000000ull;
+    f->drain_pending = 2u;
     for (i = 0u; i < 16u; ++i) {
         f->entropy_bytes[i] = (uint8_t)(0x11u + i * 0x10u);
     }

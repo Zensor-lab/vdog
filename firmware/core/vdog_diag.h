@@ -47,7 +47,8 @@ typedef enum {
     VDOG_DIAG_SUPPRESSED,
     VDOG_DIAG_LOW_POWER,
     VDOG_DIAG_SHUTDOWN,
-    VDOG_DIAG_REFUSAL
+    VDOG_DIAG_REFUSAL,
+    VDOG_DIAG_INIT_RETRIES
 } vdog_diag_event_t;
 
 typedef struct {
