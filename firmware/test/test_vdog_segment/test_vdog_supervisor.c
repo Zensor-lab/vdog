@@ -1,5 +1,6 @@
 #ifndef ESP_PLATFORM
 
+#include <stdio.h>
 #include <string.h>
 
 #include "unity.h"
@@ -1613,6 +1614,59 @@ void test_sup_r3_cam_fault_while_no_card_stays_unmounted(void)
     TEST_ASSERT_EQUAL_UINT32(1, f.cam_calls);
 }
 
+/* First-clip preservation, checked on the fake
+ * filesystem: payload and index are the .part files
+ * the writer leaves after close (the finalizer, which
+ * renames them and publishes manifest.json, is not
+ * wired into this supervisor harness), and the
+ * active.json record must still name the first clip.
+ * A manifest.json, if one ever appears, must be
+ * non-empty too. */
+static void r3_assert_first_clip_preserved(const char *dir,
+                                           const char *clip_id)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    char buf[1024];
+    int n;
+    ffs_node_t *node;
+
+    snprintf(path, sizeof(path), "%s/video.mjpg.part", dir);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_FALSE(node->is_dir);
+    TEST_ASSERT_TRUE(node->size > 0u);
+    TEST_ASSERT_TRUE(node->synced > 0u);
+    TEST_ASSERT_EQUAL_UINT8(0xFFu, node->data[0]);
+    TEST_ASSERT_EQUAL_UINT8(0xD8u, node->data[1]);
+
+    snprintf(path, sizeof(path), "%s/frames.jsonl.part", dir);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_FALSE(node->is_dir);
+    TEST_ASSERT_TRUE(node->size > 0u);
+    TEST_ASSERT_TRUE(node->synced > 0u);
+    TEST_ASSERT_EQUAL_UINT8('{', node->data[0]);
+
+    snprintf(path, sizeof(path), "%s/active.json", dir);
+    node = ffs_find(path);
+    TEST_ASSERT_NOT_NULL(node);
+    TEST_ASSERT_FALSE(node->is_dir);
+    TEST_ASSERT_TRUE(node->size > 0u);
+    TEST_ASSERT_TRUE(node->synced > 0u);
+    n = ffs_read_back(path, (uint8_t *)buf, sizeof(buf) - 1u);
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"clip_id\":"));
+    TEST_ASSERT_NOT_NULL(strstr(buf, clip_id));
+
+    snprintf(path, sizeof(path), "%s/manifest.json", dir);
+    node = ffs_find(path);
+    if (node != NULL) {
+        TEST_ASSERT_FALSE(node->is_dir);
+        TEST_ASSERT_TRUE(node->size > 0u);
+    }
+}
+
 void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
 {
     fake_sup_t f;
@@ -1720,6 +1774,7 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_inserted(&s));
     TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
     TEST_ASSERT_TRUE(ffs_find(pre_dir) != NULL);
+    r3_assert_first_clip_preserved(pre_dir, pre_id);
     TEST_ASSERT_EQUAL_UINT32(2, rs_init_calls);
     TEST_ASSERT_EQUAL_UINT32(2, rs_begin_calls);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_current_id(
@@ -1738,6 +1793,9 @@ void test_sup_r3_same_card_reinsert_real_segment_distinct_clip(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&rs_w, &fin));
     TEST_ASSERT_EQUAL_STRING(post_id, fin.clip_id);
     TEST_ASSERT_TRUE(fin.frame_count >= 1u);
+    /* The first clip survives the second clip's
+     * write and finalize as well. */
+    r3_assert_first_clip_preserved(pre_dir, pre_id);
     post_order = fin.capture_order;
     /* Card-local reservation survives re-init:
      * post-reinsertion order strictly exceeds the
@@ -1908,6 +1966,110 @@ void test_sup_r4_no_evictable_before_step10_refused(void)
     TEST_ASSERT_EQUAL_UINT32(0, f.seg_begin_calls);
     TEST_ASSERT_EQUAL_UINT32(0, f.seg_init_calls);
     TEST_ASSERT_TRUE(s.state != SUP_RECORDING);
+}
+
+static void r5_latch_storage_fault_after_step10(
+    vdog_supervisor_t *s)
+{
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s->state);
+    TEST_ASSERT_EQUAL_UINT8(1, s->mounted);
+    TEST_ASSERT_EQUAL_UINT8(1, s->segment_ready);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_request_fault(
+                                 s, VDOG_SUP_FAULT_RECOVERY_REQUIRED));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s->state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_RECOVERY_REQUIRED,
+                          s->fault_code);
+    /* The stale mount/ready pair survives the latch;
+     * only the preservation guard keeps it inert. */
+    TEST_ASSERT_EQUAL_UINT8(1, s->mounted);
+    TEST_ASSERT_EQUAL_UINT8(1, s->segment_ready);
+}
+
+void test_sup_r5_storage_fault_preserved_cam_init(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+    uint32_t begin_before;
+    uint32_t close_before;
+    uint32_t init_before;
+    uint32_t abort_before;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    r5_latch_storage_fault_after_step10(&s);
+    begin_before = f.seg_begin_calls;
+    close_before = f.seg_close_calls;
+    init_before = f.seg_init_calls;
+    abort_before = f.abort_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_STATE, vdog_sup_request_fault(
+                                 &s, VDOG_SUP_FAULT_CAM_INIT));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_STATE, vdog_sup_request_fault(
+                                 &s, VDOG_SUP_FAULT_SD_IO));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_RECOVERY_REQUIRED,
+                          s.fault_code);
+    TEST_ASSERT_EQUAL_UINT32(begin_before, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT32(close_before, f.seg_close_calls);
+    TEST_ASSERT_EQUAL_UINT32(abort_before, f.abort_calls);
+    f.now_us = 9000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(begin_before, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT32(init_before, f.seg_init_calls);
+}
+
+void test_sup_r5_storage_fault_preserved_no_evictable(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+    uint32_t begin_before;
+    uint32_t close_before;
+    uint32_t init_before;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    r5_latch_storage_fault_after_step10(&s);
+    begin_before = f.seg_begin_calls;
+    close_before = f.seg_close_calls;
+    init_before = f.seg_init_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_STATE, vdog_sup_request_fault(
+                                 &s, VDOG_SUP_FAULT_NO_EVICTABLE));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_RECOVERY_REQUIRED,
+                          s.fault_code);
+    TEST_ASSERT_EQUAL_UINT32(begin_before, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT32(close_before, f.seg_close_calls);
+    f.now_us = 9000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(begin_before, f.seg_begin_calls);
+    TEST_ASSERT_EQUAL_UINT32(init_before, f.seg_init_calls);
+}
+
+void test_sup_r5_storage_fault_shutdown_drains_queue(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+    uint32_t begin_before;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    r5_latch_storage_fault_after_step10(&s);
+    begin_before = f.seg_begin_calls;
+    /* One queued finalized clip: one drain answers OK,
+     * the next reports the queue empty. */
+    f.drain_pending = 1u;
+    f.drain_rc[0] = VDOG_OK;
+    f.drain_rc[1] = VDOG_ERR_SEG_STATE;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_request_shutdown(&s, 0));
+    TEST_ASSERT_EQUAL_INT(SUP_SHUTTING_DOWN, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.drain_calls);
+    TEST_ASSERT_EQUAL_UINT32(0, f.seg_close_calls);
+    TEST_ASSERT_EQUAL_UINT32(begin_before, f.seg_begin_calls);
 }
 
 #endif /* ESP_PLATFORM */

@@ -626,6 +626,14 @@ int vdog_sup_request_fault(vdog_supervisor_t *s,
         fault_code > VDOG_SUP_FAULT_RECOVERY_REQUIRED) {
         return VDOG_ERR_SUP_CONFIG;
     }
+    /* SUP_STORAGE_FAULT is preserved until storage
+     * re-entry (on_card_inserted) succeeds or shutdown
+     * occurs: a follow-up fault must not replace it
+     * while a stale mounted/segment_ready pair could
+     * drive segment_begin without mount/salvage. */
+    if (s->state == SUP_STORAGE_FAULT) {
+        return VDOG_ERR_SUP_STATE;
+    }
     /* A camera fault is recoverable only over a mounted,
      * segment-ready writer. In NO_CARD or any other
      * unmounted / pre-Step-10 state, refuse it instead

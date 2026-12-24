@@ -1562,6 +1562,9 @@ void test_sup_r4_boot_id_all_f_exhaustion_refuses_reinit(void);
 void test_sup_r4_reinsert_cam_failure_runs_step10(void);
 void test_sup_r4_reinsert_failed_step10_blocks_cam_recovery(void);
 void test_sup_r4_no_evictable_before_step10_refused(void);
+void test_sup_r5_storage_fault_preserved_cam_init(void);
+void test_sup_r5_storage_fault_preserved_no_evictable(void);
+void test_sup_r5_storage_fault_shutdown_drains_queue(void);
 void test_pow_f1_absent_stays_absent(void);
 void test_pow_f2_mv_domain_refused(void);
 void test_pow_f3_external_is_supply_only(void);
@@ -1684,6 +1687,9 @@ void test_diag_cpp_smoke(void);
     X(test_sup_r4_reinsert_cam_failure_runs_step10) \
     X(test_sup_r4_reinsert_failed_step10_blocks_cam_recovery) \
     X(test_sup_r4_no_evictable_before_step10_refused) \
+    X(test_sup_r5_storage_fault_preserved_cam_init) \
+    X(test_sup_r5_storage_fault_preserved_no_evictable) \
+    X(test_sup_r5_storage_fault_shutdown_drains_queue) \
     X(test_pow_f1_absent_stays_absent) \
     X(test_pow_f2_mv_domain_refused) \
     X(test_pow_f3_external_is_supply_only) \
