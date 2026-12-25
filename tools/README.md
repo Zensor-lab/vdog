@@ -1,6 +1,6 @@
 # vdog firmware release tooling (Stage 0.9)
 
-`tools/` holds two independent host-side Python suites. This page documents the
+`tools/` holds three independent host-side Python suites. This page documents the
 release tooling below; the Stage 0.6 contract validator and golden-fixture generator
 live in `tools/contracts/` and share nothing with it except the qualified
 interpreter — see [Contract validation (Stage 0.6)](#contract-validation-stage-06).
@@ -235,3 +235,25 @@ environment read, and `fixtures.json` plus every fixture byte must be reproducib
 from `fixture_spec.py` (`GENERATOR_DRIFT` otherwise). It is HOST evidence only —
 it proves the contract documents and the fixtures agree, not that a device, the
 Flutter app or the Rust backend implements them.
+
+## Desktop inspection and metrics tools (Stage 1.11)
+
+`tools/inspect/` is a stdlib-only Python 3.12 package (no Pillow, no
+jsonschema) with a single CLI, `uv run --python 3.12 python -m tools.inspect`,
+and six subcommands: `validate`, `export`, `sample`, `metrics`, `hash`,
+and `catalog`. Inputs are explicit clip directories, a `catalog.jsonl`
+path, or output directories; the tools never write to inputs, use
+exclusive-create (`"xb"`) for outputs, and emit deterministic sanitized
+JSON (including `"jpeg_validation": "structural"` for the structural
+JPEG walk). Sample outputs are written to `--out-dir/samples/<clip_id>/`
+with the index at `--out-dir/samples.json`. Active (`.part`) clips
+require `--allow-active` for `validate` and `sample`; `export` and
+`metrics` are finalized-only. See `docs/plans/1.11-assignment.md`.
+
+Run its tests from the repository root, reusing the firmware lockfile:
+
+```sh
+uv run --python 3.12 \
+  --with-requirements tools/firmware/requirements-dev.lock \
+  pytest tools/inspect/tests -q
+```

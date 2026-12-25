@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 import os
 import zlib
@@ -40,6 +41,17 @@ class ClipResult:
     @property
     def counts(self) -> dict:
         return {"frames": len(self.records), "findings": len(self.findings)}
+
+
+def _normalize(obj):
+    """Convert integral Decimals to int (fractional values stay Decimal)."""
+    if isinstance(obj, decimal.Decimal):
+        return int(obj) if media.decimal_is_integral(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _normalize(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_normalize(v) for v in obj]
+    return obj
 
 
 def _read_bounded(path: Path, limit: int, location: str):
@@ -287,8 +299,9 @@ def _validate_manifest(directory: Path) -> ClipResult:
     if parse_findings or not isinstance(record, dict):
         result.findings = parse_findings or [finding("SCHEMA", "manifest.json", "manifest is not an object")]
         return result
-    result.record, result.clip_id = record, record.get("clip_id") if isinstance(record.get("clip_id"), str) else None
-    findings = media.check_common(record, media.MANIFEST_KEYS, "manifest.json")
+    result.record, result.clip_id = _normalize(record), record.get("clip_id") if isinstance(record.get("clip_id"), str) else None
+    findings = media.check_common(result.record, media.MANIFEST_KEYS, "manifest.json")
+    record = result.record
     findings.extend(media.check_manifest_extra(record, "manifest.json"))
     walk_findings, records, stopped = _walk_index(index_path, payload_path, dims=_profile_dims(record))
     findings.extend(walk_findings)
@@ -324,9 +337,10 @@ def _validate_active(directory: Path, *, allow_active: bool) -> ClipResult:
     if parse_findings or not isinstance(record, dict):
         result.findings = parse_findings or [finding("SCHEMA", "active.json", "active record is not an object")]
         return result
-    result.record = record
+    result.record = _normalize(record)
     result.clip_id = record.get("clip_id") if isinstance(record.get("clip_id"), str) else None
     result.payload_name, result.index_name = resolved["video.mjpg"].name, resolved["frames.jsonl"].name
+    record = result.record
     findings = media.check_common(record, media.ACTIVE_KEYS, "active.json")
     walk_findings, records, _stopped = _walk_index(
         resolved["frames.jsonl"], resolved["video.mjpg"], dims=_profile_dims(record))
@@ -373,5 +387,3 @@ def _apply_dir_match(directory: Path, result: ClipResult, require_dir_match: boo
     if result.clip_id and (require_dir_match or media.CLIP_ID_RE.match(directory.name)):
         if directory.name != result.clip_id:
             result.findings.append(finding("ID", directory.name, "directory name must equal clip_id"))
-
-

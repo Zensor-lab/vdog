@@ -155,4 +155,3 @@ def clip_line(order: int = 42, clip_id: str = CLIP_ID, *, duration_us: int = 266
             f'"frame_count":{frame_count},"bytes":{byte_count},'
             f'"close_reason":"{close_reason}","recovered":{str(recovered).lower()}')
     return seal(body)
-

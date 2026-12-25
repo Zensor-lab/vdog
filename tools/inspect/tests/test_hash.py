@@ -1,0 +1,52 @@
+import hashlib
+import json
+
+from fixtures import build_clip
+from tools.inspect.cli import main
+
+
+def test_hash_clip_dir_manifest_match(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    out = tmp_path / "out"
+    assert main(["hash", str(clip), "--out-dir", str(out)]) == 0
+    report = json.loads((out / "hashes.json").read_text())
+    assert list(report) == ["tool", "version", "valid", "findings", "files", "manifest_match"]
+    assert report["manifest_match"] == {"video.mjpg": True, "frames.jsonl": True}
+
+
+def test_hash_single_file(tmp_path):
+    source = tmp_path / "blob.bin"
+    source.write_bytes(b"hello")
+    out = tmp_path / "out"
+    assert main(["hash", str(source), "--out-dir", str(out)]) == 0
+    report = json.loads((out / "hashes.json").read_text())
+    assert report["files"][0]["sha256"] == hashlib.sha256(b"hello").hexdigest()
+    assert report["manifest_match"] is None
+
+
+def test_hash_files_allowlist_rejects_dotdot(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 1)
+    assert main(["hash", str(clip), "--out-dir", str(tmp_path / "out"),
+                 "--files", "../secret"]) == 2
+
+
+def test_hash_over_bound_flagged_exit_1(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 1)
+    # A manifest over 16,384 bytes is still hashed but flagged OVER_BOUND.
+    manifest = clip / "manifest.json"
+    manifest.write_bytes(manifest.read_bytes() + b" " * 17000)
+    out = tmp_path / "out"
+    assert main(["hash", str(clip), "--out-dir", str(out)]) == 1
+    report = json.loads((out / "hashes.json").read_text())
+    assert report["findings"][0]["code"] == "OVER_BOUND"
+
+
+def test_hash_overwrite_refused_xb_exit_2(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 1)
+    out = tmp_path / "out"
+    assert main(["hash", str(clip), "--out-dir", str(out)]) == 0
+    assert main(["hash", str(clip), "--out-dir", str(out)]) == 2

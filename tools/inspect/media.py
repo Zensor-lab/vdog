@@ -238,4 +238,3 @@ def check_manifest_extra(record: Any, loc: str) -> list:
                 elif name in files:
                     findings.append(finding("SCHEMA", f"{loc}.files.{name}", "file entry must be an object"))
     return findings
-

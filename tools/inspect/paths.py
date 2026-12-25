@@ -37,7 +37,7 @@ def check_out_dir(out_dir_text: str, inputs: list[Path]) -> Path:
     """
     out_dir = Path(out_dir_text).resolve()
     for inp in inputs:
-        root = inp if inp.is_dir() else inp.parent
+        root = inp
         if out_dir == root or _is_within(out_dir, root):
             raise UsageError("--out-dir must not be inside an input path")
         if out_dir == inp:
