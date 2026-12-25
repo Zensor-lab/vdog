@@ -143,6 +143,15 @@ extern void test_sad_foreign_namespace_zero_calls_counts_once(void);
 extern void test_sad_unbound_thunks_refuse_without_card_traffic(void);
 extern void test_sad_bind_null_args_are_invalid_arg(void);
 extern void test_sad_rebind_same_namespace_is_noop(void);
+extern void test_sup_idf_n1_timer_negative_maps_minus_170(void);
+extern void test_sup_idf_n1_timer_positive_passes_through(void);
+extern void test_sup_idf_n2_entropy_bracket_order(void);
+extern void test_sup_idf_n2_all_zero_entropy_refuses_minus_176(void);
+extern void test_sup_idf_n3_led_routes_through_sd_idf_pair(void);
+extern void test_sup_idf_n3_unbound_led_refuses(void);
+extern void test_sup_idf_n4_button_unbound_returns_zero(void);
+extern void test_sup_idf_n5_power_face_absent(void);
+extern void test_sup_idf_r1_unbound_button_no_long_event(void);
 
 static vdog_sd_t SD;
 static vdog_sd_config_t CFG;
@@ -2620,6 +2629,15 @@ void test_cpp_smoke_linkage(void)
 /* ============================== runner ================================== */
 
 #define ALL_SD_TESTS()                                                          \
+    RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
+    RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
+    RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \
+    RUN_TEST(test_sup_idf_n2_all_zero_entropy_refuses_minus_176);      \
+    RUN_TEST(test_sup_idf_n3_led_routes_through_sd_idf_pair);          \
+    RUN_TEST(test_sup_idf_n3_unbound_led_refuses);                     \
+    RUN_TEST(test_sup_idf_n4_button_unbound_returns_zero);             \
+    RUN_TEST(test_sup_idf_n5_power_face_absent);                     \
+    RUN_TEST(test_sup_idf_r1_unbound_button_no_long_event);          \
     RUN_TEST(test_pin_map_reviewed_passes);                                     \
     RUN_TEST(test_pin_map_null_refused);                                        \
     RUN_TEST(test_pin_map_negative_battery);                                    \
@@ -2842,7 +2860,7 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_sad_foreign_namespace_zero_calls_counts_once);        \
     RUN_TEST(test_sad_unbound_thunks_refuse_without_card_traffic);      \
     RUN_TEST(test_sad_bind_null_args_are_invalid_arg);                  \
-    RUN_TEST(test_sad_rebind_same_namespace_is_noop);
+    RUN_TEST(test_sad_rebind_same_namespace_is_noop);                  \
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 /* Embedded build-only contract (compile/link qualification, NEVER run in

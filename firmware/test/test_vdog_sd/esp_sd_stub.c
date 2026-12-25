@@ -1437,9 +1437,21 @@ FRESULT f_getfree(const char *path, DWORD *nclst, FATFS **fat)
 
 /* ---- the monotonic clock the adapter reads ------------------------------ */
 
+static esp_sd_stub_timer_fn s_timer_override;
+
+void esp_sd_stub_set_timer_override(esp_sd_stub_timer_fn fn)
+{
+    s_timer_override = fn;
+}
+
 int64_t esp_timer_get_time(void)
 {
-    uint64_t v = s_now;
+    uint64_t v;
+
+    if (s_timer_override != NULL) {
+        return s_timer_override();
+    }
+    v = s_now;
     s_now += FAKE_STEP_US;
     return (int64_t)v;
 }

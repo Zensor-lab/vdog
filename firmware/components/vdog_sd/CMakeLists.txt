@@ -71,10 +71,15 @@ idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_sd.c"
             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_prune_old.c"
                             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_clock.c"
             "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_settings.c"
+            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_supervisor.c"
+            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_power.c"
+            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_indication.c"
+            "${CMAKE_CURRENT_LIST_DIR}/../../core/vdog_diag.c"
                             "vdog_sd_idf.c"
                             "vdog_settings_idf.c"
+                            "vdog_supervisor_idf.c"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../core" "."
-                       PRIV_REQUIRES nvs_flash
+                       PRIV_REQUIRES nvs_flash bootloader_support
                        REQUIRES vdog_core vdog_board fatfs sdmmc
                                 esp_driver_sdspi esp_driver_spi esp_timer
                                 esp_hw_support esp_driver_gpio)

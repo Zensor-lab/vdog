@@ -106,6 +106,12 @@ void esp_sd_stub_reset(void);              /* clear scripted outcomes       */
 void esp_sd_stub_card_geometry(int capacity_sectors, const char *name5);
 uint64_t esp_sd_stub_now_us_value(void);   /* last esp_timer_get_time value */
 void esp_sd_stub_set_now_us(uint64_t us);
+/* Stage 1.10 WP-2: scripted override for esp_timer_get_time.
+ * When set, esp_timer_get_time() returns the override's
+ * value instead of the advancing s_now clock; NULL clears
+ * it. Never redefines esp_timer_get_time itself. */
+typedef int64_t (*esp_sd_stub_timer_fn)(void);
+void esp_sd_stub_set_timer_override(esp_sd_stub_timer_fn fn);
 
 #endif /* !ESP_PLATFORM */
 #endif /* VDOG_ESP_SD_STUB_H */

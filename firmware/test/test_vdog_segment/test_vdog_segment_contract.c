@@ -25,6 +25,7 @@
 #include "vdog_pruner.h"
 #include "vdog_salvage.h"
 #include "vdog_sd.h"
+#include "vdog_supervisor.h"
 #include "vdog_segment.h"
 
 extern vdog_sd_t *seg_sd(void);
@@ -37,6 +38,12 @@ extern int seg_sha_hex(const uint8_t *data, size_t len,
                    char out[VDOG_SHA256_HEX_CHARS + 1u]);
 
 extern int vdog_segment_cpp_smoke(void);
+#ifndef ESP_PLATFORM
+extern int vdog_supervisor_cpp_smoke(void);
+extern int vdog_power_cpp_smoke(void);
+extern int vdog_indication_cpp_smoke(void);
+extern int vdog_diag_cpp_smoke(void);
+#endif /* ESP_PLATFORM */
 
 static int app1(uint32_t len, uint64_t t_us, uint8_t *cut)
 {
@@ -493,6 +500,20 @@ void test_p_error_code_pairwise_distinct(void)
         VDOG_ERR_SETTINGS_CONFLICT, /* -167 CAS saw a newer revision     */
         VDOG_ERR_SETTINGS_RANGE, /* -168 a figure left its contract bound */
     };
+    /* [S1.10] the supervisor block claims its OWN reserved range
+     * -170..-177 (docs/plans/1.10-assignment.md Sec. 8): EXACTLY eight
+     * codes, distinct from every code that landed before it, and -160 /
+     * -169 stay reserved-unused.                                          */
+    static const int sup[] = {
+        VDOG_ERR_SUP_STATE,      /* -170 */
+        VDOG_ERR_SUP_CONFIG,     /* -171 */
+        VDOG_ERR_SUP_INIT,       /* -172 */
+        VDOG_ERR_SUP_POWER,      /* -173 */
+        VDOG_ERR_SUP_INDICATION, /* -174 */
+        VDOG_ERR_SUP_DIAG,       /* -175 */
+        VDOG_ERR_SUP_BOOT_ID,    /* -176 */
+        VDOG_ERR_SUP_RADIO,      /* -177 */
+    };
     static const int owed = VDOG_ERR_SALVAGE_DEFER_FULL; /* -130, listed    */
     const size_t ns = sizeof(seg) / sizeof(seg[0]);
     const size_t np = sizeof(pre) / sizeof(pre[0]);
@@ -502,6 +523,7 @@ void test_p_error_code_pairwise_distinct(void)
     const size_t npr = sizeof(pru) / sizeof(pru[0]);
     const size_t nk = sizeof(clk) / sizeof(clk[0]);
     const size_t nst = sizeof(stg) / sizeof(stg[0]);
+    const size_t nsup = sizeof(sup) / sizeof(sup[0]);
     size_t i, j, k;
 
     TEST_ASSERT_EQUAL_UINT(11u, (unsigned)ns); /* -84..-94, drops -95..-97 */
@@ -651,6 +673,51 @@ void test_p_error_code_pairwise_distinct(void)
             TEST_ASSERT_NOT_EQUAL(stg[i], pre[j]);
         }
     }
+    /* [S1.10] the supervisor block: exactly eight codes, inside its
+     * own reserved range, distinct from EVERY prior block.                  */
+    TEST_ASSERT_EQUAL_UINT(8u, (unsigned)nsup);
+    for (i = 0u; i < nsup; ++i) {
+        TEST_ASSERT_TRUE(sup[i] <= -170);
+        TEST_ASSERT_TRUE(sup[i] >= -177);
+        for (j = i + 1u; j < nsup; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], sup[j]);
+        }
+        TEST_ASSERT_NOT_EQUAL(-160, sup[i]);
+        TEST_ASSERT_NOT_EQUAL(-169, sup[i]);
+        TEST_ASSERT_NOT_EQUAL(owed, sup[i]);
+        for (j = 0u; j < nst; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], stg[j]);
+        }
+        for (j = 0u; j < nk; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], clk[j]);
+        }
+        for (j = 0u; j < npr; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], pru[j]);
+        }
+        for (j = 0u; j < nv; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], salv[j]);
+        }
+        for (j = 0u; j < nc; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], cat[j]);
+        }
+        for (j = 0u; j < nf; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], fin[j]);
+        }
+        for (j = 0u; j < ns; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], seg[j]);
+        }
+        for (j = 0u; j < np; ++j) {
+            TEST_ASSERT_NOT_EQUAL(sup[i], pre[j]);
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(-170, VDOG_ERR_SUP_STATE);
+    TEST_ASSERT_EQUAL_INT(-171, VDOG_ERR_SUP_CONFIG);
+    TEST_ASSERT_EQUAL_INT(-172, VDOG_ERR_SUP_INIT);
+    TEST_ASSERT_EQUAL_INT(-173, VDOG_ERR_SUP_POWER);
+    TEST_ASSERT_EQUAL_INT(-174, VDOG_ERR_SUP_INDICATION);
+    TEST_ASSERT_EQUAL_INT(-175, VDOG_ERR_SUP_DIAG);
+    TEST_ASSERT_EQUAL_INT(-176, VDOG_ERR_SUP_BOOT_ID);
+    TEST_ASSERT_EQUAL_INT(-177, VDOG_ERR_SUP_RADIO);
     /* the reserved gap -131..-139 stays unclaimed: a later stage must ask
      * for it, not quietly take it                                           */
     for (i = 0u; i < npr; ++i) {
@@ -733,3 +800,25 @@ void test_segment_cpp_smoke(void)
 {
     TEST_ASSERT_EQUAL_INT(0, vdog_segment_cpp_smoke());
 }
+
+#ifndef ESP_PLATFORM
+void test_sup_cpp_smoke(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, vdog_supervisor_cpp_smoke());
+}
+
+void test_pow_cpp_smoke(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, vdog_power_cpp_smoke());
+}
+
+void test_ind_cpp_smoke(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, vdog_indication_cpp_smoke());
+}
+
+void test_diag_cpp_smoke(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, vdog_diag_cpp_smoke());
+}
+#endif /* ESP_PLATFORM */
