@@ -82,6 +82,7 @@ def test_sample_selector_boundaries(tmp_path, capsys):
         assert main(["sample", str(clip), "--out-dir", str(out), *args]) == 1
         report = json.loads(capsys.readouterr().out)
         assert report["valid"] is False and report["findings"]
+        assert report["counts"]["findings"] == len(report["findings"])
         assert not out.exists()
 
 
@@ -115,6 +116,25 @@ def test_sample_rollback_on_samples_json_failure(tmp_path, monkeypatch):
     assert (out / "keep.txt").read_text() == "keep"
 
 
+def test_sample_destination_oserror_exit_2_rollback(tmp_path, monkeypatch):
+    import tools.inspect.cli as cli
+    clip = tmp_path / "clip"; build_clip(clip, 2)
+    out = tmp_path / "out"; out.mkdir(); (out / "keep.txt").write_text("keep")
+    written = []
+    def partial_copy(payload, record, dest, location):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "xb") as handle:
+            handle.write(b"partial-jpeg")
+        written.append(dest.name)
+        raise OSError("simulated destination write failure after partial JPEG")
+    monkeypatch.setattr(cli, "_copy_verified_frame", partial_copy)
+    assert main(["sample", str(clip), "--out-dir", str(out), "--every", "1"]) == 2
+    assert written == ["000000.jpg"]
+    assert not list((out / "samples").rglob("*.jpg")) if (out / "samples").exists() else True
+    assert not (out / "samples.json").exists()
+    assert (out / "keep.txt").read_text() == "keep"
+
+
 def test_sample_recheck_findings_propagated(tmp_path, monkeypatch, capsys):
     import tools.inspect.cli as cli
     clip = tmp_path / "clip"; build_clip(clip, 1)
@@ -130,6 +150,7 @@ def test_sample_recheck_findings_propagated(tmp_path, monkeypatch, capsys):
     assert main(["sample", str(clip), "--out-dir", str(out), "--every", "1"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["valid"] is False and report["findings"]
+    assert report["counts"]["findings"] == len(report["findings"])
     assert not out.exists()
 
 

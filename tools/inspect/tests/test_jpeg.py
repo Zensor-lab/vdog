@@ -74,3 +74,37 @@ def test_jpeg_incremental_chunk_boundaries():
     for i in range(0, len(data), 7):
         validator.feed(data[i:i + 7])
     assert validator.finish() == []
+
+
+def test_jpeg_header_marker_states_and_sof_min_length():
+    from tools.inspect.jpeg import JpegValidator
+    # (a) Missing 0xFF prefix before a header marker: removing the FF
+    # before the first APP0 segment must fail, even though the segment
+    # bytes would otherwise parse cleanly to a valid EOI.
+    data = make_jpeg()
+    assert data[:3] == b"\xff\xd8\xff"
+    assert validate_jpeg(b"\xff\xd8" + data[3:], "video.mjpg:0")
+    # A valid JPEG with an extra 0xFF fill byte before APP0 parses, and
+    # chunk splits between the fill bytes / marker code and inside the
+    # SOF header bytes must not change the verdict.
+    filled = b"\xff\xd8\xff\xff" + data[3:]
+    assert validate_jpeg(filled, "video.mjpg:0") == []
+    validator = JpegValidator("video.mjpg:0")
+    for byte in filled:
+        validator.feed(bytes([byte]))
+    assert validator.finish() == []
+    sof = filled.index(b"\xff\xc0")
+    for split in (3, 4, sof, sof + 1, sof + 2, sof + 4):
+        validator = JpegValidator("video.mjpg:0")
+        validator.feed(filled[:split])
+        for i in range(split, len(filled), 1):
+            validator.feed(filled[i:i + 1])
+        assert validator.finish() == [], split
+    # (b) SOF length == 7 (only precision/height/width, no component
+    # count) is rejected; length 8 is the minimum.
+    short_sof = (b"\xff\xd8\xff\xc0\x00\x07\x08\x00\x10\x00\x10"
+                 b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x11\x22\xff\xd9")
+    assert validate_jpeg(short_sof, "video.mjpg:0")
+    ok_sof = (b"\xff\xd8\xff\xc0\x00\x08\x08\x00\x10\x00\x10\x01"
+              b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x11\x22\xff\xd9")
+    assert validate_jpeg(ok_sof, "video.mjpg:0") == []

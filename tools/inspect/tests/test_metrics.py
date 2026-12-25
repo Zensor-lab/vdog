@@ -91,3 +91,22 @@ def test_metrics_active_clip_finalized_only(tmp_path):
     clip = tmp_path / "clip"
     build_active_clip(clip)
     assert compute_metrics(validate_clip(clip, allow_active=True)) is None
+
+
+def test_metrics_stale_active_oversized_fstat_included(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    active_size = 17000  # over the 16,384 bound: size via fstat, never hashed
+    (clip / "active.json").write_bytes(b"x" * active_size)
+    result = validate_clip(clip)
+    assert result.valid and result.stale_active
+    assert any(e["file"] == "active.json" and e["bytes"] == active_size
+               for e in result.files)
+    metrics = compute_metrics(result, cluster_size=512)
+    sizes = {e["file"]: e["bytes"] for e in result.files}
+    def round_up(v, c=512): return ((v + c - 1) // c) * c
+    assert metrics["logical_clip_bytes"] == (
+        sizes["video.mjpg"] + sizes["frames.jsonl"] + sizes["manifest.json"] + active_size)
+    assert metrics["allocated_bytes"] == (
+        round_up(sizes["video.mjpg"]) + round_up(sizes["frames.jsonl"])
+        + round_up(sizes["manifest.json"]) + round_up(active_size) + 512)

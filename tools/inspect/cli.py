@@ -61,17 +61,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _single_report(result):
+    counts = {"frames": len(result.records), "findings": len(result.findings)}
     return {
         "tool": TOOL, "version": VERSION, "clip_id": result.clip_id,
         "state": result.state, "valid": result.valid, "stale_active": result.stale_active,
         "jpeg_validation": "structural", "findings": result.findings,
-        "counts": result.counts, "files": result.files,
+        "counts": counts, "files": result.files,
     }
 
 def _with_findings(result, extra):
     report = _single_report(result)
     report["findings"] = list(result.findings) + list(extra)
     report["valid"] = not report["findings"]
+    report["counts"] = {"frames": len(result.records), "findings": len(report["findings"])}
     return report
 
 def _copy_streaming(source, dest):
@@ -92,12 +94,13 @@ def _cmd_validate(args) -> int:
     if len(results) == 1 and out_dir is None:
         emit_stdout(_single_report(results[0]))
         return 0 if results[0].valid else 1
+    clips = [_single_report(r) for r in results]
     report = {"tool": TOOL, "version": VERSION,
-              "clips": [_single_report(r) for r in results],
-              "valid": all(r.valid for r in results),
-              "counts": {"clips": len(results),
-                         "frames": sum(len(r.records) for r in results),
-                         "findings": sum(len(r.findings) for r in results)}}
+              "clips": clips,
+              "valid": all(c["valid"] for c in clips),
+              "counts": {"clips": len(clips),
+                         "frames": sum(c["counts"]["frames"] for c in clips),
+                         "findings": sum(len(c["findings"]) for c in clips)}}
     if out_dir:
         target = out_dir / "validations.json"
         check_destination(out_dir, target, dirs); precheck_outputs([target])
@@ -214,7 +217,10 @@ def _cmd_sample(args) -> int:
         for record, target in zip(selected, targets):
             try:
                 size, sha = _copy_verified_frame(payload, record, target, f"{result.index_name}:{record['seq'] + 1}")
-            except (OSError, ValueError):
+            except OSError:
+                tracker.rollback()
+                raise
+            except ValueError:
                 tracker.rollback()
                 emit_stdout(_with_findings(result, [finding("CRC", f"{result.index_name}:{record['seq'] + 1}", "selected frame failed verification during copy")]))
                 return 1

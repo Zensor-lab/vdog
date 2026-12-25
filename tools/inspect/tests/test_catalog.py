@@ -86,11 +86,18 @@ def test_catalog_trailing_watermark_reserve_valid(tmp_path):
 
 
 def test_catalog_start_utc_escaped_spelling_rejected(tmp_path):
+    import json
     from fixtures import seal
+    # Decoded value is exactly the valid 24-char instant
+    # "2026-01-02T03:04:05.000Z", so a naive json.loads check would
+    # accept it; only the raw-ASCII check rejects the escape.
+    assert json.loads('"\\u0032026-01-02T03:04:05.000Z"') == "2026-01-02T03:04:05.000Z"
     body = ('{"v":1,"op":"clip","clip_id":"' + CLIP_ID + '","capture_order":1,'
-            '"start_boot_us":1000000,"start_utc":"\\u00322026-03-04T11:02:03.250Z",'
+            '"start_boot_us":1000000,"start_utc":"\\u0032026-01-02T03:04:05.000Z",'
             '"duration_us":266667,"frame_count":3,"bytes":1000,"close_reason":"duration","recovered":false')
-    assert validate_catalog(_write(tmp_path, seal(body)))["findings"]
+    report = validate_catalog(_write(tmp_path, seal(body)))
+    assert report["findings"]
+    assert any(f["location"].endswith("start_utc") for f in report["findings"])
 
 
 def test_catalog_duplicate_conflicting_and_order_collision(tmp_path):

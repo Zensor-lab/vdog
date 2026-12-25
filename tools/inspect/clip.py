@@ -159,10 +159,13 @@ def _check_frame_record(rec, loc: str, line_no: int, prev_end: int, prev_t):
     findings: list = []
     media.check_key_set(rec, ["v", "seq", "offset", "size", "t_us", "crc32"], loc, findings)
     if "v" in rec:
-        if isinstance(rec["v"], bool) or not isinstance(rec["v"], int):
+        version = media.json_int(rec["v"])
+        if version is None:
             findings.append(finding("SCHEMA", f"{loc}.v", "v must be the integer 1"))
-        elif rec["v"] != 1:
+        elif version != 1:
             findings.append(finding("UNSUPPORTED_VERSION", f"{loc}.v", "unsupported version"))
+        else:
+            rec["v"] = version
     if line_no > MAX_FRAMES:
         findings.append(finding("COUNT", loc, "frame count exceeds 3600"))
     if "crc32" in rec and (not isinstance(rec["crc32"], str) or not media.HEX8_RE.match(rec["crc32"])):
@@ -338,15 +341,34 @@ def _hash_checks(directory: Path, record, findings) -> None:
                                     "declared sha256 does not match the actual file"))
 
 
-def _collect_files(directory: Path) -> list:
+def _fstat_size(path: Path):
+    """Return st_size from the open handle without reading any body bytes."""
+    try:
+        handle = open(path, "rb")
+    except OSError:
+        return None
+    with handle:
+        try:
+            return os.fstat(handle.fileno()).st_size
+        except OSError:
+            return None
+
+
+def _collect_files(directory: Path, *, skip_stale_parts: bool = False) -> list:
     entries = []
     for name in ("video.mjpg", "video.mjpg.part", "frames.jsonl", "frames.jsonl.part",
                  "manifest.json", "active.json"):
+        if skip_stale_parts and name.endswith(".part"):
+            continue
         path = directory / name
         if path.is_file():
             bounded = _bounded_sha256(path, _FILE_BOUNDS[name])
             if bounded is not None:
                 entries.append({"file": name, "bytes": bounded[0], "sha256": bounded[1]})
+            elif name == "active.json":
+                size = _fstat_size(path)
+                if size is not None and size > _FILE_BOUNDS[name]:
+                    entries.append({"file": name, "bytes": size, "sha256": None})
     return entries
 
 
@@ -428,7 +450,7 @@ def validate_clip(directory: Path, *, allow_active: bool = False,
         result = _validate_manifest(directory)
         if not result.findings:
             result.stale_active = has_active
-            result.files = _collect_files(directory)
+            result.files = _collect_files(directory, skip_stale_parts=True)
             _apply_dir_match(directory, result, require_dir_match)
             return result
         if has_active:

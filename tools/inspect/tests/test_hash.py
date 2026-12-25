@@ -1,5 +1,6 @@
 import hashlib
 import json
+from pathlib import Path
 
 from fixtures import build_clip
 from tools.inspect.cli import main
@@ -66,8 +67,14 @@ def test_hash_rollback_on_write_failure(tmp_path, monkeypatch):
     import tools.inspect.cli as cli
     clip = tmp_path / "clip"; build_clip(clip, 1)
     out = tmp_path / "out"; out.mkdir(); (out / "keep.txt").write_text("keep")
-    def boom(*a, **k): raise OSError("simulated write failure")
-    monkeypatch.setattr(cli, "write_json_exclusive", boom)
+    written = []
+    def partial_write(path, obj):
+        with open(path, "xb") as handle:
+            handle.write(b"partial")
+        written.append(Path(path).name)
+        raise OSError("simulated write failure after partial bytes")
+    monkeypatch.setattr(cli, "write_json_exclusive", partial_write)
     assert main(["hash", str(clip), "--out-dir", str(out)]) == 2
+    assert written == ["hashes.json"]
     assert not (out / "hashes.json").exists()
     assert (out / "keep.txt").read_text() == "keep"

@@ -128,7 +128,7 @@ def test_clip_ambiguous_part_names_detected(tmp_path):
     assert "AMBIGUOUS" in _codes(validate_clip(clip, allow_active=True))
 
 
-def test_clip_manifest_and_active_precedence(tmp_path):
+def test_clip_manifest_and_active_precedence(tmp_path, monkeypatch):
     clip = tmp_path / "clip"
     build_clip(clip, 2)
     active_clip = tmp_path / "active-source"
@@ -136,8 +136,16 @@ def test_clip_manifest_and_active_precedence(tmp_path):
     (clip / "active.json").write_bytes((active_clip / "active.json").read_bytes())
     (clip / "video.mjpg.part").write_bytes((clip / "video.mjpg").read_bytes())
     (clip / "frames.jsonl.part").write_bytes((clip / "frames.jsonl").read_bytes())
+    opened = []
+    real_open = open
+    def spy(file, *args, **kwargs):
+        opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+    monkeypatch.setattr("builtins.open", spy)
     result = validate_clip(clip)
     assert result.valid and result.state == "complete" and result.stale_active
+    assert not [p for p in opened if p.endswith(".part")], opened
+    assert not any(e["file"].endswith(".part") for e in result.files)
 
 
 def test_clip_recovered_duration_equality(tmp_path):
@@ -171,6 +179,26 @@ def test_clip_integral_notations_accepted(tmp_path):
     (clip / "manifest.json").write_text(raw)
     assert validate_clip(clip).findings
     assert info["manifest"]["frame_count"] == 2
+    # Frame-index `v` accepts integral Decimal spellings (1.0, 1e0) and
+    # rejects bool, fractional, huge-exponent and non-1 versions.
+    from fixtures import sha256_hex
+    def _with_index_v(spelling):
+        clip2 = tmp_path / "clip-v"
+        build_clip(clip2, 2)
+        text = (clip2 / "frames.jsonl").read_text()
+        text = text.replace('"v":1', f'"v":{spelling}', 1)
+        (clip2 / "frames.jsonl").write_text(text)
+        manifest = _read_manifest(clip2 / "manifest.json")
+        manifest["files"]["frames.jsonl"] = {
+            "bytes": len(text.encode()), "sha256": sha256_hex(text.encode())}
+        write_compact(clip2 / "manifest.json", manifest)
+        return validate_clip(clip2)
+    assert _with_index_v("1.0").valid
+    assert _with_index_v("1e0").valid
+    assert _with_index_v("1.5").findings
+    assert _with_index_v("true").findings
+    assert _with_index_v("1e999999").findings
+    assert "UNSUPPORTED_VERSION" in _codes(_with_index_v("2.0"))
 
 
 def test_clip_id_boot_prefix_and_trailing_newline(tmp_path):

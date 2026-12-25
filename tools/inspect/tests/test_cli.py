@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from fixtures import build_clip, build_active_clip, clip_line, reserve_line
 from tools.inspect.cli import main
@@ -30,12 +31,44 @@ def test_cli_sample_every_and_at(tmp_path):
     assert list((out2 / "samples").rglob("*.jpg"))[0].name == "000001.jpg"
 
 
-def test_cli_sample_bad_index_is_finding(tmp_path):
+def test_cli_sample_bad_index_is_finding(tmp_path, capsys):
     clip = tmp_path / "clip"
     build_clip(clip, 2)
     out = tmp_path / "out"
     assert main(["sample", str(clip), "--out-dir", str(out), "--indices", "0,9"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["findings"] == len(report["findings"]) > 0
     assert not out.exists()
+
+
+def test_cli_counts_findings_matches_findings(tmp_path, monkeypatch, capsys):
+    import tools.inspect.cli as cli
+    clip = tmp_path / "clip"
+    build_clip(clip, 1)
+    assert main(["validate", str(clip)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["findings"] == len(report["findings"]) == 0
+    (clip / "frames.jsonl").write_bytes(b"")
+    assert main(["validate", str(clip)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["findings"] == len(report["findings"]) > 0
+    build_clip(clip, 2)
+    out = tmp_path / "bad-selector"
+    assert main(["sample", str(clip), "--out-dir", str(out), "--at", "999999"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["findings"] == len(report["findings"]) > 0
+    real_validate = cli.validate_clip
+    def corrupting_validate(*a, **k):
+        result = real_validate(*a, **k)
+        payload = Path(clip) / result.payload_name
+        data = bytearray(payload.read_bytes()); data[10] ^= 0xFF
+        payload.write_bytes(bytes(data))
+        return result
+    monkeypatch.setattr(cli, "validate_clip", corrupting_validate)
+    out2 = tmp_path / "recheck"
+    assert main(["sample", str(clip), "--out-dir", str(out2), "--every", "1"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["findings"] == len(report["findings"]) > 0
 
 
 def _check_read_only(tmp_path, invoke):
