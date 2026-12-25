@@ -35,12 +35,18 @@ def test_jpeg_trailing_bytes_after_eoi_rejected():
 def test_jpeg_progressive_between_scan_segments():
     data = make_progressive_jpeg()
     assert validate_jpeg(data, "video.mjpg:0") == []
-    # Insert a COM segment (payload contains FF D9 / FF D8 lures) before the
-    # second SOS; a length-aware walk must skip it, not stop on the lures.
     second = data.find(b"\xff\xda", data.find(b"\xff\xda") + 1)
     payload = b"\xff\xd9" + b"lure" + b"\xff\xd8"
     seg = b"\xff\xfe" + (len(payload) + 2).to_bytes(2, "big") + payload
     assert validate_jpeg(data[:second] + seg + data[second:], "video.mjpg:0") == []
+    # Every between-scan marker code, plus RST0..RST7, before the second SOS.
+    inserted = b""
+    for marker in (0xC4, 0xCC, 0xDB, 0xDC, 0xDD, 0xFE, *range(0xE0, 0xF0)):
+        inserted += b"\xff" + bytes([marker]) + (4).to_bytes(2, "big") + payload[:2]
+    for rst in range(0xD0, 0xD8):
+        inserted += b"\xff" + bytes([rst])
+    # A DA segment is the next SOS itself; covered by the progressive fixture.
+    assert validate_jpeg(data[:second] + inserted + data[second:], "video.mjpg:0") == []
 
 
 def test_jpeg_sof_dimension_mismatch():
@@ -50,3 +56,21 @@ def test_jpeg_sof_dimension_mismatch():
 def test_jpeg_missing_soi_or_eoi():
     assert validate_jpeg(b"\x00\x01" + make_jpeg()[2:], "video.mjpg:0")
     assert validate_jpeg(make_jpeg()[:-2], "video.mjpg:0")
+
+
+def test_jpeg_ff_fill_before_eoi():
+    assert validate_jpeg(make_jpeg()[:-2] + b"\xff\xff\xd9", "video.mjpg:0") == []
+    assert validate_jpeg(make_jpeg()[:-2] + b"\xff\xff\xd9\x00", "video.mjpg:0")
+
+
+def test_jpeg_incremental_chunk_boundaries():
+    from tools.inspect.jpeg import JpegValidator
+    data = make_progressive_jpeg()
+    validator = JpegValidator("video.mjpg:0")
+    for byte in data:
+        validator.feed(bytes([byte]))
+    assert validator.finish() == []
+    validator = JpegValidator("video.mjpg:0")
+    for i in range(0, len(data), 7):
+        validator.feed(data[i:i + 7])
+    assert validator.finish() == []

@@ -338,3 +338,32 @@ def test_clip_both_part_and_plain_is_ambiguous(tmp_path):
     build_active_clip(clip)
     (clip / "frames.jsonl").write_bytes((clip / "frames.jsonl.part").read_bytes())
     assert "AMBIGUOUS" in _codes(validate_clip(clip, allow_active=True))
+
+
+def test_clip_decimal_huge_exponent_rejected(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    raw = (clip / "manifest.json").read_text().replace('"duration_us":133334', '"duration_us":1e999999')
+    (clip / "manifest.json").write_text(raw)
+    assert validate_clip(clip).findings
+    # Unknown field with the same compact exponent must not materialize an int.
+    raw = (clip / "manifest.json").read_text().replace('"duration_us":1e999999', '"duration_us":133334')
+    raw = raw.replace('{"v":1', '{"v":1,"huge_unknown":1e999999', 1)
+    (clip / "manifest.json").write_text(raw)
+    result = validate_clip(clip)
+    assert "UNKNOWN_FIELD" in _codes(result)
+    assert isinstance(result.record["huge_unknown"], object) and not isinstance(result.record["huge_unknown"], int)
+
+
+def test_clip_close_reason_wrong_type_active_fallback(tmp_path):
+    clip = tmp_path / "clip"
+    build_clip(clip, 1)
+    manifest = _read_manifest(clip / "manifest.json")
+    manifest["close_reason"] = ["duration"]
+    write_compact(clip / "manifest.json", manifest)
+    assert validate_clip(clip).findings
+    active_src = tmp_path / "active-source"
+    build_active_clip(active_src)
+    (clip / "active.json").write_bytes((active_src / "active.json").read_bytes())
+    result = validate_clip(clip, allow_active=True)
+    assert result.state == "active"

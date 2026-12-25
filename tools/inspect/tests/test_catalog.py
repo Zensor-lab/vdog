@@ -83,3 +83,30 @@ def test_catalog_trailing_watermark_reserve_valid(tmp_path):
     report = validate_catalog(_write(
         tmp_path, reserve_line(1) + clip_line(1) + reserve_line(99)))
     assert report["valid"], report["findings"]
+
+
+def test_catalog_start_utc_escaped_spelling_rejected(tmp_path):
+    from fixtures import seal
+    body = ('{"v":1,"op":"clip","clip_id":"' + CLIP_ID + '","capture_order":1,'
+            '"start_boot_us":1000000,"start_utc":"\\u00322026-03-04T11:02:03.250Z",'
+            '"duration_us":266667,"frame_count":3,"bytes":1000,"close_reason":"duration","recovered":false')
+    assert validate_catalog(_write(tmp_path, seal(body)))["findings"]
+
+
+def test_catalog_duplicate_conflicting_and_order_collision(tmp_path):
+    assert validate_catalog(_write(tmp_path, clip_line(42) + clip_line(42)))["valid"]
+    assert validate_catalog(_write(tmp_path, clip_line(42) + clip_line(42, duration_us=999999)))["findings"]
+    other = "39dba04fcee20cb62d55bb235c3392ec-00000001"
+    report = validate_catalog(_write(tmp_path, clip_line(42) + clip_line(43, clip_id=other) + clip_line(43)))
+    assert "ORDER" in _codes(report)
+
+
+def test_catalog_out_dir_inside_parent_rejected(tmp_path):
+    from tools.inspect.cli import main
+    catalog_dir = tmp_path / "input"; catalog_dir.mkdir()
+    catalog = catalog_dir / "catalog.jsonl"
+    catalog.write_text(reserve_line(1) + clip_line(1))
+    assert main(["catalog", str(catalog), "--out-dir", str(catalog_dir)]) == 2
+    assert main(["catalog", str(catalog), "--out-dir", str(catalog_dir / "sub")]) == 2
+    blob = tmp_path / "blob.bin"; blob.write_bytes(b"hello")
+    assert main(["hash", str(blob), "--out-dir", str(tmp_path / "hash-out")]) == 0

@@ -38,22 +38,33 @@ def test_metrics_single_frame_nulls(tmp_path):
 
 
 def test_metrics_cluster_rounding_and_cluster_size(tmp_path):
-    metrics = _metrics(tmp_path, 3, cluster_size=512)
+    clip = tmp_path / "clip"
+    build_clip(clip, 3)
+    result = validate_clip(clip)
+    metrics = compute_metrics(result, cluster_size=512)
+    sizes = {e["file"]: e["bytes"] for e in result.files}
+    def round_up(v, c=512): return ((v + c - 1) // c) * c
+    expected = round_up(sizes["video.mjpg"]) + round_up(sizes["frames.jsonl"]) + round_up(sizes["manifest.json"]) + 512
     assert metrics["cluster_size_bytes"] == 512
-    assert metrics["allocated_bytes"] % 512 == 0
+    assert metrics["allocated_bytes"] == expected
     assert metrics["allocated_growth_bytes_per_sec"] == (
         metrics["allocated_bytes"] * 1_000_000 // metrics["duration_us"])
+    assert metrics["growth_bytes_per_frame"] == metrics["allocated_bytes"] // 3
 
 
 def test_metrics_gap_threshold_override_and_truncation(tmp_path):
     metrics = _metrics(tmp_path, 3, gap_threshold_us=1)
     assert metrics["gap_threshold_us"] == 1 and metrics["gap_count"] == 2
     assert not metrics["gaps_truncated"]
-    # Truncation cap is a pure-list property of the 1000-gap rule.
     assert metrics["gaps"] == [
         {"after_seq": 0, "interval_us": 66667},
         {"after_seq": 1, "interval_us": 66667},
     ]
+    many = _metrics(tmp_path, 1002, gap_threshold_us=1)
+    assert many["gap_count"] == 1001
+    assert many["gaps_truncated"] is True
+    assert len(many["gaps"]) == 1000
+    assert many["gaps"][-1]["after_seq"] == 999
 
 
 def test_metrics_actual_fps_milli_and_mean_interval(tmp_path):
@@ -62,12 +73,18 @@ def test_metrics_actual_fps_milli_and_mean_interval(tmp_path):
     assert metrics["mean_interval_us"] == 133334 // 2
 
 
-def test_metrics_invalid_clip_exits_1_no_partial(tmp_path):
+def test_metrics_invalid_clip_exits_1_no_partial(tmp_path, capsys):
+    import json as _json
+    from tools.inspect.cli import main
     clip = tmp_path / "clip"
     build_clip(clip, 2)
     manifest = (clip / "manifest.json")
     manifest.write_text(manifest.read_text().replace('"duration_us":133334', '"duration_us":0'))
     assert compute_metrics(validate_clip(clip)) is None
+    assert main(["metrics", str(clip)]) == 1
+    report = _json.loads(capsys.readouterr().out)
+    assert report["valid"] is False and report["findings"]
+    assert "allocated_bytes" not in report and "gaps" not in report
 
 
 def test_metrics_active_clip_finalized_only(tmp_path):

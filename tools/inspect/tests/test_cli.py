@@ -80,7 +80,8 @@ def test_catalog_leaves_inputs_unchanged(tmp_path):
 def test_every_subcommand_byte_identical_twice(tmp_path):
     clip = tmp_path / "clip"
     build_clip(clip, 2)
-    catalog = tmp_path / "catalog.jsonl"
+    catalog_dir = tmp_path / "catalog-input"; catalog_dir.mkdir()
+    catalog = catalog_dir / "catalog.jsonl"
     catalog.write_text(reserve_line(1) + clip_line(1))
     trees = []
     for run in (1, 2):

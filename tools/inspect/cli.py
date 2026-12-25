@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
+import zlib
 from pathlib import Path
 
 from . import media
 from .catalog import validate_catalog
 from .clip import _check_frame, _normalize, validate_clip
+from .jpeg import JpegValidator
 from .metrics import compute_metrics, period_us
-from .paths import UsageError, check_out_dir, precheck_outputs, resolve_input
+from .paths import UsageError, RollbackTracker, check_destination, check_out_dir, precheck_outputs, resolve_input
 from .report import dumps, emit_stdout, finding, sha256_stream, write_bytes_exclusive, write_json_exclusive
 
 TOOL = "vdog-inspect"
@@ -59,11 +62,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _single_report(result):
     return {
-        "tool": TOOL, "version": VERSION, "clip_id": result.clip_id or "unknown",
+        "tool": TOOL, "version": VERSION, "clip_id": result.clip_id,
         "state": result.state, "valid": result.valid, "stale_active": result.stale_active,
         "jpeg_validation": "structural", "findings": result.findings,
         "counts": result.counts, "files": result.files,
     }
+
+def _with_findings(result, extra):
+    report = _single_report(result)
+    report["findings"] = list(result.findings) + list(extra)
+    report["valid"] = not report["findings"]
+    return report
+
+def _copy_streaming(source, dest):
+    from .paths import ensure_parent
+    ensure_parent(dest)
+    with open(source, "rb") as src, open(dest, "xb") as out:
+        while True:
+            block = src.read(65536)
+            if not block: break
+            out.write(block)
 
 
 def _cmd_validate(args) -> int:
@@ -82,8 +100,10 @@ def _cmd_validate(args) -> int:
                          "findings": sum(len(r.findings) for r in results)}}
     if out_dir:
         target = out_dir / "validations.json"
-        precheck_outputs([target])
-        write_json_exclusive(target, report)
+        check_destination(out_dir, target, dirs); precheck_outputs([target])
+        tracker = RollbackTracker(); tracker.snapshot(out_dir, [target])
+        try: write_json_exclusive(target, report)
+        except Exception: tracker.rollback(); raise
     else:
         emit_stdout(report)
     return 0 if report["valid"] else 1
@@ -100,15 +120,18 @@ def _cmd_export(args) -> int:
         emit_stdout(_single_report(result))
         return 1
     targets = [out_dir / "frames.jsonl", out_dir / "metadata.json"]
+    for t in targets: check_destination(out_dir, t, [clip_dir])
     precheck_outputs(targets)
-    index_bytes = (clip_dir / "frames.jsonl").read_bytes()
-    write_bytes_exclusive(targets[0], index_bytes)
     metadata = {}
     for key in media.MANIFEST_KEYS:
         if key in result.record:
             metadata[key] = _normalize(result.record[key])
     metadata["source_clip_id"] = result.clip_id
-    write_json_exclusive(targets[1], metadata)
+    tracker = RollbackTracker(); tracker.snapshot(out_dir, targets)
+    try:
+        _copy_streaming(clip_dir / "frames.jsonl", targets[0])
+        write_json_exclusive(targets[1], metadata)
+    except Exception: tracker.rollback(); raise
     return 0
 
 
@@ -118,6 +141,24 @@ def _parse_int_list(text, flag: str) -> list[int]:
     except ValueError:
         raise UsageError(f"{flag} must be a comma-separated list of integers") from None
 
+
+def _copy_verified_frame(payload, record, dest, location):
+    """Stream one slice to dest in 64 KiB chunks, verifying length/CRC/JPEG of
+    the exact bytes written. Returns (size, sha256) or raises ValueError."""
+    validator = JpegValidator(location); digest = hashlib.sha256(); crc, total = 0, 0
+    from .paths import ensure_parent
+    ensure_parent(dest)
+    with open(payload, "rb") as src, open(dest, "xb") as out:
+        src.seek(record["offset"]); remaining = record["size"]
+        while remaining > 0:
+            block = src.read(min(65536, remaining))
+            if not block: break
+            out.write(block); digest.update(block); validator.feed(block)
+            crc = zlib.crc32(block, crc); total += len(block); remaining -= len(block)
+    if total != record["size"]: raise ValueError("length")
+    if format(crc & 0xFFFFFFFF, "08x") != record["crc32"]: raise ValueError("crc")
+    if validator.finish(): raise ValueError("jpeg")
+    return total, digest.hexdigest()
 
 def _cmd_sample(args) -> int:
     clip_dir = resolve_input(args.clip, kind="dir")
@@ -130,56 +171,56 @@ def _cmd_sample(args) -> int:
     result = validate_clip(clip_dir, allow_active=args.allow_active,
                            require_dir_match=args.require_dir_match)
     if not result.valid:
-        emit_stdout(_single_report(result))
-        return 1
+        emit_stdout(_single_report(result)); return 1
     selected, bad = [], False
     if args.every is not None:
-        if args.every < 1:
-            raise UsageError("--every must be >= 1")
-        selected = [r for r in result.records if r["seq"] % args.every == 0]
+        if args.every < 1: bad = True
+        else: selected = [r for r in result.records if r["seq"] % args.every == 0]
     elif args.indices is not None:
         indices = sorted(set(_parse_int_list(args.indices, "--indices")))
-        if any(i < 0 or i >= len(result.records) for i in indices):
-            bad = True
-        else:
-            selected = [result.records[i] for i in indices]
+        if not indices or any(i < 0 or i >= len(result.records) for i in indices): bad = True
+        else: selected = [result.records[i] for i in indices]
     else:
         times = _parse_int_list(args.at, "--at")
-        if result.is_manifest:
-            upper = result.record["duration_us"]
+        if result.is_manifest: upper = result.record["duration_us"]
         else:
             last = result.records[-1]["t_us"] if result.records else 0
             upper = min(last + period_us(result.record["profile"]["nominal_fps"]), 120_000_000)
-        if any(t < 0 or t >= upper for t in times):
-            bad = True
+        if not times or any(t < 0 or t >= upper for t in times): bad = True
         else:
             for t in times:
-                chosen = max((r for r in result.records if r["t_us"] <= t),
-                             key=lambda r: r["t_us"], default=None)
-                if chosen and chosen not in selected:
-                    selected.append(chosen)
+                chosen = max((r for r in result.records if r["t_us"] <= t), key=lambda r: r["t_us"], default=None)
+                if chosen and chosen not in selected: selected.append(chosen)
     if bad or not selected:
-        emit_stdout(_single_report(result))
+        flag = "--every" if args.every is not None else ("--indices" if args.indices is not None else "--at")
+        emit_stdout(_with_findings(result, [finding("SCHEMA", f"sample:{flag}", "sample selector is out of range")]))
         return 1
     payload = clip_dir / result.payload_name
+    recheck = []
     for record in selected:
-        if _check_frame(payload, record, f"{result.index_name}:{record['seq'] + 1}", None):
-            emit_stdout(_single_report(result))
-            return 1
-    clip_out = out_dir / "samples" / (result.clip_id or "unknown")
+        recheck.extend(_check_frame(payload, record, f"{result.index_name}:{record['seq'] + 1}", None))
+    if recheck:
+        emit_stdout(_with_findings(result, recheck)); return 1
+    if not result.clip_id:
+        emit_stdout(_with_findings(result, [finding("ID", "clip_id", "clip_id is not valid")])); return 1
+    clip_out = out_dir / "samples" / result.clip_id
     targets = [clip_out / f"{r['seq']:06d}.jpg" for r in selected]
-    precheck_outputs(targets + [out_dir / "samples.json"])
+    all_targets = targets + [out_dir / "samples.json"]
+    for t in all_targets: check_destination(out_dir, t, [clip_dir])
+    precheck_outputs(all_targets)
+    tracker = RollbackTracker(); tracker.snapshot(out_dir, all_targets)
     samples = []
-    for record, target in zip(selected, targets):
-        with open(payload, "rb") as handle:
-            handle.seek(record["offset"])
-            data = handle.read(record["size"])
-        write_bytes_exclusive(target, data)
-        size, digest = sha256_stream(target)
-        samples.append({"seq": record["seq"], "file": f"samples/{result.clip_id}/{record['seq']:06d}.jpg",
-                        "bytes": size, "sha256": digest, "jpeg_validation": "structural"})
-    write_json_exclusive(out_dir / "samples.json", {
-        "tool": TOOL, "version": VERSION, "clip_id": result.clip_id, "samples": samples})
+    try:
+        for record, target in zip(selected, targets):
+            try:
+                size, sha = _copy_verified_frame(payload, record, target, f"{result.index_name}:{record['seq'] + 1}")
+            except (OSError, ValueError):
+                tracker.rollback()
+                emit_stdout(_with_findings(result, [finding("CRC", f"{result.index_name}:{record['seq'] + 1}", "selected frame failed verification during copy")]))
+                return 1
+            samples.append({"seq": record["seq"], "file": f"samples/{result.clip_id}/{record['seq']:06d}.jpg", "bytes": size, "sha256": sha, "jpeg_validation": "structural"})
+        write_json_exclusive(out_dir / "samples.json", {"tool": TOOL, "version": VERSION, "clip_id": result.clip_id, "samples": samples})
+    except Exception: tracker.rollback(); raise
     return 0
 
 
@@ -196,17 +237,21 @@ def _cmd_metrics(args) -> int:
     metrics = compute_metrics(result, gap_threshold_us=args.gap_threshold_us,
                               cluster_size=cluster) if result.valid else None
     if metrics is None:
-        report = {"tool": TOOL, "version": VERSION, "clip_id": result.clip_id or "unknown",
+        report = {"tool": TOOL, "version": VERSION, "clip_id": result.clip_id,
                   "valid": False, "findings": result.findings}
         if out_dir:
-            precheck_outputs([out_dir / "metrics.json"])
-            write_json_exclusive(out_dir / "metrics.json", report)
+            target = out_dir / "metrics.json"; check_destination(out_dir, target, [clip_dir]); precheck_outputs([target])
+            tracker = RollbackTracker(); tracker.snapshot(out_dir, [target])
+            try: write_json_exclusive(target, report)
+            except Exception: tracker.rollback(); raise
         else:
             emit_stdout(report)
         return 1
     if out_dir:
-        precheck_outputs([out_dir / "metrics.json"])
-        write_json_exclusive(out_dir / "metrics.json", metrics)
+        target = out_dir / "metrics.json"; check_destination(out_dir, target, [clip_dir]); precheck_outputs([target])
+        tracker = RollbackTracker(); tracker.snapshot(out_dir, [target])
+        try: write_json_exclusive(target, metrics)
+        except Exception: tracker.rollback(); raise
     else:
         emit_stdout(metrics)
     return 0
@@ -217,8 +262,18 @@ def _manifest_match(clip_dir: Path, files: dict):
     if not manifest_path.is_file():
         return None
     try:
-        data = manifest_path.read_bytes()
+        handle = open(manifest_path, "rb")
     except OSError:
+        return None
+    with handle:
+        try:
+            import os as _os
+            if _os.fstat(handle.fileno()).st_size > 16_384:
+                return None
+        except OSError:
+            return None
+        data = handle.read(16_385)
+    if len(data) > 16_384:
         return None
     record, parse_findings = media.parse_strict(data, "manifest.json")
     if parse_findings or not isinstance(record, dict):
@@ -273,18 +328,23 @@ def _cmd_hash(args) -> int:
         match = None
     report = {"tool": TOOL, "version": VERSION, "valid": not findings,
               "findings": findings, "files": entries, "manifest_match": match}
-    precheck_outputs([out_dir / "hashes.json"])
-    write_json_exclusive(out_dir / "hashes.json", report)
+    out_target = out_dir / "hashes.json"
+    check_destination(out_dir, out_target, [target]); precheck_outputs([out_target])
+    tracker = RollbackTracker(); tracker.snapshot(out_dir, [out_target])
+    try: write_json_exclusive(out_target, report)
+    except Exception: tracker.rollback(); raise
     return 0 if not findings else 1
 
 
 def _cmd_catalog(args) -> int:
     path = resolve_input(args.catalog, kind="file")
-    out_dir = check_out_dir(args.out_dir, [path]) if args.out_dir else None
+    out_dir = check_out_dir(args.out_dir, [path], protect_file_parents=True) if args.out_dir else None
     report = validate_catalog(path)
     if out_dir:
-        precheck_outputs([out_dir / "catalog.json"])
-        write_json_exclusive(out_dir / "catalog.json", report)
+        target = out_dir / "catalog.json"; check_destination(out_dir, target, [path]); precheck_outputs([target])
+        tracker = RollbackTracker(); tracker.snapshot(out_dir, [target])
+        try: write_json_exclusive(target, report)
+        except Exception: tracker.rollback(); raise
     else:
         emit_stdout(report)
     return 0 if report["valid"] else 1

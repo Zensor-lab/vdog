@@ -52,12 +52,8 @@ def _check_clip_fields(m: re.Match, loc: str) -> list:
     if (rec == "true") != (reason == "recovery"):
         findings.append(finding("SCHEMA", f"{loc}.recovered", "recovered must match close_reason == recovery"))
     if utc != "null":
-        import json as _json
-        try:
-            value = _json.loads(utc)
-        except Exception:
-            value = None
-        if not media.valid_utc(value):
+        inner = utc[1:-1] if len(utc) >= 2 and utc.startswith('"') and utc.endswith('"') else ""
+        if len(inner) != 24 or not inner.isascii() or "\\" in inner or not media.valid_utc(inner):
             findings.append(finding("SCHEMA", f"{loc}.start_utc", "start_utc must be a real RFC3339-ms-Z instant"))
     return findings
 
@@ -143,14 +139,17 @@ def _parse_line(text, loc, line_no, findings, entries, reserve_orders,
                         "clip_id": m.group(1)})
         findings.extend(_check_clip_fields(m, loc))
         clip_id, order_text = m.group(1), m.group(2)
-        if clip_id in seen_clip_ids:
-            pass  # idempotent duplicate append: checked, not a new clip
-        elif _canonical_int(order_text) is not None:
+        facts = m.groups()  # all clip facts incl. capture_order
+        if _canonical_int(order_text) is not None:
             owner = order_owner.get(int(order_text))
             if owner is not None and owner != clip_id:
                 findings.append(finding("ORDER", loc, "distinct clip_ids share a capture_order"))
             order_owner.setdefault(int(order_text), clip_id)
-        seen_clip_ids.setdefault(clip_id, line_no)
+        if clip_id in seen_clip_ids:
+            if seen_clip_ids[clip_id] != facts:
+                findings.append(finding("SCHEMA", f"{loc}.clip_id", "duplicate clip_id has conflicting facts"))
+        else:
+            seen_clip_ids[clip_id] = facts
         return
     # Shape mismatch: distinguish bad op from other canonical violations.
     if '"op":"' in text and '"op":"reserve"' not in text and '"op":"clip"' not in text:

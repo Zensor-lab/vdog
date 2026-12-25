@@ -41,3 +41,14 @@ def test_export_existing_output_refused(tmp_path):
     out = tmp_path / "out"
     assert main(["export", str(clip), "--out-dir", str(out)]) == 0
     assert main(["export", str(clip), "--out-dir", str(out)]) == 2
+
+
+def test_export_rollback_on_metadata_failure(tmp_path, monkeypatch):
+    import tools.inspect.cli as cli
+    clip = tmp_path / "clip"; build_clip(clip, 1)
+    out = tmp_path / "out"; out.mkdir(); (out / "keep.txt").write_text("keep")
+    def boom(*a, **k): raise OSError("simulated write failure")
+    monkeypatch.setattr(cli, "write_json_exclusive", boom)
+    assert main(["export", str(clip), "--out-dir", str(out)]) == 2
+    assert not (out / "frames.jsonl").exists()
+    assert (out / "keep.txt").read_text() == "keep"

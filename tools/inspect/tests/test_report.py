@@ -9,11 +9,20 @@ def test_report_key_order_and_single_newline():
     assert list(json.loads(text)) == ["tool", "version", "valid"]
 
 
-def test_report_contains_no_host_path_or_secret(tmp_path):
-    obj = {"tool": "vdog-inspect", "version": "1.11.0", "findings": []}
-    text = report.dumps(obj)
-    assert str(tmp_path) not in text
-    assert "SECRET" not in text
+def test_report_contains_no_host_path_or_secret(tmp_path, capsys):
+    from fixtures import build_clip
+    from tools.inspect.cli import main
+    clip = tmp_path / "SECRET-DIR"
+    build_clip(clip, 1)
+    import json as _json
+    manifest = _json.loads((clip / "manifest.json").read_text())
+    manifest["SECRETKEY"] = "SECRET-VALUE"
+    (clip / "manifest.json").write_text(_json.dumps(manifest))
+    assert main(["validate", str(clip)]) == 1
+    out = capsys.readouterr().out
+    assert "SECRET-VALUE" not in out and "SECRETKEY" not in out
+    assert str(tmp_path) not in out and "SECRET-DIR" not in out
+    assert "<unknown_key>" in out
 
 
 def test_report_key_orders_all_six_subcommands(tmp_path, capsys):
@@ -52,7 +61,32 @@ def test_report_key_orders_all_six_subcommands(tmp_path, capsys):
     assert list(json.loads((tmp_path / "e" / "metadata.json").read_text()))[-1] == "source_clip_id"
 
 
-def test_report_no_raw_exception_text():
-    obj = report.finding("JSON", "manifest.json", "JSON document is not parseable")
-    assert "Traceback" not in report.dumps(obj)
-    assert "Errno" not in report.dumps(obj)
+def test_report_no_raw_exception_text(tmp_path, capsys):
+    from fixtures import build_clip
+    from tools.inspect.cli import main
+    clip = tmp_path / "clip"
+    build_clip(clip, 1)
+    (clip / "manifest.json").write_bytes(b"\xff\xfe not utf-8 {")
+    assert main(["validate", str(clip)]) == 1
+    out = capsys.readouterr().out
+    assert "Traceback" not in out and "Errno" not in out
+    assert str(tmp_path) not in out
+    assert "JSON" in out
+
+
+def test_report_unknown_key_and_invalid_clip_id_not_leaked(tmp_path, capsys):
+    import json as _json
+    from fixtures import build_clip
+    from tools.inspect.cli import main
+    clip = tmp_path / "SECRET-DIR"
+    build_clip(clip, 1)
+    manifest = _json.loads((clip / "manifest.json").read_text())
+    manifest["clip_id"] = "not-a-clip-id"
+    manifest["SECRETKEY"] = "SECRET-VALUE"
+    (clip / "manifest.json").write_text(_json.dumps(manifest))
+    assert main(["validate", str(clip)]) == 1
+    report = _json.loads(capsys.readouterr().out)
+    assert report["clip_id"] is None
+    text = capsys.readouterr().out if False else _json.dumps(report)
+    assert "SECRET-VALUE" not in text and "SECRETKEY" not in text and "SECRET-DIR" not in text
+    assert "not-a-clip-id" not in text

@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import media
-from .jpeg import validate_jpeg
-from .report import finding, sha256_stream
+from .jpeg import JpegValidator
+from .report import finding
 
 MAX_RECORD = 16384
 MAX_INDEX = 1_843_200
@@ -43,54 +43,110 @@ class ClipResult:
         return {"frames": len(self.records), "findings": len(self.findings)}
 
 
-def _normalize(obj):
-    """Convert integral Decimals to int (fractional values stay Decimal)."""
+_KNOWN_INT_KEYS = frozenset({"v", "seq", "offset", "size", "t_us", "capture_order",
+    "start_boot_us", "duration_us", "frame_count", "dropped_frames", "width",
+    "height", "nominal_fps", "jpeg_quality", "uncertainty_ms", "bytes"})
+
+def _normalize(obj, *, key=None):
+    """Convert Decimals to int only for known schema integer fields.
+
+    Unknown-field values are never materialized to int."""
     if isinstance(obj, decimal.Decimal):
-        return int(obj) if media.decimal_is_integral(obj) else obj
+        if key in _KNOWN_INT_KEYS:
+            converted = media.json_int(obj)
+            if converted is not None:
+                return converted
+        return obj
     if isinstance(obj, dict):
-        return {k: _normalize(v) for k, v in obj.items()}
+        return {k: _normalize(v, key=k) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_normalize(v) for v in obj]
     return obj
 
+def _valid_clip_id(record):
+    clip_id = record.get("clip_id") if isinstance(record, dict) else None
+    if not isinstance(clip_id, str) or not media.CLIP_ID_RE.match(clip_id):
+        return None
+    boot_id = record.get("boot_id")
+    if not isinstance(boot_id, str) or clip_id.split("-", 1)[0] != boot_id:
+        return None
+    return clip_id
+
+_FILE_BOUNDS = {"video.mjpg": MAX_PAYLOAD, "video.mjpg.part": MAX_PAYLOAD,
+    "frames.jsonl": MAX_INDEX, "frames.jsonl.part": MAX_INDEX,
+    "manifest.json": MAX_RECORD, "active.json": MAX_RECORD}
+
+def _bounded_sha256(path, limit):
+    """Stream SHA-256 on the open handle; stop and return None over limit."""
+    try:
+        handle = open(path, "rb")
+    except OSError:
+        return None
+    with handle:
+        try:
+            if os.fstat(handle.fileno()).st_size > limit:
+                return None
+        except OSError:
+            return None
+        digest, total = hashlib.sha256(), 0
+        while True:
+            block = handle.read(65536)
+            if not block: break
+            total += len(block)
+            if total > limit: return None
+            digest.update(block)
+        return total, digest.hexdigest()
+
 
 def _read_bounded(path: Path, limit: int, location: str):
     try:
-        with open(path, "rb") as handle:
-            data = handle.read(limit + 1)
+        handle = open(path, "rb")
     except OSError:
         return None, [finding("SIZE", location, "file is unreadable")]
+    with handle:
+        try:
+            if os.fstat(handle.fileno()).st_size > limit:
+                return None, [finding("SIZE", location, "file exceeds its size bound")]
+        except OSError:
+            return None, [finding("SIZE", location, "file is unreadable")]
+        data = handle.read(limit + 1)
     if len(data) > limit:
         return None, [finding("SIZE", location, "file exceeds its size bound")]
     return data, []
 
 
 def _check_frame(payload_path: Path, record: dict, location: str, dims):
-    """Stream one slice in 64 KiB chunks through CRC-32 + JPEG walk."""
-    data = bytearray()
-    crc = 0
+    """Single-pass 64 KiB stream through CRC-32 + incremental JPEG walk."""
+    size, offset = record.get("size"), record.get("offset")
+    if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= MAX_FRAME:
+        return [finding("SIZE", location, "frame size is out of bounds")]
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        return [finding("OFFSET", location, "frame offset is out of bounds")]
+    validator = JpegValidator(location, width=dims[0], height=dims[1]) if dims else JpegValidator(location)
+    crc, total = 0, 0
     try:
-        with open(payload_path, "rb") as handle:
-            handle.seek(record["offset"])
-            remaining = record["size"]
-            while remaining > 0:
-                block = handle.read(min(65536, remaining))
-                if not block:
-                    break
-                crc = zlib.crc32(block, crc)
-                data.extend(block)
-                remaining -= len(block)
+        handle = open(payload_path, "rb")
     except OSError:
         return [finding("SIZE", location, "payload is unreadable")]
-    if len(data) != record["size"]:
+    with handle:
+        try:
+            if os.fstat(handle.fileno()).st_size > MAX_PAYLOAD or offset + size > os.fstat(handle.fileno()).st_size:
+                return [finding("OFFSET", location, "payload slice exceeds payload size")]
+            handle.seek(offset)
+            remaining = size
+            while remaining > 0:
+                block = handle.read(min(65536, remaining))
+                if not block: break
+                crc = zlib.crc32(block, crc); validator.feed(block)
+                total += len(block); remaining -= len(block)
+        except OSError:
+            return [finding("SIZE", location, "payload is unreadable")]
+    if total != size:
         return [finding("OFFSET", location, "payload slice is truncated")]
     found = []
-    if format(crc & 0xFFFFFFFF, "08x") != record["crc32"]:
+    if format(crc & 0xFFFFFFFF, "08x") != record.get("crc32"):
         found.append(finding("CRC", location, "crc32 does not match payload slice"))
-    if dims:
-        found.extend(validate_jpeg(bytes(data), location, width=dims[0], height=dims[1]))
-    else:
-        found.extend(validate_jpeg(bytes(data), location))
+    found.extend(validator.finish())
     return found
 
 
@@ -115,7 +171,7 @@ def _check_frame_record(rec, loc: str, line_no: int, prev_end: int, prev_t):
     for name, lo, hi, code in (("seq", 0, 3599, "SEQ"), ("offset", 0, media.MAX_INT53, "OFFSET"),
                                ("size", 1, MAX_FRAME, "SIZE"), ("t_us", 0, 120_000_000, "T_US")):
         if name in rec:
-            value = media.json_int(rec[name])
+            value = media.json_int(rec[name], minimum=lo, maximum=hi)
             if value is None:
                 findings.append(finding(code, f"{loc}.{name}", "field must be an integer"))
             elif not lo <= value <= hi:
@@ -164,6 +220,11 @@ def _walk_index(index_path: Path, payload_path: Path, *, dims):
     except OSError:
         return [finding("SIZE", index_path.name, "index is unreadable")], records, True
     with handle:
+        try:
+            if os.fstat(handle.fileno()).st_size > MAX_INDEX:
+                return [finding("SIZE", index_path.name, "index exceeds its size bound")], records, True
+        except OSError:
+            return [finding("SIZE", index_path.name, "index is unreadable")], records, True
         while True:
             raw = handle.readline(513)
             if raw == b"":
@@ -228,7 +289,7 @@ def _profile_dims(record) -> tuple | None:
     profile = record.get("profile")
     if not isinstance(profile, dict):
         return None
-    width, height = media.json_int(profile.get("width")), media.json_int(profile.get("height"))
+    width, height = media.json_int(profile.get("width"), minimum=1, maximum=1600), media.json_int(profile.get("height"), minimum=1, maximum=1600)
     if width is not None and height is not None and 1 <= width <= 1600 and 1 <= height <= 1600:
         return width, height
     return None
@@ -236,8 +297,8 @@ def _profile_dims(record) -> tuple | None:
 
 def _manifest_cross_checks(record, records, stopped, findings) -> None:
     """Duration / recovered-duration / frame_count against walked records."""
-    duration = media.json_int(record.get("duration_us")) if isinstance(record, dict) else None
-    count = media.json_int(record.get("frame_count")) if isinstance(record, dict) else None
+    duration = media.json_int(record.get("duration_us"), minimum=1, maximum=120_000_000) if isinstance(record, dict) else None
+    count = media.json_int(record.get("frame_count"), minimum=1, maximum=3600) if isinstance(record, dict) else None
     if not stopped and records:
         if duration is not None and duration <= records[-1]["t_us"]:
             findings.append(finding("DURATION", "manifest.json.duration_us",
@@ -247,7 +308,7 @@ def _manifest_cross_checks(record, records, stopped, findings) -> None:
                                     "frame_count does not match the index record count"))
         if record.get("recovered") is True and count == len(records):
             profile = record.get("profile") if isinstance(record.get("profile"), dict) else {}
-            fps = media.json_int(profile.get("nominal_fps"))
+            fps = media.json_int(profile.get("nominal_fps"), minimum=1, maximum=30)
             if fps and 1 <= fps <= 30 and duration is not None:
                 period = (1_000_000 + fps - 1) // fps
                 if duration != min(records[-1]["t_us"] + period, 120_000_000):
@@ -263,8 +324,12 @@ def _hash_checks(directory: Path, record, findings) -> None:
         entry, path = files.get(name), directory / name
         if not isinstance(entry, dict) or not path.is_file():
             continue
-        size, digest = sha256_stream(path)
-        declared_bytes, declared_sha = media.json_int(entry.get("bytes")), entry.get("sha256")
+        bounded = _bounded_sha256(path, _FILE_BOUNDS[name])
+        if bounded is None:
+            findings.append(finding("SIZE", f"manifest.json.files.{name}", "file exceeds its size bound"))
+            continue
+        size, digest = bounded
+        declared_bytes, declared_sha = media.json_int(entry.get("bytes"), minimum=1, maximum=_FILE_BOUNDS[name]), entry.get("sha256")
         if declared_bytes is not None and declared_bytes != size:
             findings.append(finding("HASH", f"manifest.json.files.{name}.bytes",
                                     "declared bytes do not match the actual file"))
@@ -279,8 +344,9 @@ def _collect_files(directory: Path) -> list:
                  "manifest.json", "active.json"):
         path = directory / name
         if path.is_file():
-            size, digest = sha256_stream(path)
-            entries.append({"file": name, "bytes": size, "sha256": digest})
+            bounded = _bounded_sha256(path, _FILE_BOUNDS[name])
+            if bounded is not None:
+                entries.append({"file": name, "bytes": bounded[0], "sha256": bounded[1]})
     return entries
 
 
@@ -299,7 +365,7 @@ def _validate_manifest(directory: Path) -> ClipResult:
     if parse_findings or not isinstance(record, dict):
         result.findings = parse_findings or [finding("SCHEMA", "manifest.json", "manifest is not an object")]
         return result
-    result.record, result.clip_id = _normalize(record), record.get("clip_id") if isinstance(record.get("clip_id"), str) else None
+    result.record = _normalize(record); result.clip_id = _valid_clip_id(record)
     findings = media.check_common(result.record, media.MANIFEST_KEYS, "manifest.json")
     record = result.record
     findings.extend(media.check_manifest_extra(record, "manifest.json"))
@@ -338,7 +404,7 @@ def _validate_active(directory: Path, *, allow_active: bool) -> ClipResult:
         result.findings = parse_findings or [finding("SCHEMA", "active.json", "active record is not an object")]
         return result
     result.record = _normalize(record)
-    result.clip_id = record.get("clip_id") if isinstance(record.get("clip_id"), str) else None
+    result.clip_id = _valid_clip_id(record)
     result.payload_name, result.index_name = resolved["video.mjpg"].name, resolved["frames.jsonl"].name
     record = result.record
     findings = media.check_common(record, media.ACTIVE_KEYS, "active.json")
@@ -386,4 +452,5 @@ def validate_clip(directory: Path, *, allow_active: bool = False,
 def _apply_dir_match(directory: Path, result: ClipResult, require_dir_match: bool) -> None:
     if result.clip_id and (require_dir_match or media.CLIP_ID_RE.match(directory.name)):
         if directory.name != result.clip_id:
-            result.findings.append(finding("ID", directory.name, "directory name must equal clip_id"))
+            loc = "manifest.json.clip_id" if result.is_manifest else "active.json.clip_id"
+            result.findings.append(finding("ID", loc, "directory name must equal clip_id"))

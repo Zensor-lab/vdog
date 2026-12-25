@@ -73,25 +73,37 @@ def parse_strict(data: bytes, location: str):
 
 
 def decimal_is_integral(value) -> bool:
-    if isinstance(value, decimal.Decimal):
-        return value == value.to_integral_value()
-    return False
+    if not isinstance(value, decimal.Decimal) or not value.is_finite():
+        return False
+    if value == 0:
+        return True
+    if abs(value.adjusted()) > 20:
+        return False
+    return value == value.to_integral_value()
 
 
-def json_int(value: Any) -> int | None:
-    """Return int for integral JSON numbers (not bool/NaN/Infinity), else None."""
+def json_int(value: Any, minimum=None, maximum=None) -> int | None:
+    """Return int for integral JSON numbers (not bool/NaN/Infinity), else None.
+
+    Decimal values are range-checked in Decimal form before any int()
+    materialization, and only after finiteness/adjusted-exponent bounds.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
+        if minimum is not None and value < minimum: return None
+        if maximum is not None and value > maximum: return None
         return value
     if isinstance(value, decimal.Decimal):
-        if decimal_is_integral(value):
-            try:
-                return int(value)
-            except Exception:
-                return None
-        return None
+        if not value.is_finite(): return None
+        if value != 0 and abs(value.adjusted()) > 20: return None
+        if minimum is not None and value < decimal.Decimal(minimum): return None
+        if maximum is not None and value > decimal.Decimal(maximum): return None
+        if not decimal_is_integral(value): return None
+        return int(value)
     if isinstance(value, float):
+        if minimum is not None and value < minimum: return None
+        if maximum is not None and value > maximum: return None
         return int(value) if value.is_integer() else None
     return None
 
@@ -119,14 +131,14 @@ def check_key_set(record: Any, expected: list[str], loc: str, findings: list) ->
             findings.append(finding("SCHEMA", f"{loc}.{key}", "required field is missing"))
     for key in record:
         if key not in expected:
-            findings.append(finding("UNKNOWN_FIELD", f"{loc}.{key}", "unknown field"))
+            findings.append(finding("UNKNOWN_FIELD", f"{loc}:<unknown_key>", "unknown field"))
 
 
 def check_int_field(record: dict, name: str, loc: str, findings: list,
                     *, minimum: int, maximum: int, code: str = "SCHEMA") -> int | None:
     if name not in record:
         return None
-    value = json_int(record[name])
+    value = json_int(record[name], minimum=minimum, maximum=maximum)
     if value is None:
         findings.append(finding(code, f"{loc}.{name}", "field must be an integer"))
         return None
@@ -173,12 +185,12 @@ def check_clock(clock: Any, loc: str) -> list:
     elif source in ("phone", "sntp"):
         if clock.get("start_utc") is None or clock.get("uncertainty_ms") is None:
             findings.append(finding("CLOCK_NULLITY", loc, "known clock requires start_utc and uncertainty_ms"))
-        elif "uncertainty_ms" in clock:
-            value = json_int(clock["uncertainty_ms"])
-            if value is None or not 0 <= value <= MAX_INT53:
+        else:
+            if not isinstance(clock.get("start_utc"), str) or not valid_utc(clock.get("start_utc")):
+                findings.append(finding("CLOCK_NULLITY", f"{loc}.start_utc", "start_utc must be a valid RFC3339-ms-Z string"))
+            value = json_int(clock["uncertainty_ms"], minimum=0, maximum=MAX_INT53)
+            if value is None:
                 findings.append(finding("CLOCK_NULLITY", f"{loc}.uncertainty_ms", "uncertainty_ms must be an integer >= 0"))
-    if isinstance(clock.get("start_utc"), str) and not valid_utc(clock["start_utc"]):
-        findings.append(finding("CLOCK_NULLITY", f"{loc}.start_utc", "start_utc is not a valid RFC3339-ms-Z instant"))
     return findings
 
 
@@ -217,7 +229,7 @@ def check_manifest_extra(record: Any, loc: str) -> list:
     check_int_field(record, "duration_us", loc, findings, minimum=1, maximum=120_000_000, code="DURATION")
     check_int_field(record, "frame_count", loc, findings, minimum=1, maximum=3600, code="COUNT")
     check_int_field(record, "dropped_frames", loc, findings, minimum=0, maximum=MAX_INT53)
-    if "close_reason" in record and record["close_reason"] not in CLOSE_REASONS:
+    if "close_reason" in record and (not isinstance(record["close_reason"], str) or record["close_reason"] not in CLOSE_REASONS):
         findings.append(finding("SCHEMA", f"{loc}.close_reason", "unknown close_reason"))
     if "recovered" in record:
         if not isinstance(record["recovered"], bool):
