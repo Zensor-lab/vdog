@@ -26,11 +26,27 @@ def test_hash_single_file(tmp_path):
     assert report["manifest_match"] is None
 
 
-def test_hash_files_allowlist_rejects_dotdot(tmp_path):
+def test_hash_files_allowlist_rejects_dotdot(tmp_path, capsys):
     clip = tmp_path / "clip"
     build_clip(clip, 1)
-    assert main(["hash", str(clip), "--out-dir", str(tmp_path / "out"),
-                 "--files", "../secret"]) == 2
+    source = tmp_path / "blob.bin"
+    source.write_bytes(b"hello")
+    cases = [
+        (clip, "../secret"),
+        (clip, "secret.txt"),
+        (source, "../secret"),
+        (source, "secret.txt"),
+    ]
+    for index, (target, disallowed) in enumerate(cases):
+        out = tmp_path / f"out-{index}"
+        assert main(["hash", str(target), "--out-dir", str(out),
+                     "--files", disallowed]) == 2
+        captured = capsys.readouterr()
+        assert str(tmp_path) not in captured.err
+        assert str(tmp_path) not in captured.out
+        assert disallowed not in captured.err
+        assert not (out / "hashes.json").exists()
+        assert not out.exists() or not any(out.rglob("*"))
 
 
 def test_hash_over_bound_flagged_exit_1(tmp_path):

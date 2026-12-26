@@ -300,15 +300,17 @@ def _manifest_match(clip_dir: Path, files: dict):
 
 def _cmd_hash(args) -> int:
     target = resolve_input(args.target, kind="any")
+    names = None
+    if args.files:
+        names = args.files.split(",")
+        if any(name not in HASH_ALLOWLIST for name in names):
+            raise UsageError("--files names must be media-v1 filenames")
     if not args.out_dir:
         raise UsageError("--out-dir is required for hash")
     out_dir = check_out_dir(args.out_dir, [target])
     findings, entries = [], []
     if target.is_dir():
         if args.files:
-            names = args.files.split(",")
-            if any(name not in HASH_ALLOWLIST for name in names):
-                raise UsageError("--files names must be media-v1 filenames")
             selected = names
         else:
             selected = [n for n in ("video.mjpg", "frames.jsonl", "manifest.json")
