@@ -54,6 +54,7 @@
 #include "vdog_mem.h"
 #include "vdog_recovery.h"
 #include "vdog_ota_confirm.h"
+#include "vdog_recorder_idf.h"
 
 /* Generated before compilation by firmware/scripts/gen_build_meta.py from
  * validated VDOG_SOURCE_SHA/VDOG_BUILD_ID inputs (gitignored; on the
@@ -589,6 +590,10 @@ void app_main(void)
     (void)board_ok;
     (void)memory_ok;
 #endif
+
+    /* Stage 1.12: recorder tasks start here, after OTA settles and
+     * before the bounded USB-host wait, outside the console #if. */
+    (void)vdog_recorder_idf_start();
 
     /* Everything above is a CLAIM about this boot and it is now settled: the
      * OTA check-in has already run (it never waits for a host), so what

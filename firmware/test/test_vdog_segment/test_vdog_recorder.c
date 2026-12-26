@@ -917,4 +917,3 @@ void test_rec_cpp_smoke(void)
     TEST_ASSERT_EQUAL_INT(0, vdog_recorder_cpp_smoke());
 }
 #endif /* !ESP_PLATFORM */
-
