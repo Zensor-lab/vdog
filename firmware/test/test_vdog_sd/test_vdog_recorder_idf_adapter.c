@@ -166,14 +166,18 @@ void test_rec_idf_m8_pruner_set_active_run(void)
 
 void test_rec_idf_m9_pool_saturation_no_deadlock(void)
 {
-    /* Producer guard is a source-level pool check; the host
-     * observable is that start creates exactly two tasks and the
-     * capture mutex exists for the saturation gate. */
+    /* Real producer step at queue+held>=2: no camera step, pool
+     * wait counted, blocks on notification instead of spinning. */
     idf_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
-    TEST_ASSERT_NOT_NULL(ctx()->capture_mutex);
-    TEST_ASSERT_EQUAL_UINT32(1u, ctx()->rec.cfg.queue_capacity);
-    TEST_ASSERT_EQUAL_INT(2, FR_IDF.task_create_calls);
+    ctx()->sup.state = SUP_RECORDING;
+    ctx()->recording = 1u;
+    ctx()->cam.cap.queue_len = 1u;
+    ctx()->cam.cap.held_len = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
+    TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_step_calls);
+    TEST_ASSERT_EQUAL_UINT64(1u, ctx()->pool_waits);
+    TEST_ASSERT_TRUE(FR_IDF.notify_take_calls >= 1);
     idf_down();
 }
 
@@ -314,6 +318,7 @@ void test_rec_idf_r2_producer_saturation(void)
 {
     idf_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_RECORDING;
     ctx()->recording = 1u;
     ctx()->cam.cap.queue_len = 1u;
     ctx()->cam.cap.held_len = 1u;
@@ -327,6 +332,7 @@ void test_rec_idf_r3_producer_step_ok(void)
 {
     idf_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_RECORDING;
     ctx()->recording = 1u;
     ctx()->cam.cap.queue_len = 0u;
     ctx()->cam.cap.held_len = 0u;
@@ -370,6 +376,8 @@ void test_rec_idf_r6_salvage_preserve(void)
     TEST_ASSERT_EQUAL_UINT8(1u, ctx()->salvage_initialized);
     (void)hooks.salvage_boot(hooks.salvage_ctx);
     TEST_ASSERT_EQUAL_UINT8(1u, ctx()->salvage_initialized);
+    (void)hooks.salvage_boot(hooks.salvage_ctx);
+    TEST_ASSERT_EQUAL_UINT8(1u, ctx()->salvage_initialized);
 }
 
 void test_rec_idf_r7_publish_drain_empty_state(void)
@@ -388,6 +396,110 @@ void test_rec_idf_r8_writer_pruner_pending(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     ctx()->pruner_pending = 1u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    idf_down();
+}
+
+/* Round 2 Q-family */
+void test_rec_idf_q1_writer_lost_recording_stops_not_shutdown(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_CAM_FAULT;
+    ctx()->recording = 1u;
+    FR_IDF.camera_start_rc = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->recording);
+    /* Never converted to terminal shutdown. */
+    TEST_ASSERT_NOT_EQUAL(SUP_SHUTTING_DOWN, ctx()->sup.state);
+    /* Producer was woken to stop; capture shutdown was attempted. */
+    TEST_ASSERT_TRUE(FR_IDF.notify_calls >= 1);
+    idf_down();
+}
+
+void test_rec_idf_q2_writer_camera_start_failure_faults(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_RECORDING;
+    ctx()->sup.mounted = 1u;
+    ctx()->sup.segment_ready = 1u;
+    ctx()->sup.writer_active = 1u;
+    ctx()->sup.next_step = 12u;
+    ctx()->sup.recording = 1u;
+    FR_IDF.camera_start_rc = -51;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->recording);
+    /* CAM_INIT fault latched by the supervisor (writer closed). */
+    TEST_ASSERT_NOT_EQUAL(SUP_RECORDING, ctx()->sup.state);
+    idf_down();
+}
+
+void test_rec_idf_q3_producer_blocks_on_notify(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->recording = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
+    TEST_ASSERT_TRUE(FR_IDF.notify_take_calls >= 1);
+    TEST_ASSERT_TRUE(FR_IDF.last_notify_wait >= 1u);
+    TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_step_calls);
+    idf_down();
+}
+
+void test_rec_idf_q4_start_producer_failure_rolls_back(void)
+{
+    vdog_rec_telemetry_t tel;
+    idf_up();
+    FR_IDF.task_fail_at = 2;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->tasks_ready);
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->started);
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->sd_idf.setup_done);
+    TEST_ASSERT_EQUAL_UINT8(1u, ctx()->startup_failed);
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->capture_mutex == NULL ? 0u : 1u);
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.nvs_init_calls);
+    /* Retry must not call nvs_flash_init again (once-only). */
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.nvs_init_calls);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.fault_latches);
+    idf_down();
+}
+
+void test_rec_idf_q5_on_fault_no_card_sequence(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_RECORDING;
+    ctx()->sup.mounted = 1u;
+    ctx()->sup.segment_ready = 1u;
+    ctx()->sup.writer_active = 1u;
+    ctx()->sup.next_step = 12u;
+    ctx()->sup.recording = 1u;
+    ctx()->recording = 1u;
+    ctx()->sd_idf.core.state = VDOG_SD_NO_CARD;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, ctx()->rec_probes.on_fault(
+        ctx()->rec_probes.on_fault_ctx, VDOG_ERR_SEG_FAULTED));
+    /* NO_CARD sequence: recording cleared, supervisor left RECORDING
+     * via on_card_removed (SUP_STORAGE_FAULT), capture drained. */
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->recording);
+    TEST_ASSERT_NOT_EQUAL(SUP_RECORDING, ctx()->sup.state);
+    idf_down();
+}
+
+void test_rec_idf_q6_on_fault_pruner_no_evictable_only(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_RECORDING;
+    ctx()->sup.mounted = 1u;
+    ctx()->sup.segment_ready = 1u;
+    ctx()->sup.writer_active = 1u;
+    ctx()->sup.next_step = 12u;
+    /* -144 must latch NO_EVICTABLE via SUP_STORAGE_FULL, not SD_IO. */
+    (void)ctx()->rec_probes.on_fault(ctx()->rec_probes.on_fault_ctx,
+                                     VDOG_ERR_PRUNER_NO_EVICTABLE);
+    TEST_ASSERT_NOT_EQUAL(SUP_RECORDING, ctx()->sup.state);
     idf_down();
 }
 #else
@@ -410,4 +522,10 @@ void test_rec_idf_r5_nvs_failure_snapshot(void) {}
 void test_rec_idf_r6_salvage_preserve(void) {}
 void test_rec_idf_r7_publish_drain_empty_state(void) {}
 void test_rec_idf_r8_writer_pruner_pending(void) {}
+void test_rec_idf_q1_writer_lost_recording_stops_not_shutdown(void) {}
+void test_rec_idf_q2_writer_camera_start_failure_faults(void) {}
+void test_rec_idf_q3_producer_blocks_on_notify(void) {}
+void test_rec_idf_q4_start_producer_failure_rolls_back(void) {}
+void test_rec_idf_q5_on_fault_no_card_sequence(void) {}
+void test_rec_idf_q6_on_fault_pruner_no_evictable_only(void) {}
 #endif

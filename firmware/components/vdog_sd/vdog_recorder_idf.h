@@ -89,6 +89,9 @@ typedef struct vdog_recorder_idf_ctx {
     /* Round 1 state. */
     uint8_t startup_failed;
     int startup_error;
+    /* Startup barrier: 1 only after BOTH tasks were created. */
+    uint8_t tasks_ready;
+    uint8_t capture_lock_failed;
     uint8_t salvage_initialized;
     uint8_t pruner_pending;
     uint64_t pool_waits;

@@ -79,6 +79,13 @@ typedef struct {
     uint64_t pool_waits;
     uint64_t recovery_attempts;
     int drain_pending_failures;
+    int begin_calls;
+    int begin_rc;
+    int begin_allowed;
+    vdog_segment_t *begin_seg;
+    vdog_segment_t *drain_seg;
+    uint64_t drain_drops_hist[8];
+    unsigned drain_hist_n;
 } fr_state_t;
 
 extern fr_state_t FR_ST;

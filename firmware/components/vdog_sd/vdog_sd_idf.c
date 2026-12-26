@@ -231,6 +231,29 @@ int vdog_sd_idf_now_us(void *ctx, uint64_t *out_us)
     return VDOG_OK;
 }
 
+/* Completion-order stamp for telemetry: recorded at the FatFs op
+ * boundary, so the most recent completed class is exact even when
+ * several classes advance between telemetry polls. */
+static uint32_t s_sd_last_class;
+static uint64_t s_sd_last_us;
+static uint8_t s_sd_have_last;
+static void sd_note_completed(uint32_t cls, int64_t t0)
+{
+    int64_t t1 = esp_timer_get_time();
+    s_sd_last_class = cls;
+    s_sd_last_us = (t1 > t0) ? (uint64_t)(t1 - t0) : 0u;
+    s_sd_have_last = 1u;
+}
+int vdog_sd_idf_last_completed(uint32_t *cls, uint64_t *us)
+{
+    if (cls == NULL || us == NULL || !s_sd_have_last) {
+        return 0;
+    }
+    *cls = s_sd_last_class;
+    *us = s_sd_last_us;
+    return 1;
+}
+
 /* ---- raw sector read helper (the ONLY place raw sectors are touched) --- */
 
 /* Card-bring-up failures: a card that never answered CMD0/CMD8/ACMD41 is
@@ -1081,6 +1104,7 @@ static int drv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     vdog_sd_file_slot_t *s = file_slot(id);
     FRESULT fr;
     UINT br = 0u;
+    int64_t t0 = esp_timer_get_time();
 
     (void)ctx;
     if (s == NULL || dst == NULL || got == NULL) {
@@ -1118,6 +1142,7 @@ static int drv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         return VDOG_SD_DRV_IO;
     }
     fr = f_read(&s->file, dst, (UINT)want, &br);
+    sd_note_completed(1u, t0);
     s_diag.last_file_err = (int)fr;
     *got = (uint32_t)br;
     return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
@@ -1130,6 +1155,7 @@ static int drv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     vdog_sd_file_slot_t *s = file_slot(id);
     FRESULT fr;
     UINT bw = 0u;
+    int64_t t0 = esp_timer_get_time();
 
     (void)ctx;
     if (s == NULL || src == NULL) {
@@ -1154,6 +1180,7 @@ static int drv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         return VDOG_SD_DRV_IO;
     }
     fr = f_write(&s->file, src, (UINT)len, &bw);
+    sd_note_completed(2u, t0);
     s_diag.last_file_err = (int)fr;
     if (committed_out != NULL) {
         /* Review 1.4 R2-5: ff.c's REAL *bw — reported whatever actually
@@ -1188,11 +1215,13 @@ static int drv_file_sync(void *ctx, vdog_sd_file_id_t id)
 {
     vdog_sd_file_slot_t *s = file_slot(id);
     FRESULT fr;
+    int64_t t0 = esp_timer_get_time();
     (void)ctx;
     if (s == NULL) {
         return VDOG_SD_DRV_STATE;
     }
     fr = f_sync(&s->file);
+    sd_note_completed(3u, t0);
     s_diag.last_file_err = (int)fr;
     return (fr == FR_OK) ? VDOG_SD_DRV_OK : map_fr_file(fr);
 }
@@ -1206,6 +1235,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
     uint8_t zeros[VDOG_SD_IDF_CHUNK];
     uint64_t cur;
     FRESULT fr;
+    int64_t t0 = esp_timer_get_time();
 
     (void)ctx;
     if (s == NULL) {
@@ -1230,6 +1260,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
             return VDOG_SD_DRV_IO;
         }
         fr = f_truncate(&s->file); /* drop everything past the pointer     */
+        sd_note_completed(4u, t0);
         s_diag.last_file_err = (int)fr;
         if (fr != FR_OK) {
             return map_fr_file(fr); /* R2-7: same open-handle diagnosis (probe) */
@@ -1268,6 +1299,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
     /* leave the object pointer at the new end (every core I/O call still
      * passes an explicit offset, so this is tidiness, not correctness) */
     (void)f_lseek(&s->file, (FSIZE_t)size);
+    sd_note_completed(4u, t0);
     return VDOG_SD_DRV_OK;
 }
 

@@ -1536,6 +1536,10 @@ void test_rec_r4_idle_sync_deadline(void);
 void test_rec_r5_multi_epoch_invariant(void);
 void test_rec_r6_lock_balance(void);
 void test_rec_r7_card_removed_probe_order(void);
+void test_rec_q1_pending_deltas_frozen_at_cutover(void);
+void test_rec_q2_non_active_segment_does_not_pop(void);
+void test_rec_q3_rebegin_after_pruner_ok(void);
+void test_rec_q4_append_state_error_accounted(void);
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void);
 #define SEG_HOST_RECORDER_TEST_LIST(X) \
@@ -1588,6 +1592,10 @@ void test_rec_cpp_smoke(void);
     X(test_rec_r5_multi_epoch_invariant) \
     X(test_rec_r6_lock_balance) \
     X(test_rec_r7_card_removed_probe_order) \
+    X(test_rec_q1_pending_deltas_frozen_at_cutover) \
+    X(test_rec_q2_non_active_segment_does_not_pop) \
+    X(test_rec_q3_rebegin_after_pruner_ok) \
+    X(test_rec_q4_append_state_error_accounted) \
     X(test_rec_cpp_smoke) \
     SEG_HOST_RECORDER_TAIL(X)
 #define SEG_HOST_RECORDER_TAIL(X)

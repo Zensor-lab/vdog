@@ -40,6 +40,10 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name,
         }
     }
     FR_IDF.task_create_calls++;
+    if (FR_IDF.task_fail_at != 0 &&
+        FR_IDF.task_create_calls == FR_IDF.task_fail_at) {
+        return pdFALSE;
+    }
     if (out != NULL) {
         *out = (TaskHandle_t)(uintptr_t)0x1000u;
     }
@@ -118,6 +122,14 @@ BaseType_t xTaskNotifyGive(TaskHandle_t task)
     (void)task;
     FR_IDF.notify_calls++;
     return pdTRUE;
+}
+
+uint32_t ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t ticks_to_wait)
+{
+    (void)clear_on_exit;
+    FR_IDF.notify_take_calls++;
+    FR_IDF.last_notify_wait = ticks_to_wait;
+    return 0u;
 }
 
 esp_err_t esp_task_wdt_add(void *task)

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "fake_recorder.h"
+#include "vdog_supervisor.h"
 
 fr_driver_t FR_DRV;
 fr_state_t FR_ST;
@@ -175,7 +176,30 @@ static int fr_drain(void *ctx, uint64_t capture_drops, uint32_t max_records,
     s->drain_drops = capture_drops;
     s->drain_max_records = max_records;
     s->drain_max_retries = max_retries;
+    if (s->drain_hist_n < 8u) {
+        s->drain_drops_hist[s->drain_hist_n++] = capture_drops;
+    }
+    if (s->drain_rc == VDOG_OK && s->drain_seg != NULL &&
+        s->drain_seg->final_q_len > 0u && max_records > 0u) {
+        /* Simulate vdog_catalog_drain consuming one record. */
+        s->drain_seg->final_q_head =
+            (uint8_t)((s->drain_seg->final_q_head + 1u) % VDOG_SEG_FINAL_Q_DEPTH);
+        s->drain_seg->final_q_len--;
+    }
     return s->drain_rc;
+}
+
+static int fr_segment_begin(void *ctx)
+{
+    fr_state_t *s = (fr_state_t *)ctx;
+    s->begin_calls++;
+    if (!s->begin_allowed) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    if (s->begin_seg != NULL) {
+        return vdog_segment_begin(s->begin_seg);
+    }
+    return s->begin_rc;
 }
 
 static int fr_sd_stats(void *ctx, vdog_rec_sd_stats_view_t *out)
@@ -224,7 +248,7 @@ static int fr_pruner_run(void *ctx)
     return s->pruner_rc;
 }
 
-static void fr_lock(void *ctx) { ((fr_state_t *)ctx)->lock_takes++; }
+static int fr_lock(void *ctx) { ((fr_state_t *)ctx)->lock_takes++; return 1; }
 static void fr_unlock(void *ctx) { ((fr_state_t *)ctx)->lock_gives++; }
 static int fr_card_removed(void *ctx) { ((fr_state_t *)ctx)->card_removed_calls++; return VDOG_OK; }
 static int fr_card_inserted(void *ctx) { ((fr_state_t *)ctx)->card_inserted_calls++; return VDOG_OK; }
@@ -236,6 +260,8 @@ void fr_state_reset(void)
 {
     memset(&FR_ST, 0, sizeof(FR_ST));
     FR_ST.qualified = 1;
+    FR_ST.begin_allowed = 1;
+    FR_ST.sd_view.total_ops = 1u;
     FR_ST.writer_hwm = 1000u;
     FR_ST.producer_hwm = 2000u;
     FR_ST.heap.heap_free = 111u;
@@ -273,6 +299,8 @@ void fr_state_probes(vdog_rec_probes_t *p)
     p->on_fault_ctx = &FR_ST;
     p->pruner_run = fr_pruner_run;
     p->pruner_ctx = &FR_ST;
+    p->segment_begin = fr_segment_begin;
+    p->segment_begin_ctx = &FR_ST;
     p->capture_lock = fr_lock;
     p->capture_lock_ctx = &FR_ST;
     p->capture_unlock = fr_unlock;

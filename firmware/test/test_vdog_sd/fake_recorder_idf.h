@@ -4,6 +4,7 @@
 #include <stdint.h>
 typedef struct {
     int task_create_calls;
+    int task_fail_at; /* 1-based call index to fail; 0 = never */
     uint32_t last_prio[4];
     uint32_t last_stack[4];
     char last_name[4][16];
@@ -31,6 +32,8 @@ typedef struct {
     int camera_step_calls;
     int camera_shutdown_calls;
     int notify_calls;
+    int notify_take_calls;
+    uint32_t last_notify_wait;
     uint64_t camera_frames_dropped;
     int queue_create_calls;
     int queue_send_calls;

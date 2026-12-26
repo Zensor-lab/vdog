@@ -95,6 +95,8 @@ typedef struct {
     uint64_t max_us[5];
     uint64_t last_us[5];
     uint32_t last_class;
+    /* Total completed SD ops across all classes; 0 => no sample yet. */
+    uint32_t total_ops;
     uint32_t card_removals;
     uint32_t no_card_events;
     uint32_t out_of_space;
@@ -132,10 +134,16 @@ typedef struct {
     void *on_fault_ctx;
     int (*pruner_run)(void *ctx);
     void *pruner_ctx;
+    /* Round 2: re-begin after headroom pruning succeeds. Adapter gates
+     * on SUP_RECORDING and refreshes pruner active state. Optional. */
+    int (*segment_begin)(void *ctx);
+    void *segment_begin_ctx;
     /* Round 1: capture serialization. When set, pump wraps every
      * vdog_capture_* touch (metrics/pop/release) in lock/unlock;
      * never held across segment/SD I/O. Optional. */
-    void (*capture_lock)(void *ctx);
+    /* Returns 1 when the lock is held, 0 on timeout (fail-closed:
+     * the pump must not touch capture state). */
+    int (*capture_lock)(void *ctx);
     void *capture_lock_ctx;
     void (*capture_unlock)(void *ctx);
     void *capture_unlock_ctx;
@@ -180,8 +188,11 @@ typedef struct {
     uint64_t pump_iterations, pump_drain_calls;
 } vdog_rec_telemetry_t;
 
-/* One frozen per-clip drain entry (ring depth = final-q depth). */
+/* One frozen per-clip drain entry (ring depth = final-q depth).
+ * clip_id identifies the finalized record this delta belongs to;
+ * drops is the exact cumulative-drop delta frozen at cutover. */
 typedef struct {
+    char clip_id[VDOG_SEG_ID_CHARS + 1u];
     uint64_t drops;
     uint8_t valid;
 } vdog_rec_pending_t;
@@ -216,6 +227,9 @@ typedef struct {
     uint64_t base_dropped_timestamp_tie;
     uint64_t base_final_evictions;
     uint64_t last_drain_drops_base;
+    /* Cumulative frames_dropped at the most recent cutover; advanced
+     * immediately at cutover, never on drain success. */
+    uint64_t last_cut_capture_drops;
     uint64_t last_activity_us;
     uint8_t have_activity;
     vdog_rec_pending_t pending[VDOG_SEG_FINAL_Q_DEPTH];
