@@ -224,6 +224,14 @@ static int fr_pruner_run(void *ctx)
     return s->pruner_rc;
 }
 
+static void fr_lock(void *ctx) { ((fr_state_t *)ctx)->lock_takes++; }
+static void fr_unlock(void *ctx) { ((fr_state_t *)ctx)->lock_gives++; }
+static int fr_card_removed(void *ctx) { ((fr_state_t *)ctx)->card_removed_calls++; return VDOG_OK; }
+static int fr_card_inserted(void *ctx) { ((fr_state_t *)ctx)->card_inserted_calls++; return VDOG_OK; }
+static int fr_shutdown_req(void *ctx) { ((fr_state_t *)ctx)->shutdown_calls++; return VDOG_OK; }
+static uint64_t fr_pool_waits(void *ctx) { return ((fr_state_t *)ctx)->pool_waits; }
+static uint64_t fr_recovery(void *ctx) { return ((fr_state_t *)ctx)->recovery_attempts; }
+
 void fr_state_reset(void)
 {
     memset(&FR_ST, 0, sizeof(FR_ST));
@@ -265,6 +273,20 @@ void fr_state_probes(vdog_rec_probes_t *p)
     p->on_fault_ctx = &FR_ST;
     p->pruner_run = fr_pruner_run;
     p->pruner_ctx = &FR_ST;
+    p->capture_lock = fr_lock;
+    p->capture_lock_ctx = &FR_ST;
+    p->capture_unlock = fr_unlock;
+    p->capture_unlock_ctx = &FR_ST;
+    p->card_removed = fr_card_removed;
+    p->card_removed_ctx = &FR_ST;
+    p->card_inserted = fr_card_inserted;
+    p->card_inserted_ctx = &FR_ST;
+    p->shutdown_request = fr_shutdown_req;
+    p->shutdown_ctx = &FR_ST;
+    p->pool_waits = fr_pool_waits;
+    p->pool_waits_ctx = &FR_ST;
+    p->recovery_attempts = fr_recovery;
+    p->recovery_ctx = &FR_ST;
 }
 
 void fr_push_command(uint32_t kind)

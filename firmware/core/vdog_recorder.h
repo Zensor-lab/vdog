@@ -47,6 +47,18 @@ extern "C" {
 #ifndef VDOG_ERR_PRUNER_NO_EVICTABLE
 #define VDOG_ERR_PRUNER_NO_EVICTABLE (-144) /* shipped pruner code */
 #endif
+#ifndef VDOG_ERR_PRUNER_BUDGET
+#define VDOG_ERR_PRUNER_BUDGET (-143) /* shipped pruner code */
+#endif
+#ifndef VDOG_ERR_SEG_NO_HEADROOM
+#define VDOG_ERR_SEG_NO_HEADROOM (-85)
+#endif
+#ifndef VDOG_ERR_SEG_FAULTED
+#define VDOG_ERR_SEG_FAULTED (-91)
+#endif
+#ifndef VDOG_ERR_SEG_STATE
+#define VDOG_ERR_SEG_STATE (-84)
+#endif
 
 #define VDOG_REC_CMD_DEPTH 4u
 #define VDOG_REC_TASK_WRITER 0u
@@ -120,6 +132,27 @@ typedef struct {
     void *on_fault_ctx;
     int (*pruner_run)(void *ctx);
     void *pruner_ctx;
+    /* Round 1: capture serialization. When set, pump wraps every
+     * vdog_capture_* touch (metrics/pop/release) in lock/unlock;
+     * never held across segment/SD I/O. Optional. */
+    void (*capture_lock)(void *ctx);
+    void *capture_lock_ctx;
+    void (*capture_unlock)(void *ctx);
+    void *capture_unlock_ctx;
+    /* Card/shutdown doors: adapter performs supervisor-first
+     * ordering (sup_on_card_removed before sd notify). Optional. */
+    int (*card_removed)(void *ctx);
+    void *card_removed_ctx;
+    int (*card_inserted)(void *ctx);
+    void *card_inserted_ctx;
+    int (*shutdown_request)(void *ctx);
+    void *shutdown_ctx;
+    /* Measured pool waits (producer saturation) and supervisor
+     * recovery attempts. Optional; absent -> fields stay honest 0. */
+    uint64_t (*pool_waits)(void *ctx);
+    void *pool_waits_ctx;
+    uint64_t (*recovery_attempts)(void *ctx);
+    void *recovery_ctx;
 } vdog_rec_probes_t;
 
 typedef struct {
@@ -127,17 +160,31 @@ typedef struct {
     uint64_t frames_invalid;
     uint64_t written, drop_on_flush, write_failed, dropped_on_shutdown,
              in_flight;
+    /* Mutually exclusive with write_failed: appends that retained 0
+     * frames and were refused for headroom. */
+    uint64_t dropped_no_headroom;
+    /* Diagnostic only: append retained 1 frame but returned a
+     * sync/durability error. Never counted in write_failed. */
+    uint64_t sync_durability_errors;
     uint32_t queue_depth, queue_high_water;
     uint64_t dropped_queue_full, dropped_oversize, dropped_timestamp_tie;
     uint64_t final_evictions;
     uint64_t sd_stall_count, sd_stall_max_us, sd_stall_last_us;
+    uint8_t has_sd_sample;
     uint32_t sd_card_removals, sd_no_card_events, sd_out_of_space;
     uint32_t stack_writer_hwm, stack_producer_hwm;
+    uint64_t pool_waits;
     vdog_rec_mem_probe_t mem;
     uint8_t has_mem_sample;
     uint64_t start_stop_cycles, fault_latches, recovery_attempts;
     uint64_t pump_iterations, pump_drain_calls;
 } vdog_rec_telemetry_t;
+
+/* One frozen per-clip drain entry (ring depth = final-q depth). */
+typedef struct {
+    uint64_t drops;
+    uint8_t valid;
+} vdog_rec_pending_t;
 
 typedef struct {
     uint32_t queue_capacity;
@@ -171,6 +218,14 @@ typedef struct {
     uint64_t last_drain_drops_base;
     uint64_t last_activity_us;
     uint8_t have_activity;
+    vdog_rec_pending_t pending[VDOG_SEG_FINAL_Q_DEPTH];
+    uint8_t pending_head;
+    uint8_t pending_len;
+    uint8_t pruner_pending;
+    uint64_t last_sync_us;
+    uint8_t have_last_sync;
+    uint64_t oldest_dirty_us;
+    uint8_t have_dirty;
 } vdog_recorder_t;
 
 #if defined(__cplusplus)

@@ -113,6 +113,13 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t timeout)
     return pdTRUE;
 }
 
+BaseType_t xTaskNotifyGive(TaskHandle_t task)
+{
+    (void)task;
+    FR_IDF.notify_calls++;
+    return pdTRUE;
+}
+
 esp_err_t esp_task_wdt_add(void *task)
 {
     (void)task;
@@ -188,12 +195,13 @@ int vdog_camera_start(vdog_camera_handle_t *h)
 {
     (void)h;
     FR_IDF.camera_start_calls++;
-    return 0;
+    return FR_IDF.camera_start_rc;
 }
 
 int vdog_camera_step(vdog_camera_handle_t *h)
 {
     (void)h;
+    FR_IDF.camera_step_calls++;
     return 0;
 }
 
@@ -213,6 +221,7 @@ int vdog_camera_release(vdog_camera_handle_t *h,
 int vdog_camera_shutdown(vdog_camera_handle_t *h)
 {
     (void)h;
+    FR_IDF.camera_shutdown_calls++;
     return 0;
 }
 

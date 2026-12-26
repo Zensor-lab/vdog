@@ -415,7 +415,9 @@ void test_rec_e2_drain_failure_retains(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&R_W, &fin));
     FR_ST.drain_rc = VDOG_OK;
     rec_feed_pump(4000u);
-    TEST_ASSERT_EQUAL_INT(2, FR_ST.drain_calls);
+    /* Pending retry drains the retained record, then the new cut
+     * drains its own record: 1 failed + 2 successful attempts. */
+    TEST_ASSERT_EQUAL_INT(3, FR_ST.drain_calls);
 }
 
 void test_rec_e3_final_q_drop_oldest_counted(void)
@@ -574,8 +576,8 @@ void test_rec_h1_removal_aborts_clean(void)
     {
         uint8_t did;
         (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
-        TEST_ASSERT_EQUAL_INT(1, FR_ST.on_fault_calls);
-        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_NO_CARD, FR_ST.last_fault);
+        TEST_ASSERT_EQUAL_INT(1, FR_ST.card_removed_calls);
+        TEST_ASSERT_EQUAL_INT(0, FR_ST.on_fault_calls);
         TEST_ASSERT_EQUAL_UINT32(1u, rec_snap().sd_card_removals);
         TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&R_CAP));
     }
@@ -909,6 +911,181 @@ void test_rec_l5_snapshot_refusals(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_rec_snapshot(&r, NULL));
     TEST_ASSERT_EQUAL_UINT8(0xA5u, ((uint8_t *)&t)[0]);
+}
+
+
+/* Round 1 remediation */
+static int rec_headroom_deny(void *ctx)
+{
+    (void)ctx;
+    return -1;
+}
+
+void test_rec_r1_no_headroom_cut1_invariant(void)
+{
+    rec_up(1000u);
+    R_SCFG.headroom_ok = rec_headroom_deny;
+    R_W.cfg.headroom_ok = rec_headroom_deny;
+    R_W.cfg.headroom_ctx = NULL;
+    FR_ST.pruner_rc = -143; /* BUDGET: resume next pump */
+    rec_feed_pump(0u);
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        int rc = vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_NO_HEADROOM, rc);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().dropped_no_headroom);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().write_failed);
+        TEST_ASSERT_TRUE(FR_ST.pruner_calls >= 1);
+        TEST_ASSERT_TRUE(FR_ST.drain_calls >= 1); /* cut==1 drained */
+    }
+    {
+        /* BUDGET pruner pass resumes on next (empty) pump. */
+        int before = FR_ST.pruner_calls;
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 3000u, &did);
+        TEST_ASSERT_TRUE(FR_ST.pruner_calls > before);
+        vdog_capture_metrics_t cm;
+        vdog_segment_metrics_t sm;
+        vdog_rec_telemetry_t t = rec_snap();
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&R_CAP, &cm));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_rec_check_invariants(&cm, &sm, &t));
+    }
+}
+
+void test_rec_r2_sync_error_cut1_retained(void)
+{
+    REC_MAX_UNPERSISTED_US = 600000ull;
+    rec_up(0u);
+    REC_MAX_UNPERSISTED_US = 0u;
+    FFS_clock = 1000000ull;
+    rec_feed_pump(1000000u);
+    FFS_clock = 1900000ull;
+    rec_feed_pump(1900000u); /* dirty window starts here */
+    FFS_clock = 2500000ull;
+    fr_feed_valid(2500000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        int rc = vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2500000u, &did);
+        vdog_capture_metrics_t cm;
+        vdog_segment_metrics_t sm;
+        vdog_rec_telemetry_t t = rec_snap();
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&R_CAP, &cm));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_rec_check_invariants(&cm, &sm, &t));
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_SYNC, rc);
+        TEST_ASSERT_EQUAL_UINT64(1u, t.sync_durability_errors);
+        TEST_ASSERT_EQUAL_UINT64(0u, t.write_failed);
+        TEST_ASSERT_EQUAL_UINT64(3u, t.written);
+    }
+}
+
+void test_rec_r3_pending_drain_retry_no_cut(void)
+{
+    rec_up(1000u);
+    FR_ST.drain_rc = VDOG_ERR_INVALID_ARG;
+    rec_feed_pump(0u);
+    rec_feed_pump(2000u);
+    TEST_ASSERT_EQUAL_INT(1, FR_ST.drain_calls);
+    FR_ST.drain_rc = VDOG_OK;
+    {
+        uint8_t did = 0u;
+        /* Empty pump: pending retry without a second cut. */
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 3000u, &did);
+        TEST_ASSERT_EQUAL_INT(2, FR_ST.drain_calls);
+        TEST_ASSERT_EQUAL_UINT32(2u, FR_ST.drain_max_records);
+        TEST_ASSERT_EQUAL_UINT32(1u, FR_ST.drain_max_retries);
+    }
+}
+
+void test_rec_r4_idle_sync_deadline(void)
+{
+    rec_up(0u);
+    FFS_clock = 1000000ull;
+    rec_feed_pump(1000000u);
+    FFS_clock = 1900000ull;
+    fr_feed_valid(1900000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1900000u, &did);
+    }
+    {
+        uint8_t did = 9u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2899999u, &did);
+        TEST_ASSERT_EQUAL_UINT8(0u, did); /* not yet due */
+    }
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2900000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(1u, did); /* <=1s of oldest dirty */
+    }
+}
+
+void test_rec_r5_multi_epoch_invariant(void)
+{
+    rec_up(0u);
+    rec_feed_pump(1000u);
+    ffs_rebase_scripts();
+    FFS_fail_from[FFS_OP_WRITE] = 2;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    fr_feed_valid(2000u);
+    (void)vdog_capture_step(&R_CAP);
+    {
+        uint8_t did;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
+    }
+    FFS_fail_from[FFS_OP_WRITE] = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_rec_epoch_reset(&R_REC, &R_CAP, &R_W));
+    TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().write_failed);
+    rec_feed_pump(3000u);
+    {
+        vdog_capture_metrics_t cm;
+        vdog_segment_metrics_t sm;
+        vdog_rec_telemetry_t t = rec_snap();
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&R_CAP, &cm));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_rec_check_invariants(&cm, &sm, &t));
+        TEST_ASSERT_EQUAL_UINT64(1u, t.written);
+    }
+}
+
+void test_rec_r6_lock_balance(void)
+{
+    rec_up(0u);
+    FR_ST.pool_waits = 5u;
+    FR_ST.recovery_attempts = 3u;
+    rec_feed_pump(1000u);
+    TEST_ASSERT_TRUE(FR_ST.lock_takes > 0);
+    TEST_ASSERT_EQUAL_INT(FR_ST.lock_takes, FR_ST.lock_gives);
+    TEST_ASSERT_EQUAL_UINT64(5u, rec_snap().pool_waits);
+    TEST_ASSERT_EQUAL_UINT64(3u, rec_snap().recovery_attempts);
+}
+
+void test_rec_r7_card_removed_probe_order(void)
+{
+    rec_up(0u);
+    fr_push_command(VDOG_REC_CMD_CARD_REMOVED);
+    {
+        uint8_t did;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did);
+        TEST_ASSERT_EQUAL_INT(1, FR_ST.card_removed_calls);
+    }
+    fr_push_command(VDOG_REC_CMD_CARD_INSERTED);
+    {
+        uint8_t did;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
+        TEST_ASSERT_EQUAL_INT(1, FR_ST.card_inserted_calls);
+    }
 }
 
 extern int vdog_recorder_cpp_smoke(void);

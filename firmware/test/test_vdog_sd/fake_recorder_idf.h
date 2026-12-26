@@ -27,6 +27,10 @@ typedef struct {
     int camera_probe_calls;
     int camera_probe_rc;
     int camera_start_calls;
+    int camera_start_rc;
+    int camera_step_calls;
+    int camera_shutdown_calls;
+    int notify_calls;
     uint64_t camera_frames_dropped;
     int queue_create_calls;
     int queue_send_calls;

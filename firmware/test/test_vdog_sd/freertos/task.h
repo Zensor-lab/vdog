@@ -9,5 +9,6 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name,
                        TaskHandle_t *out);
 void vTaskDelay(TickType_t ticks);
 uint32_t uxTaskStackHighWaterMark(TaskHandle_t task, uint32_t *idle);
+BaseType_t xTaskNotifyGive(TaskHandle_t task);
 #endif
 #endif

@@ -141,6 +141,14 @@ extern void test_rec_idf_m9_pool_saturation_no_deadlock(void);
 extern void test_rec_idf_m10_prefix_and_init_once(void);
 extern void test_rec_idf_m11_query_recording_salvage(void);
 extern void test_rec_idf_m12_device_id_profile_quality(void);
+extern void test_rec_idf_r1_jpeg_resolution(void);
+extern void test_rec_idf_r2_producer_saturation(void);
+extern void test_rec_idf_r3_producer_step_ok(void);
+extern void test_rec_idf_r4_writer_start_gated(void);
+extern void test_rec_idf_r5_nvs_failure_snapshot(void);
+extern void test_rec_idf_r6_salvage_preserve(void);
+extern void test_rec_idf_r7_publish_drain_empty_state(void);
+extern void test_rec_idf_r8_writer_pruner_pending(void);
 extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
@@ -2651,6 +2659,14 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_m10_prefix_and_init_once); \
     RUN_TEST(test_rec_idf_m11_query_recording_salvage); \
     RUN_TEST(test_rec_idf_m12_device_id_profile_quality); \
+    RUN_TEST(test_rec_idf_r1_jpeg_resolution); \
+    RUN_TEST(test_rec_idf_r2_producer_saturation); \
+    RUN_TEST(test_rec_idf_r3_producer_step_ok); \
+    RUN_TEST(test_rec_idf_r4_writer_start_gated); \
+    RUN_TEST(test_rec_idf_r5_nvs_failure_snapshot); \
+    RUN_TEST(test_rec_idf_r6_salvage_preserve); \
+    RUN_TEST(test_rec_idf_r7_publish_drain_empty_state); \
+    RUN_TEST(test_rec_idf_r8_writer_pruner_pending); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

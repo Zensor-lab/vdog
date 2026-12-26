@@ -307,7 +307,7 @@ int vdog_camera_init_once(vdog_camera_handle_t *h,
     esp_err_t err;
     int r;
 
-    if (jpeg_quality > 255u) {
+    if (jpeg_quality < 1u || jpeg_quality > VDOG_CAMERA_IDF_MAX_JPEG_QUALITY) {
         return VDOG_ERR_INVALID_ARG;
     }
     if (h == NULL || config == NULL || map == NULL) {

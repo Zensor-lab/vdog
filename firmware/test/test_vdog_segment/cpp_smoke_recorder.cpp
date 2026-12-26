@@ -1,3 +1,4 @@
+#ifndef ESP_PLATFORM
 #include <cstring>
 
 #include "vdog_capture.h"
@@ -34,3 +35,4 @@ extern "C" int vdog_recorder_cpp_smoke(void)
     }
     return 0;
 }
+#endif /* !ESP_PLATFORM */

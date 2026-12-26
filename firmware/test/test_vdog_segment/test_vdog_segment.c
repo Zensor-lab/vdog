@@ -1529,6 +1529,13 @@ void test_rec_l1_probe_sample_honest(void);
 void test_rec_l2_stall_fields_mirror_sd(void);
 void test_rec_l3_stack_hwm_from_probe(void);
 void test_rec_l5_snapshot_refusals(void);
+void test_rec_r1_no_headroom_cut1_invariant(void);
+void test_rec_r2_sync_error_cut1_retained(void);
+void test_rec_r3_pending_drain_retry_no_cut(void);
+void test_rec_r4_idle_sync_deadline(void);
+void test_rec_r5_multi_epoch_invariant(void);
+void test_rec_r6_lock_balance(void);
+void test_rec_r7_card_removed_probe_order(void);
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void);
 #define SEG_HOST_RECORDER_TEST_LIST(X) \
@@ -1574,6 +1581,13 @@ void test_rec_cpp_smoke(void);
     X(test_rec_l2_stall_fields_mirror_sd) \
     X(test_rec_l3_stack_hwm_from_probe) \
     X(test_rec_l5_snapshot_refusals) \
+    X(test_rec_r1_no_headroom_cut1_invariant) \
+    X(test_rec_r2_sync_error_cut1_retained) \
+    X(test_rec_r3_pending_drain_retry_no_cut) \
+    X(test_rec_r4_idle_sync_deadline) \
+    X(test_rec_r5_multi_epoch_invariant) \
+    X(test_rec_r6_lock_balance) \
+    X(test_rec_r7_card_removed_probe_order) \
     X(test_rec_cpp_smoke) \
     SEG_HOST_RECORDER_TAIL(X)
 #define SEG_HOST_RECORDER_TAIL(X)

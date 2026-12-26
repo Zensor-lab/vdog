@@ -190,7 +190,8 @@ void test_rec_idf_m10_prefix_and_init_once(void)
                           vdog_recorder_idf_build_hooks(ctx(), &hooks));
     TEST_ASSERT_NOT_EQUAL(VDOG_OK, hooks.cam_init(hooks.cam_ctx));
     TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_init_once_calls);
-    /* With a view, init_once is used once with the view quality. */
+    /* With a virgin view (provisioned==0, quality 80), init_once is
+     * used once with the effective default quality 12 (M2). */
     memset(&ctx()->view, 0, sizeof(ctx()->view));
     ctx()->view.profile.width = 640u;
     ctx()->view.profile.height = 480u;
@@ -201,7 +202,7 @@ void test_rec_idf_m10_prefix_and_init_once(void)
     FR_IDF.camera_probe_rc = 0;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.cam_init(hooks.cam_ctx));
     TEST_ASSERT_EQUAL_INT(1, FR_IDF.camera_init_once_calls);
-    TEST_ASSERT_EQUAL_UINT32(80u, FR_IDF.camera_last_quality);
+    TEST_ASSERT_EQUAL_UINT32(12u, FR_IDF.camera_last_quality);
     TEST_ASSERT_EQUAL_UINT8(1u, FR_IDF.camera_last_queue);
 }
 
@@ -244,7 +245,7 @@ void test_rec_idf_m12_device_id_profile_quality(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_recorder_idf_profile_for(320u, 240u,
                                                         &profile));
-    /* Quality flows through cam_init, never hardcoded 12. */
+    /* Provisioned quality flows through cam_init (42, not default). */
     {
         vdog_sup_hooks_t hooks;
         memset(&ctx()->view, 0, sizeof(ctx()->view));
@@ -262,6 +263,133 @@ void test_rec_idf_m12_device_id_profile_quality(void)
     }
     idf_down();
 }
+
+void test_rec_idf_r1_jpeg_resolution(void)
+{
+    vdog_settings_view_t v;
+    uint32_t q = 0u;
+    memset(&v, 0, sizeof(v));
+    v.provisioned = 0;
+    v.profile.jpeg_quality = 80u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_effective_jpeg_quality(&v, &q));
+    TEST_ASSERT_EQUAL_UINT32(12u, q);
+    v.provisioned = 1;
+    v.profile.jpeg_quality = 42u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_effective_jpeg_quality(&v, &q));
+    TEST_ASSERT_EQUAL_UINT32(42u, q);
+    v.profile.jpeg_quality = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_recorder_idf_effective_jpeg_quality(&v, &q));
+    v.profile.jpeg_quality = 64u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_recorder_idf_effective_jpeg_quality(&v, &q));
+    v.profile.jpeg_quality = 80u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_recorder_idf_effective_jpeg_quality(&v, &q));
+    v.profile.jpeg_quality = 256u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_recorder_idf_effective_jpeg_quality(&v, &q));
+    /* Provisioned 80 rejected through cam_init hook, no init_once. */
+    {
+        vdog_sup_hooks_t hooks;
+        idf_up();
+        memset(&ctx()->view, 0, sizeof(ctx()->view));
+        ctx()->view.provisioned = 1;
+        ctx()->view.profile.width = 640u;
+        ctx()->view.profile.height = 480u;
+        ctx()->view.profile.fps = 15u;
+        ctx()->view.profile.jpeg_quality = 80u;
+        ctx()->have_view = 1u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_recorder_idf_build_hooks(ctx(), &hooks));
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                              hooks.cam_init(hooks.cam_ctx));
+        TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_init_once_calls);
+    }
+}
+
+void test_rec_idf_r2_producer_saturation(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->recording = 1u;
+    ctx()->cam.cap.queue_len = 1u;
+    ctx()->cam.cap.held_len = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
+    TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_step_calls);
+    TEST_ASSERT_EQUAL_UINT64(1u, ctx()->pool_waits);
+    idf_down();
+}
+
+void test_rec_idf_r3_producer_step_ok(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->recording = 1u;
+    ctx()->cam.cap.queue_len = 0u;
+    ctx()->cam.cap.held_len = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.camera_step_calls);
+    idf_down();
+}
+
+void test_rec_idf_r4_writer_start_gated(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->recording);
+    TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_start_calls);
+    idf_down();
+}
+
+void test_rec_idf_r5_nvs_failure_snapshot(void)
+{
+    vdog_rec_telemetry_t tel;
+    idf_up();
+    FR_IDF.nvs_init_rc = -1;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.nvs_init_calls);
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.nvs_init_calls); /* once-only guard */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.fault_latches);
+    idf_down();
+}
+
+void test_rec_idf_r6_salvage_preserve(void)
+{
+    vdog_sup_hooks_t hooks;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(ctx(), &hooks));
+    (void)hooks.salvage_boot(hooks.salvage_ctx);
+    TEST_ASSERT_EQUAL_UINT8(1u, ctx()->salvage_initialized);
+    (void)hooks.salvage_boot(hooks.salvage_ctx);
+    TEST_ASSERT_EQUAL_UINT8(1u, ctx()->salvage_initialized);
+}
+
+void test_rec_idf_r7_publish_drain_empty_state(void)
+{
+    vdog_sup_hooks_t hooks;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(ctx(), &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_STATE,
+                          hooks.publish_drain(hooks.drain_ctx));
+}
+
+void test_rec_idf_r8_writer_pruner_pending(void)
+{
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->pruner_pending = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    idf_down();
+}
 #else
 void test_rec_idf_m1_hook_binding(void) {}
 void test_rec_idf_m2_pinned_priorities(void) {}
@@ -274,4 +402,12 @@ void test_rec_idf_m9_pool_saturation_no_deadlock(void) {}
 void test_rec_idf_m10_prefix_and_init_once(void) {}
 void test_rec_idf_m11_query_recording_salvage(void) {}
 void test_rec_idf_m12_device_id_profile_quality(void) {}
+void test_rec_idf_r1_jpeg_resolution(void) {}
+void test_rec_idf_r2_producer_saturation(void) {}
+void test_rec_idf_r3_producer_step_ok(void) {}
+void test_rec_idf_r4_writer_start_gated(void) {}
+void test_rec_idf_r5_nvs_failure_snapshot(void) {}
+void test_rec_idf_r6_salvage_preserve(void) {}
+void test_rec_idf_r7_publish_drain_empty_state(void) {}
+void test_rec_idf_r8_writer_pruner_pending(void) {}
 #endif

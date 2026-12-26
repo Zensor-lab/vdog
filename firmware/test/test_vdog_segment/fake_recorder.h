@@ -71,6 +71,14 @@ typedef struct {
     int last_fault;
     int pruner_calls;
     int pruner_rc;
+    int lock_takes;
+    int lock_gives;
+    int card_removed_calls;
+    int card_inserted_calls;
+    int shutdown_calls;
+    uint64_t pool_waits;
+    uint64_t recovery_attempts;
+    int drain_pending_failures;
 } fr_state_t;
 
 extern fr_state_t FR_ST;

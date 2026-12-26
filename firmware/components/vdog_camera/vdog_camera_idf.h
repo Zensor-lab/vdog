@@ -76,11 +76,17 @@ int vdog_camera_init(vdog_camera_handle_t *h,
                      const vdog_capture_pin_map_t *map,
                      uint8_t queue_capacity);
 
+#define VDOG_CAMERA_IDF_MAX_JPEG_QUALITY 63u
+#define VDOG_CAMERA_IDF_DEFAULT_JPEG_QUALITY 12u
+
 /* Stage 1.12 H5 additive: ONE attempt, no internal retry (the
- * supervisor owns retries, <=3). jpeg_quality > 255 is refused
- * with VDOG_ERR_INVALID_ARG before narrowing into the driver
- * config; the virgin default 80 passes. vdog_camera_init()
- * (hardcoded quality 12, 3 retries) is unchanged. */
+ * supervisor owns retries, <=3). Round 1 (M2): jpeg_quality must
+ * be 1..63 (esp32-camera 2.1.9 driver range); 0 or >63 is refused
+ * with VDOG_ERR_INVALID_ARG before narrowing (never masked with
+ * 0x3f). The adapter resolves the virgin settings default 80 to
+ * VDOG_CAMERA_IDF_DEFAULT_JPEG_QUALITY before calling here.
+ * vdog_camera_init() (hardcoded quality 12, 3 retries) is
+ * unchanged. */
 int vdog_camera_init_once(vdog_camera_handle_t *h,
                           const vdog_sensor_config_t *config,
                           const vdog_capture_pin_map_t *map,

@@ -86,6 +86,18 @@ typedef struct vdog_recorder_idf_ctx {
     uint32_t producer_prio;
     uint32_t writer_stack;
     uint32_t producer_stack;
+    /* Round 1 state. */
+    uint8_t startup_failed;
+    int startup_error;
+    uint8_t salvage_initialized;
+    uint8_t pruner_pending;
+    uint64_t pool_waits;
+    uint32_t sd_prev_ops[5];
+    uint32_t sd_last_class;
+    uint8_t sd_have_prev;
+    void *telemetry_mutex;
+    void *notify;
+    vdog_rec_telemetry_t tel_shadow;
 } vdog_recorder_idf_ctx_t;
 
 /* Single entry from main.c. Performs the only nvs_flash_init()
@@ -104,6 +116,18 @@ int vdog_recorder_idf_device_id(char out[33]);
 /* Map (width,height) -> sensor profile; other dims refused. */
 int vdog_recorder_idf_profile_for(uint32_t width, uint32_t height,
                                   vdog_sensor_profile_t *out);
+
+/* Effective jpeg_quality resolution (M2): virgin
+ * (provisioned==0 && quality==80) -> 12; else 1..63 or error. */
+int vdog_recorder_idf_effective_jpeg_quality(const vdog_settings_view_t *view,
+                                             uint32_t *out);
+/* Single-step, testable Producer/Writer iterations (host + target).
+ * Producer: returns VDOG_OK, waits >=1 tick when not eligible or
+ * saturated, feeds TWDT, never steps at queue+held>=2.
+ * Writer: drives boot/start eligibility, pumps under capture lock,
+ * feeds TWDT, handles pruner pending passes. */
+int vdog_recorder_idf_producer_step(vdog_recorder_idf_ctx_t *c);
+int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c);
 
 #ifndef ESP_PLATFORM
 void vdog_recorder_idf_host_reset(void);
