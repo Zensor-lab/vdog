@@ -1,0 +1,39 @@
+#ifndef FAKE_RECORDER_IDF_H
+#define FAKE_RECORDER_IDF_H
+#ifndef ESP_PLATFORM
+#include <stdint.h>
+typedef struct {
+    int task_create_calls;
+    uint32_t last_prio[4];
+    uint32_t last_stack[4];
+    char last_name[4][16];
+    void *last_param[4];
+    int wdt_add_calls;
+    int wdt_reset_calls;
+    int heap_calls;
+    uint32_t psram_free;
+    uint32_t psram_free_min;
+    uint32_t int_free;
+    uint32_t int_free_min;
+    uint32_t psram_largest;
+    uint32_t int_largest;
+    int nvs_init_calls;
+    int nvs_init_rc;
+    int mac_calls;
+    int camera_init_once_calls;
+    int camera_init_once_rc;
+    uint32_t camera_last_quality;
+    uint8_t camera_last_queue;
+    int camera_probe_calls;
+    int camera_probe_rc;
+    int camera_start_calls;
+    uint64_t camera_frames_dropped;
+    int queue_create_calls;
+    int queue_send_calls;
+    int queue_send_rc; /* 1 => pdTRUE */
+    int mutex_create_calls;
+} fr_idf_state_t;
+extern fr_idf_state_t FR_IDF;
+void fr_idf_reset(void);
+#endif
+#endif

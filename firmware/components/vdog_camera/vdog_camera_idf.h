@@ -76,6 +76,17 @@ int vdog_camera_init(vdog_camera_handle_t *h,
                      const vdog_capture_pin_map_t *map,
                      uint8_t queue_capacity);
 
+/* Stage 1.12 H5 additive: ONE attempt, no internal retry (the
+ * supervisor owns retries, <=3). jpeg_quality > 255 is refused
+ * with VDOG_ERR_INVALID_ARG before narrowing into the driver
+ * config; the virgin default 80 passes. vdog_camera_init()
+ * (hardcoded quality 12, 3 retries) is unchanged. */
+int vdog_camera_init_once(vdog_camera_handle_t *h,
+                          const vdog_sensor_config_t *config,
+                          const vdog_capture_pin_map_t *map,
+                          uint8_t queue_capacity,
+                          uint32_t jpeg_quality);
+
 /* Classify the frame source's detected sensor ID through the portable
  * acceptance model (MEASURED tag). Returns the vdog_sensor_accept_probe
  * verdict (VDOG_OK only for a probed OV5640/OV3660) and, on a successful
@@ -119,6 +130,13 @@ int vdog_camera_metrics(const vdog_camera_handle_t *h,
 void vdog_camera_heap_facts(const vdog_camera_handle_t *h,
                             uint32_t *psram_free, uint32_t *psram_free_min,
                             uint32_t *int_free, uint32_t *int_free_min);
+
+/* Stage 1.12 CF-M2: largest free blocks (ESP-IDF v6.1 spelling
+ * heap_caps_get_largest_free_block). PSRAM-first argument order,
+ * matching vdog_camera_heap_facts. out params may be NULL. */
+void vdog_camera_heap_largest_free(const vdog_camera_handle_t *h,
+                                   uint32_t *psram_largest_free,
+                                   uint32_t *int_largest_free);
 
 #ifdef __cplusplus
 }

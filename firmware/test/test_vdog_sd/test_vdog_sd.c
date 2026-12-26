@@ -130,6 +130,17 @@ extern void test_adapter_dirs_seam_forwards_the_production_vtable(void);
 /* test_vdog_settings_idf_adapter.c (Stage 1.9 family T): the REAL
  * vdog_settings_idf.c over the stub nvs face; bodies host-only.        */
 extern void test_sad_bind_opens_namespace_once(void);
+extern void test_rec_idf_m1_hook_binding(void);
+extern void test_rec_idf_m2_pinned_priorities(void);
+extern void test_rec_idf_m3_cmd_queue_bounded(void);
+extern void test_rec_idf_m4_heartbeat_feed(void);
+extern void test_rec_idf_m6_query_storage_polarity(void);
+extern void test_rec_idf_m7_sd_mount_unmount_first(void);
+extern void test_rec_idf_m8_pruner_set_active_run(void);
+extern void test_rec_idf_m9_pool_saturation_no_deadlock(void);
+extern void test_rec_idf_m10_prefix_and_init_once(void);
+extern void test_rec_idf_m11_query_recording_salvage(void);
+extern void test_rec_idf_m12_device_id_profile_quality(void);
 extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
@@ -2629,6 +2640,17 @@ void test_cpp_smoke_linkage(void)
 /* ============================== runner ================================== */
 
 #define ALL_SD_TESTS()                                                          \
+    RUN_TEST(test_rec_idf_m1_hook_binding); \
+    RUN_TEST(test_rec_idf_m2_pinned_priorities); \
+    RUN_TEST(test_rec_idf_m3_cmd_queue_bounded); \
+    RUN_TEST(test_rec_idf_m4_heartbeat_feed); \
+    RUN_TEST(test_rec_idf_m6_query_storage_polarity); \
+    RUN_TEST(test_rec_idf_m7_sd_mount_unmount_first); \
+    RUN_TEST(test_rec_idf_m8_pruner_set_active_run); \
+    RUN_TEST(test_rec_idf_m9_pool_saturation_no_deadlock); \
+    RUN_TEST(test_rec_idf_m10_prefix_and_init_once); \
+    RUN_TEST(test_rec_idf_m11_query_recording_salvage); \
+    RUN_TEST(test_rec_idf_m12_device_id_profile_quality); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

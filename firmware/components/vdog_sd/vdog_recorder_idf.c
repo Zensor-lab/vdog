@@ -1,0 +1,826 @@
+/*
+ * Stage 1.12 WP-2 recorder adapter. BUILD/HOST only.
+ * Writer is the single SD owner; Producer only steps the frame
+ * source under the capture mutex and never steps when the pool
+ * is saturated (queue_len + held >= 2).
+ */
+#include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "esp_task_wdt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+#else
+#include "esp_heap_caps.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "esp_task_wdt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+#endif
+
+#include "vdog_hash.h"
+#include "vdog_settings_idf.h"
+#include "vdog_supervisor_idf.h"
+#include "vdog_recorder_idf.h"
+
+static vdog_recorder_idf_ctx_t s_ctx;
+
+#ifndef ESP_PLATFORM
+void vdog_recorder_idf_host_reset(void)
+{
+    memset(&s_ctx, 0, sizeof(s_ctx));
+}
+vdog_recorder_idf_ctx_t *vdog_recorder_idf_host_ctx(void)
+{
+    return &s_ctx;
+}
+#endif
+
+int vdog_recorder_idf_profile_for(uint32_t width, uint32_t height,
+                                  vdog_sensor_profile_t *out)
+{
+    if (out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (width == 640u && height == 480u) {
+        *out = VDOG_SENSOR_PROFILE_VGA;
+        return VDOG_OK;
+    }
+    if (width == 800u && height == 600u) {
+        *out = VDOG_SENSOR_PROFILE_SVGA;
+        return VDOG_OK;
+    }
+    return VDOG_ERR_INVALID_ARG;
+}
+
+int vdog_recorder_idf_device_id(char out[33])
+{
+    if (out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+    {
+        uint8_t mac[6];
+        uint8_t dig[32];
+        vdog_sha256_t h;
+        static const uint8_t domain[] = "vdog-device-v1\0";
+        uint32_t i;
+        if (esp_read_mac(mac, ESP_MAC_BASE) != 0) {
+            return VDOG_ERR_INVALID_ARG;
+        }
+        vdog_sha256_init(&h);
+        (void)vdog_sha256_update(&h, domain, sizeof(domain) - 1u + 1u);
+        (void)vdog_sha256_update(&h, mac, sizeof(mac));
+        (void)vdog_sha256_finish(&h, dig);
+        memset(mac, 0, sizeof(mac));
+        for (i = 0u; i < 16u; ++i) {
+            static const char hexd[] = "0123456789abcdef";
+            out[i * 2u] = hexd[(dig[i] >> 4u) & 0xFu];
+            out[i * 2u + 1u] = hexd[dig[i] & 0xFu];
+        }
+        out[32] = '\0';
+    }
+#else
+    memcpy(out, "0123456789abcdef0123456789abcdef", 33u);
+#endif
+    return VDOG_OK;
+}
+
+static int dummy_backend_load(void *ctx, const char *ns, const char *key,
+                              char *text_out, uint8_t *out_found)
+{
+    (void)ctx; (void)ns; (void)key; (void)text_out; (void)out_found;
+    return VDOG_ERR_INVALID_ARG;
+}
+static int dummy_backend_store(void *ctx, const char *ns, const char *key,
+                               const char *text)
+{
+    (void)ctx; (void)ns; (void)key; (void)text;
+    return VDOG_ERR_INVALID_ARG;
+}
+static int dummy_backend_erase(void *ctx, const char *ns, const char *key)
+{
+    (void)ctx; (void)ns; (void)key;
+    return VDOG_ERR_INVALID_ARG;
+}
+static int dummy_backend_commit(void *ctx, const char *ns)
+{
+    (void)ctx; (void)ns;
+    return VDOG_ERR_INVALID_ARG;
+}
+
+/* ---- supervisor hooks ---- */
+static int hk_now_us(void *ctx, uint64_t *out)
+{
+    int64_t v;
+    (void)ctx;
+    if (out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    v = esp_timer_get_time();
+    if (v < 0) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    *out = (uint64_t)v;
+    return VDOG_OK;
+}
+
+static int hk_entropy(void *ctx, uint8_t out[16])
+{
+    return vdog_supervisor_idf_entropy(ctx, out);
+}
+
+static int hk_settings_load(void *ctx, uint64_t *out_revision)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    int rc;
+    if (out_revision == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!c->settings_bound) {
+        rc = vdog_settings_idf_bind(&c->settings);
+        if (rc != VDOG_OK) {
+            return rc;
+        }
+        c->settings_bound = 1u;
+    }
+    rc = vdog_settings_load(&c->settings);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = vdog_settings_view(&c->settings, &c->view);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    c->have_view = 1u;
+    *out_revision = c->view.revision;
+    return VDOG_OK;
+}
+
+static int hk_clock_init(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return vdog_clock_init(&c->clock, 0u, VDOG_SEG_UINT53_MAX);
+}
+
+static int hk_sd_mount(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    if (vdog_sd_state(&c->sd_idf.core) != VDOG_SD_READY) {
+        (void)vdog_sd_idf_unmount(&c->sd_idf);
+    }
+    return vdog_sd_idf_mount(&c->sd_idf);
+}
+
+static int hk_catalog_init(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return vdog_catalog_init(&c->cat, &c->sd_idf.core,
+                             VDOG_REC_IDF_STORAGE_PREFIX);
+}
+
+static int hk_pruner_init(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_pruner_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    return vdog_pruner_init(&c->pruner, &c->sd_idf.core, &c->cat, &cfg);
+}
+
+static int hk_compact_settle(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return vdog_pruner_compact_settle(&c->pruner, &c->settle_report);
+}
+
+static int hk_salvage_boot(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_salvage_cfg_t cfg;
+    int rc;
+    vdog_salvage_cfg_default(&cfg);
+    cfg.storage_prefix = VDOG_REC_IDF_STORAGE_PREFIX;
+    cfg.verify_hash = 1u;
+    vdog_salvage_init(&c->salvage);
+    rc = vdog_salvage_boot(&c->salvage, &c->sd_idf.core, &c->cat, &cfg,
+                           &c->salvage_report);
+    if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+        return rc;
+    }
+    if (rc == VDOG_OK && c->salvage_report.mount_allowed == 1u) {
+        return VDOG_OK;
+    }
+    if (c->salvage_report.mount_allowed == 0u) {
+        return (c->salvage_report.first_error < 0)
+                   ? c->salvage_report.first_error
+                   : VDOG_ERR_SALVAGE_NOT_READY;
+    }
+    return rc;
+}
+
+static int hk_cam_init(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_sensor_profile_t profile;
+    vdog_sensor_config_t sensor_cfg;
+    int rc;
+    if (!c->have_view) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    rc = vdog_recorder_idf_profile_for(c->view.profile.width,
+                                       c->view.profile.height, &profile);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    memset(&sensor_cfg, 0, sizeof(sensor_cfg));
+    sensor_cfg.profile = profile;
+    sensor_cfg.expected_kind = VDOG_SENSOR_KIND_OV5640;
+    sensor_cfg.nominal_fps = (uint16_t)c->view.profile.fps;
+    rc = vdog_camera_init_once(&c->cam, &sensor_cfg,
+                               &vdog_capture_reviewed_map, 1u,
+                               c->view.profile.jpeg_quality);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    return vdog_camera_probe_identity(&c->cam, NULL, NULL);
+}
+
+static int hk_segment_init(void *ctx, const char boot_id[33])
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_segment_config_t cfg;
+    int rc;
+    if (!c->have_view || boot_id == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    vdog_segment_config_default(&cfg);
+    strcpy(cfg.device_id, c->device_id);
+    strcpy(cfg.boot_id, boot_id);
+    cfg.width = (uint16_t)c->view.profile.width;
+    cfg.height = (uint16_t)c->view.profile.height;
+    cfg.nominal_fps = (uint16_t)c->view.profile.fps;
+    cfg.jpeg_quality = c->view.profile.jpeg_quality;
+    cfg.firmware_version = "1.12.0";
+    cfg.hardware_revision = "xiao-esp32s3-sense-proto-a";
+    cfg.now_us = vdog_supervisor_idf_now_us;
+    cfg.now_ctx = NULL;
+    cfg.reserve_order = vdog_catalog_reserve_order;
+    cfg.reserve_ctx = &c->cat;
+    cfg.headroom_ok = vdog_pruner_headroom_cb;
+    cfg.headroom_ctx = &c->pruner;
+    cfg.map_clock = vdog_clock_map_hook;
+    cfg.map_clock_ctx = &c->clock;
+    rc = vdog_segment_init(&c->seg, &c->sd_idf.core, &cfg);
+    if (rc == VDOG_OK) {
+        (void)vdog_rec_epoch_reset(&c->rec, &c->cam.cap, &c->seg);
+        c->clip_drop_base = 0u;
+    }
+    return rc;
+}
+
+static void hk_pruner_set_active_begin(vdog_recorder_idf_ctx_t *c)
+{
+    char id[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    c->pruner_generation += 1u;
+    if (vdog_segment_current_id(&c->seg, id, dir) == VDOG_OK) {
+        (void)vdog_pruner_set_active(&c->pruner, id, c->pruner_generation);
+    }
+}
+
+static int hk_segment_begin(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    int rc = vdog_segment_begin(&c->seg);
+    if (rc == VDOG_OK) {
+        hk_pruner_set_active_begin(c);
+    }
+    return rc;
+}
+
+static int hk_segment_close(void *ctx, vdog_seg_close_reason_t reason)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    c->pruner_generation += 1u;
+    (void)vdog_pruner_set_active(&c->pruner, NULL, c->pruner_generation);
+    return vdog_segment_close(&c->seg, reason);
+}
+
+static int hk_segment_abort(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    c->pruner_generation += 1u;
+    (void)vdog_pruner_set_active(&c->pruner, NULL, c->pruner_generation);
+    return vdog_segment_abort(&c->seg);
+}
+
+static int hk_pruner_card_removed(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    c->pruner_generation += 1u;
+    (void)vdog_pruner_set_active(&c->pruner, NULL, c->pruner_generation);
+    return vdog_pruner_card_removed(&c->pruner);
+}
+
+static int drain_glue(vdog_recorder_idf_ctx_t *c, uint64_t drops,
+                      uint32_t max_records, uint32_t max_retries)
+{
+    return vdog_catalog_drain(&c->seg, &c->sd_idf.core, &c->cat, "1.12.0",
+                              "xiao-esp32s3-sense-proto-a", drops,
+                              max_records, max_retries);
+}
+
+static int hk_publish_drain(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_capture_metrics_t m;
+    uint64_t drops = 0u;
+    int rc;
+    if (vdog_camera_metrics(&c->cam, &m) == VDOG_OK &&
+        m.frames_dropped >= c->clip_drop_base) {
+        drops = m.frames_dropped - c->clip_drop_base;
+    }
+    rc = drain_glue(c, drops, VDOG_SEG_FINAL_Q_DEPTH, 1u);
+    if (rc == VDOG_OK && vdog_camera_metrics(&c->cam, &m) == VDOG_OK) {
+        c->clip_drop_base = m.frames_dropped;
+    }
+    return rc;
+}
+
+static int hk_query_storage(void *ctx, vdog_sd_capacity_t *out)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return (vdog_sd_capacity(&c->sd_idf.core, out) == 1)
+               ? VDOG_OK
+               : VDOG_ERR_SD_CAPACITY;
+}
+
+static int hk_query_recording(void *ctx, char clip_id[VDOG_SEG_ID_CHARS + 1u],
+                              uint32_t *frames, uint64_t *dropped,
+                              uint32_t *persisted)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    vdog_capture_metrics_t m;
+    if (clip_id != NULL) {
+        clip_id[0] = '\0';
+    }
+    if (frames != NULL) {
+        *frames = vdog_segment_current_frames(&c->seg);
+    }
+    if (persisted != NULL) {
+        *persisted = vdog_segment_persisted_frames(&c->seg);
+    }
+    if (dropped != NULL) {
+        *dropped = 0u;
+        if (vdog_camera_metrics(&c->cam, &m) == VDOG_OK &&
+            m.frames_dropped >= c->clip_drop_base) {
+            *dropped = m.frames_dropped - c->clip_drop_base;
+        }
+    }
+    if (clip_id != NULL &&
+        vdog_segment_current_id(&c->seg, clip_id, dir) != VDOG_OK) {
+        clip_id[0] = '\0';
+    }
+    return VDOG_OK;
+}
+
+static int hk_query_clock_known(void *ctx, uint8_t *known)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    uint64_t utc_ms = 0u;
+    uint64_t unc = 0u;
+    uint64_t now_us = 0u;
+    if (known == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (vdog_supervisor_idf_now_us(NULL, &now_us) != VDOG_OK) {
+        return VDOG_ERR_SUP_STATE;
+    }
+    return vdog_clock_map(&c->clock, now_us, &utc_ms, &unc, known);
+}
+
+static int hk_power_sample(void *ctx, vdog_power_sample_t *out)
+{
+    return vdog_supervisor_idf_power_sample(ctx, out);
+}
+
+static int hk_radio_set_enabled(void *ctx, int enabled)
+{
+    (void)ctx; (void)enabled;
+    return VDOG_OK;
+}
+static int hk_radio_activity(void *ctx, uint64_t now_us)
+{
+    (void)ctx; (void)now_us;
+    return VDOG_OK;
+}
+static int hk_radio_idle_expired(void *ctx, uint64_t now_us)
+{
+    (void)ctx; (void)now_us;
+    return VDOG_OK;
+}
+
+static int hk_ind_update(void *ctx, const void *snapshot)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    int rc;
+    if (!c->ind_ready) {
+        return VDOG_OK;
+    }
+    rc = vdog_indication_update(&c->ind,
+                                (const vdog_sup_snapshot_t *)snapshot);
+    if (rc == VDOG_ERR_SD_LED_REFUSE &&
+        (vdog_sd_state(&c->sd_idf.core) == VDOG_SD_QUALIFIED ||
+         vdog_sd_state(&c->sd_idf.core) == VDOG_SD_MOUNTED)) {
+        return VDOG_OK;
+    }
+    return rc;
+}
+
+int vdog_recorder_idf_build_hooks(vdog_recorder_idf_ctx_t *ctx,
+                                  vdog_sup_hooks_t *out)
+{
+    if (ctx == NULL || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    out->now_us = hk_now_us; out->now_ctx = ctx;
+    out->entropy = hk_entropy; out->entropy_ctx = ctx;
+    out->settings_load = hk_settings_load; out->settings_ctx = ctx;
+    out->clock_init = hk_clock_init; out->clock_ctx = ctx;
+    out->sd_mount = hk_sd_mount; out->sd_ctx = ctx;
+    out->catalog_init = hk_catalog_init; out->catalog_ctx = ctx;
+    out->pruner_init = hk_pruner_init; out->pruner_ctx = ctx;
+    out->compact_settle = hk_compact_settle; out->settle_ctx = ctx;
+    out->salvage_boot = hk_salvage_boot; out->salvage_ctx = ctx;
+    out->cam_init = hk_cam_init; out->cam_ctx = ctx;
+    out->segment_init = hk_segment_init; out->segment_ctx = ctx;
+    out->segment_begin = hk_segment_begin; out->begin_ctx = ctx;
+    out->segment_close = hk_segment_close; out->close_ctx = ctx;
+    out->segment_abort = hk_segment_abort; out->abort_ctx = ctx;
+    out->pruner_card_removed = hk_pruner_card_removed;
+    out->card_removed_ctx = ctx;
+    out->publish_drain = hk_publish_drain; out->drain_ctx = ctx;
+    out->query_storage = hk_query_storage; out->storage_ctx = ctx;
+    out->query_recording = hk_query_recording; out->rec_ctx = ctx;
+    out->query_clock_known = hk_query_clock_known; out->clock_q_ctx = ctx;
+    out->power_sample = hk_power_sample; out->power_ctx = ctx;
+    out->radio_set_enabled = hk_radio_set_enabled; out->radio_ctx = ctx;
+    out->radio_activity = hk_radio_activity; out->radio_act_ctx = ctx;
+    out->radio_idle_expired = hk_radio_idle_expired;
+    out->radio_idle_ctx = ctx;
+    out->ind_update = hk_ind_update; out->ind_ctx = ctx;
+    return VDOG_OK;
+}
+
+/* ---- recorder probes ---- */
+static int rec_heap_probe(void *ctx, vdog_rec_mem_probe_t *out)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    (void)ctx;
+    vdog_camera_heap_facts(&c->cam, &out->psram_free, &out->psram_free_min,
+                           &out->heap_free, &out->heap_free_min);
+    vdog_camera_heap_largest_free(&c->cam, &out->psram_largest_free,
+                                  &out->heap_largest_free);
+    return VDOG_OK;
+}
+
+static int rec_stack_probe(void *ctx, uint32_t task_id,
+                           uint32_t *high_water_bytes)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    void *task;
+    uint32_t v;
+    if (high_water_bytes == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    task = (task_id == VDOG_REC_TASK_WRITER) ? c->writer_task
+                                             : c->producer_task;
+    if (task == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+    v = (uint32_t)uxTaskGetStackHighWaterMark((TaskHandle_t)task);
+#else
+    v = (uint32_t)uxTaskStackHighWaterMark((TaskHandle_t)task, NULL);
+#endif
+    *high_water_bytes = v;
+    return VDOG_OK;
+}
+
+static void rec_heartbeat(void *ctx)
+{
+    (void)ctx;
+    (void)esp_task_wdt_reset();
+}
+
+static int rec_command_pop(void *ctx, vdog_rec_command_t *out)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    if (c->cmd_queue == NULL ||
+        xQueueReceive(c->cmd_queue, out, 0) != pdTRUE) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return VDOG_OK;
+}
+
+static int rec_sup_tick(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return vdog_sup_tick(&c->sup);
+}
+
+static int rec_drain(void *ctx, uint64_t capture_drops, uint32_t max_records,
+                     uint32_t max_retries)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return drain_glue(c, capture_drops, max_records, max_retries);
+}
+
+static int rec_sd_stats(void *ctx, vdog_rec_sd_stats_view_t *out)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_sd_stats_t st;
+    const vdog_sd_op_stats_t *classes[5];
+    uint32_t i;
+    int32_t k;
+    if (vdog_sd_stats(&c->sd_idf.core, &st) != VDOG_OK) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    classes[0] = &st.mount;
+    classes[1] = &st.read;
+    classes[2] = &st.write;
+    classes[3] = &st.sync;
+    classes[4] = &st.truncate;
+    memset(out, 0, sizeof(*out));
+    for (i = 0u; i < 5u; ++i) {
+        out->stalls[i] = classes[i]->stalls;
+        out->max_us[i] = classes[i]->max_us;
+        out->last_us[i] = classes[i]->last_us;
+    }
+    out->card_removals = st.card_removals;
+    out->no_card_events = st.no_card_events;
+    out->out_of_space = st.out_of_space;
+    for (k = 4; k >= 0; --k) {
+        if (out->last_us[k] != 0u) {
+            out->last_class = (uint32_t)k;
+            break;
+        }
+    }
+    return VDOG_OK;
+}
+
+static int rec_indicate(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    vdog_sup_snapshot_t snap;
+    if (!c->ind_ready) {
+        return VDOG_OK;
+    }
+    if (vdog_sup_snapshot(&c->sup, &snap) != VDOG_OK) {
+        return VDOG_OK;
+    }
+    return hk_ind_update(ctx, &snap);
+}
+
+static int rec_qualified(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return vdog_sd_state(&c->sd_idf.core) == VDOG_SD_QUALIFIED;
+}
+
+static int rec_on_append_outcome(void *ctx, int rc, uint8_t cut)
+{
+    (void)ctx; (void)rc; (void)cut;
+    return VDOG_OK;
+}
+
+static int rec_on_fault(void *ctx, int rc)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    c->last_error = rc;
+    return VDOG_OK;
+}
+
+static int rec_pruner_run(void *ctx)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    return vdog_pruner_run(&c->pruner, &c->pruner_report);
+}
+
+static void build_rec_probes(vdog_recorder_idf_ctx_t *c)
+{
+    memset(&c->rec_probes, 0, sizeof(c->rec_probes));
+    c->rec_probes.heap_probe = rec_heap_probe;
+    c->rec_probes.heap_ctx = c;
+    c->rec_probes.stack_probe = rec_stack_probe;
+    c->rec_probes.stack_ctx = c;
+    c->rec_probes.heartbeat = rec_heartbeat;
+    c->rec_probes.heartbeat_ctx = c;
+    c->rec_probes.command_pop = rec_command_pop;
+    c->rec_probes.command_ctx = c;
+    c->rec_probes.sup_tick = rec_sup_tick;
+    c->rec_probes.sup_ctx = c;
+    c->rec_probes.drain = rec_drain;
+    c->rec_probes.drain_ctx = c;
+    c->rec_probes.sd_stats = rec_sd_stats;
+    c->rec_probes.sd_stats_ctx = c;
+    c->rec_probes.indicate = rec_indicate;
+    c->rec_probes.indicate_ctx = c;
+    c->rec_probes.sd_is_qualified = rec_qualified;
+    c->rec_probes.sd_qualified_ctx = c;
+    c->rec_probes.on_append_outcome = rec_on_append_outcome;
+    c->rec_probes.on_append_ctx = c;
+    c->rec_probes.on_fault = rec_on_fault;
+    c->rec_probes.on_fault_ctx = c;
+    c->rec_probes.pruner_run = rec_pruner_run;
+    c->rec_probes.pruner_ctx = c;
+}
+
+/* ---- tasks ---- */
+static void writer_task(void *arg)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)arg;
+    (void)esp_task_wdt_add(NULL);
+    for (;;) {
+        uint64_t now_us = 0u;
+        uint8_t did = 0u;
+        if (!c->recording) {
+            if (vdog_sup_boot(&c->sup) == VDOG_OK) {
+                c->recording = 1u;
+                (void)vdog_camera_start(&c->cam);
+            }
+        }
+        (void)vdog_supervisor_idf_now_us(NULL, &now_us);
+        (void)vdog_rec_pump(&c->rec, &c->cam.cap, &c->seg, now_us, &did);
+        (void)esp_task_wdt_reset();
+        if (!did) {
+            vTaskDelay(pdMS_TO_TICKS(VDOG_REC_IDF_WAIT_MS));
+        }
+    }
+}
+
+static void producer_task(void *arg)
+{
+    vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)arg;
+    (void)esp_task_wdt_add(NULL);
+    for (;;) {
+        if (!c->recording) {
+            vTaskDelay(pdMS_TO_TICKS(10u));
+            continue;
+        }
+        if (c->capture_mutex != NULL &&
+            xSemaphoreTake(c->capture_mutex, pdMS_TO_TICKS(10u)) == pdTRUE) {
+            /* Pool-saturation guard: never step under the mutex
+             * when queue_len + held >= pool size (2). */
+            if (c->cam.cap.queue_len + c->cam.cap.held_len >=
+                VDOG_CAPTURE_POOL_SIZE) {
+                (void)xSemaphoreGive(c->capture_mutex);
+                vTaskDelay(pdMS_TO_TICKS(1u));
+                continue;
+            }
+            (void)vdog_camera_step(&c->cam);
+            (void)xSemaphoreGive(c->capture_mutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1u));
+    }
+}
+
+int vdog_recorder_idf_start(void)
+{
+    vdog_settings_backend_t bk;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t sup_cfg;
+    vdog_rec_cfg_t rec_cfg;
+    vdog_led_adapter_t led;
+    vdog_button_adapter_t button;
+    int rc;
+#ifdef ESP_PLATFORM
+    esp_err_t nvs_rc = nvs_flash_init();
+#else
+    int nvs_rc = nvs_flash_init();
+#endif
+    if (s_ctx.started) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (nvs_rc != 0) {
+        s_ctx.last_error = VDOG_ERR_SETTINGS_BACKEND;
+        return VDOG_ERR_SETTINGS_BACKEND;
+    }
+    s_ctx.nvs_ok = 1u;
+    memset(&bk, 0, sizeof(bk));
+    bk.load = dummy_backend_load;
+    bk.store = dummy_backend_store;
+    bk.erase = dummy_backend_erase;
+    bk.commit = dummy_backend_commit;
+    (void)vdog_settings_init(&s_ctx.settings, &bk);
+    rc = vdog_sd_idf_setup(&s_ctx.sd_idf);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = vdog_sd_idf_setup_prefix(&s_ctx.sd_idf,
+                                  VDOG_REC_IDF_STORAGE_PREFIX);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = vdog_supervisor_idf_bind(&s_ctx.sd_idf);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    rc = vdog_recorder_idf_device_id(s_ctx.device_id);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    memset(&led, 0, sizeof(led));
+    led.begin_effect = vdog_supervisor_idf_led_begin;
+    led.pad_write = vdog_supervisor_idf_led_write;
+    led.end_effect = vdog_supervisor_idf_led_end;
+    led.ctx = NULL;
+    memset(&button, 0, sizeof(button));
+    button.poll = vdog_supervisor_idf_button_poll;
+    button.ctx = NULL;
+    if (vdog_indication_init(&s_ctx.ind, &led, &button, 20000ull,
+                             1000000ull) == VDOG_OK) {
+        s_ctx.ind_ready = 1u;
+    }
+    rc = vdog_recorder_idf_build_hooks(&s_ctx, &hooks);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    memset(&sup_cfg, 0, sizeof(sup_cfg));
+    sup_cfg.max_step_retries = 3u;
+    sup_cfg.retry_backoff_us = 250000ull;
+    sup_cfg.cam_max_retries = 3u;
+    sup_cfg.cam_recovery_period_us = 1000000ull;
+    sup_cfg.salvage_max_passes = 16u;
+    sup_cfg.low_power_mv = 0u;
+    rc = vdog_supervisor_init(&s_ctx.sup, &hooks, &sup_cfg);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    memset(&rec_cfg, 0, sizeof(rec_cfg));
+    rec_cfg.queue_capacity = 1u;
+    rec_cfg.wait_ms = VDOG_REC_IDF_WAIT_MS;
+    rec_cfg.sync_period_us = 1000000u;
+    build_rec_probes(&s_ctx);
+    rc = vdog_recorder_init(&s_ctx.rec, &rec_cfg, &s_ctx.rec_probes);
+    if (rc != VDOG_OK) {
+        return rc;
+    }
+    s_ctx.capture_mutex = xSemaphoreCreateMutex();
+    s_ctx.cmd_queue = xQueueCreate(VDOG_REC_IDF_CMD_DEPTH,
+                                   sizeof(vdog_rec_command_t));
+    if (s_ctx.capture_mutex == NULL || s_ctx.cmd_queue == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    s_ctx.writer_prio = VDOG_REC_IDF_WRITER_PRIO;
+    s_ctx.writer_stack = VDOG_REC_IDF_WRITER_STACK;
+    s_ctx.producer_prio = VDOG_REC_IDF_PRODUCER_PRIO;
+    s_ctx.producer_stack = VDOG_REC_IDF_PRODUCER_STACK;
+    if (xTaskCreate(writer_task, "writer", VDOG_REC_IDF_WRITER_STACK,
+                    &s_ctx, VDOG_REC_IDF_WRITER_PRIO,
+                    (TaskHandle_t *)&s_ctx.writer_task) != pdTRUE) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (xTaskCreate(producer_task, "producer",
+                    VDOG_REC_IDF_PRODUCER_STACK, &s_ctx,
+                    VDOG_REC_IDF_PRODUCER_PRIO,
+                    (TaskHandle_t *)&s_ctx.producer_task) != pdTRUE) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    s_ctx.started = 1u;
+    return VDOG_OK;
+}
+
+int vdog_recorder_idf_command(vdog_rec_idf_cmd_t cmd)
+{
+    vdog_rec_command_t item;
+    if (!s_ctx.started || s_ctx.cmd_queue == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    item.kind = (uint32_t)cmd;
+    item.arg = 0u;
+    if (xQueueSend(s_ctx.cmd_queue, &item, 0) != pdTRUE) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return VDOG_OK;
+}
+
+int vdog_recorder_idf_snapshot(vdog_rec_telemetry_t *out)
+{
+    if (!s_ctx.started || out == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return vdog_rec_snapshot(&s_ctx.rec, out);
+}

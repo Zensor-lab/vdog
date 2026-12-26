@@ -105,6 +105,11 @@ typedef struct {
  * CS21). Performs no driver calls at all. */
 int vdog_sd_idf_setup(vdog_sd_idf_t *a);
 
+/* Stage 1.12 B1 additive: retarget the record prefix before any mount
+ * (e.g. "/vdog/v1/"). setup() alone hardcodes NULL -> "/recordings/",
+ * which the segment writer refuses. Only from READY, before mount. */
+int vdog_sd_idf_setup_prefix(vdog_sd_idf_t *a, const char *record_prefix);
+
 /* The vtable the core runs on (stable, process-wide; one SD socket). */
 const vdog_sd_driver_t *vdog_sd_idf_driver(void);
 

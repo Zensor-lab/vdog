@@ -309,7 +309,11 @@ void test_rec_d1_producer_invariant(void)
                                          t.frames_invalid,
                                      t.produced);
             TEST_ASSERT_EQUAL_UINT64(1u, t.alloc_failed);
-            TEST_ASSERT_EQUAL_UINT64(2u, t.enqueued);
+            /* Second valid frame is queue-full (capacity 1, first
+             * frame still queued until the pump pops it): enqueued 1,
+             * drops = tie + queue-full = 2. */
+            TEST_ASSERT_EQUAL_UINT64(1u, t.enqueued);
+            TEST_ASSERT_EQUAL_UINT64(2u, t.drop_on_enqueue);
         }
     }
 }

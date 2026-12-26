@@ -14,7 +14,9 @@ typedef void *SemaphoreHandle_t;
 typedef int BaseType_t;
 #define pdTRUE  1
 #define pdFALSE 0
+#ifndef portMAX_DELAY
 #define portMAX_DELAY ((unsigned)0xFFFFFFFFu)
+#endif
 
 typedef struct {
     int held;   /* nesting depth of the owner; 0 = free. The real target

@@ -1,0 +1,117 @@
+/*
+ * Stage 1.12 WP-2: target recorder adapter. Two FreeRTOS tasks
+ * (Writer 20 / Producer 18), capture mutex, command queue, TWDT /
+ * heap / stack probes, supervisor hook binding to real 1.3-1.10
+ * modules. BUILD/HOST evidence only; no device claims.
+ */
+#ifndef VDOG_RECORDER_IDF_H
+#define VDOG_RECORDER_IDF_H
+
+#include <stdint.h>
+
+#include "vdog_capture.h"
+#include "vdog_catalog.h"
+#include "vdog_finalizer.h"
+#include "vdog_clock.h"
+#include "vdog_indication.h"
+#include "vdog_pruner.h"
+#include "vdog_recorder.h"
+#include "vdog_salvage.h"
+#include "vdog_sd_idf.h"
+#include "vdog_settings.h"
+#include "vdog_supervisor.h"
+#include "../vdog_camera/vdog_camera_idf.h"
+#include "vdog_prune_old.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef VDOG_OK
+#define VDOG_OK 0
+#endif
+#ifndef VDOG_ERR_INVALID_ARG
+#define VDOG_ERR_INVALID_ARG (-1)
+#endif
+
+#define VDOG_REC_IDF_WRITER_PRIO 20u
+#define VDOG_REC_IDF_PRODUCER_PRIO 18u
+#define VDOG_REC_IDF_WRITER_STACK 8192u
+#define VDOG_REC_IDF_PRODUCER_STACK 4096u
+#define VDOG_REC_IDF_WAIT_MS 100u
+#define VDOG_REC_IDF_CMD_DEPTH 4u
+#define VDOG_REC_IDF_STORAGE_PREFIX "/vdog/v1/"
+
+typedef enum {
+    VDOG_REC_IDF_CMD_SHUTDOWN = 1,
+    VDOG_REC_IDF_CMD_CARD_REMOVED = 2,
+    VDOG_REC_IDF_CMD_CARD_INSERTED = 3,
+    VDOG_REC_IDF_CMD_PRUNER_RUN = 4
+} vdog_rec_idf_cmd_t;
+
+typedef struct vdog_recorder_idf_ctx {
+    vdog_sd_idf_t sd_idf;
+    vdog_camera_handle_t cam;
+    vdog_segment_t seg;
+    vdog_catalog_t cat;
+    vdog_pruner_t pruner;
+    vdog_supervisor_t sup;
+    vdog_indication_t ind;
+    vdog_clock_t clock;
+    vdog_settings_t settings;
+    vdog_salvage_t salvage;
+    vdog_salvage_report_t salvage_report;
+    vdog_prune_old_report_t settle_report;
+    vdog_pruner_report_t pruner_report;
+    uint8_t settings_bound;
+    vdog_recorder_t rec;
+    vdog_rec_probes_t rec_probes;
+    char device_id[33];
+    char boot_id[33];
+    vdog_settings_view_t view;
+    uint8_t have_view;
+    uint32_t pruner_generation;
+    uint64_t clip_drop_base;
+    uint8_t started;
+    uint8_t recording;
+    uint8_t nvs_ok;
+    uint8_t ind_ready;
+    int last_error;
+    /* FreeRTOS handles (opaque on host stubs). */
+    void *writer_task;
+    void *producer_task;
+    void *capture_mutex;
+    void *cmd_queue;
+    uint32_t writer_prio;
+    uint32_t producer_prio;
+    uint32_t writer_stack;
+    uint32_t producer_stack;
+} vdog_recorder_idf_ctx_t;
+
+/* Single entry from main.c. Performs the only nvs_flash_init()
+ * (zero retry, zero auto-erase), setup_prefix, supervisor bind,
+ * then creates Writer then Producer. */
+int vdog_recorder_idf_start(void);
+/* Thread-safe command enqueue; full queue -> VDOG_ERR_INVALID_ARG. */
+int vdog_recorder_idf_command(vdog_rec_idf_cmd_t cmd);
+/* Read-only telemetry snapshot. */
+int vdog_recorder_idf_snapshot(vdog_rec_telemetry_t *out);
+/* Build the supervisor hook table bound to ctx (host-testable). */
+int vdog_recorder_idf_build_hooks(vdog_recorder_idf_ctx_t *ctx,
+                                  vdog_sup_hooks_t *out);
+/* Derive device_id from the base MAC (host: fixed test ID). */
+int vdog_recorder_idf_device_id(char out[33]);
+/* Map (width,height) -> sensor profile; other dims refused. */
+int vdog_recorder_idf_profile_for(uint32_t width, uint32_t height,
+                                  vdog_sensor_profile_t *out);
+
+#ifndef ESP_PLATFORM
+void vdog_recorder_idf_host_reset(void);
+vdog_recorder_idf_ctx_t *vdog_recorder_idf_host_ctx(void);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VDOG_RECORDER_IDF_H */

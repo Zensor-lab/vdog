@@ -198,6 +198,28 @@ int vdog_sd_idf_setup(vdog_sd_idf_t *a)
     return rc;
 }
 
+int vdog_sd_idf_setup_prefix(vdog_sd_idf_t *a, const char *record_prefix)
+{
+    size_t n;
+    if (a == NULL || record_prefix == NULL || record_prefix[0] == '\0') {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (a->setup_done == 0u || vdog_sd_state(&a->core) != VDOG_SD_READY) {
+        return VDOG_ERR_SD_STATE;
+    }
+    n = 0u;
+    while (record_prefix[n] != '\0') {
+        n++;
+    }
+    if (n > VDOG_SD_PATH_MAX || record_prefix[0] != '/') {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    a->core.cfg.record_prefix = record_prefix;
+    a->core.prefix_clean =
+        (record_prefix[n - 1u] == '/') ? 1u : 0u;
+    return VDOG_OK;
+}
+
 /* Monotonic microsecond clock: the ONLY latency source the core sees. */
 int vdog_sd_idf_now_us(void *ctx, uint64_t *out_us)
 {
