@@ -47,6 +47,28 @@ def test_hash_files_allowlist_rejects_dotdot(tmp_path, capsys):
         assert disallowed not in captured.err
         assert not (out / "hashes.json").exists()
         assert not out.exists() or not any(out.rglob("*"))
+    # Explicit --files with an empty token (including '' itself) is outside
+    # the media-v1 allowlist: exit 2, fixed sanitized diagnostic, no output.
+    empty_token_cases = ["", ",", "manifest.json,", " manifest.json"]
+    for target_index, target in enumerate((clip, source)):
+        for token_index, empty_token in enumerate(empty_token_cases):
+            out = tmp_path / f"out-empty-{target_index}-{token_index}"
+            assert main(["hash", str(target), "--out-dir", str(out),
+                         "--files", empty_token]) == 2
+            captured = capsys.readouterr()
+            assert captured.err == "error: --files names must be media-v1 filenames\n"
+            assert captured.out == ""
+            assert str(tmp_path) not in captured.err
+            assert str(tmp_path) not in captured.out
+            assert not (out / "hashes.json").exists()
+            assert not out.exists() or not any(out.rglob("*"))
+    # Omitted --files remains valid for both target types.
+    out_clip = tmp_path / "out-omitted-clip"
+    assert main(["hash", str(clip), "--out-dir", str(out_clip)]) == 0
+    assert (out_clip / "hashes.json").exists()
+    out_source = tmp_path / "out-omitted-file"
+    assert main(["hash", str(source), "--out-dir", str(out_source)]) == 0
+    assert (out_source / "hashes.json").exists()
 
 
 def test_hash_over_bound_flagged_exit_1(tmp_path):
