@@ -1,0 +1,203 @@
+/*
+ * vdog portable recorder core (Stage 1.12 Part A, WP-1).
+ * Pure C11, host-tested; identical sources build for the target
+ * through components/vdog_sd. The pump decision logic, exactly-once
+ * release, bounded final-queue drain, accounting invariants and
+ * telemetry aggregation sit behind injected vtables only. No SDK,
+ * RTOS, or driver tokens are named here; every concrete module is
+ * reached by the adapter through the probes/collaborators below.
+ *
+ * Pump contract (docs/plans/1.12-assignment.md Sec.4.4, Sec.8.1):
+ *   1. Process all queued commands first, then one supervisor tick.
+ *   2. Pop one frame under the caller's serialisation (the adapter
+ *      holds the capture mutex around pop/release only). Empty ->
+ *      wait-timeout path: sync only when ACTIVE, dirty, and due.
+ *   3. Append, record the outcome, release exactly once, then drain
+ *      the final queue when *cut==1 and SD is qualified.
+ *   4. Sample probes and feed the heartbeat.
+ * Return: VDOG_OK when no frame was consumed; the append return
+ * code (or pop error) when a frame was consumed. A frame is
+ * released on every append return.
+ *
+ * Accounting (Sec.5.3): epoch deltas from the shipped cumulative
+ * capture/segment counters. First pump snapshots baselines unless
+ * cfg.has_epoch_baseline supplied them; vdog_rec_epoch_reset()
+ * re-snapshots after a re-init. Snapshot never mixes a half-updated
+ * pair because only the writer pump updates the telemetry.
+ */
+#ifndef VDOG_RECORDER_H
+#define VDOG_RECORDER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "vdog_capture.h"
+#include "vdog_segment.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef VDOG_OK
+#define VDOG_OK 0
+#endif
+#ifndef VDOG_ERR_INVALID_ARG
+#define VDOG_ERR_INVALID_ARG (-1)
+#endif
+#ifndef VDOG_ERR_PRUNER_NO_EVICTABLE
+#define VDOG_ERR_PRUNER_NO_EVICTABLE (-144) /* shipped pruner code */
+#endif
+
+#define VDOG_REC_CMD_DEPTH 4u
+#define VDOG_REC_TASK_WRITER 0u
+#define VDOG_REC_TASK_PRODUCER 1u
+
+typedef enum {
+    VDOG_REC_CMD_NONE = 0,
+    VDOG_REC_CMD_SHUTDOWN = 1,
+    VDOG_REC_CMD_CARD_REMOVED = 2,
+    VDOG_REC_CMD_CARD_INSERTED = 3,
+    VDOG_REC_CMD_PRUNER_RUN = 4
+} vdog_rec_command_kind_t;
+
+typedef struct {
+    uint32_t kind; /* vdog_rec_command_kind_t */
+    uint32_t arg;
+} vdog_rec_command_t;
+
+typedef struct {
+    uint32_t heap_free;
+    uint32_t heap_free_min;
+    uint32_t psram_free;
+    uint32_t psram_free_min;
+    uint32_t heap_largest_free;
+    uint32_t psram_largest_free;
+} vdog_rec_mem_probe_t;
+
+/* SD statistics view supplied by the adapter's sd_stats probe.
+ * Classes: 0=mount, 1=read, 2=write, 3=sync, 4=truncate.
+ * last_class selects which class's last_us is reported as
+ * sd_stall_last_us (0 when no class has been sampled). */
+typedef struct {
+    uint32_t stalls[5];
+    uint64_t max_us[5];
+    uint64_t last_us[5];
+    uint32_t last_class;
+    uint32_t card_removals;
+    uint32_t no_card_events;
+    uint32_t out_of_space;
+} vdog_rec_sd_stats_view_t;
+
+typedef struct {
+    int (*heap_probe)(void *ctx, vdog_rec_mem_probe_t *out);
+    void *heap_ctx;
+    int (*stack_probe)(void *ctx, uint32_t task_id,
+                       uint32_t *high_water_bytes);
+    void *stack_ctx;
+    void (*heartbeat)(void *ctx);
+    void *heartbeat_ctx;
+    int (*command_pop)(void *ctx, vdog_rec_command_t *out);
+    void *command_ctx;
+    int (*sup_tick)(void *ctx);
+    void *sup_ctx;
+    int (*drain)(void *ctx, uint64_t capture_drops, uint32_t max_records,
+                 uint32_t max_retries);
+    void *drain_ctx;
+    int (*sd_stats)(void *ctx, vdog_rec_sd_stats_view_t *out);
+    void *sd_stats_ctx;
+    int (*indicate)(void *ctx);
+    void *indicate_ctx;
+    /* CF-M4: keep the pump pure. sd_is_qualified returns 1 when SD
+     * is qualified at the drain decision. on_append_outcome records
+     * every append return before release. on_fault records fault
+     * classification (segment faulted / pruner no-evictable / SD
+     * errors). pruner_run runs one bounded pruner pass. All optional. */
+    int (*sd_is_qualified)(void *ctx);
+    void *sd_qualified_ctx;
+    int (*on_append_outcome)(void *ctx, int rc, uint8_t cut);
+    void *on_append_ctx;
+    int (*on_fault)(void *ctx, int rc);
+    void *on_fault_ctx;
+    int (*pruner_run)(void *ctx);
+    void *pruner_ctx;
+} vdog_rec_probes_t;
+
+typedef struct {
+    uint64_t produced, enqueued, drop_on_enqueue, alloc_failed;
+    uint64_t frames_invalid;
+    uint64_t written, drop_on_flush, write_failed, dropped_on_shutdown,
+             in_flight;
+    uint32_t queue_depth, queue_high_water;
+    uint64_t dropped_queue_full, dropped_oversize, dropped_timestamp_tie;
+    uint64_t final_evictions;
+    uint64_t sd_stall_count, sd_stall_max_us, sd_stall_last_us;
+    uint32_t sd_card_removals, sd_no_card_events, sd_out_of_space;
+    uint32_t stack_writer_hwm, stack_producer_hwm;
+    vdog_rec_mem_probe_t mem;
+    uint8_t has_mem_sample;
+    uint64_t start_stop_cycles, fault_latches, recovery_attempts;
+    uint64_t pump_iterations, pump_drain_calls;
+} vdog_rec_telemetry_t;
+
+typedef struct {
+    uint32_t queue_capacity;
+    uint32_t wait_ms;
+    uint32_t sync_period_us;
+    uint64_t epoch_base_produced, epoch_base_enqueued;
+    uint64_t epoch_base_frames_dropped;
+    uint32_t pruner_generation;
+    uint8_t has_epoch_baseline;
+} vdog_rec_cfg_t;
+
+typedef struct {
+    vdog_rec_cfg_t cfg;
+    vdog_rec_probes_t probes;
+    vdog_rec_telemetry_t tel;
+    uint8_t inited;
+    uint8_t shutdown_requested;
+    uint8_t has_baseline;
+    uint64_t base_produced;
+    uint64_t base_enqueued;
+    uint64_t base_drop_on_enqueue;
+    uint64_t base_alloc_failed;
+    uint64_t base_frames_invalid;
+    uint64_t base_written;
+    uint64_t base_drop_on_flush;
+    uint64_t base_frames_dropped;
+    uint64_t base_dropped_queue_full;
+    uint64_t base_dropped_oversize;
+    uint64_t base_dropped_timestamp_tie;
+    uint64_t base_final_evictions;
+    uint64_t last_drain_drops_base;
+    uint64_t last_activity_us;
+    uint8_t have_activity;
+} vdog_recorder_t;
+
+#if defined(__cplusplus)
+#define VDOG_REC_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define VDOG_REC_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+VDOG_REC_STATIC_ASSERT(sizeof(vdog_recorder_t) <= 1024u,
+                       "recorder instance within the 1024 B bar");
+VDOG_REC_STATIC_ASSERT(sizeof(vdog_rec_telemetry_t) <= 1024u,
+                       "recorder telemetry within the 1024 B bar");
+
+int vdog_recorder_init(vdog_recorder_t *r, const vdog_rec_cfg_t *cfg,
+                       const vdog_rec_probes_t *probes);
+int vdog_rec_epoch_reset(vdog_recorder_t *r, const vdog_capture_t *cap,
+                         const vdog_segment_t *w);
+int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
+                  vdog_segment_t *w, uint64_t now_us, uint8_t *did_work);
+int vdog_rec_snapshot(const vdog_recorder_t *r, vdog_rec_telemetry_t *out);
+int vdog_rec_note_shutdown(vdog_recorder_t *r, const vdog_capture_t *cap);
+int vdog_rec_check_invariants(const vdog_capture_metrics_t *cap,
+                              const vdog_segment_metrics_t *seg,
+                              const vdog_rec_telemetry_t *rec);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VDOG_RECORDER_H */

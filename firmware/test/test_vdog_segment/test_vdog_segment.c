@@ -1485,6 +1485,101 @@ void test_set_cpp_smoke_links_the_settings_surface_for_c(void);
 #endif /* ESP_PLATFORM */
 
 #ifdef ESP_PLATFORM
+#define SEG_HOST_RECORDER_TEST_LIST(X)
+#else
+void test_rec_a1_sizes_pinned(void);
+void test_rec_a2_init_refusals(void);
+void test_rec_b1_drop_newest_preserves_queue(void);
+void test_rec_b2_tie_drop_keeps_anchor(void);
+void test_rec_b3_invalid_released_in_step(void);
+void test_rec_c1_normal_release_once(void);
+void test_rec_c2_drop_on_flush_release_once(void);
+void test_rec_c3_storage_error_release_once(void);
+void test_rec_c4_forged_release_refused(void);
+void test_rec_c5_empty_pop(void);
+void test_rec_d1_producer_invariant(void);
+void test_rec_d2_writer_invariant(void);
+void test_rec_d3_invariant_across_faults(void);
+void test_rec_d4_mutant_skipped_release(void);
+void test_rec_d5_dropped_on_shutdown(void);
+void test_rec_e1_cut_drains_final_q(void);
+void test_rec_e2_drain_failure_retains(void);
+void test_rec_e3_final_q_drop_oldest_counted(void);
+void test_rec_f1_slow_op_counted_ok(void);
+void test_rec_f2_timeout_streak_fault_close(void);
+void test_rec_f3_unpersisted_breach(void);
+void test_rec_f4_stall_producer_drops_bounded(void);
+void test_rec_g1_acquire_failure_no_release(void);
+void test_rec_g2_sd_no_mem_released(void);
+void test_rec_h1_removal_aborts_clean(void);
+void test_rec_h2_reinsertion_distinct_clip(void);
+void test_rec_h3_unsupported_no_format(void);
+void test_rec_i1_ten_cycles_clean(void);
+void test_rec_i2_cam_recovery_bounded(void);
+void test_rec_i3_storage_fault_sticky(void);
+void test_rec_j1_shutdown_producer_active(void);
+void test_rec_j2_shutdown_writer_stalled(void);
+void test_rec_j3_low_power_close(void);
+void test_rec_j4_uncalibrated_no_low_power(void);
+void test_rec_k1_boot_step_order(void);
+void test_rec_k2_boot_failure_snapshot_readable(void);
+void test_rec_k3_headroom_full_retry(void);
+void test_rec_k4_cam_start_after_recording(void);
+void test_rec_l1_probe_sample_honest(void);
+void test_rec_l2_stall_fields_mirror_sd(void);
+void test_rec_l3_stack_hwm_from_probe(void);
+void test_rec_l5_snapshot_refusals(void);
+extern int vdog_recorder_cpp_smoke(void);
+void test_rec_cpp_smoke(void);
+#define SEG_HOST_RECORDER_TEST_LIST(X) \
+    X(test_rec_a1_sizes_pinned) \
+    X(test_rec_a2_init_refusals) \
+    X(test_rec_b1_drop_newest_preserves_queue) \
+    X(test_rec_b2_tie_drop_keeps_anchor) \
+    X(test_rec_b3_invalid_released_in_step) \
+    X(test_rec_c1_normal_release_once) \
+    X(test_rec_c2_drop_on_flush_release_once) \
+    X(test_rec_c3_storage_error_release_once) \
+    X(test_rec_c4_forged_release_refused) \
+    X(test_rec_c5_empty_pop) \
+    X(test_rec_d1_producer_invariant) \
+    X(test_rec_d2_writer_invariant) \
+    X(test_rec_d3_invariant_across_faults) \
+    X(test_rec_d4_mutant_skipped_release) \
+    X(test_rec_d5_dropped_on_shutdown) \
+    X(test_rec_e1_cut_drains_final_q) \
+    X(test_rec_e2_drain_failure_retains) \
+    X(test_rec_e3_final_q_drop_oldest_counted) \
+    X(test_rec_f1_slow_op_counted_ok) \
+    X(test_rec_f2_timeout_streak_fault_close) \
+    X(test_rec_f3_unpersisted_breach) \
+    X(test_rec_f4_stall_producer_drops_bounded) \
+    X(test_rec_g1_acquire_failure_no_release) \
+    X(test_rec_g2_sd_no_mem_released) \
+    X(test_rec_h1_removal_aborts_clean) \
+    X(test_rec_h2_reinsertion_distinct_clip) \
+    X(test_rec_h3_unsupported_no_format) \
+    X(test_rec_i1_ten_cycles_clean) \
+    X(test_rec_i2_cam_recovery_bounded) \
+    X(test_rec_i3_storage_fault_sticky) \
+    X(test_rec_j1_shutdown_producer_active) \
+    X(test_rec_j2_shutdown_writer_stalled) \
+    X(test_rec_j3_low_power_close) \
+    X(test_rec_j4_uncalibrated_no_low_power) \
+    X(test_rec_k1_boot_step_order) \
+    X(test_rec_k2_boot_failure_snapshot_readable) \
+    X(test_rec_k3_headroom_full_retry) \
+    X(test_rec_k4_cam_start_after_recording) \
+    X(test_rec_l1_probe_sample_honest) \
+    X(test_rec_l2_stall_fields_mirror_sd) \
+    X(test_rec_l3_stack_hwm_from_probe) \
+    X(test_rec_l5_snapshot_refusals) \
+    X(test_rec_cpp_smoke) \
+    SEG_HOST_RECORDER_TAIL(X)
+#define SEG_HOST_RECORDER_TAIL(X)
+#endif /* ESP_PLATFORM */
+
+#ifdef ESP_PLATFORM
 #define SEG_HOST_SUPERVISOR_TEST_LIST(X)
 #else
 void test_sup_a1_init_zeroes_the_instance_except_its_stamp(void);
@@ -2069,6 +2164,7 @@ void test_diag_cpp_smoke(void);
     X(test_sal_cpp_smoke)                                                                       \
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke) \
+    SEG_HOST_RECORDER_TEST_LIST(X) \
     SEG_HOST_PRUNER_TEST_LIST(X) \
     SEG_HOST_CLOCK_TEST_LIST(X) \
     SEG_HOST_SUPERVISOR_TEST_LIST(X) \
