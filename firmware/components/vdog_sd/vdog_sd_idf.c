@@ -759,9 +759,16 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
         } else {
             reg_mark_mine(want);
         }
-        err = esp_vfs_fat_mount_initialized(s_hw.card,
-                                            VDOG_SD_IDF_BASE_PATH,
-                                            &mc);
+        {
+            int64_t mount_t0 = esp_timer_get_time();
+            err = esp_vfs_fat_mount_initialized(s_hw.card,
+                                                VDOG_SD_IDF_BASE_PATH,
+                                                &mc);
+            /* M11: record mount completions (success AND failure) in
+             * completion order so a newer mount is never masked by
+             * an older file op. */
+            sd_note_completed(0u, mount_t0);
+        }
         s_diag.last_mount_err = (int)err;
         if (err != ESP_OK) {
             /* A failed mount must never have formatted anything: the flag

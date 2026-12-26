@@ -9,6 +9,8 @@ typedef struct {
     uint32_t last_stack[4];
     char last_name[4][16];
     void *last_param[4];
+    void *last_fn[4]; /* retained task entry points (Round 3 H8) */
+    int camera_state; /* 0 uninit, 1 inited, 2 started */
     int wdt_add_calls;
     int wdt_reset_calls;
     int heap_calls;
@@ -42,5 +44,7 @@ typedef struct {
 } fr_idf_state_t;
 extern fr_idf_state_t FR_IDF;
 void fr_idf_reset(void);
+/* Make the next n semaphore takes (any mutex) fail deterministically. */
+void fr_sem_fail_next(int n);
 #endif
 #endif

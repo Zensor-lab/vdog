@@ -11,6 +11,8 @@
 #include "esp_heap_caps.h"
 
 fr_idf_state_t FR_IDF;
+int fr_sem_fail_next_count;
+void fr_sem_fail_next(int n) { fr_sem_fail_next_count = n; }
 
 void fr_idf_reset(void)
 {
@@ -22,6 +24,7 @@ void fr_idf_reset(void)
     FR_IDF.psram_largest = 3000000u;
     FR_IDF.int_largest = 180000u;
     FR_IDF.queue_send_rc = 1;
+    fr_sem_fail_next_count = 0;
 }
 
 /* FreeRTOS stubs: record, never run task bodies. */
@@ -30,7 +33,7 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name,
                        TaskHandle_t *out)
 {
     unsigned i = (unsigned)FR_IDF.task_create_calls;
-    (void)fn;
+    if (i < 4u) { FR_IDF.last_fn[i] = (void *)fn; }
     if (i < 4u) {
         FR_IDF.last_prio[i] = prio;
         FR_IDF.last_stack[i] = stack_depth;
@@ -189,10 +192,20 @@ int vdog_camera_init_once(vdog_camera_handle_t *h,
     FR_IDF.camera_init_once_calls++;
     FR_IDF.camera_last_quality = jpeg_quality;
     FR_IDF.camera_last_queue = queue_capacity;
-    if (h != NULL) {
-        h->driver_ready = (FR_IDF.camera_init_once_rc == 0) ? 1u : 0u;
+    /* Lifecycle model: re-init while started (driver still owned,
+     * capture-only shutdown) is VDOG_ERR_CAMERA_OWNED (-52). */
+    if (FR_IDF.camera_state == 2) {
+        if (h != NULL) { h->driver_ready = 1u; }
+        return VDOG_ERR_CAMERA_OWNED;
     }
-    return FR_IDF.camera_init_once_rc;
+    if (FR_IDF.camera_init_once_rc != 0) {
+        FR_IDF.camera_state = 0;
+        if (h != NULL) { h->driver_ready = 0u; }
+        return FR_IDF.camera_init_once_rc;
+    }
+    FR_IDF.camera_state = 1;
+    if (h != NULL) { h->driver_ready = 1u; }
+    return VDOG_OK;
 }
 
 int vdog_camera_probe_identity(vdog_camera_handle_t *h,
@@ -207,7 +220,14 @@ int vdog_camera_start(vdog_camera_handle_t *h)
 {
     (void)h;
     FR_IDF.camera_start_calls++;
-    return FR_IDF.camera_start_rc;
+    if (FR_IDF.camera_start_rc != 0) {
+        return FR_IDF.camera_start_rc;
+    }
+    if (FR_IDF.camera_state == 0) {
+        return VDOG_ERR_CAPTURE_SHUTDOWN; /* -40: start after shutdown */
+    }
+    FR_IDF.camera_state = 2;
+    return VDOG_OK;
 }
 
 int vdog_camera_step(vdog_camera_handle_t *h)
@@ -234,6 +254,7 @@ int vdog_camera_shutdown(vdog_camera_handle_t *h)
 {
     (void)h;
     FR_IDF.camera_shutdown_calls++;
+    FR_IDF.camera_state = 0; /* full deinit: re-init/start recover */
     return 0;
 }
 

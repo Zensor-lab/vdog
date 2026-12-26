@@ -119,8 +119,9 @@ void test_rec_idf_m4_heartbeat_feed(void)
     idf_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     TEST_ASSERT_NOT_NULL(c->rec_probes.heartbeat);
-    c->rec_probes.heartbeat(c->rec_probes.heartbeat_ctx);
-    TEST_ASSERT_EQUAL_INT(1, FR_IDF.wdt_reset_calls);
+    /* Exercise heartbeat through the real Writer step (H8 M4). */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_TRUE(FR_IDF.wdt_reset_calls >= 1);
     idf_down();
 }
 
@@ -172,11 +173,13 @@ void test_rec_idf_m9_pool_saturation_no_deadlock(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     ctx()->sup.state = SUP_RECORDING;
     ctx()->recording = 1u;
+    ctx()->recording_allowed = 1u;
+    ctx()->camera_started = 1u;
     ctx()->cam.cap.queue_len = 1u;
     ctx()->cam.cap.held_len = 1u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
     TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_step_calls);
-    TEST_ASSERT_EQUAL_UINT64(1u, ctx()->pool_waits);
+    TEST_ASSERT_EQUAL_UINT64(1u, ctx()->shared_pool_waits);
     TEST_ASSERT_TRUE(FR_IDF.notify_take_calls >= 1);
     idf_down();
 }
@@ -249,7 +252,9 @@ void test_rec_idf_m12_device_id_profile_quality(void)
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
                           vdog_recorder_idf_profile_for(320u, 240u,
                                                         &profile));
-    /* Provisioned quality flows through cam_init (42, not default). */
+    /* Provisioned quality flows through cam_init (42, not default).
+     * Start first: cam_init now takes the capture mutex (B3). */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     {
         vdog_sup_hooks_t hooks;
         memset(&ctx()->view, 0, sizeof(ctx()->view));
@@ -320,11 +325,13 @@ void test_rec_idf_r2_producer_saturation(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     ctx()->sup.state = SUP_RECORDING;
     ctx()->recording = 1u;
+    ctx()->recording_allowed = 1u;
+    ctx()->camera_started = 1u;
     ctx()->cam.cap.queue_len = 1u;
     ctx()->cam.cap.held_len = 1u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
     TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_step_calls);
-    TEST_ASSERT_EQUAL_UINT64(1u, ctx()->pool_waits);
+    TEST_ASSERT_EQUAL_UINT64(1u, ctx()->shared_pool_waits);
     idf_down();
 }
 
@@ -334,6 +341,8 @@ void test_rec_idf_r3_producer_step_ok(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     ctx()->sup.state = SUP_RECORDING;
     ctx()->recording = 1u;
+    ctx()->recording_allowed = 1u;
+    ctx()->camera_started = 1u;
     ctx()->cam.cap.queue_len = 0u;
     ctx()->cam.cap.held_len = 0u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
@@ -502,6 +511,95 @@ void test_rec_idf_q6_on_fault_pruner_no_evictable_only(void)
     TEST_ASSERT_NOT_EQUAL(SUP_RECORDING, ctx()->sup.state);
     idf_down();
 }
+/* Round 3 Z-family (adapter) */
+void test_rec_idf_z1_camera_recoverable_stop_restarts(void)
+{
+    vdog_sup_hooks_t hooks;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(ctx(), &hooks));
+    /* Need a view for cam_init: reuse M10's successful path shape. */
+    ctx()->have_view = 1u;
+    ctx()->view.profile.width = 640u;
+    ctx()->view.profile.height = 480u;
+    ctx()->view.profile.fps = 15u;
+    ctx()->view.profile.jpeg_quality = 42u;
+    ctx()->view.provisioned = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.cam_init(hooks.cam_ctx));
+    ctx()->camera_started = 1u;
+    FR_IDF.camera_state = 2; /* started */
+    ctx()->recording = 1u;
+    ctx()->sup.state = SUP_CAM_FAULT; /* recoverable stop */
+    ctx()->sup.mounted = 1u;
+    ctx()->sup.segment_ready = 1u;
+    ctx()->sup.writer_active = 1u;
+    ctx()->sup.next_step = 12u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->recording);
+    TEST_ASSERT_TRUE(FR_IDF.camera_shutdown_calls >= 1);
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->camera_started);
+    TEST_ASSERT_EQUAL_UINT8(0u, ctx()->camera_inited);
+    /* Full shutdown cleared ownership: re-init + re-start recover. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.cam_init(hooks.cam_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_camera_start(&ctx()->cam));
+    TEST_ASSERT_EQUAL_INT(2, FR_IDF.camera_state);
+    idf_down();
+}
+
+void test_rec_idf_z2_telemetry_fail_closed(void)
+{
+    vdog_rec_telemetry_t tel;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    /* Force telemetry mutex timeouts: snapshot must fail closed. */
+    fr_sem_fail_next(1);
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    /* Pool-wait accounting on timeout must not mutate shared state. */
+    ctx()->recording = 1u;
+    ctx()->recording_allowed = 1u;
+    ctx()->camera_started = 1u;
+    ctx()->cam.cap.queue_len = 1u;
+    ctx()->cam.cap.held_len = 1u;
+    fr_sem_fail_next(64);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_producer_step(ctx()));
+    TEST_ASSERT_EQUAL_UINT64(0u, ctx()->shared_pool_waits);
+    fr_sem_fail_next(0); /* restore: idf_down shutdown needs the pad lock */
+    idf_down();
+}
+
+void test_rec_idf_z3_startup_snapshot_boot_init_fields(void)
+{
+    vdog_rec_telemetry_t tel;
+    idf_up();
+    FR_IDF.nvs_init_rc = -1;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT8(SUP_FAULT, tel.sup_state);
+    TEST_ASSERT_EQUAL_UINT8(VDOG_SUP_FAULT_BOOT_INIT, tel.sup_fault);
+    TEST_ASSERT_EQUAL_INT32(VDOG_ERR_SETTINGS_BACKEND, tel.last_boot_err);
+    TEST_ASSERT_TRUE(tel.fault_latches >= 1u);
+    idf_down();
+}
+
+void test_rec_idf_z4_writer_publishes_sup_state(void)
+{
+    vdog_rec_telemetry_t tel;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_FAULT;
+    ctx()->sup.fault_code = VDOG_SUP_FAULT_BOOT_INIT;
+    ctx()->sup.metrics.faults_latched = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT8(SUP_FAULT, tel.sup_state);
+    TEST_ASSERT_EQUAL_UINT8(VDOG_SUP_FAULT_BOOT_INIT, tel.sup_fault);
+    TEST_ASSERT_TRUE(tel.fault_latches >= 1u);
+    idf_down();
+}
+
 #else
 void test_rec_idf_m1_hook_binding(void) {}
 void test_rec_idf_m2_pinned_priorities(void) {}
@@ -528,4 +626,8 @@ void test_rec_idf_q3_producer_blocks_on_notify(void) {}
 void test_rec_idf_q4_start_producer_failure_rolls_back(void) {}
 void test_rec_idf_q5_on_fault_no_card_sequence(void) {}
 void test_rec_idf_q6_on_fault_pruner_no_evictable_only(void) {}
+void test_rec_idf_z1_camera_recoverable_stop_restarts(void) {}
+void test_rec_idf_z2_telemetry_fail_closed(void) {}
+void test_rec_idf_z3_startup_snapshot_boot_init_fields(void) {}
+void test_rec_idf_z4_writer_publishes_sup_state(void) {}
 #endif

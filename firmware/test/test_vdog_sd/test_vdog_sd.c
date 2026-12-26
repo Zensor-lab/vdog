@@ -155,6 +155,10 @@ extern void test_rec_idf_q3_producer_blocks_on_notify(void);
 extern void test_rec_idf_q4_start_producer_failure_rolls_back(void);
 extern void test_rec_idf_q5_on_fault_no_card_sequence(void);
 extern void test_rec_idf_q6_on_fault_pruner_no_evictable_only(void);
+extern void test_rec_idf_z1_camera_recoverable_stop_restarts(void);
+extern void test_rec_idf_z2_telemetry_fail_closed(void);
+extern void test_rec_idf_z3_startup_snapshot_boot_init_fields(void);
+extern void test_rec_idf_z4_writer_publishes_sup_state(void);
 extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
@@ -2679,6 +2683,10 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_q4_start_producer_failure_rolls_back); \
     RUN_TEST(test_rec_idf_q5_on_fault_no_card_sequence); \
     RUN_TEST(test_rec_idf_q6_on_fault_pruner_no_evictable_only); \
+    RUN_TEST(test_rec_idf_z1_camera_recoverable_stop_restarts); \
+    RUN_TEST(test_rec_idf_z2_telemetry_fail_closed); \
+    RUN_TEST(test_rec_idf_z3_startup_snapshot_boot_init_fields); \
+    RUN_TEST(test_rec_idf_z4_writer_publishes_sup_state); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

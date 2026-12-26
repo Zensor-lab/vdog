@@ -101,6 +101,16 @@ typedef struct vdog_recorder_idf_ctx {
     void *telemetry_mutex;
     void *notify;
     vdog_rec_telemetry_t tel_shadow;
+    /* Round 3 shared eligibility / published telemetry (Writer-only
+     * publication under telemetry_mutex; Producer reads only
+     * recording_allowed under the same lock). */
+    uint8_t recording_allowed;
+    uint8_t camera_started;
+    uint8_t camera_inited;
+    vdog_rec_telemetry_t published_telemetry;
+    uint8_t published_valid;
+    uint64_t shared_pool_waits;
+    uint64_t last_sup_fault_latches;
 } vdog_recorder_idf_ctx_t;
 
 /* Single entry from main.c. Performs the only nvs_flash_init()

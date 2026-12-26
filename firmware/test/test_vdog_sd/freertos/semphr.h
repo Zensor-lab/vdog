@@ -44,12 +44,21 @@ static inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void)
     return (stub_semaphore_t *)s ? (SemaphoreHandle_t)s : NULL;
 }
 
+/* Injectable deterministic timeouts (Round 3 H8): defined in
+ * fake_recorder_idf.c; fr_sem_fail_next(n) makes the next n takes
+ * return pdFALSE without touching held depth. */
+extern int fr_sem_fail_next_count;
+
 static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
                                                  unsigned t)
 {
     stub_semaphore_t *s = (stub_semaphore_t *)h;
     (void)t;
     if (s == NULL) {
+        return pdFALSE;
+    }
+    if (fr_sem_fail_next_count > 0) {
+        fr_sem_fail_next_count--;
         return pdFALSE;
     }
     s->held++;

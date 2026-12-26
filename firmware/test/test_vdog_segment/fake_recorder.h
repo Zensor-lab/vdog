@@ -73,6 +73,7 @@ typedef struct {
     int pruner_rc;
     int lock_takes;
     int lock_gives;
+    int lock_fail_on; /* absolute 1-based take index to fail once; 0=never */
     int card_removed_calls;
     int card_inserted_calls;
     int shutdown_calls;

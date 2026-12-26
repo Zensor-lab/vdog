@@ -186,6 +186,12 @@ typedef struct {
     uint8_t has_mem_sample;
     uint64_t start_stop_cycles, fault_latches, recovery_attempts;
     uint64_t pump_iterations, pump_drain_calls;
+    /* Adapter-published supervisor identification (Round 3 M10/M11).
+     * sup_state/sup_fault mirror vdog_sup_snapshot; last_boot_err is
+     * the exact negative startup error when boot init failed. */
+    uint8_t sup_state;
+    uint8_t sup_fault;
+    int32_t last_boot_err;
 } vdog_rec_telemetry_t;
 
 /* One frozen per-clip drain entry (ring depth = final-q depth).
@@ -195,6 +201,10 @@ typedef struct {
     char clip_id[VDOG_SEG_ID_CHARS + 1u];
     uint64_t drops;
     uint8_t valid;
+    /* 0 when the cutover metrics sample timed out: drops is
+     * unresolved until a later pump re-samples capture metrics
+     * successfully (Round 3 H6). */
+    uint8_t drop_delta_resolved;
 } vdog_rec_pending_t;
 
 typedef struct {
@@ -235,6 +245,10 @@ typedef struct {
     vdog_rec_pending_t pending[VDOG_SEG_FINAL_Q_DEPTH];
     uint8_t pending_head;
     uint8_t pending_len;
+    /* Frame popped but whose capture-lock release timed out
+     * (Round 3 B1): retained until a later pump releases it. */
+    uint8_t pending_release_valid;
+    vdog_capture_frame_t pending_release;
     uint8_t pruner_pending;
     uint64_t last_sync_us;
     uint8_t have_last_sync;

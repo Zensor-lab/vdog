@@ -248,7 +248,7 @@ static int fr_pruner_run(void *ctx)
     return s->pruner_rc;
 }
 
-static int fr_lock(void *ctx) { ((fr_state_t *)ctx)->lock_takes++; return 1; }
+static int fr_lock(void *ctx) { fr_state_t *s = (fr_state_t *)ctx; s->lock_takes++; if (s->lock_fail_on != 0 && s->lock_takes == s->lock_fail_on) { s->lock_fail_on = 0; return 0; } return 1; }
 static void fr_unlock(void *ctx) { ((fr_state_t *)ctx)->lock_gives++; }
 static int fr_card_removed(void *ctx) { ((fr_state_t *)ctx)->card_removed_calls++; return VDOG_OK; }
 static int fr_card_inserted(void *ctx) { ((fr_state_t *)ctx)->card_inserted_calls++; return VDOG_OK; }

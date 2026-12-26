@@ -1540,6 +1540,10 @@ void test_rec_q1_pending_deltas_frozen_at_cutover(void);
 void test_rec_q2_non_active_segment_does_not_pop(void);
 void test_rec_q3_rebegin_after_pruner_ok(void);
 void test_rec_q4_append_state_error_accounted(void);
+void test_rec_z1_pending_release_timeout_then_retry(void);
+void test_rec_z2_cut_metrics_timeout_unresolved_then_delta(void);
+void test_rec_z3_idle_sync_retryable_then_fault_closed(void);
+void test_rec_z4_pending_ring_two_cuts_distinct_budget(void);
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void);
 #define SEG_HOST_RECORDER_TEST_LIST(X) \
@@ -1596,6 +1600,10 @@ void test_rec_cpp_smoke(void);
     X(test_rec_q2_non_active_segment_does_not_pop) \
     X(test_rec_q3_rebegin_after_pruner_ok) \
     X(test_rec_q4_append_state_error_accounted) \
+    X(test_rec_z1_pending_release_timeout_then_retry) \
+    X(test_rec_z2_cut_metrics_timeout_unresolved_then_delta) \
+    X(test_rec_z3_idle_sync_retryable_then_fault_closed) \
+    X(test_rec_z4_pending_ring_two_cuts_distinct_budget) \
     X(test_rec_cpp_smoke) \
     SEG_HOST_RECORDER_TAIL(X)
 #define SEG_HOST_RECORDER_TAIL(X)
