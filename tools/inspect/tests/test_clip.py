@@ -1,6 +1,7 @@
 import json
 
 from fixtures import build_active_clip, build_clip, make_jpeg, write_compact
+from tools.inspect.cli import main
 from tools.inspect.clip import validate_clip
 
 
@@ -395,3 +396,42 @@ def test_clip_close_reason_wrong_type_active_fallback(tmp_path):
     (clip / "active.json").write_bytes((active_src / "active.json").read_bytes())
     result = validate_clip(clip, allow_active=True)
     assert result.state == "active"
+
+
+def _deeply_nested_document(raw: str) -> str:
+    """Insert a 4000-deep unknown-field value, still within 16 KiB."""
+    nested = "[" * 4000 + "]" * 4000
+    document = raw.replace('{"v":1', '{"v":1,"deep":' + nested, 1)
+    assert len(document.encode()) <= 16384
+    return document
+
+
+def _assert_clean_exit_1(capsys, tmp_path):
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["valid"] is False
+    assert report["counts"]["findings"] == len(report["findings"]) >= 1
+    assert "Traceback" not in captured.err
+    assert str(tmp_path) not in captured.out
+    assert str(tmp_path) not in captured.err
+    return report
+
+
+def test_clip_deeply_nested_manifest_json_exit_1(tmp_path, capsys):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    (clip / "manifest.json").write_text(
+        _deeply_nested_document((clip / "manifest.json").read_text()))
+    assert main(["validate", str(clip)]) == 1
+    report = _assert_clean_exit_1(capsys, tmp_path)
+    assert report["counts"]["frames"] >= 0
+
+
+def test_clip_deeply_nested_active_json_exit_1(tmp_path, capsys):
+    clip = tmp_path / "clip"
+    build_active_clip(clip)
+    (clip / "active.json").write_text(
+        _deeply_nested_document((clip / "active.json").read_text()))
+    assert main(["validate", str(clip), "--allow-active"]) == 1
+    report = _assert_clean_exit_1(capsys, tmp_path)
+    assert report["state"] == "active"

@@ -66,7 +66,11 @@ def validate_catalog(path: Path) -> dict:
     order_owner: dict[int, str] = {}     # capture_order -> clip_id
     try:
         handle = open(path, "rb")
-    except OSError:
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError):
+            # Genuine I/O error: propagate so the CLI exits 2 with a
+            # sanitized message instead of a SIZE finding (exit 1).
+            raise
         return {"tool": "vdog-inspect", "version": "1.11.0", "valid": False,
                 "findings": [finding("SIZE", "catalog.jsonl", "catalog file is unreadable")],
                 "counts": {"entries": 0, "findings": 1}, "entries": []}
@@ -101,8 +105,12 @@ def validate_catalog(path: Path) -> dict:
             if "\r" in text:
                 findings.append(finding("SCHEMA", loc, "catalog line contains CR"))
                 continue
-            _parse_line(text, loc, line_no, findings, entries,
-                        reserve_orders, seen_clip_ids, order_owner)
+            try:
+                _parse_line(text, loc, line_no, findings, entries,
+                            reserve_orders, seen_clip_ids, order_owner)
+            except RecursionError:
+                findings.append(finding("JSON", loc, "JSON nesting is too deep"))
+                continue
     return {"tool": "vdog-inspect", "version": "1.11.0", "valid": not findings,
             "findings": findings,
             "counts": {"entries": len(entries), "findings": len(findings)},

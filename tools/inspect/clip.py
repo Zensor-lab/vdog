@@ -47,10 +47,40 @@ _KNOWN_INT_KEYS = frozenset({"v", "seq", "offset", "size", "t_us", "capture_orde
     "start_boot_us", "duration_us", "frame_count", "dropped_frames", "width",
     "height", "nominal_fps", "jpeg_quality", "uncertainty_ms", "bytes"})
 
-def _normalize(obj, *, key=None):
+class _NestingTooDeep(ValueError):
+    """Raised when JSON nesting exceeds the media-v1 depth bound."""
+
+
+# Media-v1 records nest at most three container levels deep
+# (record -> profile/clock/files -> file entry). Scalars under a
+# file entry sit at depth 3, so depth 4 is already too deep.
+MAX_JSON_DEPTH = 3
+
+
+def _child_allowed(key, parent_allowed):
+    """Allowed keys for the container stored under `key`, if known."""
+    if key == "profile":
+        return media.PROFILE_KEYS
+    if key == "clock":
+        return media.CLOCK_KEYS
+    if key == "files":
+        return ["video.mjpg", "frames.jsonl"]
+    if parent_allowed in (["video.mjpg", "frames.jsonl"],
+                          ("video.mjpg", "frames.jsonl")):
+        return ["bytes", "sha256"]
+    return None
+
+
+def _normalize(obj, *, key=None, depth=0, allowed=None):
     """Convert Decimals to int only for known schema integer fields.
 
-    Unknown-field values are never materialized to int."""
+    Unknown-field values are never materialized to int and are
+    never recursed into: dict keys are checked against `allowed`
+    first, and unknown subtrees are kept verbatim. Known
+    subtrees are recursed with an explicit depth bound so deeply
+    nested input fails cleanly instead of recursing unboundedly."""
+    if depth > MAX_JSON_DEPTH:
+        raise _NestingTooDeep("JSON nesting is too deep")
     if isinstance(obj, decimal.Decimal):
         if key in _KNOWN_INT_KEYS:
             converted = media.json_int(obj)
@@ -58,10 +88,25 @@ def _normalize(obj, *, key=None):
                 return converted
         return obj
     if isinstance(obj, dict):
-        return {k: _normalize(v, key=k) for k, v in obj.items()}
+        normalized = {}
+        for k, v in obj.items():
+            if allowed is not None and k not in allowed:
+                normalized[k] = v
+                continue
+            normalized[k] = _normalize(
+                v, key=k, depth=depth + 1, allowed=_child_allowed(k, allowed))
+        return normalized
     if isinstance(obj, list):
-        return [_normalize(v) for v in obj]
+        return [_normalize(v, depth=depth + 1) for v in obj]
     return obj
+
+
+def _normalize_record(record, keys, location):
+    """Normalize a parsed manifest/active record, or return a finding."""
+    try:
+        return _normalize(record, allowed=keys), []
+    except (_NestingTooDeep, RecursionError):
+        return None, [finding("JSON", location, "JSON nesting is too deep")]
 
 def _valid_clip_id(record):
     clip_id = record.get("clip_id") if isinstance(record, dict) else None
@@ -76,17 +121,32 @@ _FILE_BOUNDS = {"video.mjpg": MAX_PAYLOAD, "video.mjpg.part": MAX_PAYLOAD,
     "frames.jsonl": MAX_INDEX, "frames.jsonl.part": MAX_INDEX,
     "manifest.json": MAX_RECORD, "active.json": MAX_RECORD}
 
+def _is_io_error(exc: BaseException) -> bool:
+    """True for genuine I/O errors (distinct from a missing file).
+
+    FileNotFoundError stays a validation finding; PermissionError
+    and other OSError subclasses propagate so the CLI exits 2."""
+    return isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)
+
+
 def _bounded_sha256(path, limit):
-    """Stream SHA-256 on the open handle; stop and return None over limit."""
+    """Stream SHA-256 on the open handle; stop and return None over limit.
+
+    Genuine I/O errors (not FileNotFoundError) propagate to the
+    CLI exit-2 handler; a missing file returns None."""
     try:
         handle = open(path, "rb")
-    except OSError:
+    except OSError as exc:
+        if _is_io_error(exc):
+            raise
         return None
     with handle:
         try:
             if os.fstat(handle.fileno()).st_size > limit:
                 return None
-        except OSError:
+        except OSError as exc:
+            if _is_io_error(exc):
+                raise
             return None
         digest, total = hashlib.sha256(), 0
         while True:
@@ -101,13 +161,17 @@ def _bounded_sha256(path, limit):
 def _read_bounded(path: Path, limit: int, location: str):
     try:
         handle = open(path, "rb")
-    except OSError:
+    except OSError as exc:
+        if _is_io_error(exc):
+            raise
         return None, [finding("SIZE", location, "file is unreadable")]
     with handle:
         try:
             if os.fstat(handle.fileno()).st_size > limit:
                 return None, [finding("SIZE", location, "file exceeds its size bound")]
-        except OSError:
+        except OSError as exc:
+            if _is_io_error(exc):
+                raise
             return None, [finding("SIZE", location, "file is unreadable")]
         data = handle.read(limit + 1)
     if len(data) > limit:
@@ -126,7 +190,9 @@ def _check_frame(payload_path: Path, record: dict, location: str, dims):
     crc, total = 0, 0
     try:
         handle = open(payload_path, "rb")
-    except OSError:
+    except OSError as exc:
+        if _is_io_error(exc):
+            raise
         return [finding("SIZE", location, "payload is unreadable")]
     with handle:
         try:
@@ -139,7 +205,9 @@ def _check_frame(payload_path: Path, record: dict, location: str, dims):
                 if not block: break
                 crc = zlib.crc32(block, crc); validator.feed(block)
                 total += len(block); remaining -= len(block)
-        except OSError:
+        except OSError as exc:
+            if _is_io_error(exc):
+                raise
             return [finding("SIZE", location, "payload is unreadable")]
     if total != size:
         return [finding("OFFSET", location, "payload slice is truncated")]
@@ -206,13 +274,17 @@ def _walk_index(index_path: Path, payload_path: Path, *, dims):
     findings, records = [], []
     try:
         payload_size = payload_path.stat().st_size
-    except OSError:
+    except OSError as exc:
+        if _is_io_error(exc):
+            raise
         return [finding("SIZE", payload_path.name, "payload is unreadable")], records, True
     if payload_size > MAX_PAYLOAD:
         return [finding("SIZE", payload_path.name, "payload exceeds its size bound")], records, True
     try:
         index_size = index_path.stat().st_size
-    except OSError:
+    except OSError as exc:
+        if _is_io_error(exc):
+            raise
         return [finding("SIZE", index_path.name, "index is unreadable")], records, True
     if index_size > MAX_INDEX:
         return [finding("SIZE", index_path.name, "index exceeds its size bound")], records, True
@@ -220,13 +292,17 @@ def _walk_index(index_path: Path, payload_path: Path, *, dims):
     line_no, total, stopped = 0, 0, False
     try:
         handle = open(index_path, "rb")
-    except OSError:
+    except OSError as exc:
+        if _is_io_error(exc):
+            raise
         return [finding("SIZE", index_path.name, "index is unreadable")], records, True
     with handle:
         try:
             if os.fstat(handle.fileno()).st_size > MAX_INDEX:
                 return [finding("SIZE", index_path.name, "index exceeds its size bound")], records, True
-        except OSError:
+        except OSError as exc:
+            if _is_io_error(exc):
+                raise
             return [finding("SIZE", index_path.name, "index is unreadable")], records, True
         while True:
             raw = handle.readline(513)
@@ -255,7 +331,12 @@ def _walk_index(index_path: Path, payload_path: Path, *, dims):
                 findings.append(finding("INDEX_LINE", loc, "blank index line"))
                 stopped = True
                 break
-            rec, parse_findings = media.parse_strict(raw, loc)
+            try:
+                rec, parse_findings = media.parse_strict(raw, loc)
+            except RecursionError:
+                findings.append(finding("JSON", loc, "JSON nesting is too deep"))
+                stopped = True
+                break
             if parse_findings:
                 findings.extend(parse_findings)
                 stopped = True
@@ -362,7 +443,14 @@ def _collect_files(directory: Path, *, skip_stale_parts: bool = False) -> list:
             continue
         path = directory / name
         if path.is_file():
-            bounded = _bounded_sha256(path, _FILE_BOUNDS[name])
+            try:
+                bounded = _bounded_sha256(path, _FILE_BOUNDS[name])
+            except OSError:
+                # Best-effort inventory only: an unreadable stale
+                # active.json/.part file must not break a valid
+                # finalized clip (Sec. 6 precedence). Required-input
+                # I/O errors already raised during validation.
+                bounded = None
             if bounded is not None:
                 entries.append({"file": name, "bytes": bounded[0], "sha256": bounded[1]})
             elif name == "active.json":
@@ -383,11 +471,19 @@ def _validate_manifest(directory: Path) -> ClipResult:
     if read_findings:
         result.findings = read_findings
         return result
-    record, parse_findings = media.parse_strict(data, "manifest.json")
+    try:
+        record, parse_findings = media.parse_strict(data, "manifest.json")
+    except RecursionError:
+        result.findings = [finding("JSON", "manifest.json", "JSON nesting is too deep")]
+        return result
     if parse_findings or not isinstance(record, dict):
         result.findings = parse_findings or [finding("SCHEMA", "manifest.json", "manifest is not an object")]
         return result
-    result.record = _normalize(record); result.clip_id = _valid_clip_id(record)
+    normalized, normalize_findings = _normalize_record(record, media.MANIFEST_KEYS, "manifest.json")
+    if normalize_findings:
+        result.findings = normalize_findings
+        return result
+    result.record = normalized; result.clip_id = _valid_clip_id(record)
     findings = media.check_common(result.record, media.MANIFEST_KEYS, "manifest.json")
     record = result.record
     findings.extend(media.check_manifest_extra(record, "manifest.json"))
@@ -421,11 +517,19 @@ def _validate_active(directory: Path, *, allow_active: bool) -> ClipResult:
     if read_findings:
         result.findings = read_findings
         return result
-    record, parse_findings = media.parse_strict(data, "active.json")
+    try:
+        record, parse_findings = media.parse_strict(data, "active.json")
+    except RecursionError:
+        result.findings = [finding("JSON", "active.json", "JSON nesting is too deep")]
+        return result
     if parse_findings or not isinstance(record, dict):
         result.findings = parse_findings or [finding("SCHEMA", "active.json", "active record is not an object")]
         return result
-    result.record = _normalize(record)
+    normalized, normalize_findings = _normalize_record(record, media.ACTIVE_KEYS, "active.json")
+    if normalize_findings:
+        result.findings = normalize_findings
+        return result
+    result.record = normalized
     result.clip_id = _valid_clip_id(record)
     result.payload_name, result.index_name = resolved["video.mjpg"].name, resolved["frames.jsonl"].name
     record = result.record

@@ -71,6 +71,90 @@ def test_cli_counts_findings_matches_findings(tmp_path, monkeypatch, capsys):
     assert report["counts"]["findings"] == len(report["findings"]) > 0
 
 
+def _deny_open(monkeypatch, suffix, *, exc_type=PermissionError):
+    real_open = open
+
+    def fake_open(file, *args, **kwargs):
+        if str(file).endswith(suffix):
+            raise exc_type("SECRET-MOCK-DENIED " + str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+
+
+def _assert_sanitized_exit_2(capsys, tmp_path):
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert "SECRET-MOCK-DENIED" not in captured.err
+    assert str(tmp_path) not in captured.out + captured.err
+    assert "PermissionError" not in captured.err
+    assert "OSError" not in captured.err
+
+
+def test_cli_unreadable_manifest_exits_2(tmp_path, monkeypatch, capsys):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    _deny_open(monkeypatch, "manifest.json")
+    assert main(["validate", str(clip)]) == 2
+    _assert_sanitized_exit_2(capsys, tmp_path)
+
+
+def test_cli_unreadable_video_exits_2(tmp_path, monkeypatch, capsys):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    _deny_open(monkeypatch, "video.mjpg")
+    assert main(["validate", str(clip)]) == 2
+    _assert_sanitized_exit_2(capsys, tmp_path)
+
+
+def test_cli_unreadable_frames_exits_2(tmp_path, monkeypatch, capsys):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    _deny_open(monkeypatch, "frames.jsonl")
+    assert main(["validate", str(clip)]) == 2
+    _assert_sanitized_exit_2(capsys, tmp_path)
+
+
+def test_cli_unreadable_active_exits_2(tmp_path, monkeypatch, capsys):
+    clip = tmp_path / "clip"
+    build_active_clip(clip)
+    _deny_open(monkeypatch, "active.json")
+    assert main(["validate", str(clip), "--allow-active"]) == 2
+    _assert_sanitized_exit_2(capsys, tmp_path)
+
+
+def test_cli_unreadable_catalog_exits_2(tmp_path, monkeypatch, capsys):
+    catalog = tmp_path / "catalog.jsonl"
+    catalog.write_text(reserve_line(1) + clip_line(1))
+    _deny_open(monkeypatch, "catalog.jsonl", exc_type=OSError)
+    assert main(["catalog", str(catalog)]) == 2
+    _assert_sanitized_exit_2(capsys, tmp_path)
+
+
+def test_cli_finalized_manifest_ignores_unreadable_stale_part(tmp_path, monkeypatch, capsys):
+    clip = tmp_path / "clip"
+    build_clip(clip, 2)
+    source = tmp_path / "active-source"
+    build_active_clip(source)
+    (clip / "active.json").write_bytes(b"x" * 17000)  # oversized stale active
+    (clip / "video.mjpg.part").write_bytes((clip / "video.mjpg").read_bytes())
+    (clip / "frames.jsonl.part").write_bytes((clip / "frames.jsonl").read_bytes())
+    real_open = open
+
+    def fake_open(file, *args, **kwargs):
+        if str(file).endswith((".part", "active.json")):
+            raise PermissionError("SECRET-MOCK-DENIED " + str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert main(["validate", str(clip)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["valid"] and report["state"] == "complete"
+    assert report["stale_active"] is True
+    assert not any(entry["file"].endswith(".part") for entry in report["files"])
+
+
 def _check_read_only(tmp_path, invoke):
     clip = tmp_path / "clip"
     build_clip(clip, 2)

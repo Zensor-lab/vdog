@@ -67,6 +67,8 @@ def parse_strict(data: bytes, location: str):
         )
     except _DuplicateKey:
         return None, [finding("JSON", location, "JSON document contains a duplicate key")]
+    except RecursionError:
+        return None, [finding("JSON", location, "JSON nesting is too deep")]
     except Exception:
         return None, [finding("JSON", location, "JSON document is not parseable")]
     return value, []
