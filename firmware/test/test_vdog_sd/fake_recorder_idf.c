@@ -14,8 +14,10 @@ fr_idf_state_t FR_IDF;
 int fr_sem_fail_next_count;
 void fr_sem_fail_next(int n) { fr_sem_fail_next_count = n; }
 int fr_cap_fail_next_count;
+int fr_cap_fail_delay_count;
 void *fr_cap_mutex_handle;
 void fr_cap_fail_next(int n) { fr_cap_fail_next_count = n; }
+void fr_cap_fail_delay(int n) { fr_cap_fail_delay_count = n; }
 void fr_cap_mutex_set(void *h) { fr_cap_mutex_handle = h; }
 
 void fr_idf_reset(void)
@@ -30,6 +32,7 @@ void fr_idf_reset(void)
     FR_IDF.queue_send_rc = 1;
     fr_sem_fail_next_count = 0;
     fr_cap_fail_next_count = 0;
+    fr_cap_fail_delay_count = 0;
     fr_cap_mutex_handle = NULL;
 }
 

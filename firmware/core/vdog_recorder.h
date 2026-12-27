@@ -330,6 +330,15 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                   vdog_segment_t *w, uint64_t now_us, uint8_t *did_work);
 int vdog_rec_snapshot(const vdog_recorder_t *r, vdog_rec_telemetry_t *out);
 int vdog_rec_note_shutdown(vdog_recorder_t *r, const vdog_capture_t *cap);
+/* Fold one capture-metrics sample into the published capture
+ * counters (enqueued, drop breakdown, alloc_failed, frames_invalid,
+ * produced) exactly as refresh_telemetry() does: absolute
+ * assignment from cum_* folds plus the current epoch delta, never
+ * +=, so repeat folds and a later refresh cannot double-count and
+ * cap_base_* are left untouched (rebase stays the only folder).
+ * Caller holds the capture lock; queue/in_flight are not touched. */
+int vdog_rec_fold_capture_metrics(vdog_recorder_t *r,
+                                  const vdog_capture_metrics_t *cm);
 /* Release a stranded pending_release and commit its deferred append
  * outcome exactly once (Round 5). Caller holds the capture lock;
  * used by the top-of-pump retry and by the adapter stop door. */

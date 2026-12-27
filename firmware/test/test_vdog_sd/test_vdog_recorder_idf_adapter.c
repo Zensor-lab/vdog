@@ -1320,23 +1320,33 @@ void test_rec_idf_x1_stop_folds_retained_pending_release(void)
     idf_down();
 }
 
-/* Round 9 BLOCKER (adapter): a writer-side drop stranded with
- * WRITER_DROP. The pump release retry times out on the capture
- * mutex; the post-pump recoverable stop commits through
- * vdog_rec_commit_pending_release(), folding drop_on_flush so
- * the FIRST post-stop published snapshot already reads
- * enqueued==1, written==0, drop_on_flush==1, in_flight==0, and
- * a subsequent Writer-step refresh keeps exactly that. */
-static void r9_idf_check(vdog_recorder_idf_ctx_t *c)
+/* Round 9/10 BLOCKER (adapter, T-R-R94): a REAL initialized
+ * segment rejects a timestamp-tie frame through the production
+ * pump, stranding WRITER_DROP. Both the initial release take and
+ * the end-of-pump capture-metrics refresh time out, so the
+ * published enqueued stays stale; the pump-retry release and its
+ * metrics refresh time out again; only then does the recoverable
+ * stop door commit (folding drop_on_flush) and fold the final
+ * capture metrics under the held capture_mutex, so the FIRST
+ * post-stop published snapshot already reads enqueued==2,
+ * written==1, drop_on_flush==1, in_flight==0, held==0 with the
+ * production invariant checker at 0, and a subsequent Writer-step
+ * refresh recomputes the same absolute segment metrics with no
+ * double-count. */
+static void r94_idf_check(vdog_recorder_idf_ctx_t *c)
 {
     vdog_rec_telemetry_t tel;
     vdog_capture_metrics_t cm;
     vdog_segment_metrics_t sm;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
-    TEST_ASSERT_EQUAL_UINT64(1u, tel.enqueued);
-    TEST_ASSERT_EQUAL_UINT64(0u, tel.written);
+    TEST_ASSERT_EQUAL_UINT64(2u, tel.enqueued);
+    TEST_ASSERT_EQUAL_UINT64(2u, tel.produced);
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.written);
     TEST_ASSERT_EQUAL_UINT64(1u, tel.drop_on_flush);
     TEST_ASSERT_EQUAL_UINT64(0u, tel.in_flight);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.drop_on_enqueue);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.alloc_failed);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.frames_invalid);
     TEST_ASSERT_EQUAL_UINT64(0u, tel.sync_durability_errors);
     TEST_ASSERT_EQUAL_UINT64(0u, tel.write_failed);
     TEST_ASSERT_EQUAL_UINT64(0u, tel.dropped_no_headroom);
@@ -1346,55 +1356,118 @@ static void r9_idf_check(vdog_recorder_idf_ctx_t *c)
             tel.dropped_no_headroom + tel.dropped_on_shutdown +
             tel.in_flight);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&c->cam.cap, &cm));
-    memset(&sm, 0, sizeof(sm));
+    TEST_ASSERT_EQUAL_UINT64(2u, cm.frames_accepted);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&c->seg, &sm));
+    TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_retained);
+    TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_dropped_ts);
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_rec_check_invariants(&cm, &sm, &tel));
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.queue_len);
 }
 
 void test_rec_idf_r9_writer_drop_stop_folds(void)
 {
+    vdog_sup_hooks_t hooks;
     vdog_recorder_idf_ctx_t *c = ctx();
-    vdog_capture_frame_t frame;
     idf_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
-    v_init_capture(c);
-    /* Epoch baseline before the frame: as in production boot, so
-     * a later refresh recomputes enqueued==1, not 0. */
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                          vdog_rec_epoch_reset(&c->rec, &c->cam.cap,
-                                               &c->seg));
-    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
-                          vdog_capture_step(&c->cam.cap));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&c->cam.cap, &frame));
-    TEST_ASSERT_EQUAL_UINT8(1u, c->cam.cap.held_len);
-    c->rec.pending_release = frame;
-    c->rec.pending_release_valid = 1u;
-    c->rec.pending_release_outcome = VDOG_REC_OUTCOME_WRITER_DROP;
-    c->rec.tel.enqueued = 1u;
-    c->rec.tel.written = 0u;
-    c->rec.tel.drop_on_flush = 0u;
-    c->rec.tel.in_flight = 1u;
-    c->rec.tel.sync_durability_errors = 0u;
-    c->rec.tel.write_failed = 0u;
-    c->rec.tel.dropped_no_headroom = 0u;
-    c->rec.tel.dropped_on_shutdown = 0u;
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    c->sup.state = SUP_RECORDING;
+    c->sup.mounted = 1u;
+    c->sup.segment_ready = 1u;
+    c->sup.writer_active = 1u;
+    c->sup.next_step = 12u;
+    c->sup.recording = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.clock_init(hooks.clock_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.catalog_init(hooks.catalog_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.pruner_init(hooks.pruner_ctx));
+    c->have_view = 1u;
+    memset(&c->view, 0, sizeof(c->view));
+    c->view.profile.width = 640u;
+    c->view.profile.height = 480u;
+    c->view.profile.fps = 15u;
+    c->view.profile.jpeg_quality = 42u;
+    c->view.provisioned = 1u;
+    v_init_capture(c);
+    /* Real segment init (epoch_reset inside) + begin. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_init(hooks.segment_ctx,
+                        "0123456789abcdef0123456789abcdef"));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_begin(hooks.begin_ctx));
     c->recording = 1u;
     c->camera_started = 1u;
-    c->sup.state = SUP_CAM_FAULT; /* post-pump recoverable stop */
+    /* Frame 1 (t_us=1000): retained through the pump, anchoring
+     * the segment timestamp. */
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&c->cam.cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    {
+        vdog_rec_telemetry_t tel;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_recorder_idf_snapshot(&tel));
+        TEST_ASSERT_EQUAL_UINT64(1u, tel.enqueued);
+        TEST_ASSERT_EQUAL_UINT64(1u, tel.written);
+        TEST_ASSERT_EQUAL_UINT64(0u, tel.in_flight);
+    }
+    /* Frame 2 (t_us=2000): prime the capture queue white-box,
+     * bypassing capture's own tie gate (as the core R91 fixture
+     * primes its segment anchor), and advance the real segment's
+     * anchor to 2000 so the production pump's append is rejected
+     * by the segment as a timestamp tie. Let the pop take
+     * succeed, then fail the release take AND the end-of-pump
+     * metrics refresh take (3 attempts each). The drop is
+     * stranded; enqueued stays stale at 1 because no metrics
+     * read landed. */
+    c->cam.cap.slots[0].data = v_jpeg;
+    c->cam.cap.slots[0].len = sizeof(v_jpeg);
+    c->cam.cap.slots[0].t_us = 2000u;
+    c->cam.cap.slots[0].token = (void *)(uintptr_t)0x51u;
+    c->cam.cap.slots[0].serial = 0u;
+    c->cam.cap.queue_len = 1u;
+    c->cam.cap.m.frames_accepted = 2u;
+    c->cam.cap.m.retained_frames = 2u;
+    c->cam.cap.m.last_retained_t_us = 2000u;
+    c->seg.last_abs_t_us = 2000u;
+    c->seg.have_ts = 1u;
     fr_cap_mutex_set(c->capture_mutex);
-    fr_cap_fail_next(3); /* one pump release-retry take times out */
+    fr_cap_fail_delay(1);
+    fr_cap_fail_next(6);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_release_valid);
+    TEST_ASSERT_EQUAL_UINT8(VDOG_REC_OUTCOME_WRITER_DROP,
+                            c->rec.pending_release_outcome);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->cam.cap.held_len);
+    {
+        vdog_rec_telemetry_t tel;
+        vdog_segment_metrics_t sm;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_recorder_idf_snapshot(&tel));
+        TEST_ASSERT_EQUAL_UINT64(1u, tel.enqueued); /* stale, pre-fold */
+        TEST_ASSERT_EQUAL_UINT64(1u, tel.written);
+        TEST_ASSERT_EQUAL_UINT64(0u, tel.drop_on_flush);
+        TEST_ASSERT_EQUAL_UINT64(1u, tel.in_flight);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_metrics(&c->seg, &sm));
+        TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_dropped_ts);
+    }
+    /* Recoverable stop: the pump-retry release take and its
+     * metrics refresh time out again (3+3), then the stop door
+     * takes the mutex, commits, and folds final capture metrics
+     * before publishing. */
+    c->sup.state = SUP_CAM_FAULT;
+    c->sup.mounted = 0u; /* no camera-recovery hook during the stop */
+    fr_cap_fail_next(6);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
     TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_release_valid);
     TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_release_outcome);
-    TEST_ASSERT_EQUAL_UINT32(1u, v_release_calls);
-    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
-    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.queue_len);
-    r9_idf_check(c); /* first post-stop publication */
-    /* Subsequent telemetry refresh: no double-count, no loss. */
+    TEST_ASSERT_EQUAL_UINT8(0u, c->recording);
+    r94_idf_check(c); /* first post-stop publication */
+    /* Subsequent Writer-step refresh: the real absolute
+     * segment-metrics recompute keeps drop_on_flush at 1. */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
-    TEST_ASSERT_EQUAL_UINT32(1u, v_release_calls);
-    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
-    r9_idf_check(c);
+    r94_idf_check(c);
     idf_down();
 }
 

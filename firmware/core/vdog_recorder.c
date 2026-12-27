@@ -195,6 +195,33 @@ static void snapshot_baselines(vdog_recorder_t *r, const vdog_capture_t *cap,
     r->has_baseline = 1u;
 }
 
+int vdog_rec_fold_capture_metrics(vdog_recorder_t *r,
+                                  const vdog_capture_metrics_t *cm)
+{
+    if (r == NULL || !r->inited || cm == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    r->tel.enqueued = r->cum_enqueued +
+        sub_sat(cm->frames_accepted, r->cap_base_enqueued);
+    r->tel.dropped_queue_full = r->cum_dropped_queue_full +
+        sub_sat(cm->dropped_queue_full, r->cap_base_dropped_queue_full);
+    r->tel.dropped_oversize = r->cum_dropped_oversize +
+        sub_sat(cm->dropped_oversize, r->cap_base_dropped_oversize);
+    r->tel.dropped_timestamp_tie = r->cum_dropped_timestamp_tie +
+        sub_sat(cm->dropped_timestamp_tie,
+                r->cap_base_dropped_timestamp_tie);
+    r->tel.drop_on_enqueue = r->tel.dropped_queue_full +
+                             r->tel.dropped_oversize +
+                             r->tel.dropped_timestamp_tie;
+    r->tel.alloc_failed = r->cum_alloc_failed +
+        sub_sat(cm->acquire_failures, r->cap_base_alloc_failed);
+    r->tel.frames_invalid = r->cum_frames_invalid +
+        sub_sat(cm->frames_invalid, r->cap_base_frames_invalid);
+    r->tel.produced = r->tel.enqueued + r->tel.drop_on_enqueue +
+                      r->tel.frames_invalid;
+    return VDOG_OK;
+}
+
 static void refresh_telemetry(vdog_recorder_t *r, const vdog_capture_t *cap,
                               const vdog_segment_t *w)
 {
@@ -202,26 +229,7 @@ static void refresh_telemetry(vdog_recorder_t *r, const vdog_capture_t *cap,
         vdog_capture_metrics_t m;
         if (cap_lock(r)) {
         if (vdog_capture_metrics(cap, &m) == VDOG_OK) {
-            r->tel.enqueued = r->cum_enqueued +
-                sub_sat(m.frames_accepted, r->cap_base_enqueued);
-            r->tel.dropped_queue_full = r->cum_dropped_queue_full +
-                sub_sat(m.dropped_queue_full,
-                        r->cap_base_dropped_queue_full);
-            r->tel.dropped_oversize = r->cum_dropped_oversize +
-                sub_sat(m.dropped_oversize,
-                        r->cap_base_dropped_oversize);
-            r->tel.dropped_timestamp_tie = r->cum_dropped_timestamp_tie +
-                sub_sat(m.dropped_timestamp_tie,
-                        r->cap_base_dropped_timestamp_tie);
-            r->tel.drop_on_enqueue = r->tel.dropped_queue_full +
-                                     r->tel.dropped_oversize +
-                                     r->tel.dropped_timestamp_tie;
-            r->tel.alloc_failed = r->cum_alloc_failed +
-                sub_sat(m.acquire_failures, r->cap_base_alloc_failed);
-            r->tel.frames_invalid = r->cum_frames_invalid +
-                sub_sat(m.frames_invalid, r->cap_base_frames_invalid);
-            r->tel.produced = r->tel.enqueued + r->tel.drop_on_enqueue +
-                              r->tel.frames_invalid;
+            (void)vdog_rec_fold_capture_metrics(r, &m);
             r->tel.queue_depth = cap->queue_len;
             if ((uint32_t)cap->queue_len > r->tel.queue_high_water) {
                 r->tel.queue_high_water = cap->queue_len;

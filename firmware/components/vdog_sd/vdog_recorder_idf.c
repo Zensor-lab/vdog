@@ -1042,6 +1042,18 @@ static int rec_shutdown_capture(vdog_recorder_idf_ctx_t *c)
     if (c->rec.pending_release_valid) {
         (void)vdog_rec_commit_pending_release(&c->rec, &c->cam.cap);
     }
+    /* Round 10: fold the final capture counters under the held
+     * capture_mutex, before capture/camera teardown and before the
+     * first post-stop publication. A pump whose release retry and
+     * capture-metrics refresh both timed out left tel.enqueued
+     * stale, so publishing the just-committed drop_on_flush would
+     * break the writer invariant (enqueued < drop_on_flush). */
+    {
+        vdog_capture_metrics_t m;
+        if (vdog_capture_metrics(&c->cam.cap, &m) == VDOG_OK) {
+            (void)vdog_rec_fold_capture_metrics(&c->rec, &m);
+        }
+    }
     (void)vdog_rec_note_shutdown(&c->rec, &c->cam.cap);
     (void)vdog_capture_shutdown(&c->cam.cap);
     (void)vdog_camera_shutdown(&c->cam);

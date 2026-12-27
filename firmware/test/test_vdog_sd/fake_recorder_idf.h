@@ -48,6 +48,9 @@ void fr_idf_reset(void);
 void fr_sem_fail_next(int n);
 /* Make the next n takes of only the capture mutex fail. */
 void fr_cap_fail_next(int n);
+/* Let the next n successful capture-mutex takes pass, then fail
+ * the following fr_cap_fail_next() takes. */
+void fr_cap_fail_delay(int n);
 void fr_cap_mutex_set(void *h);
 #endif
 #endif

@@ -53,6 +53,7 @@ extern int fr_sem_fail_next_count;
  * capture mutex; the next fr_cap_fail_next_count takes of ONLY that
  * handle fail, leaving the telemetry mutex unaffected. */
 extern int fr_cap_fail_next_count;
+extern int fr_cap_fail_delay_count;
 extern void *fr_cap_mutex_handle;
 
 static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
@@ -63,8 +64,11 @@ static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
     if (s == NULL) {
         return pdFALSE;
     }
-    if (fr_cap_fail_next_count > 0 && fr_cap_mutex_handle != NULL &&
-        (void *)h == fr_cap_mutex_handle) {
+    if (fr_cap_mutex_handle != NULL && (void *)h == fr_cap_mutex_handle &&
+        fr_cap_fail_delay_count > 0) {
+        fr_cap_fail_delay_count--;
+    } else if (fr_cap_fail_next_count > 0 && fr_cap_mutex_handle != NULL &&
+               (void *)h == fr_cap_mutex_handle) {
         fr_cap_fail_next_count--;
         return pdFALSE;
     }
