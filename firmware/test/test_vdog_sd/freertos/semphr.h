@@ -48,6 +48,12 @@ static inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void)
  * fake_recorder_idf.c; fr_sem_fail_next(n) makes the next n takes
  * return pdFALSE without touching held depth. */
 extern int fr_sem_fail_next_count;
+/* Capture-mutex-only failures (Round 4 B2): defined in
+ * fake_recorder_idf.c. fr_cap_mutex_handle identifies the adapter's
+ * capture mutex; the next fr_cap_fail_next_count takes of ONLY that
+ * handle fail, leaving the telemetry mutex unaffected. */
+extern int fr_cap_fail_next_count;
+extern void *fr_cap_mutex_handle;
 
 static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
                                                  unsigned t)
@@ -55,6 +61,11 @@ static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
     stub_semaphore_t *s = (stub_semaphore_t *)h;
     (void)t;
     if (s == NULL) {
+        return pdFALSE;
+    }
+    if (fr_cap_fail_next_count > 0 && fr_cap_mutex_handle != NULL &&
+        (void *)h == fr_cap_mutex_handle) {
+        fr_cap_fail_next_count--;
         return pdFALSE;
     }
     if (fr_sem_fail_next_count > 0) {

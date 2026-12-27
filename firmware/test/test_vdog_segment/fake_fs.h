@@ -356,3 +356,4 @@ int ffs_promote_big(const char *path);
 void ffs_rebase_scripts(void);
 
 #endif /* FAKE_FS_H */
+void ffs_scenario_corrupt(uint32_t total_sectors);

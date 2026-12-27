@@ -111,6 +111,20 @@ typedef struct vdog_recorder_idf_ctx {
     uint8_t published_valid;
     uint64_t shared_pool_waits;
     uint64_t last_sup_fault_latches;
+    /* Sticky camera-stop: set when a capture stop attempt fails to
+     * acquire capture_mutex; cleared only by a successful
+     * rec_shutdown_capture() (Round 4 B2). */
+    uint8_t camera_stop_pending;
+    /* Retained supervisor boot error (Round 4 M10): never clobbered
+     * with 0 once a non-zero BOOT_INIT error has been seen. */
+    int boot_err;
+    /* Monotonic cumulative supervisor fault count (Round 4 M11):
+     * only ever increases; folded into every publication even when
+     * a telemetry publish is skipped on mutex timeout. */
+    uint64_t sup_fault_cumulative;
+    /* Host-only: task entry points stop after one iteration when
+     * set (never set on target). */
+    uint8_t host_task_stop_after_one;
 } vdog_recorder_idf_ctx_t;
 
 /* Single entry from main.c. Performs the only nvs_flash_init()

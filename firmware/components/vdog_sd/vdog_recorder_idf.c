@@ -505,12 +505,97 @@ static int hk_segment_begin(void *ctx)
     return rc;
 }
 
+/* Push one entry into the common recorder pending-drain ring
+ * (Round 4 H5): the same ring/last_cut_capture_drops baseline the
+ * pump uses at cutover, never a separate shutdown baseline. */
+static void rec_pending_push_resolved(vdog_recorder_idf_ctx_t *c,
+                                      uint64_t drops, const char *clip_id,
+                                      uint8_t resolved)
+{
+    vdog_recorder_t *r = &c->rec;
+    uint8_t idx;
+    size_t i;
+    if (r->pending_len < VDOG_SEG_FINAL_Q_DEPTH) {
+        idx = (uint8_t)((r->pending_head + r->pending_len) % VDOG_SEG_FINAL_Q_DEPTH);
+    } else {
+        idx = r->pending_head;
+    }
+    memset(r->pending[idx].clip_id, 0, sizeof(r->pending[idx].clip_id));
+    if (clip_id != NULL) {
+        for (i = 0u; i < sizeof(r->pending[idx].clip_id) - 1u &&
+                    clip_id[i] != '\0'; ++i) {
+            r->pending[idx].clip_id[i] = clip_id[i];
+        }
+    }
+    r->pending[idx].drops = drops;
+    r->pending[idx].valid = 1u;
+    r->pending[idx].drop_delta_resolved = resolved;
+    if (r->pending_len < VDOG_SEG_FINAL_Q_DEPTH) {
+        r->pending_len++;
+    } else {
+        r->pending_head = (uint8_t)((r->pending_head + 1u) % VDOG_SEG_FINAL_Q_DEPTH);
+    }
+}
+
+/* Freeze a drop delta against the single last_cut_capture_drops
+ * baseline under capture_mutex. Returns 1 when resolved. */
+static int rec_cut_delta(vdog_recorder_idf_ctx_t *c, uint64_t *out_drops)
+{
+    vdog_capture_metrics_t m;
+    if (!rec_cap_take(c)) {
+        return 0;
+    }
+    if (vdog_camera_metrics(&c->cam, &m) != VDOG_OK) {
+        rec_cap_give(c);
+        return 0;
+    }
+    if (m.frames_dropped < c->rec.last_cut_capture_drops) {
+        c->rec.last_cut_capture_drops = m.frames_dropped;
+        *out_drops = 0u;
+    } else {
+        *out_drops = m.frames_dropped - c->rec.last_cut_capture_drops;
+        c->rec.last_cut_capture_drops = m.frames_dropped;
+    }
+    rec_cap_give(c);
+    return 1;
+}
+
 static int hk_segment_close(void *ctx, vdog_seg_close_reason_t reason)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    uint8_t fq_before = c->seg.final_q_len;
+    uint64_t pub_before = c->seg.segments_published;
+    char pre_close_clip_id[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    int rc;
+    uint64_t published;
+    uint64_t i;
+    pre_close_clip_id[0] = '\0';
+    if (vdog_segment_current_id(&c->seg, pre_close_clip_id, dir) != VDOG_OK) {
+        pre_close_clip_id[0] = '\0';
+    }
     c->pruner_generation += 1u;
     (void)vdog_pruner_set_active(&c->pruner, NULL, c->pruner_generation);
-    return vdog_segment_close(&c->seg, reason);
+    rc = vdog_segment_close(&c->seg, reason);
+    published = (c->seg.segments_published > pub_before)
+                    ? (c->seg.segments_published - pub_before)
+                    : ((c->seg.final_q_len > fq_before) ? 1u : 0u);
+    if (published > 0u && c->rec.inited) {
+        uint64_t first_drops = 0u;
+        uint8_t resolved = (uint8_t)rec_cut_delta(c, &first_drops);
+        for (i = 0u; i < published && i < (uint64_t)VDOG_SEG_FINAL_Q_DEPTH; ++i) {
+            const char *clip_id = pre_close_clip_id;
+            if (i > 0u && c->seg.final_q_len > 0u) {
+                uint8_t tail = (uint8_t)((c->seg.final_q_head +
+                                          (c->seg.final_q_len - 1u)) %
+                                         VDOG_SEG_FINAL_Q_DEPTH);
+                clip_id = c->seg.final_q[tail].clip_id;
+            }
+            rec_pending_push_resolved(c, (i == 0u) ? first_drops : 0u,
+                                      clip_id, (i == 0u) ? resolved : 1u);
+        }
+    }
+    return rc;
 }
 
 static int hk_segment_abort(void *ctx)
@@ -542,11 +627,27 @@ static int hk_publish_drain(void *ctx)
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
     int rc;
     uint8_t fq_before = c->seg.final_q_len;
-    /* H5: shutdown close routes through the SAME core pending-drain
-     * ring and last_cut_capture_drops baseline as cutover. No
-     * separate shutdown baseline (clip_drop_base is no longer used). */
-    if (c->seg.final_q_len == 0u || c->rec.pending_len == 0u) {
+    /* Round 4 H5: shutdown close enqueues into the SAME common
+     * pending-drain ring the pump uses, with the single
+     * last_cut_capture_drops baseline. -84 only when BOTH the ring
+     * and final_q are empty. */
+    if (c->seg.final_q_len == 0u && c->rec.pending_len == 0u) {
         return VDOG_ERR_SEG_STATE;
+    }
+    if (c->rec.pending_len == 0u && c->seg.final_q_len > 0u) {
+        /* A final record reached final_q without a ring entry
+         * (e.g. a durability fault-close): synthesize the entry
+         * from the final_q head so it is drained, not stranded. */
+        char head_clip[VDOG_SEG_ID_CHARS + 1u];
+        uint64_t drops = 0u;
+        uint8_t resolved;
+        memcpy(head_clip, c->seg.final_q[c->seg.final_q_head].clip_id,
+               sizeof(head_clip));
+        resolved = (uint8_t)rec_cut_delta(c, &drops);
+        rec_pending_push_resolved(c, drops, head_clip, resolved);
+        if (!resolved) {
+            return VDOG_ERR_CAPTURE_STATE;
+        }
     }
     if (!c->rec.pending[c->rec.pending_head].drop_delta_resolved) {
         /* Resolve via the single baseline, under capture_mutex. */
@@ -873,6 +974,8 @@ static int rec_on_append_outcome(void *ctx, int rc, uint8_t cut)
     return VDOG_OK;
 }
 
+static int rec_shutdown_capture(vdog_recorder_idf_ctx_t *c);
+
 static int rec_on_fault(void *ctx, int rc)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
@@ -889,24 +992,10 @@ static int rec_on_fault(void *ctx, int rc)
         /* NO_CARD check first, before any SD_IO mapping. */
         if (vdog_sd_state(&c->sd_idf.core) == VDOG_SD_NO_CARD ||
             rc == VDOG_ERR_SD_NO_CARD) {
-            /* Exact ordered card-removal sequence: stop Producer /
-             * drain capture queue, supervisor, then SD notify.
-             * Full camera shutdown (B2) so re-init/re-start recover. */
-            c->recording = 0u;
-            rec_set_allowed(c, 0u);
-            if (rec_cap_take(c)) {
-                if (c->rec.pending_release_valid) {
-                    (void)vdog_capture_release(&c->cam.cap,
-                                               &c->rec.pending_release);
-                    c->rec.pending_release_valid = 0u;
-                }
-                (void)vdog_rec_note_shutdown(&c->rec, &c->cam.cap);
-                (void)vdog_capture_shutdown(&c->cam.cap);
-                (void)vdog_camera_shutdown(&c->cam);
-                c->camera_started = 0u;
-                c->camera_inited = 0u;
-                rec_cap_give(c);
-            }
+            /* Exact ordered card-removal sequence: capture stop
+             * (sticky on capture-mutex timeout, Round 4 B2),
+             * supervisor, then SD notify. */
+            (void)rec_shutdown_capture(c);
             (void)vdog_sup_on_card_removed(&c->sup);
             (void)vdog_sd_idf_notify_card_removed(&c->sd_idf);
         } else if (rc == VDOG_ERR_PRUNER_NO_EVICTABLE) {
@@ -943,8 +1032,13 @@ static void rec_cap_unlock(void *ctx)
 static int rec_shutdown_capture(vdog_recorder_idf_ctx_t *c)
 {
     (void)esp_task_wdt_reset();
+    /* Round 4 B2: clear eligibility immediately under telem_mutex,
+     * before any capture-mutex attempt. */
     rec_set_allowed(c, 0u);
     if (!rec_cap_take(c)) {
+        /* Sticky: recording stays set and teardown is retried at the
+         * top of subsequent Writer steps until the shutdown lands. */
+        c->camera_stop_pending = 1u;
         (void)esp_task_wdt_reset();
         return 0;
     }
@@ -954,12 +1048,15 @@ static int rec_shutdown_capture(vdog_recorder_idf_ctx_t *c)
     if (c->rec.pending_release_valid) {
         (void)vdog_capture_release(&c->cam.cap, &c->rec.pending_release);
         c->rec.pending_release_valid = 0u;
+        c->rec.pending_release_outcome = 0u;
     }
     (void)vdog_rec_note_shutdown(&c->rec, &c->cam.cap);
     (void)vdog_capture_shutdown(&c->cam.cap);
     (void)vdog_camera_shutdown(&c->cam);
     c->camera_started = 0u;
     c->camera_inited = 0u;
+    c->recording = 0u;
+    c->camera_stop_pending = 0u;
     rec_cap_give(c);
     rec_notify_task(c->producer_task);
     (void)esp_task_wdt_reset();
@@ -983,8 +1080,8 @@ static int rec_segment_begin(void *ctx)
 static int rec_card_removed(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
-    c->recording = 0u;
-    rec_shutdown_capture(c);
+    /* recording clears only when the capture stop succeeds. */
+    (void)rec_shutdown_capture(c);
     /* Supervisor FIRST (abort/drain/pruner notify), then SD notify. */
     if (c->sup.magic == VDOG_SUP_MAGIC) {
         (void)vdog_sup_on_card_removed(&c->sup);
@@ -1005,8 +1102,7 @@ static int rec_card_inserted(void *ctx)
 static int rec_shutdown_request(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
-    c->recording = 0u;
-    rec_shutdown_capture(c);
+    (void)rec_shutdown_capture(c);
     if (c->sup.magic == VDOG_SUP_MAGIC) {
         (void)vdog_sup_request_shutdown(&c->sup, 0);
     }
@@ -1089,7 +1185,10 @@ int vdog_recorder_idf_producer_step(vdog_recorder_idf_ctx_t *c)
     if (c == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
-    if (!c->tasks_ready || !c->recording || !rec_allowed_read(c)) {
+    /* Round 4 B3: eligibility comes ONLY from the Writer-published
+     * recording_allowed flag under telemetry_mutex; the plain
+     * Writer-owned recording byte is never read here. */
+    if (!c->tasks_ready || !rec_allowed_read(c)) {
         rec_wait_notify(c->producer_task);
         (void)esp_task_wdt_reset();
         return VDOG_OK;
@@ -1113,7 +1212,7 @@ int vdog_recorder_idf_producer_step(vdog_recorder_idf_ctx_t *c)
         return VDOG_OK;
     }
     /* Recheck eligibility (Writer-published flag only). */
-    if (!c->recording || !rec_allowed_read(c)) {
+    if (!rec_allowed_read(c)) {
         rec_cap_give(c);
         rec_wait_notify(c->producer_task);
         (void)esp_task_wdt_reset();
@@ -1122,10 +1221,9 @@ int vdog_recorder_idf_producer_step(vdog_recorder_idf_ctx_t *c)
     step_rc = vdog_camera_step(&c->cam);
     rec_cap_give(c);
     (void)esp_task_wdt_reset();
-    if (step_rc == (int)VDOG_CAPTURE_ENQUEUED && rec_allowed_read(c) &&
-        c->recording) {
+    if (step_rc == (int)VDOG_CAPTURE_ENQUEUED && rec_allowed_read(c)) {
         rec_notify_task(c->writer_task);
-    } else if (c->recording && !rec_allowed_read(c)) {
+    } else if (!rec_allowed_read(c)) {
         rec_notify_task(c->writer_task);
     }
     vTaskDelay(1u);
@@ -1145,21 +1243,48 @@ static void rec_publish_telemetry(vdog_recorder_idf_ctx_t *c)
     if (vdog_rec_snapshot(&c->rec, &local_snap) != VDOG_OK) {
         return;
     }
-    local_snap.pool_waits = c->shared_pool_waits;
+    /* Writer-owned supervisor fold first: the monotonic fault
+     * cumulative and retained boot error are recorded even when
+     * this publication is then skipped on a telemetry timeout
+     * (Round 4 M11), so the next successful publish cannot lose
+     * them. */
     if (c->sup.magic == VDOG_SUP_MAGIC &&
         vdog_sup_snapshot(&c->sup, &snap) == VDOG_OK) {
+        int err = 0;
         local_snap.sup_state = (uint8_t)snap.state;
         local_snap.sup_fault = (uint8_t)snap.fault_code;
-        if (vdog_sup_metrics(&c->sup, &sm) == VDOG_OK &&
-            sm.faults_latched > c->last_sup_fault_latches) {
-            if (sm.faults_latched > local_snap.fault_latches) {
-                local_snap.fault_latches = sm.faults_latched;
+        if (vdog_sup_metrics(&c->sup, &sm) == VDOG_OK) {
+            if (sm.faults_latched > c->sup_fault_cumulative) {
+                c->sup_fault_cumulative = sm.faults_latched;
             }
-            c->last_sup_fault_latches = sm.faults_latched;
+            if (sm.faults_latched > c->last_sup_fault_latches) {
+                c->last_sup_fault_latches = sm.faults_latched;
+            }
+        }
+        if (vdog_sup_error(&c->sup, &err) == VDOG_OK && err != 0 &&
+            snap.state == SUP_FAULT &&
+            snap.fault_code == (uint8_t)VDOG_SUP_FAULT_BOOT_INIT) {
+            c->boot_err = err;
         }
     }
+    if (c->sup_fault_cumulative > local_snap.fault_latches) {
+        local_snap.fault_latches = c->sup_fault_cumulative;
+    }
+    if (c->boot_err != 0) {
+        local_snap.last_boot_err = c->boot_err;
+    }
+    /* Round 4 H4: take telem_mutex FIRST for the shared 64-bit
+     * counter, read shared_pool_waits inside the critical section,
+     * fold it into local_snap, publish, then release. */
     if (!rec_telem_take(c)) {
-        return; /* fail closed: never publish unlocked */
+        return; /* fail closed: never read or publish unlocked */
+    }
+    local_snap.pool_waits = c->shared_pool_waits;
+    if (c->sup_fault_cumulative > local_snap.fault_latches) {
+        local_snap.fault_latches = c->sup_fault_cumulative;
+    }
+    if (c->boot_err != 0) {
+        local_snap.last_boot_err = c->boot_err;
     }
     c->published_telemetry = local_snap;
     c->published_valid = 1u;
@@ -1180,6 +1305,11 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
         (void)esp_task_wdt_reset();
         return VDOG_OK;
     }
+    /* Round 4 B2: retry a sticky camera stop at the top of every
+     * Writer step, before boot/pump work. */
+    if (c->camera_stop_pending) {
+        (void)rec_shutdown_capture(c);
+    }
     if (!c->recording && rec_sup_state(c) == SUP_BOOTING) {
         (void)vdog_sup_boot(&c->sup);
     }
@@ -1189,6 +1319,26 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
     state = rec_sup_state(c);
     if (state == SUP_RECORDING && !c->recording) {
         int start_rc;
+        /* Round 4 B2: a recovery that skipped camera re-init (e.g.
+         * SUP_STORAGE_FULL -> SUP_RECORDING via segment_begin after
+         * a full shutdown) must init FIRST, then start. hk_cam_init
+         * takes capture_mutex internally, so it runs unlocked here. */
+        if (c->camera_started == 0u && c->camera_inited == 0u) {
+            int init_rc = hk_cam_init(c);
+            if (init_rc != VDOG_OK) {
+                c->camera_started = 0u;
+                c->recording = 0u;
+                if (c->sup.magic == VDOG_SUP_MAGIC) {
+                    (void)vdog_sup_request_fault(&c->sup,
+                                                 VDOG_SUP_FAULT_CAM_INIT);
+                }
+                rec_publish_allowed(c);
+                rec_publish_telemetry(c);
+                (void)rec_indicate(c);
+                (void)esp_task_wdt_reset();
+                return VDOG_OK;
+            }
+        }
         if (!rec_cap_take(c)) {
             rec_publish_allowed(c);
             rec_publish_telemetry(c);
@@ -1219,8 +1369,8 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
         }
     } else if (c->recording && state != SUP_RECORDING) {
         /* Recoverable stop: full camera shutdown via
-         * rec_shutdown_capture (B2), not a terminal shutdown. */
-        c->recording = 0u;
+         * rec_shutdown_capture (B2), not a terminal shutdown.
+         * recording clears only on shutdown success. */
         (void)rec_shutdown_capture(c);
         rec_notify_task(c->producer_task);
     }
@@ -1241,6 +1391,11 @@ static void writer_task(void *arg)
     (void)esp_task_wdt_add(NULL);
     for (;;) {
         (void)vdog_recorder_idf_writer_step(c);
+#ifndef ESP_PLATFORM
+        if (c->host_task_stop_after_one) {
+            break;
+        }
+#endif
     }
 }
 
@@ -1250,6 +1405,11 @@ static void producer_task(void *arg)
     (void)esp_task_wdt_add(NULL);
     for (;;) {
         (void)vdog_recorder_idf_producer_step(c);
+#ifndef ESP_PLATFORM
+        if (c->host_task_stop_after_one) {
+            break;
+        }
+#endif
     }
 }
 
@@ -1429,6 +1589,10 @@ int vdog_recorder_idf_start(void)
         rec_startup_fail(VDOG_ERR_INVALID_ARG);
         return VDOG_ERR_INVALID_ARG;
     }
+    /* Round 4 H4: publish an initial coherent snapshot under
+     * telemetry_mutex BEFORE releasing the task startup barrier,
+     * so snapshot() never falls back to live recorder state. */
+    rec_publish_telemetry(&s_ctx);
     s_ctx.tasks_ready = 1u;
     s_ctx.started = 1u;
     return VDOG_OK;
@@ -1469,15 +1633,18 @@ int vdog_recorder_idf_snapshot(vdog_rec_telemetry_t *out)
         }
     }
     {
-        int rc = VDOG_OK;
-        if (s_ctx.published_valid) {
-            *out = s_ctx.published_telemetry;
-        } else {
-            rc = vdog_rec_snapshot(&s_ctx.rec, out);
+        /* Round 4 H4: only the published snapshot, under
+         * telemetry_mutex. No unlocked live-recorder fallback. */
+        if (!s_ctx.published_valid) {
+            if (s_ctx.telemetry_mutex != NULL) {
+                (void)xSemaphoreGive((SemaphoreHandle_t)s_ctx.telemetry_mutex);
+            }
+            return VDOG_ERR_INVALID_ARG;
         }
+        *out = s_ctx.published_telemetry;
         if (s_ctx.telemetry_mutex != NULL) {
             (void)xSemaphoreGive((SemaphoreHandle_t)s_ctx.telemetry_mutex);
         }
-        return rc;
+        return VDOG_OK;
     }
 }

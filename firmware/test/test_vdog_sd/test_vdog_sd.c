@@ -159,6 +159,15 @@ extern void test_rec_idf_z1_camera_recoverable_stop_restarts(void);
 extern void test_rec_idf_z2_telemetry_fail_closed(void);
 extern void test_rec_idf_z3_startup_snapshot_boot_init_fields(void);
 extern void test_rec_idf_z4_writer_publishes_sup_state(void);
+extern void test_rec_idf_w1_shutdown_close_enqueues_pending(void);
+extern void test_rec_idf_w2_storage_full_recovery_reinits_camera(void);
+extern void test_rec_idf_w3_capture_stop_pending_retry(void);
+extern void test_rec_idf_w4_producer_only_allowed_flag(void);
+extern void test_rec_idf_w5_snapshot_published_only(void);
+extern void test_rec_idf_w6_boot_err_retained(void);
+extern void test_rec_idf_w7_fault_cumulative_monotonic(void);
+extern void test_rec_idf_w8_task_entry_points_wdt(void);
+extern void test_rec_idf_w9_shutdown_via_command_queue(void);
 extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
@@ -2687,6 +2696,15 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_z2_telemetry_fail_closed); \
     RUN_TEST(test_rec_idf_z3_startup_snapshot_boot_init_fields); \
     RUN_TEST(test_rec_idf_z4_writer_publishes_sup_state); \
+    RUN_TEST(test_rec_idf_w1_shutdown_close_enqueues_pending); \
+    RUN_TEST(test_rec_idf_w2_storage_full_recovery_reinits_camera); \
+    RUN_TEST(test_rec_idf_w3_capture_stop_pending_retry); \
+    RUN_TEST(test_rec_idf_w4_producer_only_allowed_flag); \
+    RUN_TEST(test_rec_idf_w5_snapshot_published_only); \
+    RUN_TEST(test_rec_idf_w6_boot_err_retained); \
+    RUN_TEST(test_rec_idf_w7_fault_cumulative_monotonic); \
+    RUN_TEST(test_rec_idf_w8_task_entry_points_wdt); \
+    RUN_TEST(test_rec_idf_w9_shutdown_via_command_queue); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

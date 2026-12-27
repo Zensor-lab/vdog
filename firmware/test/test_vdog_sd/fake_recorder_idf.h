@@ -46,5 +46,8 @@ extern fr_idf_state_t FR_IDF;
 void fr_idf_reset(void);
 /* Make the next n semaphore takes (any mutex) fail deterministically. */
 void fr_sem_fail_next(int n);
+/* Make the next n takes of only the capture mutex fail. */
+void fr_cap_fail_next(int n);
+void fr_cap_mutex_set(void *h);
 #endif
 #endif
