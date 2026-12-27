@@ -353,6 +353,14 @@ int vdog_rec_commit_pending_release(vdog_recorder_t *r,
  * must re-initialise the capture before the next pump refresh. */
 int vdog_rec_rebase_capture_epoch(vdog_recorder_t *r,
                                   const vdog_capture_t *cap);
+/* Staged form of vdog_rec_rebase_capture_epoch(): fold a metrics
+ * sample taken BEFORE re-initialisation, but only once the caller
+ * has confirmed the capture epoch actually reset. A refused init
+ * (e.g. VDOG_ERR_CAMERA_OWNED) leaves the counters live, so the
+ * caller must not call this then: the old baselines must survive so
+ * the next fold still counts each frame exactly once. */
+int vdog_rec_rebase_capture_epoch_from_metrics(
+    vdog_recorder_t *r, const vdog_capture_metrics_t *m);
 int vdog_rec_check_invariants(const vdog_capture_metrics_t *cap,
                               const vdog_segment_metrics_t *seg,
                               const vdog_rec_telemetry_t *rec);

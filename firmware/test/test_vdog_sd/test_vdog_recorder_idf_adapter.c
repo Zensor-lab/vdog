@@ -1063,8 +1063,8 @@ void test_rec_idf_v2_rebase_preserves_pending(void)
     TEST_ASSERT_EQUAL_UINT64(2u, c->rec.pending[c->rec.pending_head].drops);
     TEST_ASSERT_EQUAL_UINT64(2u, c->rec.last_cut_capture_drops);
     /* Camera-only restart: writer_step pumps (SD unqualified, so
-     * the pending entry is retained), then hk_cam_init rebases
-     * before init_once. */
+     * the pending entry is retained), then hk_cam_init folds the
+     * pre-init snapshot after init_once succeeds. */
     c->sup.state = SUP_RECORDING;
     c->sup.mounted = 1u;
     c->sup.segment_ready = 1u;
@@ -1471,6 +1471,174 @@ void test_rec_idf_r9_writer_drop_stop_folds(void)
     idf_down();
 }
 
+/* Round 11 R111: pre-reset VDOG_ERR_CAMERA_OWNED refusal. */
+static void r11_owned_check(vdog_recorder_idf_ctx_t *c,
+                            uint64_t exp_enqueued, uint64_t exp_written,
+                            uint64_t exp_accepted)
+{
+    vdog_rec_telemetry_t tel;
+    vdog_capture_metrics_t cm;
+    vdog_segment_metrics_t sm;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT64(exp_enqueued, tel.enqueued);
+    TEST_ASSERT_EQUAL_UINT64(exp_enqueued, tel.produced);
+    TEST_ASSERT_EQUAL_UINT64(exp_written, tel.written);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.drop_on_flush);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.in_flight);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.drop_on_enqueue);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.alloc_failed);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.frames_invalid);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.write_failed);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.dropped_no_headroom);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.dropped_on_shutdown);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.queue_depth);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&c->cam.cap, &cm));
+    TEST_ASSERT_EQUAL_UINT64(exp_accepted, cm.frames_accepted);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&c->seg, &sm));
+    TEST_ASSERT_EQUAL_UINT64(exp_written, sm.frames_retained);
+    TEST_ASSERT_EQUAL_UINT64(0u, sm.frames_dropped_ts);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_check_invariants(&cm, &sm, &tel));
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.queue_len);
+}
+
+void test_rec_idf_r11_camera_owned_refusal_no_rebase(void)
+{
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    c->sup.state = SUP_RECORDING;
+    c->sup.mounted = 1u;
+    c->sup.segment_ready = 1u;
+    c->sup.writer_active = 1u;
+    c->sup.next_step = 12u;
+    c->sup.recording = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.clock_init(hooks.clock_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.catalog_init(hooks.catalog_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.pruner_init(hooks.pruner_ctx));
+    c->have_view = 1u;
+    memset(&c->view, 0, sizeof(c->view));
+    c->view.profile.width = 640u;
+    c->view.profile.height = 480u;
+    c->view.profile.fps = 15u;
+    c->view.profile.jpeg_quality = 42u;
+    c->view.provisioned = 1u;
+    v_init_capture(c);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_init(hooks.segment_ctx,
+                        "0123456789abcdef0123456789abcdef"));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_begin(hooks.begin_ctx));
+    c->recording = 0u;
+    c->camera_started = 0u;
+    c->camera_inited = 0u;
+    FR_IDF.camera_state = 2; /* started: init_once refuses OWNED */
+    /* One accepted frame in the live epoch, written by the pump
+     * in the same Writer step that then refuses the re-init. */
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&c->cam.cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.camera_init_once_calls);
+    TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_start_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->camera_inited);
+    TEST_ASSERT_EQUAL_UINT64(0u, c->rec.cum_enqueued);
+    TEST_ASSERT_EQUAL_UINT64(0u, c->rec.cap_base_enqueued);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.cap_rebased);
+    r11_owned_check(c, 1u, 1u, 1u); /* first post-refusal publication */
+    /* A further refresh must still count the surviving frame once:
+     * the old unconditional rebase gave enqueued==2 here. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    r11_owned_check(c, 1u, 1u, 1u);
+    /* Normal recovery: ownership released, init succeeds and the
+     * pre-init snapshot folds exactly once into cum_enqueued. */
+    c->sup.state = SUP_RECORDING;
+    c->sup.mounted = 1u;
+    c->sup.segment_ready = 1u;
+    c->sup.writer_active = 1u;
+    c->sup.next_step = 12u;
+    c->sup.recording = 1u;
+    c->recording = 0u;
+    c->camera_started = 0u;
+    c->camera_inited = 0u;
+    FR_IDF.camera_state = 0;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->recording);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->camera_inited);
+    TEST_ASSERT_EQUAL_UINT64(1u, c->rec.cum_enqueued);
+    TEST_ASSERT_EQUAL_UINT64(0u, c->rec.cap_base_enqueued);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.cap_rebased);
+    /* Simulate the real init_once capture restart (the fake does
+     * not reset c->cam.cap), then prime one new-epoch frame. */
+    {
+        vdog_sensor_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.profile = VDOG_SENSOR_PROFILE_VGA;
+        cfg.expected_kind = VDOG_SENSOR_KIND_OV5640;
+        cfg.nominal_fps = 15u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_init(&c->cam.cap,
+                                                         &v_driver, NULL,
+                                                         &cfg, 1u));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_start(&c->cam.cap));
+    }
+    c->cam.cap.slots[0].data = v_jpeg;
+    c->cam.cap.slots[0].len = sizeof(v_jpeg);
+    c->cam.cap.slots[0].t_us = 2000u;
+    c->cam.cap.slots[0].token = (void *)(uintptr_t)0x51u;
+    c->cam.cap.slots[0].serial = 0u;
+    c->cam.cap.queue_len = 1u;
+    c->cam.cap.m.frames_accepted = 1u;
+    c->cam.cap.m.retained_frames = 1u;
+    c->cam.cap.m.last_retained_t_us = 2000u;
+    /* The first clip may have finalized on an intermediate refresh;
+     * re-begin (production's re-begin door) if it is not ACTIVE. */
+    if (vdog_segment_state(&c->seg) != VDOG_SEGMENT_ACTIVE) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_begin(hooks.begin_ctx));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    r11_owned_check(c, 2u, 2u, 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    r11_owned_check(c, 2u, 2u, 1u);
+    idf_down();
+}
+
+void test_rec_idf_r11_duplicate_card_inserted_preserves_recording(void)
+{
+    int init_calls;
+    int start_calls;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    ctx()->sup.state = SUP_RECORDING;
+    ctx()->sup.mounted = 1u;
+    ctx()->sup.segment_ready = 1u;
+    ctx()->sup.writer_active = 1u;
+    ctx()->sup.next_step = 12u;
+    ctx()->sup.recording = 1u;
+    ctx()->recording = 1u;
+    ctx()->recording_allowed = 1u;
+    ctx()->camera_started = 1u;
+    ctx()->camera_inited = 1u;
+    ctx()->salvage_initialized = 1u;
+    FR_IDF.camera_state = 2; /* already running */
+    init_calls = FR_IDF.camera_init_once_calls;
+    start_calls = FR_IDF.camera_start_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_command(
+        VDOG_REC_IDF_CMD_CARD_INSERTED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    /* Supervisor refused (RECORDING, not STORAGE_FAULT/FULL):
+     * recording and salvage state survive, and the Writer never
+     * attempts to re-init or re-start the running camera. */
+    TEST_ASSERT_EQUAL_UINT8(1u, ctx()->recording);
+    TEST_ASSERT_EQUAL_UINT8(1u, ctx()->salvage_initialized);
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, ctx()->sup.state);
+    TEST_ASSERT_EQUAL_INT(init_calls, FR_IDF.camera_init_once_calls);
+    TEST_ASSERT_EQUAL_INT(start_calls, FR_IDF.camera_start_calls);
+    TEST_ASSERT_EQUAL_INT(0, FR_IDF.camera_shutdown_calls);
+    idf_down();
+}
+
 void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void)
 {
     vdog_sup_hooks_t hooks;
@@ -1800,4 +1968,6 @@ void test_rec_idf_y1_sd_last_us_from_core_class(void) {}
 void test_rec_idf_y2_seek_failing_write_stamps_class(void) {}
 void test_rec_idf_r8_mount_classification_stamps_mount(void) {}
 void test_rec_idf_r9_writer_drop_stop_folds(void) {}
+void test_rec_idf_r11_camera_owned_refusal_no_rebase(void) {}
+void test_rec_idf_r11_duplicate_card_inserted_preserves_recording(void) {}
 #endif

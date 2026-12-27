@@ -436,6 +436,54 @@ int vdog_rec_epoch_reset(vdog_recorder_t *r, const vdog_capture_t *cap,
     return VDOG_OK;
 }
 
+int vdog_rec_rebase_capture_epoch_from_metrics(
+    vdog_recorder_t *r, const vdog_capture_metrics_t *m)
+{
+    if (r == NULL || !r->inited || m == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (r->cap_rebased) {
+        return VDOG_OK;
+    }
+    /* Fold the dying epoch's final deltas into the cumulative
+     * totals. Caller must have sampled *m before the capture
+     * counters restart and must call this only once the capture
+     * epoch has actually been reset/re-initialised; folding a
+     * sample from counters that survive (e.g. a refused init)
+     * would double-count them on the next fold. */
+    r->cum_enqueued += sub_sat(m->frames_accepted, r->cap_base_enqueued);
+    r->cum_alloc_failed += sub_sat(m->acquire_failures,
+                                   r->cap_base_alloc_failed);
+    r->cum_frames_invalid += sub_sat(m->frames_invalid,
+                                     r->cap_base_frames_invalid);
+    r->cum_dropped_queue_full += sub_sat(m->dropped_queue_full,
+                                         r->cap_base_dropped_queue_full);
+    r->cum_dropped_oversize += sub_sat(m->dropped_oversize,
+                                       r->cap_base_dropped_oversize);
+    r->cum_dropped_timestamp_tie += sub_sat(
+        m->dropped_timestamp_tie, r->cap_base_dropped_timestamp_tie);
+    /* Preserve drops not yet attributed to a cut for the next
+     * epoch's first cut; pending records keep their frozen deltas.
+     * B2 (Round 6): accumulate, never overwrite — drops carried
+     * from an earlier rebase still belong to the next epoch's
+     * first cut exactly once. */
+    if (m->frames_dropped >= r->last_cut_capture_drops) {
+        r->carried_capture_drops +=
+            m->frames_dropped - r->last_cut_capture_drops;
+    }
+    r->cap_base_enqueued = 0u;
+    r->cap_base_alloc_failed = 0u;
+    r->cap_base_frames_invalid = 0u;
+    r->cap_base_dropped_queue_full = 0u;
+    r->cap_base_dropped_oversize = 0u;
+    r->cap_base_dropped_timestamp_tie = 0u;
+    r->last_cut_capture_drops = 0u;
+    r->last_sync_cap_drops = 0u;
+    r->has_baseline = 1u;
+    r->cap_rebased = 1u;
+    return VDOG_OK;
+}
+
 int vdog_rec_rebase_capture_epoch(vdog_recorder_t *r,
                                   const vdog_capture_t *cap)
 {
@@ -449,39 +497,7 @@ int vdog_rec_rebase_capture_epoch(vdog_recorder_t *r,
     if (vdog_capture_metrics(cap, &m) != VDOG_OK) {
         return VDOG_ERR_CAPTURE_STATE;
     }
-    /* Fold the dying epoch's final deltas into the cumulative
-     * totals before the capture counters restart at 0. */
-    r->cum_enqueued += sub_sat(m.frames_accepted, r->cap_base_enqueued);
-    r->cum_alloc_failed += sub_sat(m.acquire_failures,
-                                   r->cap_base_alloc_failed);
-    r->cum_frames_invalid += sub_sat(m.frames_invalid,
-                                     r->cap_base_frames_invalid);
-    r->cum_dropped_queue_full += sub_sat(m.dropped_queue_full,
-                                         r->cap_base_dropped_queue_full);
-    r->cum_dropped_oversize += sub_sat(m.dropped_oversize,
-                                       r->cap_base_dropped_oversize);
-    r->cum_dropped_timestamp_tie += sub_sat(
-        m.dropped_timestamp_tie, r->cap_base_dropped_timestamp_tie);
-    /* Preserve drops not yet attributed to a cut for the next
-     * epoch's first cut; pending records keep their frozen deltas.
-     * B2 (Round 6): accumulate, never overwrite — drops carried
-     * from an earlier rebase still belong to the next epoch's
-     * first cut exactly once. */
-    if (m.frames_dropped >= r->last_cut_capture_drops) {
-        r->carried_capture_drops +=
-            m.frames_dropped - r->last_cut_capture_drops;
-    }
-    r->cap_base_enqueued = 0u;
-    r->cap_base_alloc_failed = 0u;
-    r->cap_base_frames_invalid = 0u;
-    r->cap_base_dropped_queue_full = 0u;
-    r->cap_base_dropped_oversize = 0u;
-    r->cap_base_dropped_timestamp_tie = 0u;
-    r->last_cut_capture_drops = 0u;
-    r->last_sync_cap_drops = 0u;
-    r->has_baseline = 1u;
-    r->cap_rebased = 1u;
-    return VDOG_OK;
+    return vdog_rec_rebase_capture_epoch_from_metrics(r, &m);
 }
 
 int vdog_rec_note_shutdown(vdog_recorder_t *r, const vdog_capture_t *cap)

@@ -419,16 +419,52 @@ static int hk_cam_init(void *ctx)
         if (!rec_cap_take(c)) {
             return VDOG_ERR_CAPTURE_STATE;
         }
-        /* Fold the dying capture epoch before init_once restarts
-         * its counters (Round 5). Caller holds capture_mutex. */
-        (void)vdog_rec_rebase_capture_epoch(&c->rec, &c->cam.cap);
-        rc = vdog_camera_init_once(&c->cam, &sensor_cfg,
-                                   &vdog_capture_reviewed_map, 1u, q);
-        if (rc == VDOG_OK) {
-            c->rec.cap_rebased = 0u;
-            c->camera_inited = 1u;
-        } else {
-            c->camera_inited = 0u;
+        /* Round 11: snapshot the dying epoch before init, but fold
+         * it ONLY after init proves the capture epoch actually
+         * reset. A refusal such as VDOG_ERR_CAMERA_OWNED leaves
+         * the old counters live; folding then would reset the
+         * baselines to 0 while cum_* already holds the old
+         * deltas, so the next fold counts every frame twice.
+         * Caller holds capture_mutex. */
+        {
+            vdog_capture_metrics_t pre;
+            uint8_t have_pre = 0u;
+            if (vdog_capture_metrics(&c->cam.cap, &pre) == VDOG_OK) {
+                have_pre = 1u;
+            }
+            rc = vdog_camera_init_once(&c->cam, &sensor_cfg,
+                                       &vdog_capture_reviewed_map, 1u, q);
+            if (rc == VDOG_OK) {
+                if (have_pre) {
+                    (void)vdog_rec_rebase_capture_epoch_from_metrics(
+                        &c->rec, &pre);
+                }
+                c->rec.cap_rebased = 0u;
+                c->camera_inited = 1u;
+            } else {
+                c->camera_inited = 0u;
+                /* Non-OWNED failures after vdog_capture_init()
+                 * has already restarted the counters (all zero
+                 * post-init) may still fold the snapshot; any
+                 * refusal that left non-zero counters live must
+                 * not. */
+                if (have_pre && rc != VDOG_ERR_CAMERA_OWNED) {
+                    vdog_capture_metrics_t post;
+                    if (vdog_capture_metrics(&c->cam.cap, &post) ==
+                            VDOG_OK &&
+                        post.frames_accepted == 0u &&
+                        post.frames_dropped == 0u &&
+                        post.dropped_queue_full == 0u &&
+                        post.dropped_oversize == 0u &&
+                        post.dropped_timestamp_tie == 0u &&
+                        post.frames_invalid == 0u &&
+                        post.acquire_failures == 0u) {
+                        (void)vdog_rec_rebase_capture_epoch_from_metrics(
+                            &c->rec, &pre);
+                        c->rec.cap_rebased = 0u;
+                    }
+                }
+            }
         }
         rec_cap_give(c);
     }
@@ -1096,11 +1132,17 @@ static int rec_card_removed(void *ctx)
 static int rec_card_inserted(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    /* Round 11: a duplicate CARD_INSERTED while recording is
+     * refused by the supervisor (not STORAGE_FAULT/FULL). Do not
+     * clear recording/salvage state until the supervisor actually
+     * accepts the insertion; clearing first would make the Writer
+     * re-start the already-running camera and latch CAM_INIT. */
+    if (c->sup.magic == VDOG_SUP_MAGIC &&
+        vdog_sup_on_card_inserted(&c->sup) != VDOG_OK) {
+        return VDOG_OK;
+    }
     c->recording = 0u;
     c->salvage_initialized = 0u;
-    if (c->sup.magic == VDOG_SUP_MAGIC) {
-        (void)vdog_sup_on_card_inserted(&c->sup);
-    }
     return VDOG_OK;
 }
 static int rec_shutdown_request(void *ctx)
