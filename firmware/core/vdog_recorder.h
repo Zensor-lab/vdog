@@ -311,6 +311,13 @@ int vdog_recorder_init(vdog_recorder_t *r, const vdog_rec_cfg_t *cfg,
                        const vdog_rec_probes_t *probes);
 int vdog_rec_epoch_reset(vdog_recorder_t *r, const vdog_capture_t *cap,
                          const vdog_segment_t *w);
+/* THE one exactly-once carry-consuming drop-delta primitive: folds any
+ * carried_capture_drops into the delta and advances the single
+ * last_cut_capture_drops baseline to cur_drops. A regressed cur_drops
+ * still consumes the carry. Pump cuts and adapter drain paths all call
+ * this one function, never a duplicate. */
+uint64_t vdog_rec_consume_capture_drops(vdog_recorder_t *r,
+                                        uint64_t cur_drops);
 int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                   vdog_segment_t *w, uint64_t now_us, uint8_t *did_work);
 int vdog_rec_snapshot(const vdog_recorder_t *r, vdog_rec_telemetry_t *out);

@@ -174,6 +174,8 @@ extern void test_rec_idf_v3_shutdown_pending_drain_retry(void);
 extern void test_rec_idf_x1_stop_folds_retained_pending_release(void);
 extern void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void);
 extern void test_rec_idf_x4_pump_drains_two_within_single_charge(void);
+extern void test_rec_idf_y1_sd_last_us_from_core_class(void);
+extern void test_rec_idf_y2_seek_failing_write_stamps_class(void);
 extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
@@ -2717,6 +2719,8 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_x1_stop_folds_retained_pending_release); \
     RUN_TEST(test_rec_idf_x3_carry_consumed_on_close_and_unresolved); \
     RUN_TEST(test_rec_idf_x4_pump_drains_two_within_single_charge); \
+    RUN_TEST(test_rec_idf_y1_sd_last_us_from_core_class); \
+    RUN_TEST(test_rec_idf_y2_seek_failing_write_stamps_class); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

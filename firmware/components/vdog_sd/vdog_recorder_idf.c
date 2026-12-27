@@ -544,27 +544,8 @@ static void rec_pending_push_resolved(vdog_recorder_idf_ctx_t *c,
     }
 }
 
-/* THE one exactly-once carry-consuming drop-delta helper
- * (Round 6 B2): every adapter drop-delta computation (explicit
- * close and unresolved-drain resolution) routes through here.
- * Caller must hold capture_mutex. Consumes any
- * carried_capture_drops exactly once and advances the single
- * last_cut_capture_drops baseline to cur, mirroring the core's
- * cut_delta_from_cur(): a regressed cur still consumes the
- * carry, and the new-epoch delta is never charged twice. */
-static uint64_t rec_consume_capture_drops(vdog_recorder_idf_ctx_t *c,
-                                         uint64_t cur)
-{
-    uint64_t d = c->rec.carried_capture_drops;
-    c->rec.carried_capture_drops = 0u;
-    if (cur < c->rec.last_cut_capture_drops) {
-        c->rec.last_cut_capture_drops = cur;
-        return d;
-    }
-    d += cur - c->rec.last_cut_capture_drops;
-    c->rec.last_cut_capture_drops = cur;
-    return d;
-}
+/* Round 7: the single carry-consuming primitive lives in the core
+ * (vdog_rec_consume_capture_drops); adapter paths call it directly. */
 
 /* Freeze a drop delta against the single last_cut_capture_drops
  * baseline under capture_mutex. Returns 1 when resolved. */
@@ -578,7 +559,7 @@ static int rec_cut_delta(vdog_recorder_idf_ctx_t *c, uint64_t *out_drops)
         rec_cap_give(c);
         return 0;
     }
-    *out_drops = rec_consume_capture_drops(c, m.frames_dropped);
+    *out_drops = vdog_rec_consume_capture_drops(&c->rec, m.frames_dropped);
     rec_cap_give(c);
     return 1;
 }
@@ -680,11 +661,12 @@ static int hk_publish_drain(void *ctx)
         if (rec_cap_take(c)) {
             vdog_capture_metrics_t m;
             if (vdog_camera_metrics(&c->cam, &m) == VDOG_OK) {
-                /* Round 6 B2: resolve through the same single
-                 * carry-consuming helper as explicit close, so
-                 * carried drops are included exactly once. */
+                /* Round 7: resolve through the ONE shared core
+                 * carry-consuming primitive, as explicit close does,
+                 * so carried drops are included exactly once. */
                 c->rec.pending[c->rec.pending_head].drops =
-                    rec_consume_capture_drops(c, m.frames_dropped);
+                    vdog_rec_consume_capture_drops(&c->rec,
+                                                   m.frames_dropped);
                 c->rec.pending[c->rec.pending_head].drop_delta_resolved = 1u;
             }
             rec_cap_give(c);
@@ -916,7 +898,6 @@ static int rec_sd_stats(void *ctx, vdog_rec_sd_stats_view_t *out)
     vdog_sd_stats_t st;
     const vdog_sd_op_stats_t *classes[5];
     uint32_t i;
-    int32_t k;
     if (vdog_sd_stats(&c->sd_idf.core, &st) != VDOG_OK) {
         return VDOG_ERR_INVALID_ARG;
     }
@@ -935,33 +916,16 @@ static int rec_sd_stats(void *ctx, vdog_rec_sd_stats_view_t *out)
     out->card_removals = st.card_removals;
     out->no_card_events = st.no_card_events;
     out->out_of_space = st.out_of_space;
-    (void)k;
     {
-        /* True completion order: use the driver completion stamp, never
-         * the highest-numbered changed enum class. Fall back to a
-         * single-changed-class observation only when no stamp exists. */
+        /* True completion order: the driver stamps ONLY the latest
+         * completed class; out->last_us[] already holds the vdog_sd
+         * core's per-class last_us, so the reported duration is the
+         * core's whole-op value for that class (never a single driver
+         * sub-call). No stamp yet: keep the previous class (0). */
         uint32_t stamp_cls = 0u;
-        uint64_t stamp_us = 0u;
-        if (vdog_sd_idf_last_completed(&stamp_cls, &stamp_us) &&
-            stamp_cls < 5u) {
+        if (vdog_sd_idf_last_completed(&stamp_cls) && stamp_cls < 5u) {
             c->sd_last_class = stamp_cls;
-            out->last_us[stamp_cls] = stamp_us;
-        } else {
-            uint32_t changed = 0u;
-            uint32_t changed_cls = c->sd_last_class;
-            uint32_t i2;
-            for (i2 = 0u; i2 < 5u; ++i2) {
-                if (c->sd_have_prev && classes[i2]->ops > c->sd_prev_ops[i2]) {
-                    changed++;
-                    changed_cls = i2;
-                }
-                c->sd_prev_ops[i2] = classes[i2]->ops;
-            }
-            if (changed == 1u) {
-                c->sd_last_class = changed_cls;
-            }
         }
-        c->sd_have_prev = 1u;
         out->last_class = c->sd_last_class;
     }
     return VDOG_OK;

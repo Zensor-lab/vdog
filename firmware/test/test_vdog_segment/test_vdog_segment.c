@@ -1550,6 +1550,7 @@ void test_rec_v1_rebase_capture_epoch(void);
 void test_rec_v2_idle_sync_fault_close_freezes_boundary(void);
 void test_rec_v3_shared_publication_budget(void);
 void test_rec_x2_carry_accumulates_across_rebases(void);
+void test_rec_y3_shared_consume_capture_drops(void);
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void);
 #define SEG_HOST_RECORDER_TEST_LIST(X) \
@@ -1616,6 +1617,7 @@ void test_rec_cpp_smoke(void);
     X(test_rec_v2_idle_sync_fault_close_freezes_boundary) \
     X(test_rec_v3_shared_publication_budget) \
     X(test_rec_x2_carry_accumulates_across_rebases) \
+    X(test_rec_y3_shared_consume_capture_drops) \
     X(test_rec_cpp_smoke) \
     SEG_HOST_RECORDER_TAIL(X)
 #define SEG_HOST_RECORDER_TAIL(X)

@@ -95,9 +95,7 @@ typedef struct vdog_recorder_idf_ctx {
     uint8_t salvage_initialized;
     uint8_t pruner_pending;
     uint64_t pool_waits;
-    uint32_t sd_prev_ops[5];
-    uint32_t sd_last_class;
-    uint8_t sd_have_prev;
+    uint32_t sd_last_class; /* latest driver-stamped SD op class */
     void *telemetry_mutex;
     void *notify;
     vdog_rec_telemetry_t tel_shadow;

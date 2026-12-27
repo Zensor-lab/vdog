@@ -1108,24 +1108,44 @@ static void check_published_manifest(const char *clip_id,
 {
     char path[VDOG_SD_PATH_MAX + 1u];
     char id_needle[128];
-    char drop_needle[64];
+    static const char drop_key[] = "\"dropped_frames\":";
     const fsd_file_t *f;
-    size_t i, j, id_len, drop_len;
+    size_t i, j, id_len, key_len;
     snprintf(path, sizeof(path), "/vdog/v1/clips/%s/manifest.json", clip_id);
     f = fake_sd_find_file(path);
     TEST_ASSERT_NOT_NULL(f);
     snprintf(id_needle, sizeof(id_needle), "\"clip_id\":\"%s\"", clip_id);
-    snprintf(drop_needle, sizeof(drop_needle), "\"dropped_frames\":%llu",
-             (unsigned long long)expected_drops);
     id_len = strlen(id_needle);
-    drop_len = strlen(drop_needle);
+    key_len = sizeof(drop_key) - 1u;
     {
         int found_id = 0, found_drop = 0;
         for (i = 0u; i + id_len <= (size_t)f->size && !found_id; ++i) {
             if (memcmp(f->data + i, id_needle, id_len) == 0) { found_id = 1; }
         }
-        for (j = 0u; j + drop_len <= (size_t)f->size && !found_drop; ++j) {
-            if (memcmp(f->data + j, drop_needle, drop_len) == 0) { found_drop = 1; }
+        /* Parse the exact integer after "dropped_frames": — a prefix
+         * substring would accept 20/30 when asserting 2/3. The parsed
+         * value must equal expected_drops and the character after the
+         * digits must be a delimiter, never another digit. */
+        for (j = 0u; j + key_len <= (size_t)f->size && !found_drop; ++j) {
+            size_t p;
+            uint64_t val = 0u;
+            int any_digit = 0;
+            if (memcmp(f->data + j, drop_key, key_len) != 0) {
+                continue;
+            }
+            p = j + key_len;
+            while (p < (size_t)f->size && f->data[p] >= '0' &&
+                   f->data[p] <= '9') {
+                val = val * 10u + (uint64_t)(f->data[p] - '0');
+                any_digit = 1;
+                p++;
+            }
+            if (any_digit && val == expected_drops && p < (size_t)f->size &&
+                (f->data[p] == ',' || f->data[p] == '}' ||
+                 f->data[p] == ' ' || f->data[p] == '\t' ||
+                 f->data[p] == '\n' || f->data[p] == '\r')) {
+                found_drop = 1;
+            }
         }
         TEST_ASSERT_TRUE(found_id);
         TEST_ASSERT_TRUE(found_drop);
@@ -1341,11 +1361,12 @@ void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void)
 
 void test_rec_idf_x4_pump_drains_two_within_single_charge(void)
 {
-    /* Round 6 B4: two eligible records drain in ONE Writer
-     * step within the 2-attempt budget, and the shared counter
-     * reads exactly 2 (one charge per real drain attempt),
-     * never 3+. Before the fix rec_drain double-charged, so
-     * the second record could not drain in this iteration. */
+    /* Round 7 Item 5 (Round 6 B4): BOTH eligible records publish
+     * in ONE Writer step, with exactly 2 real drain calls
+     * (tel.pump_drain_calls == 2) and the shared counter reading
+     * exactly 2 (one charge per real drain attempt), never 3+.
+     * Restoring the old double-charge defers B and fails this
+     * test on queues-empty / counter assertions. */
     vdog_sup_hooks_t hooks;
     vdog_recorder_idf_ctx_t *c = ctx();
     char clip_a[VDOG_SEG_ID_CHARS + 1u];
@@ -1404,38 +1425,134 @@ void test_rec_idf_x4_pump_drains_two_within_single_charge(void)
                                    VDOG_SEG_FINAL_Q_DEPTH].clip_id);
     TEST_ASSERT_EQUAL_UINT8(2u, c->rec.pending_len);
     TEST_ASSERT_EQUAL_UINT8(2u, c->seg.final_q_len);
-    /* Same 12-entry fake-table constraint as V6: drop both
-     * active.json files (publish tolerates their absence)
-     * before the one Writer step drains both. */
+    /* Free fake-table slots before the single Writer step: both
+     * active.json files (publish tolerates their absence), plus the
+     * parent "/vdog" directory entry. Publish stats only clip
+     * directories and renames inside them; it never consults parent
+     * directory entries, so reclaiming that one host-fake slot is
+     * inert for the production behavior under test and leaves room
+     * for both manifest renames inside the 12-entry table. */
     {
         char act[VDOG_SD_PATH_MAX + 1u];
         snprintf(act, sizeof(act), "/vdog/v1/clips/%s/active.json", clip_a);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
         snprintf(act, sizeof(act), "/vdog/v1/clips/%s/active.json", clip_b);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+        /* Reclaim the "/vdog" parent-directory slot directly in the
+         * host fake table (fsd_remove_entry refuses non-empty dirs,
+         * and publish never consults parent entries). */
+        {
+            int di, found = 0;
+            for (di = 0; di < (int)FAKE_SD_MAX_FILES; ++di) {
+                if (FAKE_SD.files[di].exists && FAKE_SD.files[di].is_dir &&
+                    strcmp(FAKE_SD.files[di].name, "/vdog") == 0) {
+                    memset(&FAKE_SD.files[di], 0,
+                           sizeof(FAKE_SD.files[di]));
+                    found = 1;
+                }
+            }
+            TEST_ASSERT_TRUE(found);
+        }
     }
     c->rec.pub_attempts_this_iter = 0u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
-    /* Both records were attempted in this one iteration: A was
-     * consumed, B retained only because the fake table lacks a
-     * free slot for its manifest rename. Counter == 2 proves
-     * one charge per attempt (double-charging would have
-     * stopped after A with final_q still 2). */
-    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
-    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
-    TEST_ASSERT_EQUAL_UINT8(2u, c->rec.pub_attempts_this_iter);
-    {
-        char act[VDOG_SD_PATH_MAX + 1u];
-        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/video.mjpg", clip_a);
-        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
-        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/frames.jsonl", clip_a);
-        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
-    }
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
     TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_len);
     TEST_ASSERT_EQUAL_UINT8(0u, c->seg.final_q_len);
+    TEST_ASSERT_EQUAL_UINT8(2u, c->rec.pub_attempts_this_iter);
+    TEST_ASSERT_EQUAL_UINT64(2u, c->rec.tel.pump_drain_calls);
     check_published_manifest(clip_a, 1u);
     check_published_manifest(clip_b, 2u);
+    idf_down();
+}
+
+void test_rec_idf_y1_sd_last_us_from_core_class(void)
+{
+    /* Round 7 Item 1: a 4,096-byte write in two 2,048-byte chunks
+     * measures 3,000 us per chunk in the vdog_sd core (core t0,
+     * driver sub-call, core t1 on the shared esp_timer), while the
+     * driver sub-call alone is 1,000 us. The recorder view must
+     * report the CORE write last_us (3,000), not the sub-call. */
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
+    static uint8_t payload[4096];
+    uint32_t written = 0u;
+    uint32_t i;
+    vdog_sd_stats_t st;
+    vdog_rec_sd_stats_view_t view;
+    vdog_sd_handle_t *h;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&c->sd_idf.core));
+    FAKE_STEP_US = 1000u;
+    for (i = 0u; i < sizeof(payload); ++i) {
+        payload[i] = (uint8_t)i;
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&c->sd_idf.core,
+        "/vdog/v1/y1.bin", 1, 1, (h = fake_sd_hcell())));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&c->sd_idf.core, h, payload,
+                      (uint32_t)sizeof(payload), &written));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)sizeof(payload), written);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&c->sd_idf.core, &st));
+    TEST_ASSERT_EQUAL_UINT64(3000ull, st.write.last_us);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rec_sd_stats(c, &view));
+    TEST_ASSERT_EQUAL_UINT32(2u, view.last_class);
+    TEST_ASSERT_EQUAL_UINT64(3000ull, view.last_us[2]);
+    TEST_ASSERT_EQUAL_UINT64(3000ull, view.last_us[view.last_class]);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&c->sd_idf.core, h));
+    idf_down();
+}
+
+void test_rec_idf_y2_seek_failing_write_stamps_class(void)
+{
+    /* Round 7 Item 2: a successful sync followed by a seek-failing
+     * write must stamp the WRITE class, so telemetry reports the
+     * core write last_us (3,000) instead of the earlier sync
+     * (300). The failing write never reaches f_write, so the
+     * driver stamp is the only completion-order signal. */
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
+    static uint8_t payload[64];
+    uint32_t written = 0u;
+    uint32_t i;
+    vdog_sd_stats_t st;
+    vdog_rec_sd_stats_view_t view;
+    vdog_sd_handle_t *h;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&c->sd_idf.core));
+    for (i = 0u; i < sizeof(payload); ++i) {
+        payload[i] = (uint8_t)(i + 1u);
+    }
+    FAKE_STEP_US = 1000u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&c->sd_idf.core,
+        "/vdog/v1/y2.bin", 1, 1, (h = fake_sd_hcell())));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+        vdog_sd_write(&c->sd_idf.core, h, payload,
+                      (uint32_t)sizeof(payload), &written));
+    FAKE_STEP_US = 100u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_flush(&c->sd_idf.core, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&c->sd_idf.core, &st));
+    TEST_ASSERT_EQUAL_UINT64(3000ull, st.write.last_us);
+    TEST_ASSERT_EQUAL_UINT64(300ull, st.sync.last_us);
+    esp_sd_stub_f_lseek_rc = FR_DENIED;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK,
+        vdog_sd_write(&c->sd_idf.core, h, payload,
+                      (uint32_t)sizeof(payload), &written));
+    esp_sd_stub_f_lseek_rc = 0;
+    FAKE_STEP_US = 1000u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rec_sd_stats(c, &view));
+    TEST_ASSERT_EQUAL_UINT32(2u, view.last_class);
+    TEST_ASSERT_EQUAL_UINT64(3000ull, view.last_us[2]);
+    TEST_ASSERT_EQUAL_UINT64(300ull, view.last_us[3]);
+    TEST_ASSERT_EQUAL_UINT64(3000ull, view.last_us[view.last_class]);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&c->sd_idf.core, h));
     idf_down();
 }
 
@@ -1484,4 +1601,6 @@ void test_rec_idf_v3_shutdown_pending_drain_retry(void) {}
 void test_rec_idf_x1_stop_folds_retained_pending_release(void) {}
 void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void) {}
 void test_rec_idf_x4_pump_drains_two_within_single_charge(void) {}
+void test_rec_idf_y1_sd_last_us_from_core_class(void) {}
+void test_rec_idf_y2_seek_failing_write_stamps_class(void) {}
 #endif

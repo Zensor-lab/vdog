@@ -233,24 +233,28 @@ int vdog_sd_idf_now_us(void *ctx, uint64_t *out_us)
 
 /* Completion-order stamp for telemetry: recorded at the FatFs op
  * boundary, so the most recent completed class is exact even when
- * several classes advance between telemetry polls. */
+ * several classes advance between telemetry polls. Only the class
+ * (and that a stamp exists) is tracked; durations come from the
+ * vdog_sd core's per-class stats, so a multi-chunk op reports the
+ * core's whole-op last_us, not one driver sub-call. */
 static uint32_t s_sd_last_class;
-static uint64_t s_sd_last_us;
 static uint8_t s_sd_have_last;
 static void sd_note_completed(uint32_t cls, int64_t t0)
 {
-    int64_t t1 = esp_timer_get_time();
+    /* t0 is read at the op boundary (as before) so the core's
+     * measured elapsed includes this driver call; only the class
+     * is stored — the duration comes from the core's stats. */
+    (void)t0;
+    (void)esp_timer_get_time();
     s_sd_last_class = cls;
-    s_sd_last_us = (t1 > t0) ? (uint64_t)(t1 - t0) : 0u;
     s_sd_have_last = 1u;
 }
-int vdog_sd_idf_last_completed(uint32_t *cls, uint64_t *us)
+int vdog_sd_idf_last_completed(uint32_t *cls)
 {
-    if (cls == NULL || us == NULL || !s_sd_have_last) {
+    if (cls == NULL || !s_sd_have_last) {
         return 0;
     }
     *cls = s_sd_last_class;
-    *us = s_sd_last_us;
     return 1;
 }
 
@@ -749,6 +753,7 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
         if (s_hw.card != NULL &&
             ff_diskio_get_pdrv_cnt_card(s_hw.card) != 0u) {
             s_diag.last_mount_err = (int)ESP_ERR_NO_MEM;
+            sd_note_completed(0u, esp_timer_get_time());
             return VDOG_SD_DRV_NO_MEM; /* aliased address: refuse, retry ok */
         }
         /* Which drive will THIS attempt take — the pinned mount_prepare_mem
@@ -808,6 +813,7 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
          * re-ask + the s_cards[] binding count — never the medium,
          * review 1.4 R4-1). */
         s_diag.last_mount_err = (int)ESP_ERR_NOT_FOUND;
+        sd_note_completed(0u, esp_timer_get_time());
         fs_rollback_partial_volume(want, 1); /* RAM-attributed take-down     */
         return VDOG_SD_DRV_IO;
     }
@@ -824,6 +830,7 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
         /* The ctx is alive: the COMPLETE mounted teardown, including the
          * post-unmount s_cards[] take-down the pinned layer never does
          * (R4-2) — one code path with drv_fs_unmount, review 1.4 R3-3.  */
+        sd_note_completed(0u, esp_timer_get_time());
         (void)drv_fs_unmount(NULL);
         return VDOG_SD_DRV_CORRUPT_FS;
     }
@@ -844,6 +851,7 @@ static int drv_fs_mount(void *ctx, vdog_sd_fs_info_t *out,
         esp_err_t err = esp_vfs_fat_info(VDOG_SD_IDF_BASE_PATH, &total, &freeb);
         if (err != ESP_OK) {
             s_diag.last_mount_err = (int)err;
+            sd_note_completed(0u, esp_timer_get_time());
             /* The ctx EXISTS here: complete mounted teardown, or the
              * context, volume, VFS registration, SPI bus and card leak
              * until reboot (the core never saw this step). */
@@ -1130,6 +1138,7 @@ static int drv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
         FSIZE_t sz = f_size(&s->file);
         if ((uint64_t)sz <= offset) {
             *got = 0u; /* at/past EOF: honest zero bytes, size untouched   */
+            sd_note_completed(1u, t0);
             return VDOG_SD_DRV_OK;
         }
         if ((uint64_t)want > ((uint64_t)sz - offset)) {
@@ -1139,6 +1148,7 @@ static int drv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     fr = f_lseek(&s->file, (FSIZE_t)offset);
     if (fr != FR_OK) {
         s_diag.last_file_err = (int)fr;
+        sd_note_completed(1u, t0);
         return map_fr_file(fr);
     }
     /* Post-seek verification (review 1.4 R1-8): FatFs can clip a seek to
@@ -1146,6 +1156,7 @@ static int drv_file_read(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
      * mis-serve wrong-window bytes as if they were at the offset. */
     if ((uint64_t)f_tell(&s->file) != offset) {
         s_diag.last_file_err = (int)FR_INT_ERR;
+        sd_note_completed(1u, t0);
         return VDOG_SD_DRV_IO;
     }
     fr = f_read(&s->file, dst, (UINT)want, &br);
@@ -1174,6 +1185,7 @@ static int drv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
     fr = f_lseek(&s->file, (FSIZE_t)offset);
     if (fr != FR_OK) {
         s_diag.last_file_err = (int)fr;
+        sd_note_completed(2u, t0);
         return map_fr_file(fr);
     }
     /* Review 1.4 R1-8: a write that lands after a CLIPPED seek would put
@@ -1184,6 +1196,7 @@ static int drv_file_write(void *ctx, vdog_sd_file_id_t id, uint64_t offset,
      * happen is the pointer disagreeing with the requested offset). */
     if ((uint64_t)f_tell(&s->file) != offset) {
         s_diag.last_file_err = (int)FR_INT_ERR;
+        sd_note_completed(2u, t0);
         return VDOG_SD_DRV_IO;
     }
     fr = f_write(&s->file, src, (UINT)len, &bw);
@@ -1256,6 +1269,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         fr = f_lseek(&s->file, (FSIZE_t)size);
         s_diag.last_file_err = (int)fr;
         if (fr != FR_OK) {
+            sd_note_completed(4u, t0);
             return map_fr_file(fr); /* R2-7: same open-handle diagnosis (probe) */
         }
         if ((uint64_t)f_tell(&s->file) != size) {
@@ -1264,6 +1278,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
              * POINTER, so a lseek that "succeeded" without moving it
              * must never reach f_truncate.                              */
             s_diag.last_file_err = (int)FR_INT_ERR;
+            sd_note_completed(4u, t0);
             return VDOG_SD_DRV_IO;
         }
         fr = f_truncate(&s->file); /* drop everything past the pointer     */
@@ -1277,6 +1292,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
         fr = f_lseek(&s->file, (FSIZE_t)cur);
         s_diag.last_file_err = (int)fr;
         if (fr != FR_OK) {
+            sd_note_completed(4u, t0);
             return map_fr_file(fr); /* R2-7: same open-handle diagnosis (probe) */
         }
         while ((uint64_t)f_tell(&s->file) < size) {
@@ -1289,6 +1305,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
             fr = f_write(&s->file, zeros, (UINT)n, &bw);
             s_diag.last_file_err = (int)fr;
             if (fr != FR_OK) {
+                sd_note_completed(4u, t0);
                 return map_fr_file(fr); /* R2-7: same open-handle diagnosis (probe) */
             }
             if (bw < (UINT)n) {
@@ -1299,6 +1316,7 @@ static int drv_file_truncate(void *ctx, vdog_sd_file_id_t id, uint64_t size)
                  * The caller gets OUT_OF_SPACE and the session stays
                  * QUALIFIED; claiming IO here would fatal a healthy card
                  * merely because the volume ran out of clusters. */
+                sd_note_completed(4u, t0);
                 return VDOG_SD_DRV_OUT_OF_SPACE;
             }
         }

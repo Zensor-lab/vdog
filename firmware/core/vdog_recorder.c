@@ -99,8 +99,11 @@ static int read_capture_metrics(vdog_recorder_t *r, const vdog_capture_t *cap,
 
 /* Frozen cutover delta: read cumulative drops, advance the cut base
  * immediately (not on drain success), return the delta. Caller must
- * have verified read_capture_metrics succeeded. */
-static uint64_t cut_delta_from_cur(vdog_recorder_t *r, uint64_t cur)
+ * have verified read_capture_metrics succeeded. The ONE shared
+ * carry-consuming primitive: pump cuts, unresolved-drain resolution,
+ * explicit shutdown close and supervisor unresolved drains all call
+ * this function. */
+uint64_t vdog_rec_consume_capture_drops(vdog_recorder_t *r, uint64_t cur)
 {
     uint64_t d = 0u;
     /* Unattributed drops carried across a capture rebase belong to
@@ -585,7 +588,7 @@ static int pending_drain_one(vdog_recorder_t *r, const vdog_capture_t *cap,
         if (read_capture_metrics(r, cap, &cur) != VDOG_OK) {
             return VDOG_ERR_CAPTURE_STATE;
         }
-        r->pending[r->pending_head].drops = cut_delta_from_cur(r, cur);
+        r->pending[r->pending_head].drops = vdog_rec_consume_capture_drops(r, cur);
         r->pending[r->pending_head].drop_delta_resolved = 1u;
     }
     rc = r->probes.drain(r->probes.drain_ctx,
@@ -836,7 +839,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                                    ? r->last_sync_cap_drops
                                    : r->last_cut_capture_drops);
                         enqueue_published(r, w, pub_before,
-                                          cut_delta_from_cur(r, boundary),
+                                          vdog_rec_consume_capture_drops(r, boundary),
                                           1u);
                         (void)pending_drain_loop(r, cap, w);
                     }
@@ -966,12 +969,12 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                  * instead of re-sampling later drops. */
                 if (have_boundary) {
                     enqueue_published(r, w, pub_before,
-                                      cut_delta_from_cur(r, boundary_drops),
+                                      vdog_rec_consume_capture_drops(r, boundary_drops),
                                       1u);
                 } else if (read_capture_metrics(r, cap, &cur_drops) ==
                            VDOG_OK) {
                     enqueue_published(r, w, pub_before,
-                                      cut_delta_from_cur(r, cur_drops), 1u);
+                                      vdog_rec_consume_capture_drops(r, cur_drops), 1u);
                 } else {
                     /* No live boundary and no metrics: freeze the
                      * last sync boundary (resolved) rather than an
@@ -981,7 +984,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                                       ? r->last_sync_cap_drops
                                       : r->last_cut_capture_drops;
                     enqueue_published(r, w, pub_before,
-                                      cut_delta_from_cur(r, fb), 1u);
+                                      vdog_rec_consume_capture_drops(r, fb), 1u);
                 }
                 if (qualified && !r->pending_release_valid) {
                     (void)pending_drain_loop(r, cap, w);

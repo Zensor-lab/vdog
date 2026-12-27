@@ -155,10 +155,13 @@ void vdog_sd_idf_host_reset_quarantine(void);
 #endif
 
 const vdog_sd_idf_diag_t *vdog_sd_idf_diag(void);
-/* Most recent completed SD file op in completion order (classes as in
- * vdog_rec_sd_stats_view_t: 1=read, 2=write, 3=sync, 4=truncate).
- * Returns 1 when a completion has been stamped, else 0. */
-int vdog_sd_idf_last_completed(uint32_t *cls, uint64_t *us);
+/* Most recent completed SD op class in completion order (classes as in
+ * vdog_rec_sd_stats_view_t: 0=mount, 1=read, 2=write, 3=sync,
+ * 4=truncate). Only the class is tracked here: the duration is read
+ * from the vdog_sd core's stats.<class>.last_us, never from a single
+ * driver sub-call. Returns 1 when a completion has been stamped,
+ * else 0. */
+int vdog_sd_idf_last_completed(uint32_t *cls);
 
 #ifdef __cplusplus
 }

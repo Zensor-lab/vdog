@@ -1920,6 +1920,27 @@ void test_rec_x2_carry_accumulates_across_rebases(void)
     }
 }
 
+void test_rec_y3_shared_consume_capture_drops(void)
+{
+    /* Round 7: ONE shared carry-consuming primitive. 2 carried + 3 new
+     * -> 5 exactly once; a repeat at the same cur charges 0; a
+     * regressed cur still consumes the carry. */
+    rec_up(1000u);
+    R_REC.carried_capture_drops = 2u;
+    R_REC.last_cut_capture_drops = 0u;
+    TEST_ASSERT_EQUAL_UINT64(5u,
+                             vdog_rec_consume_capture_drops(&R_REC, 3u));
+    TEST_ASSERT_EQUAL_UINT64(0u, R_REC.carried_capture_drops);
+    TEST_ASSERT_EQUAL_UINT64(3u, R_REC.last_cut_capture_drops);
+    TEST_ASSERT_EQUAL_UINT64(0u,
+                             vdog_rec_consume_capture_drops(&R_REC, 3u));
+    R_REC.carried_capture_drops = 4u;
+    TEST_ASSERT_EQUAL_UINT64(4u,
+                             vdog_rec_consume_capture_drops(&R_REC, 1u));
+    TEST_ASSERT_EQUAL_UINT64(0u, R_REC.carried_capture_drops);
+    TEST_ASSERT_EQUAL_UINT64(1u, R_REC.last_cut_capture_drops);
+}
+
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void)
 {
