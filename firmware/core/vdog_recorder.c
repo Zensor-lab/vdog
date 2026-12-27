@@ -128,6 +128,17 @@ int vdog_rec_commit_pending_release(vdog_recorder_t *r, vdog_capture_t *cap)
     }
     (void)vdog_capture_release(cap, &r->pending_release);
     r->pending_release_valid = 0u;
+    /* B1 (Round 6): a retained append withheld its +1 from
+     * tel.written while pending_release_valid held the refresh
+     * back. Fold it here, atomically with clearing the pending
+     * flag and decrementing in_flight, so the next published
+     * snapshot is already enqueued==written+... at quiescence
+     * without another pump. refresh_telemetry() recomputes
+     * written absolutely from segment metrics, so this fold
+     * cannot double-count. */
+    if (r->pending_release_outcome == VDOG_REC_OUTCOME_RETAINED) {
+        r->tel.written += 1u;
+    }
     apply_pending_outcome(r);
     if (r->tel.in_flight > 0u) {
         r->tel.in_flight -= 1u;
@@ -430,10 +441,14 @@ int vdog_rec_rebase_capture_epoch(vdog_recorder_t *r,
     r->cum_dropped_timestamp_tie += sub_sat(
         m.dropped_timestamp_tie, r->cap_base_dropped_timestamp_tie);
     /* Preserve drops not yet attributed to a cut for the next
-     * epoch's first cut; pending records keep their frozen deltas. */
-    r->carried_capture_drops =
-        (m.frames_dropped >= r->last_cut_capture_drops)
-            ? (m.frames_dropped - r->last_cut_capture_drops) : 0u;
+     * epoch's first cut; pending records keep their frozen deltas.
+     * B2 (Round 6): accumulate, never overwrite — drops carried
+     * from an earlier rebase still belong to the next epoch's
+     * first cut exactly once. */
+    if (m.frames_dropped >= r->last_cut_capture_drops) {
+        r->carried_capture_drops +=
+            m.frames_dropped - r->last_cut_capture_drops;
+    }
     r->cap_base_enqueued = 0u;
     r->cap_base_alloc_failed = 0u;
     r->cap_base_frames_invalid = 0u;

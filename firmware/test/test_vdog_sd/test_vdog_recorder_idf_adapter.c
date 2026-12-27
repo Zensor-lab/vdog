@@ -181,6 +181,14 @@ void test_rec_idf_m6_query_storage_polarity(void)
     /* Unset up: capacity invalid (0) -> capacity error. */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CAPACITY,
                           hooks.query_storage(hooks.storage_ctx, &cap));
+    /* Mounted: vdog_sd_capacity()==1 -> VDOG_OK, both polarities. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(ctx(), &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          hooks.query_storage(hooks.storage_ctx, &cap));
+    idf_down();
 }
 
 void test_rec_idf_m7_sd_mount_unmount_first(void)
@@ -1093,7 +1101,206 @@ void test_rec_idf_v2_rebase_preserves_pending(void)
     idf_down();
 }
 
+/* Round 6: verify a published manifest on the fake filesystem
+ * carries the exact clip_id and dropped_frames total. */
+static void check_published_manifest(const char *clip_id,
+                                     uint64_t expected_drops)
+{
+    char path[VDOG_SD_PATH_MAX + 1u];
+    char id_needle[128];
+    char drop_needle[64];
+    const fsd_file_t *f;
+    size_t i, j, id_len, drop_len;
+    snprintf(path, sizeof(path), "/vdog/v1/clips/%s/manifest.json", clip_id);
+    f = fake_sd_find_file(path);
+    TEST_ASSERT_NOT_NULL(f);
+    snprintf(id_needle, sizeof(id_needle), "\"clip_id\":\"%s\"", clip_id);
+    snprintf(drop_needle, sizeof(drop_needle), "\"dropped_frames\":%llu",
+             (unsigned long long)expected_drops);
+    id_len = strlen(id_needle);
+    drop_len = strlen(drop_needle);
+    {
+        int found_id = 0, found_drop = 0;
+        for (i = 0u; i + id_len <= (size_t)f->size && !found_id; ++i) {
+            if (memcmp(f->data + i, id_needle, id_len) == 0) { found_id = 1; }
+        }
+        for (j = 0u; j + drop_len <= (size_t)f->size && !found_drop; ++j) {
+            if (memcmp(f->data + j, drop_needle, drop_len) == 0) { found_drop = 1; }
+        }
+        TEST_ASSERT_TRUE(found_id);
+        TEST_ASSERT_TRUE(found_drop);
+    }
+}
+
 void test_rec_idf_v3_shutdown_pending_drain_retry(void)
+{
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
+    char clip_a[VDOG_SEG_ID_CHARS + 1u];
+    char clip_b[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    /* Real segments, writer_active so the real shutdown-close
+     * hook closes clip B during shutdown. Keep the supervisor
+     * in SUP_RECORDING so writer_step does not boot. */
+    c->sup.state = SUP_RECORDING;
+    c->sup.mounted = 1u;
+    c->sup.segment_ready = 1u;
+    c->sup.writer_active = 1u;
+    c->sup.next_step = 12u;
+    c->sup.recording = 1u;
+    static const uint8_t jpeg[] = {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08,
+        0x01, 0xE0, 0x02, 0x80, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02,
+        0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0xAB, 0xFF, 0xD9};
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.clock_init(hooks.clock_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.catalog_init(hooks.catalog_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.pruner_init(hooks.pruner_ctx));
+    c->have_view = 1u;
+    memset(&c->view, 0, sizeof(c->view));
+    c->view.profile.width = 640u;
+    c->view.profile.height = 480u;
+    c->view.profile.fps = 15u;
+    c->view.profile.jpeg_quality = 42u;
+    c->view.provisioned = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_init(hooks.segment_ctx,
+                        "0123456789abcdef0123456789abcdef"));
+    /* Clip A: closed, pending (2 drops). */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_begin(hooks.begin_ctx));
+    {
+        uint8_t cut = 0u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(&c->seg, jpeg,
+                             sizeof(jpeg), 1000u, &cut));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(&c->seg));
+    }
+    FR_IDF.camera_frames_dropped = 2u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          hooks.segment_close(hooks.close_ctx,
+                                              VDOG_SEG_CLOSE_STORAGE_FAULT));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
+    TEST_ASSERT_EQUAL_UINT64(2u, c->rec.pending[c->rec.pending_head].drops);
+    strcpy(clip_a, c->seg.final_q[c->seg.final_q_head].clip_id);
+    /* Clip B: actively open (3 more drops) at shutdown, NOT
+     * pre-closed and NOT created after shutdown. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_begin(hooks.begin_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(&c->seg, clip_b, dir));
+    {
+        uint8_t cut = 0u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(&c->seg, jpeg,
+                             sizeof(jpeg), 2000u, &cut));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(&c->seg));
+    }
+    FR_IDF.camera_frames_dropped = 5u;
+    /* Production shutdown command via the real queue, with file
+     * writes failing transiently on the first shutdown
+     * publication attempt. The shutdown-close hook closes B
+     * (delta 3); the first drain attempt (A) is denied. */
+    esp_sd_stub_f_write_rc = FR_DENIED;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(VDOG_REC_IDF_CMD_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(2u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT8(2u, c->seg.final_q_len);
+    TEST_ASSERT_EQUAL_UINT64(2u, c->rec.pending[c->rec.pending_head].drops);
+    TEST_ASSERT_EQUAL_STRING(clip_a,
+        c->rec.pending[c->rec.pending_head].clip_id);
+    TEST_ASSERT_EQUAL_UINT64(3u,
+        c->rec.pending[(c->rec.pending_head + 1u) %
+                       VDOG_SEG_FINAL_Q_DEPTH].drops);
+    TEST_ASSERT_EQUAL_STRING(clip_b,
+        c->rec.pending[(c->rec.pending_head + 1u) %
+                       VDOG_SEG_FINAL_Q_DEPTH].clip_id);
+    /* Transient failure cleared: subsequent Writer steps retry
+     * and publish BOTH clips. */
+    esp_sd_stub_f_write_rc = 0;
+    /* The 12-entry fake file table is full with both clips
+     * unpublished; publish tolerates absent active.json, so
+     * drop both before the retry frees slots for manifests. */
+    {
+        char act[VDOG_SD_PATH_MAX + 1u];
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/active.json", clip_a);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/active.json", clip_b);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* First retry publishes A; B is retained because the fake
+     * table has no free slot for its manifest rename. Free A's
+     * published media files (manifest + journal remain) and
+     * the next Writer step publishes B. */
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
+    {
+        char act[VDOG_SD_PATH_MAX + 1u];
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/video.mjpg", clip_a);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/frames.jsonl", clip_a);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->seg.final_q_len);
+    check_published_manifest(clip_a, 2u);
+    check_published_manifest(clip_b, 3u);
+    idf_down();
+}
+
+/* Round 6 X-family (adapter) */
+void test_rec_idf_x1_stop_folds_retained_pending_release(void)
+{
+    /* Real Writer-step repro: a RETAINED append stranded with
+     * pending_release_valid (written withheld, in_flight==1).
+     * The pump release retry times out on the capture mutex;
+     * the post-pump recoverable stop succeeds and commits
+     * through vdog_rec_commit_pending_release(), folding the
+     * withheld write so the FIRST post-stop published snapshot
+     * already reads enqueued==1, written==1, in_flight==0. */
+    vdog_recorder_idf_ctx_t *c = ctx();
+    vdog_capture_frame_t frame;
+    vdog_rec_telemetry_t tel;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    v_init_capture(c);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&c->cam.cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&c->cam.cap, &frame));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->cam.cap.held_len);
+    c->rec.pending_release = frame;
+    c->rec.pending_release_valid = 1u;
+    c->rec.pending_release_outcome = VDOG_REC_OUTCOME_RETAINED;
+    c->rec.tel.enqueued = 1u;
+    c->rec.tel.written = 0u;
+    c->rec.tel.in_flight = 1u;
+    c->recording = 1u;
+    c->camera_started = 1u;
+    c->sup.state = SUP_CAM_FAULT; /* post-pump recoverable stop */
+    fr_cap_mutex_set(c->capture_mutex);
+    fr_cap_fail_next(3); /* one pump release-retry take times out */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_release_valid);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_release_outcome);
+    TEST_ASSERT_EQUAL_UINT32(1u, v_release_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.queue_len);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.enqueued);
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.written);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.in_flight);
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.sync_durability_errors);
+    TEST_ASSERT_EQUAL_UINT64(tel.enqueued,
+        tel.written + tel.drop_on_flush + tel.write_failed +
+            tel.dropped_no_headroom + tel.dropped_on_shutdown +
+            tel.in_flight);
+    idf_down();
+}
+
+void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void)
 {
     vdog_sup_hooks_t hooks;
     vdog_recorder_idf_ctx_t *c = ctx();
@@ -1101,9 +1308,52 @@ void test_rec_idf_v3_shutdown_pending_drain_retry(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_recorder_idf_build_hooks(c, &hooks));
-    /* Real segments so the final records are publishable. Keep
-     * the supervisor in SUP_RECORDING so writer_step does not
-     * boot (which would re-init the pending ring). */
+    /* (a) Explicit close with 2 carried + 3 new -> records 5. */
+    c->rec.last_cut_capture_drops = 0u;
+    c->rec.carried_capture_drops = 2u;
+    FR_IDF.camera_frames_dropped = 3u;
+    w_prime_segment(c, "0123456789abcdef0123456789abcdef-00000001");
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          hooks.segment_close(hooks.close_ctx,
+                                              VDOG_SEG_CLOSE_SHUTDOWN));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT64(5u, c->rec.pending[c->rec.pending_head].drops);
+    TEST_ASSERT_EQUAL_UINT64(3u, c->rec.last_cut_capture_drops);
+    TEST_ASSERT_EQUAL_UINT64(0u, c->rec.carried_capture_drops);
+    /* (b) Unresolved-drain resolution consumes the carry once
+     * through the same helper: 2 carried + 3 new -> 5, even
+     * though the drain itself then fails (catalog uninit). */
+    c->rec.pending[c->rec.pending_head].drops = 0u;
+    c->rec.pending[c->rec.pending_head].drop_delta_resolved = 0u;
+    c->rec.last_cut_capture_drops = 0u;
+    c->rec.carried_capture_drops = 2u;
+    FR_IDF.camera_frames_dropped = 3u;
+    c->rec.pub_attempts_this_iter = 0u;
+    TEST_ASSERT_NOT_EQUAL(VDOG_OK, hooks.publish_drain(hooks.drain_ctx));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT64(5u, c->rec.pending[c->rec.pending_head].drops);
+    TEST_ASSERT_EQUAL_UINT8(1u,
+        c->rec.pending[c->rec.pending_head].drop_delta_resolved);
+    TEST_ASSERT_EQUAL_UINT64(3u, c->rec.last_cut_capture_drops);
+    TEST_ASSERT_EQUAL_UINT64(0u, c->rec.carried_capture_drops);
+    idf_down();
+}
+
+void test_rec_idf_x4_pump_drains_two_within_single_charge(void)
+{
+    /* Round 6 B4: two eligible records drain in ONE Writer
+     * step within the 2-attempt budget, and the shared counter
+     * reads exactly 2 (one charge per real drain attempt),
+     * never 3+. Before the fix rec_drain double-charged, so
+     * the second record could not drain in this iteration. */
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
+    char clip_a[VDOG_SEG_ID_CHARS + 1u];
+    char clip_b[VDOG_SEG_ID_CHARS + 1u];
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
     c->sup.state = SUP_RECORDING;
     c->sup.mounted = 1u;
     c->sup.segment_ready = 1u;
@@ -1134,28 +1384,11 @@ void test_rec_idf_v3_shutdown_pending_drain_retry(void)
                              sizeof(jpeg), 1000u, &cut));
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(&c->seg));
     }
-    FR_IDF.camera_frames_dropped = 2u;
+    FR_IDF.camera_frames_dropped = 1u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           hooks.segment_close(hooks.close_ctx,
                                               VDOG_SEG_CLOSE_STORAGE_FAULT));
-    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
-    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
-    TEST_ASSERT_EQUAL_UINT64(2u, c->rec.pending[c->rec.pending_head].drops);
-    /* Production shutdown door via the real command queue, with
-     * file writes failing transiently on the first drain. */
-    esp_sd_stub_f_write_rc = FR_DENIED;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                          vdog_recorder_idf_command(VDOG_REC_IDF_CMD_SHUTDOWN));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
-    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
-    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
-    /* Transient failure cleared: the next Writer step retries
-     * and publishes clip A (2 drops). */
-    esp_sd_stub_f_write_rc = 0;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
-    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_len);
-    TEST_ASSERT_EQUAL_UINT8(0u, c->seg.final_q_len);
-    /* Clip B (3 more drops) then publishes on a later step too. */
+    strcpy(clip_a, c->seg.final_q[c->seg.final_q_head].clip_id);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.segment_begin(hooks.begin_ctx));
     {
         uint8_t cut = 0u;
@@ -1163,30 +1396,46 @@ void test_rec_idf_v3_shutdown_pending_drain_retry(void)
                              sizeof(jpeg), 2000u, &cut));
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(&c->seg));
     }
-    FR_IDF.camera_frames_dropped = 5u;
+    FR_IDF.camera_frames_dropped = 3u;
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           hooks.segment_close(hooks.close_ctx,
                                               VDOG_SEG_CLOSE_SHUTDOWN));
-    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
-    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
-    TEST_ASSERT_EQUAL_UINT64(3u, c->rec.pending[c->rec.pending_head].drops);
-    /* The 12-entry fake file table is full after two clips; drop
-     * B's active.json (publish tolerates its absence) to free a
-     * slot for the rename. */
+    strcpy(clip_b, c->seg.final_q[(c->seg.final_q_head + 1u) %
+                                   VDOG_SEG_FINAL_Q_DEPTH].clip_id);
+    TEST_ASSERT_EQUAL_UINT8(2u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT8(2u, c->seg.final_q_len);
+    /* Same 12-entry fake-table constraint as V6: drop both
+     * active.json files (publish tolerates their absence)
+     * before the one Writer step drains both. */
     {
         char act[VDOG_SD_PATH_MAX + 1u];
-        strcpy(act, "/vdog/v1/clips/");
-        strcat(act, c->seg.final_q[c->seg.final_q_head].clip_id);
-        strcat(act, "/active.json");
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/active.json", clip_a);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
-        /* Free another slot for the journal append: drop A's
-         * already-published payload file. */
-        strcpy(act, "/vdog/v1/clips/0123456789abcdef0123456789abcdef-00000000/video.mjpg");
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/active.json", clip_b);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+    }
+    c->rec.pub_attempts_this_iter = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* Both records were attempted in this one iteration: A was
+     * consumed, B retained only because the fake table lacks a
+     * free slot for its manifest rename. Counter == 2 proves
+     * one charge per attempt (double-charging would have
+     * stopped after A with final_q still 2). */
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.pending_len);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->seg.final_q_len);
+    TEST_ASSERT_EQUAL_UINT8(2u, c->rec.pub_attempts_this_iter);
+    {
+        char act[VDOG_SD_PATH_MAX + 1u];
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/video.mjpg", clip_a);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
+        snprintf(act, sizeof(act), "/vdog/v1/clips/%s/frames.jsonl", clip_a);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_remove(&c->sd_idf.core, act));
     }
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
     TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_len);
     TEST_ASSERT_EQUAL_UINT8(0u, c->seg.final_q_len);
+    check_published_manifest(clip_a, 1u);
+    check_published_manifest(clip_b, 2u);
     idf_down();
 }
 
@@ -1232,4 +1481,7 @@ void test_rec_idf_w9_shutdown_via_command_queue(void) {}
 void test_rec_idf_v1_stop_commits_pending_release(void) {}
 void test_rec_idf_v2_rebase_preserves_pending(void) {}
 void test_rec_idf_v3_shutdown_pending_drain_retry(void) {}
+void test_rec_idf_x1_stop_folds_retained_pending_release(void) {}
+void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void) {}
+void test_rec_idf_x4_pump_drains_two_within_single_charge(void) {}
 #endif

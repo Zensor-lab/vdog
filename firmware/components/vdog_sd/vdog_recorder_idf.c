@@ -544,6 +544,28 @@ static void rec_pending_push_resolved(vdog_recorder_idf_ctx_t *c,
     }
 }
 
+/* THE one exactly-once carry-consuming drop-delta helper
+ * (Round 6 B2): every adapter drop-delta computation (explicit
+ * close and unresolved-drain resolution) routes through here.
+ * Caller must hold capture_mutex. Consumes any
+ * carried_capture_drops exactly once and advances the single
+ * last_cut_capture_drops baseline to cur, mirroring the core's
+ * cut_delta_from_cur(): a regressed cur still consumes the
+ * carry, and the new-epoch delta is never charged twice. */
+static uint64_t rec_consume_capture_drops(vdog_recorder_idf_ctx_t *c,
+                                         uint64_t cur)
+{
+    uint64_t d = c->rec.carried_capture_drops;
+    c->rec.carried_capture_drops = 0u;
+    if (cur < c->rec.last_cut_capture_drops) {
+        c->rec.last_cut_capture_drops = cur;
+        return d;
+    }
+    d += cur - c->rec.last_cut_capture_drops;
+    c->rec.last_cut_capture_drops = cur;
+    return d;
+}
+
 /* Freeze a drop delta against the single last_cut_capture_drops
  * baseline under capture_mutex. Returns 1 when resolved. */
 static int rec_cut_delta(vdog_recorder_idf_ctx_t *c, uint64_t *out_drops)
@@ -556,13 +578,7 @@ static int rec_cut_delta(vdog_recorder_idf_ctx_t *c, uint64_t *out_drops)
         rec_cap_give(c);
         return 0;
     }
-    if (m.frames_dropped < c->rec.last_cut_capture_drops) {
-        c->rec.last_cut_capture_drops = m.frames_dropped;
-        *out_drops = 0u;
-    } else {
-        *out_drops = m.frames_dropped - c->rec.last_cut_capture_drops;
-        c->rec.last_cut_capture_drops = m.frames_dropped;
-    }
+    *out_drops = rec_consume_capture_drops(c, m.frames_dropped);
     rec_cap_give(c);
     return 1;
 }
@@ -664,15 +680,11 @@ static int hk_publish_drain(void *ctx)
         if (rec_cap_take(c)) {
             vdog_capture_metrics_t m;
             if (vdog_camera_metrics(&c->cam, &m) == VDOG_OK) {
-                uint64_t cur = m.frames_dropped;
-                if (cur < c->rec.last_cut_capture_drops) {
-                    c->rec.last_cut_capture_drops = cur;
-                    c->rec.pending[c->rec.pending_head].drops = 0u;
-                } else {
-                    c->rec.pending[c->rec.pending_head].drops =
-                        cur - c->rec.last_cut_capture_drops;
-                    c->rec.last_cut_capture_drops = cur;
-                }
+                /* Round 6 B2: resolve through the same single
+                 * carry-consuming helper as explicit close, so
+                 * carried drops are included exactly once. */
+                c->rec.pending[c->rec.pending_head].drops =
+                    rec_consume_capture_drops(c, m.frames_dropped);
                 c->rec.pending[c->rec.pending_head].drop_delta_resolved = 1u;
             }
             rec_cap_give(c);
@@ -890,7 +902,11 @@ static int rec_drain(void *ctx, uint64_t capture_drops, uint32_t max_records,
                      uint32_t max_retries)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
-    c->rec.pub_attempts_this_iter += 1u;
+    /* Round 6 B4: charge the shared pub_attempts_this_iter budget
+     * EXACTLY ONCE per real drain attempt. The pump caller
+     * (pending_drain_one) charges it; hk_publish_drain charges
+     * the supervisor route. Charging here as well double-counted
+     * every pump attempt. */
     return drain_glue(c, capture_drops, max_records, max_retries);
 }
 

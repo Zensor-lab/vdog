@@ -1842,6 +1842,84 @@ void test_rec_v3_shared_publication_budget(void)
     }
 }
 
+/* Round 6 X-family (core) */
+void test_rec_x2_carry_accumulates_across_rebases(void)
+{
+    /* Two consecutive camera rebases: 2 unattributed drops in the
+     * first epoch, then 3 in the second. The second rebase must
+     * ACCUMULATE (carried 2 -> 5), never overwrite (3). The first
+     * cut of the next epoch then publishes all 5 exactly once.
+     * Every queued frame is pumped (written) before its rebase,
+     * so capture re-init discards no unaccounted frame. */
+    rec_up(100000u); /* no cut until the final pump */
+    FR_ST.drain_rc = VDOG_OK;
+    rec_feed_pump(0u);
+    /* First epoch: queued frame + 2 tie drops, then pump it. */
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_rebase_capture_epoch(&R_REC, &R_CAP));
+    TEST_ASSERT_EQUAL_UINT64(2u, R_REC.carried_capture_drops);
+    /* Capture re-init (hk_cam_init clears cap_rebased on success). */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_init(&R_CAP, &FR_DRIVER,
+                                                      &FR_DRV, &R_SENSOR,
+                                                      1u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_start(&R_CAP));
+    R_REC.cap_rebased = 0u;
+    /* Second epoch: queued frame + 3 tie drops, then pump it. */
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_rebase_capture_epoch(&R_REC, &R_CAP));
+    TEST_ASSERT_EQUAL_UINT64(5u, R_REC.carried_capture_drops);
+    /* Next epoch: a duration cut publishes the accumulated 5. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_init(&R_CAP, &FR_DRIVER,
+                                                      &FR_DRV, &R_SENSOR,
+                                                      1u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_start(&R_CAP));
+    R_REC.cap_rebased = 0u;
+    R_W.cfg.duration_target_us = 1000u;
+    fr_feed_valid(3000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 3000u, &did);
+        TEST_ASSERT_TRUE(FR_ST.drain_hist_n >= 1u);
+        TEST_ASSERT_EQUAL_UINT64(5u,
+                                 FR_ST.drain_drops_hist[FR_ST.drain_hist_n - 1u]);
+        TEST_ASSERT_EQUAL_UINT64(0u, R_REC.carried_capture_drops);
+        w_check_invariant();
+    }
+}
+
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void)
 {
