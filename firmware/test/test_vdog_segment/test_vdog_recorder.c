@@ -2010,6 +2010,141 @@ void test_rec_r8_clean_retained_stop_folds(void)
     }
 }
 
+/* Round 9 BLOCKER: a writer-side drop stranded by a release lock
+ * timeout must carry WRITER_DROP (not NONE), so the stop-door commit
+ * credits drop_on_flush exactly once. Modes: 0 = timestamp,
+ * 1 = size, 2 = malformed. Each runs two release timeouts (initial
+ * append, then the pump retry), then a direct commit, then a
+ * subsequent refresh that recomputes drop_on_flush absolutely. */
+static void r9_writer_drop_check(int mode)
+{
+    uint64_t exp_enqueued = (mode == 0) ? 2u : 1u;
+    uint64_t exp_written = (mode == 0) ? 1u : 0u;
+    uint64_t pump_t = (mode == 0) ? 2000u : 1000u;
+    int exp_rc = (mode == 0) ? VDOG_SEG_DROPPED_TS :
+                 (mode == 1) ? VDOG_SEG_DROPPED_SIZE :
+                               VDOG_SEG_DROPPED_MALFORMED;
+    rec_up(0u);
+    if (mode == 0) {
+        rec_feed_pump(1000u);
+        fr_feed_valid(2000u);
+        TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                              vdog_capture_step(&R_CAP));
+        R_W.last_abs_t_us = 2000u;
+        R_W.have_ts = 1u;
+    } else if (mode == 1) {
+        R_W.cfg.payload_limit = 10u;
+        fr_feed_valid(1000u);
+        TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                              vdog_capture_step(&R_CAP));
+    } else {
+        /* Capture validation would reject a malformed frame before
+         * enqueue, so inject it white-box (as C2 primes the segment
+         * anchor) to reach the segment's defence-in-depth drop. */
+        static const uint8_t bad[] = {0x00u, 0x00u, 0x00u, 0x00u};
+        R_CAP.slots[0].data = bad;
+        R_CAP.slots[0].len = sizeof(bad);
+        R_CAP.slots[0].t_us = 1000u;
+        R_CAP.slots[0].token = (void *)(uintptr_t)0x99u;
+        R_CAP.slots[0].serial = 0u;
+        R_CAP.queue_len = 1u;
+        R_CAP.m.frames_accepted = 1u;
+        R_CAP.m.retained_frames = 1u;
+        R_CAP.m.first_retained_t_us = 1000u;
+        R_CAP.m.last_retained_t_us = 1000u;
+    }
+    FR_ST.lock_fail_on = FR_ST.lock_takes + 2;
+    {
+        uint8_t did = 0u;
+        TEST_ASSERT_EQUAL_INT(exp_rc,
+                              vdog_rec_pump(&R_REC, &R_CAP, &R_W, pump_t,
+                                            &did));
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_release_valid);
+        TEST_ASSERT_EQUAL_UINT8(VDOG_REC_OUTCOME_WRITER_DROP,
+                                R_REC.pending_release_outcome);
+        TEST_ASSERT_EQUAL_UINT8(0u, rec_snap().drop_on_flush);
+        TEST_ASSERT_EQUAL_UINT64(exp_enqueued, rec_snap().enqueued);
+        TEST_ASSERT_EQUAL_UINT64(exp_written, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().in_flight);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().sync_durability_errors);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().write_failed);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().dropped_no_headroom);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().dropped_on_shutdown);
+        {
+            vdog_segment_metrics_t sm;
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+            TEST_ASSERT_EQUAL_UINT64(exp_written, sm.frames_retained);
+            TEST_ASSERT_EQUAL_UINT64(
+                1u, sm.frames_dropped_ts + sm.frames_dropped_size +
+                        sm.frames_dropped_bad);
+            if (mode == 0) {
+                TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_dropped_ts);
+            } else if (mode == 1) {
+                TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_dropped_size);
+            } else {
+                TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_dropped_bad);
+            }
+        }
+        w_check_invariant();
+    }
+    FR_ST.lock_fail_on = FR_ST.lock_takes + 1;
+    {
+        uint8_t did = 0u;
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_STATE,
+                              vdog_rec_pump(&R_REC, &R_CAP, &R_W,
+                                            pump_t + 1000u, &did));
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_release_valid);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().drop_on_flush);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().in_flight);
+        w_check_invariant();
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_commit_pending_release(&R_REC, &R_CAP));
+    TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_release_valid);
+    TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_release_outcome);
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&R_CAP));
+    {
+        TEST_ASSERT_EQUAL_UINT64(exp_enqueued, rec_snap().enqueued);
+        TEST_ASSERT_EQUAL_UINT64(exp_written, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().drop_on_flush);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().in_flight);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().sync_durability_errors);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().write_failed);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().dropped_no_headroom);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().dropped_on_shutdown);
+        w_check_invariant();
+    }
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, pump_t + 2000u, &did);
+        TEST_ASSERT_EQUAL_UINT64(exp_enqueued, rec_snap().enqueued);
+        TEST_ASSERT_EQUAL_UINT64(exp_written, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().drop_on_flush);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().in_flight);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().sync_durability_errors);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().write_failed);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().dropped_no_headroom);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().dropped_on_shutdown);
+        w_check_invariant();
+    }
+}
+
+void test_rec_r9_writer_drop_ts_stop_folds(void)
+{
+    r9_writer_drop_check(0);
+}
+
+void test_rec_r9_writer_drop_size_stop_folds(void)
+{
+    r9_writer_drop_check(1);
+}
+
+void test_rec_r9_writer_drop_malformed_stop_folds(void)
+{
+    r9_writer_drop_check(2);
+}
+
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void)
 {

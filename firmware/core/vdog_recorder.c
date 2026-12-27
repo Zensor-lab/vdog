@@ -143,9 +143,14 @@ int vdog_rec_commit_pending_release(vdog_recorder_t *r, vdog_capture_t *cap)
      * snapshot is already enqueued==written+... at quiescence
      * without another pump. refresh_telemetry() recomputes
      * written absolutely from segment metrics, so this fold
-     * cannot double-count. */
+     * cannot double-count. A writer-side drop (Round 9) is
+     * folded the same way into tel.drop_on_flush; the same
+     * absolute recompute keeps a subsequent refresh at 1. */
     if (r->pending_release_outcome == VDOG_REC_OUTCOME_RETAINED) {
         r->tel.written += 1u;
+    } else if (r->pending_release_outcome ==
+               VDOG_REC_OUTCOME_WRITER_DROP) {
+        r->tel.drop_on_flush += 1u;
     }
     apply_pending_outcome(r);
     if (r->tel.in_flight > 0u) {
@@ -888,9 +893,14 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
         uint8_t cut = 0u;
         uint64_t retained_before = 0u;
         uint64_t retained_after = 0u;
+        uint64_t seg_drop_before = 0u;
+        uint64_t seg_drop_after = 0u;
         vdog_segment_metrics_t sm;
         if (vdog_segment_metrics(w, &sm) == VDOG_OK) {
             retained_before = sm.frames_retained;
+            seg_drop_before = sm.frames_dropped_ts +
+                              sm.frames_dropped_size +
+                              sm.frames_dropped_bad;
         }
         {
             uint64_t pub_before = w->segments_published;
@@ -903,24 +913,38 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
             r->have_activity = 1u;
             if (vdog_segment_metrics(w, &sm) == VDOG_OK) {
                 retained_after = sm.frames_retained;
+                seg_drop_after = sm.frames_dropped_ts +
+                                 sm.frames_dropped_size +
+                                 sm.frames_dropped_bad;
             }
             /* Classify the append outcome now, but DEFER applying it
              * until the release succeeds (Round 4 B1). Round 8: EVERY
              * retained append (clean VDOG_OK and durability-error
              * alike) is RETAINED, so a stranded release credits
              * written exactly once on commit; retained_clean keeps
-             * a clean append from counting a durability error. */
+             * a clean append from counting a durability error.
+             * Round 9: a writer-side drop (seg_drop_delta > 0 with
+             * no retained frame) is WRITER_DROP, so the stop-door
+             * commit credits drop_on_flush instead of leaving the
+             * outcome NONE and losing the drop at quiescence. The
+             * branches below are exhaustive for a popped frame:
+             * retained, drop, NO_HEADROOM, or any other negative
+             * rc (write_failed). */
             if (retained_after > retained_before) {
-                if (retained_after - retained_before == 1u) {
-                    outcome = VDOG_REC_OUTCOME_RETAINED;
-                    retained_clean = (rc == VDOG_OK) ? 1u : 0u;
-                }
+                outcome = VDOG_REC_OUTCOME_RETAINED;
+                retained_clean = (rc == VDOG_OK) ? 1u : 0u;
+            } else if (seg_drop_after > seg_drop_before) {
+                outcome = VDOG_REC_OUTCOME_WRITER_DROP;
             } else if (rc < 0 && !is_drop_rc(rc)) {
                 if (rc == VDOG_ERR_SEG_NO_HEADROOM) {
                     outcome = VDOG_REC_OUTCOME_NO_HEADROOM;
                 } else if (is_write_failed_rc(rc)) {
                     outcome = VDOG_REC_OUTCOME_WRITE_FAILED;
                 }
+            } else if (is_drop_rc(rc)) {
+                /* Drop rc with no metrics delta (metrics read
+                 * unavailable): still a writer-side drop. */
+                outcome = VDOG_REC_OUTCOME_WRITER_DROP;
             }
             if (vdog_segment_current_frames(w) >
                 vdog_segment_persisted_frames(w)) {

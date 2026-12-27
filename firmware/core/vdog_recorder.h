@@ -209,13 +209,15 @@ typedef struct {
 
 /* Deferred append outcome for a frame whose capture release is
  * stranded (Round 4 B1). Accounting (write_failed /
- * dropped_no_headroom / sync_durability_errors) is applied only
- * when vdog_capture_release() actually succeeds, never at append. */
+ * dropped_no_headroom / sync_durability_errors / drop_on_flush
+ * for a writer-side drop) is applied only when
+ * vdog_capture_release() actually succeeds, never at append. */
 typedef enum {
     VDOG_REC_OUTCOME_NONE = 0,
     VDOG_REC_OUTCOME_RETAINED = 1,
     VDOG_REC_OUTCOME_NO_HEADROOM = 2,
-    VDOG_REC_OUTCOME_WRITE_FAILED = 3
+    VDOG_REC_OUTCOME_WRITE_FAILED = 3,
+    VDOG_REC_OUTCOME_WRITER_DROP = 4
 } vdog_rec_pending_outcome_t;
 
 typedef struct {

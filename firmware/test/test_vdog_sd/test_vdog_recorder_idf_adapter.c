@@ -1320,6 +1320,84 @@ void test_rec_idf_x1_stop_folds_retained_pending_release(void)
     idf_down();
 }
 
+/* Round 9 BLOCKER (adapter): a writer-side drop stranded with
+ * WRITER_DROP. The pump release retry times out on the capture
+ * mutex; the post-pump recoverable stop commits through
+ * vdog_rec_commit_pending_release(), folding drop_on_flush so
+ * the FIRST post-stop published snapshot already reads
+ * enqueued==1, written==0, drop_on_flush==1, in_flight==0, and
+ * a subsequent Writer-step refresh keeps exactly that. */
+static void r9_idf_check(vdog_recorder_idf_ctx_t *c)
+{
+    vdog_rec_telemetry_t tel;
+    vdog_capture_metrics_t cm;
+    vdog_segment_metrics_t sm;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_snapshot(&tel));
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.enqueued);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.written);
+    TEST_ASSERT_EQUAL_UINT64(1u, tel.drop_on_flush);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.in_flight);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.sync_durability_errors);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.write_failed);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.dropped_no_headroom);
+    TEST_ASSERT_EQUAL_UINT64(0u, tel.dropped_on_shutdown);
+    TEST_ASSERT_EQUAL_UINT64(tel.enqueued,
+        tel.written + tel.drop_on_flush + tel.write_failed +
+            tel.dropped_no_headroom + tel.dropped_on_shutdown +
+            tel.in_flight);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&c->cam.cap, &cm));
+    memset(&sm, 0, sizeof(sm));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_check_invariants(&cm, &sm, &tel));
+}
+
+void test_rec_idf_r9_writer_drop_stop_folds(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    vdog_capture_frame_t frame;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    v_init_capture(c);
+    /* Epoch baseline before the frame: as in production boot, so
+     * a later refresh recomputes enqueued==1, not 0. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_epoch_reset(&c->rec, &c->cam.cap,
+                                               &c->seg));
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&c->cam.cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_pop(&c->cam.cap, &frame));
+    TEST_ASSERT_EQUAL_UINT8(1u, c->cam.cap.held_len);
+    c->rec.pending_release = frame;
+    c->rec.pending_release_valid = 1u;
+    c->rec.pending_release_outcome = VDOG_REC_OUTCOME_WRITER_DROP;
+    c->rec.tel.enqueued = 1u;
+    c->rec.tel.written = 0u;
+    c->rec.tel.drop_on_flush = 0u;
+    c->rec.tel.in_flight = 1u;
+    c->rec.tel.sync_durability_errors = 0u;
+    c->rec.tel.write_failed = 0u;
+    c->rec.tel.dropped_no_headroom = 0u;
+    c->rec.tel.dropped_on_shutdown = 0u;
+    c->recording = 1u;
+    c->camera_started = 1u;
+    c->sup.state = SUP_CAM_FAULT; /* post-pump recoverable stop */
+    fr_cap_mutex_set(c->capture_mutex);
+    fr_cap_fail_next(3); /* one pump release-retry take times out */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_release_valid);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pending_release_outcome);
+    TEST_ASSERT_EQUAL_UINT32(1u, v_release_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.queue_len);
+    r9_idf_check(c); /* first post-stop publication */
+    /* Subsequent telemetry refresh: no double-count, no loss. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, v_release_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->cam.cap.held_len);
+    r9_idf_check(c);
+    idf_down();
+}
+
 void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void)
 {
     vdog_sup_hooks_t hooks;
@@ -1648,4 +1726,5 @@ void test_rec_idf_x4_pump_drains_two_within_single_charge(void) {}
 void test_rec_idf_y1_sd_last_us_from_core_class(void) {}
 void test_rec_idf_y2_seek_failing_write_stamps_class(void) {}
 void test_rec_idf_r8_mount_classification_stamps_mount(void) {}
+void test_rec_idf_r9_writer_drop_stop_folds(void) {}
 #endif
