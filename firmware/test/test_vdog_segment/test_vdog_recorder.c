@@ -7,8 +7,10 @@
 #include "fake_fs.h"
 #include "fake_recorder.h"
 #include "fake_supervisor_hooks.h"
+#include "vdog_catalog.h"
 #include "vdog_capture.h"
 #include "vdog_recorder.h"
+#include "vdog_salvage.h"
 #include "vdog_sd.h"
 #include "vdog_segment.h"
 #include "vdog_supervisor.h"
@@ -78,6 +80,7 @@ static void rec_up(uint64_t duration_target)
         fr_state_probes(&R_PROBES);
         FR_ST.drain_seg = &R_W;
         FR_ST.begin_seg = &R_W;
+        FR_ST.rec = &R_REC;
         TEST_ASSERT_EQUAL_INT(VDOG_OK,
                               vdog_recorder_init(&R_REC, &cfg, &R_PROBES));
         TEST_ASSERT_EQUAL_INT(VDOG_OK,
@@ -584,12 +587,30 @@ static void rec_make_sup(fake_sup_t *f, vdog_supervisor_t *s,
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_supervisor_init(s, hooks, cfg));
 }
 
+static vdog_supervisor_t *h1_sup;
+static int h1_card_removed(void *ctx)
+{
+    (void)ctx;
+    return vdog_sup_on_card_removed(h1_sup);
+}
+
 void test_rec_h1_removal_aborts_clean(void)
 {
-    /* Single unified fixture (Round 4 H8 H1): recorder pump with a
-     * queued card-removed command, then the real supervisor
-     * removal transition on the same boot. */
+    /* One unified fixture: the pump's card-removed probe IS the
+     * real supervisor transition on a supervisor booted in the
+     * same test, so the command -> pump -> probe -> supervisor
+     * chain is causal, not two independent sections. */
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
     rec_up(0u);
+    rec_make_sup(&f, &s, &hooks, &cfg);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    h1_sup = &s;
+    R_REC.probes.card_removed = h1_card_removed;
+    R_REC.probes.card_removed_ctx = NULL;
     rec_feed_pump(1000u);
     fr_feed_valid(2000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
@@ -598,27 +619,19 @@ void test_rec_h1_removal_aborts_clean(void)
     fr_push_command(VDOG_REC_CMD_CARD_REMOVED);
     {
         uint8_t did;
+        unsigned rel_before = FR_DRV.release_calls;
         (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
-        TEST_ASSERT_EQUAL_INT(1, FR_ST.card_removed_calls);
-        TEST_ASSERT_EQUAL_INT(0, FR_ST.on_fault_calls);
-        TEST_ASSERT_EQUAL_UINT32(1u, rec_snap().sd_card_removals);
-        TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&R_CAP));
-    }
-    {
-        fake_sup_t f;
-        vdog_supervisor_t s;
-        vdog_sup_hooks_t hooks;
-        vdog_sup_cfg_t cfg;
-        rec_make_sup(&f, &s, &hooks, &cfg);
-        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
-        TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
-        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_removed(&s));
+        /* The pump dispatched the command to the supervisor. */
         TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
         TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_NO_CARD, s.fault_code);
         TEST_ASSERT_EQUAL_UINT32(4u, s.next_step);
         TEST_ASSERT_EQUAL_UINT8(0u, s.writer_active);
         TEST_ASSERT_TRUE(f.abort_calls >= 1);
         TEST_ASSERT_TRUE(f.card_removed_calls >= 1);
+        TEST_ASSERT_EQUAL_UINT32(1u, rec_snap().sd_card_removals);
+        /* The queued frame was popped by the pump and released. */
+        TEST_ASSERT_EQUAL_UINT32(rel_before + 1u, FR_DRV.release_calls);
+        TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&R_CAP));
     }
 }
 
@@ -641,41 +654,91 @@ void test_rec_h2_reinsertion_distinct_clip(void)
     TEST_ASSERT_TRUE(s.metrics.card_removals >= 1u);
 }
 
+static vdog_catalog_t h3_cat;
+static vdog_salvage_t h3_sal;
+static vdog_salvage_report_t h3_rep;
+static uint8_t h3_sal_inited;
+static int h3_sd_mount(void *ctx)
+{
+    (void)ctx;
+    (void)vdog_sd_shutdown(&R_SD);
+    if (vdog_sd_init(&R_SD, &R_CFG) != VDOG_OK) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    return vdog_sd_mount(&R_SD);
+}
+static int h3_catalog_init(void *ctx)
+{
+    (void)ctx;
+    return vdog_catalog_init(&h3_cat, &R_SD, "/vdog/v1/");
+}
+static int h3_salvage_boot(void *ctx)
+{
+    vdog_salvage_cfg_t cfg;
+    int rc;
+    (void)ctx;
+    vdog_salvage_cfg_default(&cfg);
+    cfg.storage_prefix = "/vdog/v1/";
+    cfg.verify_hash = 1u;
+    if (!h3_sal_inited) {
+        vdog_salvage_init(&h3_sal);
+        h3_sal_inited = 1u;
+    }
+    rc = vdog_salvage_boot(&h3_sal, &R_SD, &h3_cat, &cfg, &h3_rep);
+    if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+        return rc;
+    }
+    if (rc == VDOG_OK && h3_rep.mount_allowed == 1u) {
+        return VDOG_OK;
+    }
+    if (h3_rep.mount_allowed == 0u) {
+        return (h3_rep.first_error < 0) ? h3_rep.first_error
+                                        : VDOG_ERR_SALVAGE_NOT_READY;
+    }
+    return rc;
+}
+
 void test_rec_h3_unsupported_no_format(void)
 {
-    /* Real corrupt media through vdog_sd_mount, then a real
-     * supervisor reinsertion (mount + salvage step) (Round 4 H8 H3). */
+    /* One unified fixture: the supervisor's Step 4/5/8 hooks ARE
+     * the real vdog_sd_mount / vdog_catalog_init / vdog_salvage_boot
+     * on the recorder's SD. Corrupt media refuses with zero writes;
+     * reinsertion re-runs the same real hooks to SUP_RECORDING. */
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+    unsigned attempt;
     rec_up(0u);
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&R_SD));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&R_SD, &R_CFG));
+    h3_sal_inited = 0u;
+    /* Storage-root prefix so the catalog journal (beside clips/)
+     * is openable by the SD core; segment_init accepts both. */
+    R_CFG.record_prefix = "/vdog/v1/";
     ffs_scenario_corrupt(4u * 1024u * 1024u);
-    {
-        unsigned snap[FFS_OP_COUNT];
-        ffs_counters_snapshot(snap);
-        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, vdog_sd_mount(&R_SD));
-        TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, vdog_sd_state(&R_SD));
-        /* Refusal left the medium untouched: no write-family ops. */
-        TEST_ASSERT_EQUAL_INT(-1, ffs_log_find(FFS_OP_WRITE, NULL, 0));
+    /* The mount hook itself refuses corrupt media, untouched. */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT, h3_sd_mount(NULL));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS, vdog_sd_state(&R_SD));
+    TEST_ASSERT_EQUAL_INT(-1, ffs_log_find(FFS_OP_WRITE, NULL, 0));
+    rec_make_sup(&f, &s, &hooks, &cfg);
+    /* rec_make_sup already copied the hooks into the supervisor. */
+    s.hooks.sd_mount = h3_sd_mount;
+    s.hooks.sd_ctx = NULL;
+    s.hooks.catalog_init = h3_catalog_init;
+    s.hooks.catalog_ctx = NULL;
+    s.hooks.salvage_boot = h3_salvage_boot;
+    s.hooks.salvage_ctx = NULL;
+    /* Boot retries Step 4 (real corrupt mount) to a storage fault. */
+    for (attempt = 0u; attempt < 3u && s.state != SUP_STORAGE_FAULT; ++attempt) {
+        f.now_us += 1000000ull;
+        (void)vdog_sup_boot(&s);
     }
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(4u, s.next_step);
+    /* Reinsertion: same real hooks, now on healthy FAT32 media. */
     ffs_scenario_fat32(4u * 1024u * 1024u);
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_shutdown(&R_SD));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_init(&R_SD, &R_CFG));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_mount(&R_SD));
-    {
-        fake_sup_t f;
-        vdog_supervisor_t s;
-        vdog_sup_hooks_t hooks;
-        vdog_sup_cfg_t cfg;
-        rec_make_sup(&f, &s, &hooks, &cfg);
-        f.sd_rc[0] = VDOG_ERR_SD_UNSUPPORTED;
-        TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_sup_boot(&s));
-        TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
-        TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_UNSUPPORTED_FS, s.fault_code);
-        /* Reinsertion: Step 4 remount + Step 8 salvage re-run. */
-        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_inserted(&s));
-        TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
-        TEST_ASSERT_TRUE(f.salvage_calls >= 1);
-    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_on_card_inserted(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    TEST_ASSERT_EQUAL_UINT8(1u, h3_rep.mount_allowed);
 }
 
 void test_rec_i1_ten_cycles_clean(void)
@@ -733,11 +796,23 @@ void test_rec_i3_storage_fault_sticky(void)
 }
 
 /* J */
+static int j1_shutdown_door(void *ctx)
+{
+    (void)ctx;
+    /* The production shutdown door: count queued/held frames,
+     * then drain the capture. */
+    (void)vdog_rec_note_shutdown(&R_REC, &R_CAP);
+    return vdog_capture_shutdown(&R_CAP);
+}
+
 void test_rec_j1_shutdown_producer_active(void)
 {
-    /* Shutdown through the real production command queue into the
-     * pump (Round 4 H8 J1), not a pre-pump note_shutdown. */
+    /* Shutdown through the real command queue into the pump, with
+     * the production shutdown door (note + capture_shutdown) as
+     * the shutdown probe and one queued frame in the fixture. */
     rec_up(0u);
+    R_REC.probes.shutdown_request = j1_shutdown_door;
+    R_REC.probes.shutdown_ctx = NULL;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
                           vdog_capture_step(&R_CAP));
@@ -745,16 +820,27 @@ void test_rec_j1_shutdown_producer_active(void)
     {
         uint8_t did;
         (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
-        TEST_ASSERT_EQUAL_INT(1, FR_ST.shutdown_calls);
         TEST_ASSERT_EQUAL_UINT8(1u, R_REC.shutdown_requested);
-        /* Pump did not pop the queued frame before the shutdown door. */
-        TEST_ASSERT_EQUAL_UINT8(1u, R_CAP.queue_len);
+        /* The door drained the queued frame, counted, and shut
+         * the capture: nothing was popped by the pump. */
+        TEST_ASSERT_EQUAL_UINT8(0u, R_CAP.queue_len);
         TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&R_CAP));
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().dropped_on_shutdown);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().in_flight);
+        {
+            vdog_capture_metrics_t cm;
+            vdog_segment_metrics_t sm;
+            vdog_rec_telemetry_t t = rec_snap();
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_metrics(&R_CAP, &cm));
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+            TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                                  vdog_rec_check_invariants(&cm, &sm, &t));
+            TEST_ASSERT_EQUAL_UINT64(t.enqueued,
+                t.written + t.drop_on_flush + t.write_failed +
+                    t.dropped_no_headroom + t.dropped_on_shutdown +
+                    t.in_flight);
+        }
     }
-    /* The adapter shutdown door drains/counts the queued frame. */
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_rec_note_shutdown(&R_REC, &R_CAP));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_shutdown(&R_CAP));
-    TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().dropped_on_shutdown);
 }
 
 void test_rec_j2_shutdown_writer_stalled(void)
@@ -1594,6 +1680,165 @@ void test_rec_w2_double_publication_both_enqueued(void)
         TEST_ASSERT_TRUE(FR_ST.drain_hist_n >= 2u);
         TEST_ASSERT_EQUAL_UINT64(2u, FR_ST.drain_drops_hist[FR_ST.drain_hist_n - 2u]);
         TEST_ASSERT_EQUAL_UINT64(0u, FR_ST.drain_drops_hist[FR_ST.drain_hist_n - 1u]);
+    }
+}
+
+/* Round 5 V-family (core) */
+void test_rec_v1_rebase_capture_epoch(void)
+{
+    /* Drop 2 -> cut clip A (drain held pending) -> rebase ->
+     * capture re-init -> drop 3 -> cut clip B: A publishes 2,
+     * B publishes 3, pending A survives the rebase frozen. */
+    rec_up(1000u);
+    FR_ST.drain_rc = VDOG_ERR_INVALID_ARG;
+    rec_feed_pump(0u);
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did);
+        TEST_ASSERT_TRUE(FR_ST.drain_hist_n >= 1u);
+        TEST_ASSERT_EQUAL_UINT64(2u, FR_ST.drain_drops_hist[0]);
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_len);
+        TEST_ASSERT_EQUAL_UINT64(2u, R_REC.last_cut_capture_drops);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_rebase_capture_epoch(&R_REC, &R_CAP));
+    TEST_ASSERT_EQUAL_UINT64(0u, R_REC.last_cut_capture_drops);
+    TEST_ASSERT_EQUAL_UINT64(0u, R_REC.last_sync_cap_drops);
+    TEST_ASSERT_EQUAL_UINT64(0u, R_REC.carried_capture_drops);
+    /* Pending A preserved with its frozen delta across rebase. */
+    TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_len);
+    TEST_ASSERT_EQUAL_UINT64(2u, R_REC.pending[R_REC.pending_head].drops);
+    /* Capture re-init restarts the counters at 0 (init_once). */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_init(&R_CAP, &FR_DRIVER,
+                                                     &FR_DRV, &R_SENSOR,
+                                                     1u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_start(&R_CAP));
+    R_REC.cap_rebased = 0u;
+    FR_ST.drain_rc = VDOG_OK;
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(2000u);
+    (void)vdog_capture_step(&R_CAP);
+    fr_feed_valid(2000u);
+    (void)vdog_capture_step(&R_CAP);
+    fr_feed_valid(2000u);
+    (void)vdog_capture_step(&R_CAP);
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
+        /* Pending retry republishes A (2), then B cuts with 3. */
+        TEST_ASSERT_TRUE(FR_ST.drain_hist_n >= 3u);
+        TEST_ASSERT_EQUAL_UINT64(2u, FR_ST.drain_drops_hist[1]);
+        TEST_ASSERT_EQUAL_UINT64(3u,
+                                 FR_ST.drain_drops_hist[FR_ST.drain_hist_n - 1u]);
+        TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_len);
+        TEST_ASSERT_EQUAL_UINT8(0u, R_W.final_q_len);
+        w_check_invariant();
+    }
+}
+
+void test_rec_v2_idle_sync_fault_close_freezes_boundary(void)
+{
+    int faults_before;
+    REC_MAX_UNPERSISTED_US = 600000ull;
+    rec_up(0u);
+    REC_MAX_UNPERSISTED_US = 0u;
+    FFS_clock = 1000000ull;
+    rec_feed_pump(1000000u);
+    FFS_clock = 1400000ull;
+    rec_feed_pump(1400000u); /* dirty, unpersisted */
+    /* Two Producer drops before the idle-sync fault-close. */
+    fr_feed_valid(1400000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(1400000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_DROP_TS_TIE,
+                          vdog_capture_step(&R_CAP));
+    faults_before = FR_ST.on_fault_calls;
+    /* Advance past both the 1 s sync deadline and the unpersisted
+     * budget: the idle sync completes but durability_check
+     * fault-closes and publishes the clip. The next lock take
+     * after the pop take (the would-be close metrics read in the
+     * old code) fails; the frozen pop boundary must still
+     * publish 2. */
+    FFS_clock = 2400000ull;
+    FR_ST.lock_fail_on = FR_ST.lock_takes + 2;
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2400000u, &did);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, (int)vdog_segment_state(&R_W));
+    TEST_ASSERT_TRUE(FR_ST.on_fault_calls > faults_before);
+    TEST_ASSERT_EQUAL_UINT64(2u, R_REC.last_cut_capture_drops);
+    TEST_ASSERT_TRUE(FR_ST.drain_hist_n >= 1u);
+    TEST_ASSERT_EQUAL_UINT64(2u, FR_ST.drain_drops_hist[0]);
+    TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_len);
+    /* Three more Producer drops must not be charged to the
+     * closed clip: no unresolved entry re-samples them. */
+    fr_feed_valid(1000000u);
+    (void)vdog_capture_step(&R_CAP);
+    fr_feed_valid(1000000u);
+    (void)vdog_capture_step(&R_CAP);
+    fr_feed_valid(1000000u);
+    (void)vdog_capture_step(&R_CAP);
+    TEST_ASSERT_EQUAL_UINT64(2u, R_REC.last_cut_capture_drops);
+    /* Next clip (fresh segment, recorder baselines kept) gets 3. */
+    R_SCFG.duration_target_us = 1000u;
+    R_SCFG.clip_seq_start = 1u; /* distinct clip ID from the faulted clip */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&R_W, &R_SD, &R_SCFG));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&R_W));
+    rec_feed_pump(2400000u);
+    rec_feed_pump(3400000u);
+    TEST_ASSERT_TRUE(FR_ST.drain_hist_n >= 2u);
+    TEST_ASSERT_EQUAL_UINT64(3u,
+                             FR_ST.drain_drops_hist[FR_ST.drain_hist_n - 1u]);
+}
+
+void test_rec_v3_shared_publication_budget(void)
+{
+    int before;
+    rec_up(1000u);
+    FR_ST.drain_rc = VDOG_ERR_INVALID_ARG;
+    rec_feed_pump(0u);
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    fr_feed_valid(1000u);
+    (void)vdog_capture_step(&R_CAP);
+    fr_feed_valid(1000u);
+    (void)vdog_capture_step(&R_CAP);
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_len);
+    }
+    /* One failed supervisor drain in this iteration: the pump
+     * may make at most one more attempt (total 2). */
+    FR_ST.sup_pub_attempts = 1;
+    before = FR_ST.drain_calls;
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did);
+        TEST_ASSERT_EQUAL_INT(2, FR_ST.drain_calls - before);
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_len);
+    }
+    /* Remaining retry completes next iteration. */
+    FR_ST.drain_rc = VDOG_OK;
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 3000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_len);
+        TEST_ASSERT_EQUAL_UINT8(0u, R_W.final_q_len);
     }
 }
 

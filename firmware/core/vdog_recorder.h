@@ -235,19 +235,45 @@ typedef struct {
     uint8_t inited;
     uint8_t shutdown_requested;
     uint8_t has_baseline;
-    uint64_t base_produced;
-    uint64_t base_enqueued;
-    uint64_t base_drop_on_enqueue;
-    uint64_t base_alloc_failed;
-    uint64_t base_frames_invalid;
+    /* 1 while a capture rebase has folded an epoch but the capture
+     * has not been re-initialised yet; blocks a double fold. */
+    uint8_t cap_rebased;
+    /* Shared publication-attempt count for this iteration
+     * (Round 5): incremented by pending_drain_one() and, through
+     * the adapter, by supervisor-side drains; the pump resets it
+     * at entry and caps every drain path at 2. */
+    uint8_t pub_attempts_this_iter;
+    /* Capture-side epoch baselines (Round 5: cap_base_*). Reset to 0
+     * by vdog_rec_rebase_capture_epoch() when the capture epoch
+     * restarts; segment baselines (base_written etc.) are preserved.
+     * Only the independent counters are stored: produced and
+     * frames_dropped are derived as accepted+dropped+invalid and
+     * the sum of the three drop breakdowns. */
+    uint64_t cap_base_enqueued;
+    uint64_t cap_base_alloc_failed;
+    uint64_t cap_base_frames_invalid;
+    uint64_t cap_base_dropped_queue_full;
+    uint64_t cap_base_dropped_oversize;
+    uint64_t cap_base_dropped_timestamp_tie;
     uint64_t base_written;
     uint64_t base_drop_on_flush;
-    uint64_t base_frames_dropped;
-    uint64_t base_dropped_queue_full;
-    uint64_t base_dropped_oversize;
-    uint64_t base_dropped_timestamp_tie;
     uint64_t base_final_evictions;
-    uint64_t last_drain_drops_base;
+    /* Cumulative capture deltas folded from dying capture epochs by
+     * vdog_rec_rebase_capture_epoch(); refresh_telemetry() adds the
+     * current epoch's delta (current - cap_base_*) to these folds. */
+    uint64_t cum_enqueued;
+    uint64_t cum_alloc_failed;
+    uint64_t cum_frames_invalid;
+    uint64_t cum_dropped_queue_full;
+    uint64_t cum_dropped_oversize;
+    uint64_t cum_dropped_timestamp_tie;
+    /* Drops in the dying epoch not yet attributed to any cut; the
+     * first cut of the next capture epoch publishes them first. */
+    uint64_t carried_capture_drops;
+    /* Capture drops sampled at the most recent idle-sync boundary;
+     * fallback cut boundary when a lock-timeout leaves no live
+     * boundary sample. Reset to 0 by rebase. */
+    uint64_t last_sync_cap_drops;
     /* Cumulative frames_dropped at the most recent cutover; advanced
      * immediately at cutover, never on drain success. */
     uint64_t last_cut_capture_drops;
@@ -289,6 +315,20 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                   vdog_segment_t *w, uint64_t now_us, uint8_t *did_work);
 int vdog_rec_snapshot(const vdog_recorder_t *r, vdog_rec_telemetry_t *out);
 int vdog_rec_note_shutdown(vdog_recorder_t *r, const vdog_capture_t *cap);
+/* Release a stranded pending_release and commit its deferred append
+ * outcome exactly once (Round 5). Caller holds the capture lock;
+ * used by the top-of-pump retry and by the adapter stop door. */
+int vdog_rec_commit_pending_release(vdog_recorder_t *r,
+                                    vdog_capture_t *cap);
+/* Fold the dying capture epoch's final deltas into the cumulative
+ * totals, preserve unattributed drops as carried_capture_drops, and
+ * reset ONLY the capture-side baselines (cap_base_*,
+ * last_cut_capture_drops, last_sync_cap_drops) to 0 for the next
+ * capture epoch. Pending final records, pending-release outcomes and
+ * segment baselines are preserved. Caller holds the capture lock and
+ * must re-initialise the capture before the next pump refresh. */
+int vdog_rec_rebase_capture_epoch(vdog_recorder_t *r,
+                                  const vdog_capture_t *cap);
 int vdog_rec_check_invariants(const vdog_capture_metrics_t *cap,
                               const vdog_segment_metrics_t *seg,
                               const vdog_rec_telemetry_t *rec);

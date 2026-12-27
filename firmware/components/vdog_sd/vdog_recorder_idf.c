@@ -369,6 +369,9 @@ static int hk_salvage_boot(void *ctx)
     vdog_salvage_cfg_default(&cfg);
     cfg.storage_prefix = VDOG_REC_IDF_STORAGE_PREFIX;
     cfg.verify_hash = 1u;
+    if (c->salvage_budget_override != 0u) {
+        cfg.budget_bytes = c->salvage_budget_override;
+    }
     if (!c->salvage_initialized) {
         vdog_salvage_init(&c->salvage);
         c->salvage_initialized = 1u;
@@ -416,9 +419,13 @@ static int hk_cam_init(void *ctx)
         if (!rec_cap_take(c)) {
             return VDOG_ERR_CAPTURE_STATE;
         }
+        /* Fold the dying capture epoch before init_once restarts
+         * its counters (Round 5). Caller holds capture_mutex. */
+        (void)vdog_rec_rebase_capture_epoch(&c->rec, &c->cam.cap);
         rc = vdog_camera_init_once(&c->cam, &sensor_cfg,
                                    &vdog_capture_reviewed_map, 1u, q);
         if (rc == VDOG_OK) {
+            c->rec.cap_rebased = 0u;
             c->camera_inited = 1u;
         } else {
             c->camera_inited = 0u;
@@ -627,6 +634,9 @@ static int hk_publish_drain(void *ctx)
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
     int rc;
     uint8_t fq_before = c->seg.final_q_len;
+    if (c->rec.pub_attempts_this_iter >= 2u) {
+        return VDOG_ERR_SEG_STATE;
+    }
     /* Round 4 H5: shutdown close enqueues into the SAME common
      * pending-drain ring the pump uses, with the single
      * last_cut_capture_drops baseline. -84 only when BOTH the ring
@@ -671,6 +681,7 @@ static int hk_publish_drain(void *ctx)
             return VDOG_ERR_CAPTURE_STATE;
         }
     }
+    c->rec.pub_attempts_this_iter += 1u;
     rc = drain_glue(c, c->rec.pending[c->rec.pending_head].drops, 1u, 1u);
     if (rc == VDOG_OK && c->seg.final_q_len < fq_before &&
         c->rec.pending_len > 0u) {
@@ -879,6 +890,7 @@ static int rec_drain(void *ctx, uint64_t capture_drops, uint32_t max_records,
                      uint32_t max_retries)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    c->rec.pub_attempts_this_iter += 1u;
     return drain_glue(c, capture_drops, max_records, max_retries);
 }
 
@@ -1042,13 +1054,13 @@ static int rec_shutdown_capture(vdog_recorder_idf_ctx_t *c)
         (void)esp_task_wdt_reset();
         return 0;
     }
-    /* B2: release any stranded pending frame, drain/count queued
-     * frames, then FULL camera shutdown under capture_mutex and
-     * clear lifecycle flags so init_once + start recover cleanly. */
+    /* B2: release any stranded pending frame through the same
+     * commit helper as the top-of-pump retry, so its deferred
+     * outcome commits exactly once, drain/count queued frames,
+     * then FULL camera shutdown under capture_mutex and clear
+     * lifecycle flags so init_once + start recover cleanly. */
     if (c->rec.pending_release_valid) {
-        (void)vdog_capture_release(&c->cam.cap, &c->rec.pending_release);
-        c->rec.pending_release_valid = 0u;
-        c->rec.pending_release_outcome = 0u;
+        (void)vdog_rec_commit_pending_release(&c->rec, &c->cam.cap);
     }
     (void)vdog_rec_note_shutdown(&c->rec, &c->cam.cap);
     (void)vdog_capture_shutdown(&c->cam.cap);

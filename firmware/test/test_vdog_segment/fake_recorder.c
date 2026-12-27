@@ -161,10 +161,25 @@ static int fr_command_pop(void *ctx, vdog_rec_command_t *out)
     return VDOG_OK;
 }
 
+static int fr_drain(void *ctx, uint64_t capture_drops, uint32_t max_records,
+                    uint32_t max_retries);
+
 static int fr_sup_tick(void *ctx)
 {
     fr_state_t *s = (fr_state_t *)ctx;
+    int n = s->sup_pub_attempts;
+    int i;
     s->sup_tick_calls++;
+    s->sup_pub_attempts = 0;
+    /* Simulate supervisor-side publication attempts (e.g. a
+     * shutdown drain) through the same drain probe, counting
+     * against the recorder's shared iteration budget. */
+    for (i = 0; i < n; ++i) {
+        if (s->rec != NULL) {
+            s->rec->pub_attempts_this_iter += 1u;
+        }
+        (void)fr_drain(s, 0u, 1u, 1u);
+    }
     return s->sup_tick_rc;
 }
 

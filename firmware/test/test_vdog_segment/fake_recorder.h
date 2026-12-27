@@ -80,6 +80,8 @@ typedef struct {
     uint64_t pool_waits;
     uint64_t recovery_attempts;
     int drain_pending_failures;
+    int sup_pub_attempts; /* attempts to simulate in next sup_tick */
+    vdog_recorder_t *rec; /* recorder for pub_attempts accounting */
     int begin_calls;
     int begin_rc;
     int begin_allowed;

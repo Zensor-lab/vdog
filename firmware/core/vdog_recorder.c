@@ -102,14 +102,37 @@ static int read_capture_metrics(vdog_recorder_t *r, const vdog_capture_t *cap,
  * have verified read_capture_metrics succeeded. */
 static uint64_t cut_delta_from_cur(vdog_recorder_t *r, uint64_t cur)
 {
-    uint64_t d;
+    uint64_t d = 0u;
+    /* Unattributed drops carried across a capture rebase belong to
+     * the first cut of the new epoch, exactly once. */
+    if (r->carried_capture_drops != 0u) {
+        d += r->carried_capture_drops;
+        r->carried_capture_drops = 0u;
+    }
     if (cur < r->last_cut_capture_drops) {
         r->last_cut_capture_drops = cur;
-        return 0u;
+        return d;
     }
-    d = cur - r->last_cut_capture_drops;
+    d += cur - r->last_cut_capture_drops;
     r->last_cut_capture_drops = cur;
     return d;
+}
+
+int vdog_rec_commit_pending_release(vdog_recorder_t *r, vdog_capture_t *cap)
+{
+    if (r == NULL || !r->inited || cap == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (!r->pending_release_valid) {
+        return VDOG_OK;
+    }
+    (void)vdog_capture_release(cap, &r->pending_release);
+    r->pending_release_valid = 0u;
+    apply_pending_outcome(r);
+    if (r->tel.in_flight > 0u) {
+        r->tel.in_flight -= 1u;
+    }
+    return VDOG_OK;
 }
 
 static void snapshot_baselines(vdog_recorder_t *r, const vdog_capture_t *cap,
@@ -119,18 +142,12 @@ static void snapshot_baselines(vdog_recorder_t *r, const vdog_capture_t *cap,
         vdog_capture_metrics_t m;
         if (cap_lock(r)) {
         if (vdog_capture_metrics(cap, &m) == VDOG_OK) {
-            r->base_produced = m.frames_accepted + m.frames_dropped +
-                               m.frames_invalid;
-            r->base_enqueued = m.frames_accepted;
-            r->base_drop_on_enqueue = m.dropped_queue_full +
-                                      m.dropped_oversize +
-                                      m.dropped_timestamp_tie;
-            r->base_alloc_failed = m.acquire_failures;
-            r->base_frames_invalid = m.frames_invalid;
-            r->base_frames_dropped = m.frames_dropped;
-            r->base_dropped_queue_full = m.dropped_queue_full;
-            r->base_dropped_oversize = m.dropped_oversize;
-            r->base_dropped_timestamp_tie = m.dropped_timestamp_tie;
+            r->cap_base_enqueued = m.frames_accepted;
+            r->cap_base_alloc_failed = m.acquire_failures;
+            r->cap_base_frames_invalid = m.frames_invalid;
+            r->cap_base_dropped_queue_full = m.dropped_queue_full;
+            r->cap_base_dropped_oversize = m.dropped_oversize;
+            r->cap_base_dropped_timestamp_tie = m.dropped_timestamp_tie;
         }
         cap_unlock(r);
         }
@@ -145,8 +162,12 @@ static void snapshot_baselines(vdog_recorder_t *r, const vdog_capture_t *cap,
             r->base_final_evictions = m.final_evictions;
         }
     }
-    r->last_drain_drops_base = r->base_frames_dropped;
-    r->last_cut_capture_drops = r->base_frames_dropped;
+    r->last_cut_capture_drops = r->cap_base_dropped_queue_full +
+                                r->cap_base_dropped_oversize +
+                                r->cap_base_dropped_timestamp_tie;
+    r->last_sync_cap_drops = r->last_cut_capture_drops;
+    r->carried_capture_drops = 0u;
+    r->cap_rebased = 0u;
     r->has_baseline = 1u;
 }
 
@@ -157,24 +178,26 @@ static void refresh_telemetry(vdog_recorder_t *r, const vdog_capture_t *cap,
         vdog_capture_metrics_t m;
         if (cap_lock(r)) {
         if (vdog_capture_metrics(cap, &m) == VDOG_OK) {
-            r->tel.produced = sub_sat(m.frames_accepted + m.frames_dropped +
-                                      m.frames_invalid,
-                                      r->base_produced);
-            r->tel.enqueued = sub_sat(m.frames_accepted, r->base_enqueued);
-            r->tel.drop_on_enqueue =
-                sub_sat(m.dropped_queue_full + m.dropped_oversize +
-                            m.dropped_timestamp_tie,
-                        r->base_drop_on_enqueue);
-            r->tel.alloc_failed = sub_sat(m.acquire_failures,
-                                          r->base_alloc_failed);
-            r->tel.frames_invalid = sub_sat(m.frames_invalid,
-                                            r->base_frames_invalid);
-            r->tel.dropped_queue_full =
-                sub_sat(m.dropped_queue_full, r->base_dropped_queue_full);
-            r->tel.dropped_oversize =
-                sub_sat(m.dropped_oversize, r->base_dropped_oversize);
-            r->tel.dropped_timestamp_tie = sub_sat(
-                m.dropped_timestamp_tie, r->base_dropped_timestamp_tie);
+            r->tel.enqueued = r->cum_enqueued +
+                sub_sat(m.frames_accepted, r->cap_base_enqueued);
+            r->tel.dropped_queue_full = r->cum_dropped_queue_full +
+                sub_sat(m.dropped_queue_full,
+                        r->cap_base_dropped_queue_full);
+            r->tel.dropped_oversize = r->cum_dropped_oversize +
+                sub_sat(m.dropped_oversize,
+                        r->cap_base_dropped_oversize);
+            r->tel.dropped_timestamp_tie = r->cum_dropped_timestamp_tie +
+                sub_sat(m.dropped_timestamp_tie,
+                        r->cap_base_dropped_timestamp_tie);
+            r->tel.drop_on_enqueue = r->tel.dropped_queue_full +
+                                     r->tel.dropped_oversize +
+                                     r->tel.dropped_timestamp_tie;
+            r->tel.alloc_failed = r->cum_alloc_failed +
+                sub_sat(m.acquire_failures, r->cap_base_alloc_failed);
+            r->tel.frames_invalid = r->cum_frames_invalid +
+                sub_sat(m.frames_invalid, r->cap_base_frames_invalid);
+            r->tel.produced = r->tel.enqueued + r->tel.drop_on_enqueue +
+                              r->tel.frames_invalid;
             r->tel.queue_depth = cap->queue_len;
             if ((uint32_t)cap->queue_len > r->tel.queue_high_water) {
                 r->tel.queue_high_water = cap->queue_len;
@@ -335,11 +358,9 @@ int vdog_recorder_init(vdog_recorder_t *r, const vdog_rec_cfg_t *cfg,
     r->probes = *probes;
     r->inited = 1u;
     if (cfg->has_epoch_baseline != 0u) {
-        r->base_produced = cfg->epoch_base_produced;
-        r->base_enqueued = cfg->epoch_base_enqueued;
-        r->base_frames_dropped = cfg->epoch_base_frames_dropped;
-        r->last_drain_drops_base = cfg->epoch_base_frames_dropped;
+        r->cap_base_enqueued = cfg->epoch_base_enqueued;
         r->last_cut_capture_drops = cfg->epoch_base_frames_dropped;
+        r->last_sync_cap_drops = cfg->epoch_base_frames_dropped;
         r->has_baseline = 1u;
     }
     return VDOG_OK;
@@ -371,8 +392,58 @@ int vdog_rec_epoch_reset(vdog_recorder_t *r, const vdog_capture_t *cap,
     r->have_last_sync = 0u;
     r->have_dirty = 0u;
     r->shutdown_requested = 0u;
+    r->cum_enqueued = 0u;
+    r->cum_alloc_failed = 0u;
+    r->cum_frames_invalid = 0u;
+    r->cum_dropped_queue_full = 0u;
+    r->cum_dropped_oversize = 0u;
+    r->cum_dropped_timestamp_tie = 0u;
     snapshot_baselines(r, cap, w);
     refresh_telemetry(r, cap, w);
+    return VDOG_OK;
+}
+
+int vdog_rec_rebase_capture_epoch(vdog_recorder_t *r,
+                                  const vdog_capture_t *cap)
+{
+    vdog_capture_metrics_t m;
+    if (r == NULL || !r->inited || cap == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (r->cap_rebased) {
+        return VDOG_OK;
+    }
+    if (vdog_capture_metrics(cap, &m) != VDOG_OK) {
+        return VDOG_ERR_CAPTURE_STATE;
+    }
+    /* Fold the dying epoch's final deltas into the cumulative
+     * totals before the capture counters restart at 0. */
+    r->cum_enqueued += sub_sat(m.frames_accepted, r->cap_base_enqueued);
+    r->cum_alloc_failed += sub_sat(m.acquire_failures,
+                                   r->cap_base_alloc_failed);
+    r->cum_frames_invalid += sub_sat(m.frames_invalid,
+                                     r->cap_base_frames_invalid);
+    r->cum_dropped_queue_full += sub_sat(m.dropped_queue_full,
+                                         r->cap_base_dropped_queue_full);
+    r->cum_dropped_oversize += sub_sat(m.dropped_oversize,
+                                       r->cap_base_dropped_oversize);
+    r->cum_dropped_timestamp_tie += sub_sat(
+        m.dropped_timestamp_tie, r->cap_base_dropped_timestamp_tie);
+    /* Preserve drops not yet attributed to a cut for the next
+     * epoch's first cut; pending records keep their frozen deltas. */
+    r->carried_capture_drops =
+        (m.frames_dropped >= r->last_cut_capture_drops)
+            ? (m.frames_dropped - r->last_cut_capture_drops) : 0u;
+    r->cap_base_enqueued = 0u;
+    r->cap_base_alloc_failed = 0u;
+    r->cap_base_frames_invalid = 0u;
+    r->cap_base_dropped_queue_full = 0u;
+    r->cap_base_dropped_oversize = 0u;
+    r->cap_base_dropped_timestamp_tie = 0u;
+    r->last_cut_capture_drops = 0u;
+    r->last_sync_cap_drops = 0u;
+    r->has_baseline = 1u;
+    r->cap_rebased = 1u;
     return VDOG_OK;
 }
 
@@ -483,14 +554,15 @@ static void enqueue_published(vdog_recorder_t *r, const vdog_segment_t *w,
  * when the segment final queue actually shrank (consumed). An
  * unresolved entry (cutover metrics timed out) is re-sampled first;
  * on failure the entry is NOT drained and the baseline is untouched
- * (Round 3 H6). *drains_this_pump enforces the shared <=2 budget. */
+ * (Round 3 H6). r->pub_attempts_this_iter enforces the shared
+ * <=2 budget across sup_tick and the pump (Round 5). */
 static int pending_drain_one(vdog_recorder_t *r, const vdog_capture_t *cap,
-                             const vdog_segment_t *w, int *drains_this_pump)
+                             const vdog_segment_t *w)
 {
     int rc;
     uint8_t before_len = (w != NULL) ? w->final_q_len : 0u;
     if (r->pending_len == 0u || r->probes.drain == NULL ||
-        drains_this_pump == NULL || *drains_this_pump >= 2) {
+        r->pub_attempts_this_iter >= 2u) {
         return VDOG_ERR_SEG_STATE;
     }
     if (!r->pending[r->pending_head].drop_delta_resolved) {
@@ -504,7 +576,7 @@ static int pending_drain_one(vdog_recorder_t *r, const vdog_capture_t *cap,
     rc = r->probes.drain(r->probes.drain_ctx,
                          r->pending[r->pending_head].drops, 1u, 1u);
     r->tel.pump_drain_calls += 1u;
-    *drains_this_pump += 1;
+    r->pub_attempts_this_iter += 1u;
     if (rc == VDOG_OK && (w == NULL || w->final_q_len < before_len)) {
         r->pending[r->pending_head].valid = 0u;
         r->pending[r->pending_head].drop_delta_resolved = 0u;
@@ -514,17 +586,17 @@ static int pending_drain_one(vdog_recorder_t *r, const vdog_capture_t *cap,
     return rc;
 }
 
-/* Up to 2 drain calls per pump (Q13 budget), shared across the whole
- * pump via *drains_this_pump. Stops on failure or when an entry is
- * not consumed. Returns 1 if any entry was consumed. */
+/* Up to 2 drain calls per pump (Q13 budget), shared across the
+ * whole pump via r->pub_attempts_this_iter. Stops on failure or
+ * when an entry is not consumed. Returns 1 if any entry was
+ * consumed. */
 static int pending_drain_loop(vdog_recorder_t *r, const vdog_capture_t *cap,
-                              const vdog_segment_t *w, int *drains_this_pump)
+                              const vdog_segment_t *w)
 {
     int consumed = 0;
-    while (r->pending_len > 0u && drains_this_pump != NULL &&
-           *drains_this_pump < 2) {
+    while (r->pending_len > 0u && r->pub_attempts_this_iter < 2u) {
         uint8_t before = r->pending_len;
-        if (pending_drain_one(r, cap, w, drains_this_pump) != VDOG_OK) {
+        if (pending_drain_one(r, cap, w) != VDOG_OK) {
             break;
         }
         if (r->pending_len < before) {
@@ -622,21 +694,17 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
         *did_work = 0u;
     }
     r->tel.pump_iterations += 1u;
+    r->pub_attempts_this_iter = 0u;
     {
-        int drains_this_pump = 0;
         /* B1: retry a stranded pending release before any new pop,
          * prune, or shutdown. Never pop/prune while one is held. */
         if (r->pending_release_valid) {
             if (cap_lock(r)) {
-                (void)vdog_capture_release(cap, &r->pending_release);
+                /* Same helper as the adapter stop door: the
+                 * deferred outcome lands exactly once, only on
+                 * release (Round 4 B1 / Round 5). */
+                (void)vdog_rec_commit_pending_release(r, cap);
                 cap_unlock(r);
-                r->pending_release_valid = 0u;
-                /* Deferred append accounting lands only now, when
-                 * the release actually succeeded (Round 4 B1). */
-                apply_pending_outcome(r);
-                if (r->tel.in_flight > 0u) {
-                    r->tel.in_flight -= 1u;
-                }
             } else {
                 refresh_telemetry(r, cap, w);
                 sample_probes(r);
@@ -650,6 +718,26 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
     process_commands(r);
     if (r->probes.sup_tick != NULL) {
         (void)r->probes.sup_tick(r->probes.sup_ctx);
+    }
+    /* Shared <=2 publication-attempt budget: attempts already made
+     * by sup_tick / a shutdown drain incremented
+     * r->pub_attempts_this_iter and count against this pump's
+     * retries (Round 5). */
+    /* Pending final drain retry without waiting for another cut:
+     * one clip per drain call, up to 2 calls per pump, and also on
+     * every shutdown-requested iteration until the ring and final
+     * queue are empty or the SD is no longer QUALIFIED (Round 5). */
+    if (r->pending_len > 0u && r->probes.drain != NULL) {
+        int qualified = 1;
+        if (r->probes.sd_is_qualified != NULL) {
+            qualified = r->probes.sd_qualified_ctx != NULL &&
+                        r->probes.sd_is_qualified(r->probes.sd_qualified_ctx);
+        }
+        if (qualified && pending_drain_loop(r, cap, w)) {
+            if (did_work != NULL) {
+                *did_work = 1u;
+            }
+        }
     }
     if (r->shutdown_requested) {
         refresh_telemetry(r, cap, w);
@@ -665,20 +753,6 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
         }
         if (prc == VDOG_OK) {
             maybe_rebegin(r, w);
-        }
-    }
-    /* Pending final drain retry without waiting for another cut:
-     * one clip per drain call, up to 2 calls per pump. */
-    if (r->pending_len > 0u && r->probes.drain != NULL) {
-        int qualified = 1;
-        if (r->probes.sd_is_qualified != NULL) {
-            qualified = r->probes.sd_qualified_ctx != NULL &&
-                        r->probes.sd_is_qualified(r->probes.sd_qualified_ctx);
-        }
-        if (qualified && pending_drain_loop(r, cap, w, &drains_this_pump)) {
-            if (did_work != NULL) {
-                *did_work = 1u;
-            }
         }
     }
     uint64_t pop_boundary_drops = 0u;
@@ -715,8 +789,10 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
               (now_us - r->last_sync_us) >= r->cfg.sync_period_us))) {
             {
                 uint64_t pub_before = w->segments_published;
-                uint64_t cur_drops = 0u;
                 int src;
+                if (have_pop_boundary) {
+                    r->last_sync_cap_drops = pop_boundary_drops;
+                }
                 src = vdog_segment_sync(w);
                 r->last_sync_us = now_us;
                 r->have_last_sync = 1u;
@@ -732,16 +808,22 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                     if (fault_closed &&
                         w->segments_published != pub_before &&
                         r->probes.drain != NULL) {
-                        if (read_capture_metrics(r, cap, &cur_drops) ==
-                            VDOG_OK) {
-                            enqueue_published(r, w, pub_before,
-                                              cut_delta_from_cur(r, cur_drops),
-                                              1u);
-                        } else {
-                            enqueue_published(r, w, pub_before, 0u, 0u);
-                        }
-                        (void)pending_drain_loop(r, cap, w,
-                                                 &drains_this_pump);
+                        /* Freeze the same cut-boundary sample as
+                         * append cutover: the locked pop boundary,
+                         * falling back to last_sync_cap_drops when
+                         * no live boundary exists. Never enqueue an
+                         * unresolved entry that would re-sample
+                         * post-close Producer drops (Round 5). */
+                        uint64_t boundary = have_pop_boundary
+                            ? pop_boundary_drops
+                            : ((r->last_sync_cap_drops >=
+                                r->last_cut_capture_drops)
+                                   ? r->last_sync_cap_drops
+                                   : r->last_cut_capture_drops);
+                        enqueue_published(r, w, pub_before,
+                                          cut_delta_from_cur(r, boundary),
+                                          1u);
+                        (void)pending_drain_loop(r, cap, w);
                     }
                 }
             }
@@ -876,10 +958,18 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                     enqueue_published(r, w, pub_before,
                                       cut_delta_from_cur(r, cur_drops), 1u);
                 } else {
-                    enqueue_published(r, w, pub_before, 0u, 0u);
+                    /* No live boundary and no metrics: freeze the
+                     * last sync boundary (resolved) rather than an
+                     * unresolved entry re-sampling later drops. */
+                    uint64_t fb = (r->last_sync_cap_drops >=
+                                   r->last_cut_capture_drops)
+                                      ? r->last_sync_cap_drops
+                                      : r->last_cut_capture_drops;
+                    enqueue_published(r, w, pub_before,
+                                      cut_delta_from_cur(r, fb), 1u);
                 }
                 if (qualified && !r->pending_release_valid) {
-                    (void)pending_drain_loop(r, cap, w, &drains_this_pump);
+                    (void)pending_drain_loop(r, cap, w);
                 }
             }
         }
@@ -891,7 +981,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
     sample_probes(r);
     heartbeat(r);
     return rc;
-    } /* drains_this_pump scope */
+    }
 }
 
 int vdog_rec_snapshot(const vdog_recorder_t *r, vdog_rec_telemetry_t *out)

@@ -118,6 +118,9 @@ typedef struct vdog_recorder_idf_ctx {
     /* Retained supervisor boot error (Round 4 M10): never clobbered
      * with 0 once a non-zero BOOT_INIT error has been seen. */
     int boot_err;
+    /* Test/config override for the salvage byte budget in
+     * hk_salvage_boot(); 0 selects the default budget. */
+    uint64_t salvage_budget_override;
     /* Monotonic cumulative supervisor fault count (Round 4 M11):
      * only ever increases; folded into every publication even when
      * a telemetry publish is skipped on mutex timeout. */

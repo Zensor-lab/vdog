@@ -168,6 +168,9 @@ extern void test_rec_idf_w6_boot_err_retained(void);
 extern void test_rec_idf_w7_fault_cumulative_monotonic(void);
 extern void test_rec_idf_w8_task_entry_points_wdt(void);
 extern void test_rec_idf_w9_shutdown_via_command_queue(void);
+extern void test_rec_idf_v1_stop_commits_pending_release(void);
+extern void test_rec_idf_v2_rebase_preserves_pending(void);
+extern void test_rec_idf_v3_shutdown_pending_drain_retry(void);
 extern void test_sad_bind_not_initialized_is_backend_once(void);
 extern void test_sad_absent_key_is_ok_not_found(void);
 extern void test_sad_need_counts_nul_on_both_passes(void);
@@ -2705,6 +2708,9 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_w7_fault_cumulative_monotonic); \
     RUN_TEST(test_rec_idf_w8_task_entry_points_wdt); \
     RUN_TEST(test_rec_idf_w9_shutdown_via_command_queue); \
+    RUN_TEST(test_rec_idf_v1_stop_commits_pending_release); \
+    RUN_TEST(test_rec_idf_v2_rebase_preserves_pending); \
+    RUN_TEST(test_rec_idf_v3_shutdown_pending_drain_retry); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

@@ -1546,6 +1546,9 @@ void test_rec_z3_idle_sync_retryable_then_fault_closed(void);
 void test_rec_z4_pending_ring_two_cuts_distinct_budget(void);
 void test_rec_w1_pending_release_outcome_deferred(void);
 void test_rec_w2_double_publication_both_enqueued(void);
+void test_rec_v1_rebase_capture_epoch(void);
+void test_rec_v2_idle_sync_fault_close_freezes_boundary(void);
+void test_rec_v3_shared_publication_budget(void);
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void);
 #define SEG_HOST_RECORDER_TEST_LIST(X) \
@@ -1608,6 +1611,9 @@ void test_rec_cpp_smoke(void);
     X(test_rec_z4_pending_ring_two_cuts_distinct_budget) \
     X(test_rec_w1_pending_release_outcome_deferred) \
     X(test_rec_w2_double_publication_both_enqueued) \
+    X(test_rec_v1_rebase_capture_epoch) \
+    X(test_rec_v2_idle_sync_fault_close_freezes_boundary) \
+    X(test_rec_v3_shared_publication_budget) \
     X(test_rec_cpp_smoke) \
     SEG_HOST_RECORDER_TAIL(X)
 #define SEG_HOST_RECORDER_TAIL(X)
