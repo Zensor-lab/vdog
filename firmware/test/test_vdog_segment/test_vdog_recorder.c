@@ -1941,6 +1941,75 @@ void test_rec_y3_shared_consume_capture_drops(void)
     TEST_ASSERT_EQUAL_UINT64(1u, R_REC.last_cut_capture_drops);
 }
 
+void test_rec_r8_clean_retained_stop_folds(void)
+{
+    /* Round 8 BLOCKER: a clean VDOG_OK append stranded by a release
+     * lock timeout must carry RETAINED (not NONE), so the stop-door
+     * commit credits written exactly once. Pump retry also times
+     * out; the commit then publishes enqueued==1, written==1,
+     * in_flight==0, held==0, frames_retained==1, with no durability
+     * error, and a subsequent refresh recomputes written absolutely
+     * without double-counting. */
+    rec_up(0u);
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    FR_ST.lock_fail_on = FR_ST.lock_takes + 2;
+    {
+        uint8_t did = 0u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did));
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_release_valid);
+        TEST_ASSERT_EQUAL_UINT8(VDOG_REC_OUTCOME_RETAINED,
+                                R_REC.pending_release_outcome);
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_release_retained_clean);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().in_flight);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().sync_durability_errors);
+        {
+            vdog_segment_metrics_t sm;
+            TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+            TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_retained);
+        }
+        w_check_invariant();
+    }
+    FR_ST.lock_fail_on = FR_ST.lock_takes + 1;
+    {
+        uint8_t did = 0u;
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_CAPTURE_STATE,
+                              vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u, &did));
+        TEST_ASSERT_EQUAL_UINT8(1u, R_REC.pending_release_valid);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().in_flight);
+        w_check_invariant();
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_commit_pending_release(&R_REC, &R_CAP));
+    TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_release_valid);
+    TEST_ASSERT_EQUAL_UINT8(0u, R_REC.pending_release_outcome);
+    TEST_ASSERT_EQUAL_UINT8(0u, vdog_capture_consumer_held(&R_CAP));
+    {
+        vdog_segment_metrics_t sm;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &sm));
+        TEST_ASSERT_EQUAL_UINT64(1u, sm.frames_retained);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().enqueued);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().in_flight);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().sync_durability_errors);
+        w_check_invariant();
+    }
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&R_REC, &R_CAP, &R_W, 3000u, &did);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().enqueued);
+        TEST_ASSERT_EQUAL_UINT64(1u, rec_snap().written);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().in_flight);
+        TEST_ASSERT_EQUAL_UINT64(0u, rec_snap().sync_durability_errors);
+        w_check_invariant();
+    }
+}
+
 extern int vdog_recorder_cpp_smoke(void);
 void test_rec_cpp_smoke(void)
 {

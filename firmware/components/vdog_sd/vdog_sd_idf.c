@@ -432,9 +432,14 @@ static int drv_probe(void *ctx, vdog_sd_card_info_t *out)
      * can have its write raced by these calls. Serialized or refused
      * (review 1.4 R2-2). */
     if (pad_lock() != 0) {
+        /* sd_note_completed re-reads the clock itself. */
+        sd_note_completed(0u, 0);
         return VDOG_SD_DRV_NO_MEM;
     }
     rc = probe_locked(ctx, out);
+    /* Round 8: the core times probe into stats.mount, so stamp the
+     * mount class on every completion, success or refusal alike. */
+    sd_note_completed(0u, 0);
     pad_unlock();
     return rc;
 }
@@ -446,6 +451,8 @@ static int drv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
 
     (void)ctx;
     if (s_hw.card == NULL || dst == NULL) {
+        /* Round 8: classification reads are timed into stats.mount. */
+        sd_note_completed(0u, 0);
         return VDOG_SD_DRV_STATE;
     }
     if (s_hw.card->csd.capacity > 0 && /* positive BEFORE any uint64 cast
@@ -458,12 +465,16 @@ static int drv_read_blocks(void *ctx, uint64_t sector, uint32_t count,
          * card's own capacity (plan v2 F4). Review 1.4 R5 cleanup: the
          * subtraction is guarded by the sector < capacity test, so the
          * uint64 sum can never wrap past the check.                    */
+        sd_note_completed(0u, 0);
         return VDOG_SD_DRV_STATE;
     }
     err = sdmmc_read_sectors(s_hw.card, dst, (size_t)sector, (size_t)count);
     if (err != ESP_OK) {
         s_diag.last_probe_err = (int)err;
     }
+    /* Round 8: stamp the mount class on every classification read,
+     * including refusals the core then rejects before fs_mount. */
+    sd_note_completed(0u, 0);
     return map_read_err(err);
 }
 

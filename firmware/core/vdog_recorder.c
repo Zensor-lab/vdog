@@ -60,7 +60,11 @@ static void apply_pending_outcome(vdog_recorder_t *r)
 {
     switch (r->pending_release_outcome) {
     case VDOG_REC_OUTCOME_RETAINED:
-        r->tel.sync_durability_errors += 1u;
+        /* Clean VDOG_OK retained appends credit written on commit
+         * but owe no durability error (Round 8). */
+        if (!r->pending_release_retained_clean) {
+            r->tel.sync_durability_errors += 1u;
+        }
         break;
     case VDOG_REC_OUTCOME_NO_HEADROOM:
         r->tel.dropped_no_headroom += 1u;
@@ -72,6 +76,7 @@ static void apply_pending_outcome(vdog_recorder_t *r)
         break;
     }
     r->pending_release_outcome = 0u;
+    r->pending_release_retained_clean = 0u;
 }
 
 /* Synchronized capture-metrics sample: VDOG_OK only when the lock
@@ -400,6 +405,7 @@ int vdog_rec_epoch_reset(vdog_recorder_t *r, const vdog_capture_t *cap,
     memset(r->pending, 0, sizeof(r->pending));
     r->pending_release_valid = 0u;
     r->pending_release_outcome = 0u;
+    r->pending_release_retained_clean = 0u;
     memset(&r->pending_release, 0, sizeof(r->pending_release));
     r->pruner_pending = 0u;
     r->have_activity = 0u;
@@ -867,6 +873,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
             r->pending_release = frame;
             r->pending_release_valid = 1u;
             r->pending_release_outcome = 0u;
+            r->pending_release_retained_clean = 0u;
             r->tel.in_flight += 1u;
         }
         if (did_work != NULL) {
@@ -888,6 +895,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
         {
             uint64_t pub_before = w->segments_published;
             uint8_t outcome = VDOG_REC_OUTCOME_NONE;
+            uint8_t retained_clean = 0u;
             uint64_t boundary_drops = pop_boundary_drops;
             uint8_t have_boundary = have_pop_boundary;
             rc = vdog_segment_append(w, frame.data, frame.len, frame.t_us, &cut);
@@ -897,10 +905,15 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                 retained_after = sm.frames_retained;
             }
             /* Classify the append outcome now, but DEFER applying it
-             * until the release succeeds (Round 4 B1). */
+             * until the release succeeds (Round 4 B1). Round 8: EVERY
+             * retained append (clean VDOG_OK and durability-error
+             * alike) is RETAINED, so a stranded release credits
+             * written exactly once on commit; retained_clean keeps
+             * a clean append from counting a durability error. */
             if (retained_after > retained_before) {
-                if (retained_after - retained_before == 1u && rc != VDOG_OK) {
+                if (retained_after - retained_before == 1u) {
                     outcome = VDOG_REC_OUTCOME_RETAINED;
+                    retained_clean = (rc == VDOG_OK) ? 1u : 0u;
                 }
             } else if (rc < 0 && !is_drop_rc(rc)) {
                 if (rc == VDOG_ERR_SEG_NO_HEADROOM) {
@@ -933,6 +946,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                 cap_unlock(r);
                 if (outcome != VDOG_REC_OUTCOME_NONE) {
                     r->pending_release_outcome = outcome;
+                    r->pending_release_retained_clean = retained_clean;
                     apply_pending_outcome(r);
                 }
             } else {
@@ -941,6 +955,7 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
                 r->pending_release = frame;
                 r->pending_release_valid = 1u;
                 r->pending_release_outcome = outcome;
+                r->pending_release_retained_clean = retained_clean;
                 r->tel.in_flight += 1u;
             }
             if (rc == VDOG_ERR_SEG_NO_HEADROOM) {

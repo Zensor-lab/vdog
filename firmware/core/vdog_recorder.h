@@ -289,6 +289,12 @@ typedef struct {
     /* Deferred append outcome belonging to pending_release
      * (VDOG_REC_OUTCOME_*); 0 when no outcome is deferred. */
     uint8_t pending_release_outcome;
+    /* 1 when a VDOG_REC_OUTCOME_RETAINED outcome came from a clean
+     * VDOG_OK append: written is still credited on commit, but no
+     * sync_durability_errors count is owed. 0 for a
+     * retained-with-durability-error append (and every other
+     * outcome), preserving the pre-Round-8 RETAINED behaviour. */
+    uint8_t pending_release_retained_clean;
     uint8_t pruner_pending;
     uint64_t last_sync_us;
     uint8_t have_last_sync;

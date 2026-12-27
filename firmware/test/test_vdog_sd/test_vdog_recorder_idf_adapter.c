@@ -1556,6 +1556,50 @@ void test_rec_idf_y2_seek_failing_write_stamps_class(void)
     idf_down();
 }
 
+void test_rec_idf_r8_mount_classification_stamps_mount(void)
+{
+    /* Round 8 MEDIUM: a completed sync (300 us) followed by a
+     * corrupt remount rejected at raw classification must stamp
+     * the mount class, so the view reports the core mount
+     * last_us (1,000), not the earlier sync. */
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
+    vdog_sd_stats_t st;
+    vdog_rec_sd_stats_view_t view;
+    vdog_sd_handle_t *h;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&c->sd_idf.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_open_recording(&c->sd_idf.core,
+        "/vdog/v1/r8.bin", 1, 1, (h = fake_sd_hcell())));
+    FAKE_STEP_US = 100u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_flush(&c->sd_idf.core, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&c->sd_idf.core, &st));
+    TEST_ASSERT_EQUAL_UINT64(300ull, st.sync.last_us);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(&c->sd_idf.core, h));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_idf_unmount(&c->sd_idf));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_READY, vdog_sd_state(&c->sd_idf.core));
+    FAKE_SD.lba0[510] = 0u;
+    FAKE_SD.lba0[511] = 0u; /* no boot signature: corrupt at LBA 0 */
+    FAKE_STEP_US = 500u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_CORRUPT,
+                          vdog_sd_idf_mount(&c->sd_idf));
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_CORRUPT_FS,
+                          vdog_sd_state(&c->sd_idf.core));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_stats(&c->sd_idf.core, &st));
+    TEST_ASSERT_EQUAL_UINT64(1000ull, st.mount.last_us);
+    TEST_ASSERT_EQUAL_UINT64(300ull, st.sync.last_us);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rec_sd_stats(c, &view));
+    TEST_ASSERT_EQUAL_UINT32(0u, view.last_class);
+    TEST_ASSERT_EQUAL_UINT64(1000ull, view.last_us[0]);
+    TEST_ASSERT_EQUAL_UINT64(300ull, view.last_us[3]);
+    TEST_ASSERT_EQUAL_UINT64(1000ull, view.last_us[view.last_class]);
+    idf_down();
+}
+
 #else
 void test_rec_idf_m1_hook_binding(void) {}
 void test_rec_idf_m2_pinned_priorities(void) {}
@@ -1603,4 +1647,5 @@ void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void) {}
 void test_rec_idf_x4_pump_drains_two_within_single_charge(void) {}
 void test_rec_idf_y1_sd_last_us_from_core_class(void) {}
 void test_rec_idf_y2_seek_failing_write_stamps_class(void) {}
+void test_rec_idf_r8_mount_classification_stamps_mount(void) {}
 #endif
