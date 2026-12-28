@@ -49,8 +49,21 @@ TOKEN_RE = re.compile(
 EXACT_RE = re.compile(r"\b(f_mkfs|esp_vfs_fat_format_drive)\b")
 
 
+def sanitize_line(line):
+    """Redact absolute paths to basenames so nm/compiler diagnostics
+    never leak runner layout into CI logs."""
+    return re.sub(r"/[^\s:'\"]+", lambda m: Path(m.group(0)).name, str(line))
+
+
 def strip_comments(text):
-    """Remove /*...*/ and //... comments, preserving newlines and code."""
+    """Remove /*...*/ and //... comments, preserving newlines and code.
+
+    A block comment is replaced by a single space so adjacent tokens
+    are never concatenated (``int/*c*/f_mkfs()`` stays two tokens).
+    Backslash-newline splices are honoured in code and line comments:
+    a line comment continued with ``\\`` keeps swallowing the next
+    physical line. String/char literals are passed through verbatim.
+    """
     out = []
     i, n = 0, len(text)
     state = "code"
@@ -59,9 +72,12 @@ def strip_comments(text):
         nxt = text[i + 1] if i + 1 < n else ""
         if state == "code":
             if ch == "/" and nxt == "*":
+                out.append(" ")
                 state = "block"; i += 2; continue
             if ch == "/" and nxt == "/":
                 state = "line"; i += 2; continue
+            if ch == "\\" and nxt == "\n":
+                out.append("\n"); i += 2; continue
             if ch == '"':
                 state = "string"
             elif ch == "'":
@@ -75,6 +91,8 @@ def strip_comments(text):
                     out.append("\n")
                 i += 1
         elif state == "line":
+            if ch == "\\" and nxt == "\n":
+                out.append("\n"); i += 2; continue
             if ch == "\n":
                 out.append("\n"); state = "code"
             i += 1
@@ -154,22 +172,26 @@ def is_allowlisted(name):
 
 def run_elf_gate(elf_path, baseline_path, nm):
     if not elf_path.is_file():
-        print(f"elf gate: firmware.elf missing: {elf_path}")
+        print(f"elf gate: firmware.elf missing: {elf_path.name}")
         return 1
     if not baseline_path.is_file():
-        print(f"elf gate: baseline missing: {baseline_path}")
+        print(f"elf gate: baseline missing: {baseline_path.name}")
         return 1
     baseline = set()
     for line in baseline_path.read_text().splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             baseline.add(line.split()[0])
-    proc = subprocess.run([nm, "--defined-only", str(elf_path)],
-                          capture_output=True, text=True)
+    try:
+        proc = subprocess.run([nm, "--defined-only", str(elf_path)],
+                              capture_output=True, text=True)
+    except OSError as exc:
+        print(f"elf gate: nm unavailable: {sanitize_line(str(exc))}")
+        return 1
     if proc.returncode != 0:
-        print(f"elf gate: nm failed for {elf_path}")
+        print(f"elf gate: nm failed for {elf_path.name}")
         for line in proc.stderr.splitlines()[:5]:
-            print(f"  {line}")
+            print(f"  {sanitize_line(line)}")
         return 1
     matched = {n for n in parse_nm(proc.stdout) if is_forbidden(n)}
     extra = sorted(matched - baseline)
@@ -178,10 +200,16 @@ def run_elf_gate(elf_path, baseline_path, nm):
         for s in extra:
             print(f"  {s}")
         return 1
-    proc2 = subprocess.run([nm, "--defined-only", "--extern-only", str(elf_path)],
-                           capture_output=True, text=True)
+    try:
+        proc2 = subprocess.run([nm, "--defined-only", "--extern-only", str(elf_path)],
+                               capture_output=True, text=True)
+    except OSError as exc:
+        print(f"elf gate: nm unavailable: {sanitize_line(str(exc))}")
+        return 1
     if proc2.returncode != 0:
         print("elf gate: nm --extern-only failed")
+        for line in proc2.stderr.splitlines()[:5]:
+            print(f"  {sanitize_line(line)}")
         return 1
     unmatched = sorted(n for n in parse_nm(proc2.stdout)
                        if n.startswith("vdog_") and not is_allowlisted(n))

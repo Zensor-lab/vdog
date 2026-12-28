@@ -25,7 +25,8 @@ from pathlib import Path
 
 THRESHOLD = 512
 FLAGS = ["-Os", "-fstack-usage", "-std=c11"]
-SU_RE = re.compile(r"^(\S+):(\d+):(\d+):(\S+)\s+(\d+)\s+")
+SU_RE = re.compile(r"^(\S+):(\d+):(\d+):(\S+)\s+(\d+)(?:\s+(\S+))?\s*$")
+_ALLOWED_CLASSIFICATIONS = ("static", "dynamic,bounded")
 SUFFIX_RE = re.compile(r"(\.constprop(\.\d+)?|\.isra(\.\d+)?|\$part\$\d+|\.part\.\d+)$")
 
 
@@ -51,23 +52,45 @@ def discover_compiler(explicit):
     return candidates[0] if candidates else "xtensa-esp32s3-elf-gcc"
 
 
+def sanitize_line(line):
+    """Redact absolute paths (home / workspace / temp) to basenames so
+    compiler diagnostics never leak runner layout into CI logs."""
+    line = re.sub(r"/[^\s:'\"]+", lambda m: Path(m.group(0)).name, str(line))
+    return line
+
+
 def parse_su(text):
-    """Return {(func): max_bytes} parsed from .su text (file part dropped)."""
+    """Return {(func): max_bytes} parsed from .su text (file part dropped).
+
+    The GCC classification column is enforced strictly: only ``static``
+    and ``dynamic,bounded`` are accepted. An unbounded ``dynamic`` (no
+    ``,bounded``), a missing classification, or an unknown/malformed
+    record raises ValueError; blank lines are ignored.
+    """
     out = {}
-    for line in text.splitlines():
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
         m = SU_RE.match(line)
-        if m:
-            name = normalize_func(m.group(4))
-            size = int(m.group(5))
-            if size > out.get(name, -1):
-                out[name] = size
+        if m is None:
+            raise ValueError(f"malformed .su record: {sanitize_line(line[:120])}")
+        classification = m.group(6)
+        if classification not in _ALLOWED_CLASSIFICATIONS:
+            raise ValueError(
+                f"unacceptable .su classification for {m.group(4)}: "
+                f"{classification!r} (expected static or dynamic,bounded)")
+        name = normalize_func(m.group(4))
+        size = int(m.group(5))
+        if size > out.get(name, -1):
+            out[name] = size
     return out
 
 
 def run_gate(core_dir, baseline_path, compiler):
     core_dir = Path(core_dir)
     if not baseline_path.is_file():
-        print(f"stack gate: baseline missing: {baseline_path}")
+        print(f"stack gate: baseline missing: {Path(baseline_path).name}")
         return 1
     baseline = json.loads(baseline_path.read_text())
     ceilings = baseline.get("files", {})
@@ -84,14 +107,18 @@ def run_gate(core_dir, baseline_path, compiler):
             if proc.returncode != 0:
                 print(f"stack gate: compile failed for {src.name}")
                 for line in proc.stderr.splitlines()[:5]:
-                    print(f"  {line}")
+                    print(f"  {sanitize_line(line)}")
                 return 1
             su_file = Path(td) / (src.stem + ".su")
             if not su_file.is_file():
                 print(f"stack gate: no .su produced for {src.name}")
                 return 1
             rel = f"firmware/core/{src.name}"
-            measured = parse_su(su_file.read_text(errors="replace"))
+            try:
+                measured = parse_su(su_file.read_text(errors="replace"))
+            except ValueError as exc:
+                print(f"stack gate: FAIL - {sanitize_line(str(exc))} in {rel}")
+                return 1
             if rel in ceilings:
                 for func, size in sorted(measured.items()):
                     if size > THRESHOLD and func not in ceilings[rel]:

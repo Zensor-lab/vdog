@@ -34,10 +34,11 @@ def test_validate_golden_fixture_exits_0_and_has_no_host_path(tmp_path, capsys):
     clip = _copy(tmp_path)
     before = _snapshot(clip)
     assert main(["validate", str(clip)]) == 0
-    report = json.loads(capsys.readouterr().out)
+    out = capsys.readouterr().out
+    report = json.loads(out)
     assert report["valid"] is True
     assert report["counts"] == {"frames": 3, "findings": 0}
-    assert str(tmp_path) not in capsys.readouterr().out
+    assert str(tmp_path) not in out
     assert _snapshot(clip) == before
 
 

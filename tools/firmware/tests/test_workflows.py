@@ -364,25 +364,38 @@ def test_stage_1_13_job_parity_between_pr_and_main() -> None:
         ]
 
 
+STATIC_GATE_STEPS = [
+    ("Core purity gate", "check_core_purity.py"),
+    ("Board config gate", "check_board_config.py"),
+    ("Stack usage gate", "check_stack_usage.py"),
+    ("ELF denylist gate", "check_elf_denylist.py"),
+]
+
+
 @pytest.mark.parametrize("name", sorted(WORKFLOWS))
-def test_firmware_build_has_static_gate_steps_after_pio_run(name: str) -> None:
+def test_firmware_build_has_four_named_static_gate_steps_in_order(name: str) -> None:
     steps_list = steps(load(name)["jobs"]["firmware-build"])
     build_idx = next(
         i for i, s in enumerate(steps_list) if "pio run -d firmware -e vdog_xiao_sense_proto" in str(s.get("run", ""))
     )
-    gate_idx = next(
-        i for i, s in enumerate(steps_list) if "Static gates" in str(s.get("name", ""))
-    )
-    assert gate_idx > build_idx
-    gate = str(steps_list[gate_idx].get("run", ""))
-    assert "check_core_purity.py" in gate
-    assert "check_board_config.py" in gate
-    assert "--sdkconfig firmware/.pio/build/vdog_xiao_sense_proto/config/sdkconfig.json" in gate
-    assert "--board seeed_xiao_esp32s3" in gate
-    assert 'uv run --python "$VDOG_PYTHON" python firmware/scripts/check_stack_usage.py' in gate
-    assert "check_elf_denylist.py" in gate
-    assert "firmware/.pio/build/vdog_xiao_sense_proto/firmware.elf" in gate
-    assert "elf_denylist_baseline_473f8f29.txt" in gate
+    gate_idx = [
+        i for i, s in enumerate(steps_list)
+        if any(s.get("name") == title for title, _ in STATIC_GATE_STEPS)
+    ]
+    assert len(gate_idx) == 4, f"{name} must have exactly four named static-gate steps"
+    assert all(i > build_idx for i in gate_idx)
+    assert [steps_list[i]["name"] for i in gate_idx] == [t for t, _ in STATIC_GATE_STEPS]
+    for i, (_, script) in zip(gate_idx, STATIC_GATE_STEPS):
+        assert script in str(steps_list[i].get("run", "")), (name, script)
+    board = str(steps_list[gate_idx[1]].get("run", ""))
+    assert "--sdkconfig firmware/.pio/build/vdog_xiao_sense_proto/config/sdkconfig.json" in board
+    assert "--board seeed_xiao_esp32s3" in board
+    assert 'uv run --python "$VDOG_PYTHON" python firmware/scripts/check_stack_usage.py' in str(
+        steps_list[gate_idx[2]].get("run", ""))
+    elf = str(steps_list[gate_idx[3]].get("run", ""))
+    assert "check_elf_denylist.py" in elf
+    assert "firmware/.pio/build/vdog_xiao_sense_proto/firmware.elf" in elf
+    assert "elf_denylist_baseline_473f8f29.txt" in elf
 
 
 @pytest.mark.parametrize("name", sorted(WORKFLOWS))
@@ -423,6 +436,36 @@ def test_inspect_job_uses_pinned_lockfile(name: str) -> None:
     assert 'uv run --python "$VDOG_PYTHON"' in body
     assert "--with-requirements tools/firmware/requirements-dev.lock" in body
     assert "pytest tools/inspect/tests -q" in body
+
+
+PINNED_UV_VERSION = "0.9.28"
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_every_setup_uv_step_pins_the_exact_uv_version(name: str) -> None:
+    count = 0
+    for job_name, job in load(name)["jobs"].items():
+        for step in steps(job):
+            if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                count += 1
+                assert step.get("with", {}).get("version") == PINNED_UV_VERSION, (
+                    f"{name}:{job_name} setup-uv must pin version {PINNED_UV_VERSION}")
+    assert count >= 5
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_inspect_job_requires_pytest_summary_and_redacts_paths(name: str) -> None:
+    body = "\n".join(
+        str(s.get("run", "")) for s in steps(load(name)["jobs"]["inspect-tests"])
+    )
+    # The pytest -q summary must be REQUIRED (fail if missing), not `|| true`.
+    assert 'grep -Eq "^=+ [0-9]+ passed"' in body
+    assert 'missing pytest -q summary line' in body
+    assert 'grep -E "^=+ [0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log" || true' not in body
+    # Failure diagnostics are path-redacted before printing.
+    assert "$RUNNER_TEMP|RUNNER_TEMP" in body
+    assert "$HOME|HOME" in body
+    assert "$GITHUB_WORKSPACE|WORKSPACE" in body
 
 
 def test_pr_workflow_contains_no_platformio_cache() -> None:

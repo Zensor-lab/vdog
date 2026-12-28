@@ -127,9 +127,15 @@ void setUp(void)
  * test_vdog_pruner.c for what it retires and why doing it unconditionally is
  * safe (deinit of a non-authority answers VDOG_OK with zero driver asks).   */
 extern void pru_case_teardown(void);
+#ifndef ESP_PLATFORM
+extern void e2e_case_teardown(void);
+#endif
 
 void tearDown(void)
 {
+#ifndef ESP_PLATFORM
+    e2e_case_teardown();
+#endif
     pru_case_teardown();
 }
 
