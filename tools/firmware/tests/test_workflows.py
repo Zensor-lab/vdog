@@ -33,6 +33,7 @@ PINNED_ACTIONS = {
 }
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 STABLE_CHECKS = ("firmware-build", "firmware-host-tests", "firmware-package-tests")
+STAGE_1_13_CHECKS = ("firmware-embedded-build-only", "inspect-tests")
 _RAW: dict[str, str] = {}
 
 
@@ -144,7 +145,7 @@ def test_pr_builds_the_immutable_head_sha_not_the_merge_ref() -> None:
         "synchronize",
         "ready_for_review",
     ]
-    for check in STABLE_CHECKS:
+    for check in STABLE_CHECKS + STAGE_1_13_CHECKS:
         job = workflow["jobs"][check]
         checkout = steps(job)[0]
         assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
@@ -227,7 +228,7 @@ def test_main_builds_the_event_sha_and_publishes_only_on_canonical_push() -> Non
     workflow = load("firmware-main")
     on = triggers(workflow)
     assert on["push"]["branches"] == ["main"]
-    for check in STABLE_CHECKS:
+    for check in STABLE_CHECKS + STAGE_1_13_CHECKS:
         checkout = steps(workflow["jobs"][check])[0]
         assert checkout["with"]["ref"] == "${{ github.sha }}"
     publish = workflow["jobs"]["publish"]
@@ -332,6 +333,110 @@ def test_both_workflows_build_the_same_pinned_toolchain() -> None:
         assert "pio run -d firmware -e vdog_xiao_sense_proto" in build, name
         assert "-t size" in build, name
         assert "requirements-dev.lock" in build, name
+
+
+# ---------------------------------------------------------------------------
+# Stage 1.13 WP-4: new jobs, static gates, X-01..X-13 / SKIPPED assertions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_stage_1_13_jobs_exist_with_constant_names_and_parity(name: str) -> None:
+    workflow = load(name)
+    assert set(workflow["jobs"]) >= set(STABLE_CHECKS) | set(STAGE_1_13_CHECKS)
+    assert "firmware-static-gates" not in workflow["jobs"]
+    for check in STAGE_1_13_CHECKS:
+        job = workflow["jobs"][check]
+        assert job["name"] == check
+        assert "${{" not in str(job["name"])
+        assert job["runs-on"] == "ubuntu-24.04"
+        assert job["timeout-minutes"] == (
+            45 if check == "firmware-embedded-build-only" else 15
+        )
+
+
+def test_stage_1_13_job_parity_between_pr_and_main() -> None:
+    pr, main = load("firmware-pr"), load("firmware-main")
+    for check in STAGE_1_13_CHECKS:
+        assert pr["jobs"][check]["runs-on"] == main["jobs"][check]["runs-on"]
+        assert pr["jobs"][check]["timeout-minutes"] == main["jobs"][check][
+            "timeout-minutes"
+        ]
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_firmware_build_has_static_gate_steps_after_pio_run(name: str) -> None:
+    steps_list = steps(load(name)["jobs"]["firmware-build"])
+    build_idx = next(
+        i for i, s in enumerate(steps_list) if "pio run -d firmware -e vdog_xiao_sense_proto" in str(s.get("run", ""))
+    )
+    gate_idx = next(
+        i for i, s in enumerate(steps_list) if "Static gates" in str(s.get("name", ""))
+    )
+    assert gate_idx > build_idx
+    gate = str(steps_list[gate_idx].get("run", ""))
+    assert "check_core_purity.py" in gate
+    assert "check_board_config.py" in gate
+    assert "--sdkconfig firmware/.pio/build/vdog_xiao_sense_proto/config/sdkconfig.json" in gate
+    assert "--board seeed_xiao_esp32s3" in gate
+    assert 'uv run --python "$VDOG_PYTHON" python firmware/scripts/check_stack_usage.py' in gate
+    assert "check_elf_denylist.py" in gate
+    assert "firmware/.pio/build/vdog_xiao_sense_proto/firmware.elf" in gate
+    assert "elf_denylist_baseline_473f8f29.txt" in gate
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_host_tests_assert_all_e2e_cases_and_1304(name: str) -> None:
+    host = "\n".join(
+        str(s.get("run", "")) for s in steps(load(name)["jobs"]["firmware-host-tests"])
+    )
+    assert "pio test -d firmware -e native >" in host
+    assert 'tee "$RUNNER_TEMP/native-tests.log"' not in host
+    assert "test_e2e_x${n}_" in host
+    assert "1304" in host
+    assert "test_e2e_x01_*..test_e2e_x13_*" in host
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_embedded_job_asserts_13_skipped_and_build_only_wording(name: str) -> None:
+    job = load(name)["jobs"]["firmware-embedded-build-only"]
+    body = "\n".join(str(s.get("run", "")) for s in steps(job))
+    assert "pio test -d firmware -e vdog_xiao_sense_proto" in body
+    assert "--without-uploading --without-testing" in body
+    assert "BUILD-only — compiled embedded tests were NOT executed on hardware" in body
+    assert "vdog_xiao_sense_proto:${suite} [SKIPPED]" in body
+    for suite in (
+        "test_vdog_board", "test_vdog_capture", "test_vdog_console_rx",
+        "test_vdog_core", "test_vdog_hash", "test_vdog_mem",
+        "test_vdog_ota_confirm", "test_vdog_recovery", "test_vdog_sd",
+        "test_vdog_sd_led", "test_vdog_segment", "test_vdog_sensor",
+        "test_vdog_straps",
+    ):
+        assert suite in body
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_inspect_job_uses_pinned_lockfile(name: str) -> None:
+    body = "\n".join(
+        str(s.get("run", "")) for s in steps(load(name)["jobs"]["inspect-tests"])
+    )
+    assert 'uv run --python "$VDOG_PYTHON"' in body
+    assert "--with-requirements tools/firmware/requirements-dev.lock" in body
+    assert "pytest tools/inspect/tests -q" in body
+
+
+def test_pr_workflow_contains_no_platformio_cache() -> None:
+    assert "actions/cache" not in _RAW["firmware-pr"]
+    assert "actions/cache" in _RAW["firmware-main"]
+
+
+def test_publish_needs_unchanged_by_stage_1_13() -> None:
+    publish = load("firmware-main")["jobs"]["publish"]
+    assert publish["needs"] == [
+        "firmware-build",
+        "firmware-host-tests",
+        "firmware-package-tests",
+    ]
 
 
 def test_workflow_source_records_ownership_boundaries() -> None:
