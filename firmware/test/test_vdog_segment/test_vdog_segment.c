@@ -1632,6 +1632,36 @@ void test_rec_cpp_smoke(void);
 #endif /* ESP_PLATFORM */
 
 #ifdef ESP_PLATFORM
+#define SEG_HOST_E2E_TEST_LIST(X)
+#else
+void test_e2e_x01_one_tree_capture_segment_drain_agrees(void);
+void test_e2e_x02_power_loss_salvage_recovers_valid_prefix(void);
+void test_e2e_x03_salvage_boot_idempotent_replay(void);
+void test_e2e_x04_settings_profile_flows_into_manifest(void);
+void test_e2e_x05_caller_cutover_ask_closes_clock_change(void);
+void test_e2e_x06_clock_unknown_manifest_has_no_fabricated_utc(void);
+void test_e2e_x07_pruner_evicts_oldest_keeps_active(void);
+void test_e2e_x08_no_evictable_refuses_segment_begin(void);
+void test_e2e_x09_pump_cut_drains_real_catalog_once(void);
+void test_e2e_x10_pump_no_headroom_pruner_run_resumes(void);
+void test_e2e_x11_card_removed_aborts_and_invalidates_leases(void);
+void test_e2e_x12_five_start_stop_cycles_one_tree(void);
+#define SEG_HOST_E2E_TEST_LIST(X) \
+    X(test_e2e_x01_one_tree_capture_segment_drain_agrees) \
+    X(test_e2e_x02_power_loss_salvage_recovers_valid_prefix) \
+    X(test_e2e_x03_salvage_boot_idempotent_replay) \
+    X(test_e2e_x04_settings_profile_flows_into_manifest) \
+    X(test_e2e_x05_caller_cutover_ask_closes_clock_change) \
+    X(test_e2e_x06_clock_unknown_manifest_has_no_fabricated_utc) \
+    X(test_e2e_x07_pruner_evicts_oldest_keeps_active) \
+    X(test_e2e_x08_no_evictable_refuses_segment_begin) \
+    X(test_e2e_x09_pump_cut_drains_real_catalog_once) \
+    X(test_e2e_x10_pump_no_headroom_pruner_run_resumes) \
+    X(test_e2e_x11_card_removed_aborts_and_invalidates_leases) \
+    X(test_e2e_x12_five_start_stop_cycles_one_tree) \
+#endif /* ESP_PLATFORM */
+
+#ifdef ESP_PLATFORM
 #define SEG_HOST_SUPERVISOR_TEST_LIST(X)
 #else
 void test_sup_a1_init_zeroes_the_instance_except_its_stamp(void);
@@ -2217,6 +2247,7 @@ void test_diag_cpp_smoke(void);
     X(test_finalizer_cpp_smoke)                                               \
     X(test_catalog_cpp_smoke) \
     SEG_HOST_RECORDER_TEST_LIST(X) \
+    SEG_HOST_E2E_TEST_LIST(X) \
     SEG_HOST_PRUNER_TEST_LIST(X) \
     SEG_HOST_CLOCK_TEST_LIST(X) \
     SEG_HOST_SUPERVISOR_TEST_LIST(X) \

@@ -1,0 +1,797 @@
+/*
+ * Stage 1.13 WP-1: cross-module portable regression suite.
+ * One fake_fs tree through capture -> segment -> finalizer/catalog drain,
+ * power-loss salvage, settings/clock joins, pruner eviction, and the
+ * recorder pump wired to the real drain / pruner doors. Host-only:
+ * the whole body is #ifndef ESP_PLATFORM, and registration lives in
+ * test_vdog_segment.c (SEG_HOST_E2E_TEST_LIST, empty under
+ * ESP_PLATFORM). No production code is edited.
+ */
+#ifndef ESP_PLATFORM
+
+#include <stdio.h>
+#include <string.h>
+
+#include "unity.h"
+
+#include "fake_fs.h"
+#include "fake_recorder.h"
+#include "fake_settings_backend.h"
+#include "vdog_capture.h"
+#include "vdog_catalog.h"
+#include "vdog_clock.h"
+#include "vdog_finalizer.h"
+#include "vdog_hash.h"
+#include "vdog_pruner.h"
+#include "vdog_pub_fixture.h"
+#include "vdog_recorder.h"
+#include "vdog_salvage.h"
+#include "vdog_sd.h"
+#include "vdog_segment.h"
+#include "vdog_settings.h"
+
+#define E2E_FW "0.1.0"
+#define E2E_HW "xiao-esp32s3-sense-proto-a"
+#define E2E_TOTAL_640 (640ull * 1024ull * 1024ull)
+
+extern void seg_default_cfg(vdog_segment_config_t *c);
+extern vdog_sd_t *seg_sd(void);
+extern vdog_segment_t *seg_writer(void);
+extern uint8_t *seg_frame_buf(void);
+extern void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed);
+
+static void e2e_write_frames(uint32_t frames, uint32_t base_len,
+                             uint64_t t0)
+{
+    uint32_t i;
+    for (i = 0u; i < frames; ++i) {
+        uint8_t cut = 9u;
+        seg_mkframe(seg_frame_buf(), base_len + i * 11u, i + 1u);
+        TEST_ASSERT_EQUAL_INT(
+            VDOG_OK,
+            vdog_segment_append(seg_writer(), seg_frame_buf(),
+                                base_len + i * 11u, t0 + (uint64_t)i * 66667ull,
+                                &cut));
+        TEST_ASSERT_EQUAL_UINT8(0u, cut);
+    }
+}
+
+static void e2e_close_drain(vdog_catalog_t *cat,
+                            vdog_segment_final_t *out_final)
+{
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_close(seg_writer(),
+                                                      VDOG_SEG_CLOSE_DURATION));
+    if (out_final != NULL) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_finalized(seg_writer(), out_final));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_drain(seg_writer(), seg_sd(), cat,
+                                             E2E_FW, E2E_HW, 0ull, 16u, 3u));
+}
+
+static void e2e_clip_path(char *out, size_t cap, const char *clip_dir,
+                          const char *name)
+{
+    TEST_ASSERT_TRUE(strlen(clip_dir) + 1u + strlen(name) + 1u <= cap);
+    strcpy(out, clip_dir);
+    strcat(out, "/");
+    strcat(out, name);
+}
+
+static int e2e_read_clip(const char *clip_dir, const char *name, uint8_t *out,
+                         uint32_t cap)
+{
+    char path[VDOG_SD_PATH_MAX + 32u];
+    e2e_clip_path(path, sizeof(path), clip_dir, name);
+    return ffs_read_back(path, out, cap);
+}
+
+static unsigned e2e_clip_exists(const char *clip_dir, const char *name)
+{
+    char path[VDOG_SD_PATH_MAX + 32u];
+    e2e_clip_path(path, sizeof(path), clip_dir, name);
+    return (ffs_find(path) != NULL) ? 1u : 0u;
+}
+
+static uint32_t e2e_journal_lines(void)
+{
+    char text[4096];
+    uint32_t len = pub_journal_read(text, sizeof(text));
+    uint32_t i, lines = 0u;
+    for (i = 0u; i < len; ++i) {
+        if (text[i] == '\n') lines++;
+    }
+    return lines;
+}
+
+static int e2e_journal_has(const char *needle)
+{
+    char text[4096];
+    if (pub_journal_read(text, sizeof(text)) == 0u) return 0;
+    return (strstr(text, needle) != NULL) ? 1 : 0;
+}
+
+static void e2e_assert_manifest_contains(const vdog_segment_final_t *f,
+                                         const char *needle)
+{
+    static uint8_t buf[2048];
+    int n = e2e_read_clip(f->clip_dir, "manifest.json", buf, sizeof(buf));
+    TEST_ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr((char *)buf, needle), needle);
+}
+
+static uint64_t e2e_pool(uint64_t total)
+{
+    return (17ull * (total / 20ull)) + ((17ull * (total % 20ull)) / 20ull);
+}
+
+static void e2e_up_pruner(vdog_catalog_t *cat)
+{
+    ffs_reset();
+    FFS_sec_per_clus = 8u;
+    seg_up_card_mode(PUB_ROOT_PREFIX);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1"));
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir("/vdog/v1/clips"));
+    memset(cat, 0, sizeof(*cat));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_init(cat, seg_sd(), PUB_ROOT_PREFIX));
+}
+
+static void e2e_init_pruner(vdog_pruner_t *p, vdog_catalog_t *cat)
+{
+    vdog_pruner_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+    memset(p, 0, sizeof(*p));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_init(p, seg_sd(), cat, &cfg));
+}
+
+static void e2e_deinit_pruner(vdog_pruner_t *p)
+{
+    (void)vdog_pruner_set_active(p, NULL, 999ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_deinit(p));
+}
+
+static uint64_t e2e_need(void) { return 2ull * vdog_pruner_bundle_max_bytes(4096u); }
+
+static void e2e_pose_model_headroom(vdog_pruner_t *p, uint64_t want)
+{
+    vdog_pruner_status_t st;
+    FFS_capacity_model = 1u;
+    FFS_capacity_lie = 0u;
+    FFS_capacity_fail = 0;
+    FFS_capacity_total = E2E_TOTAL_640;
+    FFS_base_used_bytes = 0ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_eval(p, &st));
+    TEST_ASSERT_EQUAL_UINT8(1u, st.accounting_valid);
+    TEST_ASSERT_TRUE(e2e_pool(E2E_TOTAL_640) > want + st.allocated_bytes);
+    FFS_base_used_bytes = e2e_pool(E2E_TOTAL_640) - want - st.allocated_bytes;
+}
+
+static void e2e_pose_static_headroom(uint64_t want)
+{
+    FFS_capacity_model = 0u;
+    ffs_set_capacity(E2E_TOTAL_640, (E2E_TOTAL_640 - e2e_pool(E2E_TOTAL_640)) + want);
+}
+
+static void e2e_write_one_clip(vdog_catalog_t *cat,
+                               vdog_segment_final_t *out)
+{
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    e2e_write_frames(2u, 400u, 1000000ull);
+    e2e_close_drain(cat, out);
+}
+
+/* X-01: capture -> segment -> catalog_drain on one tree. */
+void test_e2e_x01_one_tree_capture_segment_drain_agrees(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_catalog_entry_t entries[4];
+    vdog_catalog_page_info_t pi;
+    pub_up_root(&cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    e2e_write_frames(3u, 400u, 1000000ull);
+    e2e_close_drain(&cat, &f);
+    TEST_ASSERT_EQUAL_UINT32(3u, f.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(1233ull, f.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT(1u, e2e_clip_exists(f.clip_dir, "manifest.json"));
+    TEST_ASSERT_EQUAL_UINT(1u, e2e_clip_exists(f.clip_dir, "frames.jsonl"));
+    TEST_ASSERT_EQUAL_UINT(1u, e2e_clip_exists(f.clip_dir, "video.mjpg"));
+    TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(f.clip_dir, "video.mjpg.part"));
+    TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(f.clip_dir, "active.json"));
+    memset(entries, 0, sizeof(entries));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 4u, entries,
+                                            4u, &pi));
+    TEST_ASSERT_EQUAL_UINT(1u, pi.n);
+    TEST_ASSERT_EQUAL_STRING(f.clip_id, entries[0].clip_id);
+    TEST_ASSERT_EQUAL_UINT64(3ull, entries[0].frame_count);
+    TEST_ASSERT_EQUAL_UINT32(1u, e2e_journal_lines());
+    TEST_ASSERT_EQUAL_INT(1, e2e_journal_has(f.clip_id));
+    e2e_assert_manifest_contains(&f, "\"frame_count\":3");
+    e2e_assert_manifest_contains(&f, "\"width\":64");
+}
+
+/* Grammar-valid 64x64 JPEG frame (SOI/SOF0/SOS/EOI) for salvage's
+ * media verification; seg_mkframe's SOI/EOI-only frames are not
+ * salvage-provable. Mirrors the salvage battery's frame shape. */
+static void e2e_mkframe_valid(uint8_t *b, uint32_t len, uint32_t seed)
+{
+    static const uint8_t HEAD[] = {
+        0xFFu, 0xD8u,
+        0xFFu, 0xC0u, 0x00u, 0x0Bu, 0x08u, 0x00u, 0x40u, 0x00u, 0x40u,
+        0x01u, 0x11u, 0x11u, 0x00u,
+        0xFFu, 0xDAu, 0x00u, 0x0Cu, 0x03u, 0x01u, 0x00u, 0x02u, 0x11u,
+        0x03u, 0x11u, 0x03u, 0x01u
+    };
+    uint32_t i;
+    TEST_ASSERT_TRUE(len >= sizeof(HEAD) + 4u);
+    memcpy(b, HEAD, sizeof(HEAD));
+    for (i = sizeof(HEAD); i + 2u < len; ++i) {
+        b[i] = (uint8_t)(0x22u + (seed % 7u) + (i % 5u));
+    }
+    b[len - 2u] = 0xFFu;
+    b[len - 1u] = 0xD9u;
+}
+
+/* Shared power-loss recovery setup for X-02/X-03. */
+static vdog_salvage_t e2e_sal;
+static void e2e_recover_one(vdog_catalog_t *cat, char *clip_id_out)
+{
+    vdog_salvage_cfg_t cfg;
+    vdog_salvage_report_t rep;
+    int rc;
+    pub_up_root(cat);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    for (unsigned i = 0u; i < 3u; ++i) {
+        uint8_t cut = 9u;
+        e2e_mkframe_valid(seg_frame_buf(), 400u + i * 11u, i + 1u);
+        TEST_ASSERT_EQUAL_INT(
+            VDOG_OK,
+            vdog_segment_append(seg_writer(), seg_frame_buf(),
+                                400u + i * 11u, 1000000ull + (uint64_t)i * 66667ull,
+                                &cut));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_sync(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_current_id(seg_writer(), clip_id_out,
+                                                  NULL));
+    /* Crash model: abort without close (no extra sync) leaves the
+     * synced .part files + active.json on the card. ffs_power_loss()
+     * itself would erase never-flushed directory nodes in this fake,
+     * so it is not used here. */
+    (void)vdog_segment_abort(seg_writer());
+    vdog_salvage_cfg_default(&cfg);
+    cfg.storage_prefix = PUB_ROOT_PREFIX;
+    vdog_salvage_init(&e2e_sal);
+    memset(&rep, 0, sizeof(rep));
+    rc = vdog_salvage_boot(&e2e_sal, seg_sd(), cat, &cfg, &rep);
+    for (unsigned tries = 0u; rc == VDOG_ERR_SALVAGE_BUDGET && tries < 8u; ++tries) {
+        rc = vdog_salvage_boot(&e2e_sal, seg_sd(), cat, &cfg, &rep);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, rc);
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_RECOVERED, (int)rep.verdict);
+    TEST_ASSERT_EQUAL_UINT32(1u, rep.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(1u, rep.n_candidates);
+    TEST_ASSERT_EQUAL_UINT8(1u, rep.candidate[0].published);
+    TEST_ASSERT_EQUAL_UINT64(3ull, rep.candidate[0].frame_count);
+}
+
+void test_e2e_x02_power_loss_salvage_recovers_valid_prefix(void)
+{
+    vdog_catalog_t cat;
+    char clip_id[VDOG_SEG_ID_CHARS + 1u];
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    e2e_recover_one(&cat, clip_id);
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(&cat, clip_id, dir,
+                                                         sizeof(dir)));
+    TEST_ASSERT_EQUAL_UINT(1u, e2e_clip_exists(dir, "manifest.json"));
+    TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(dir, "video.mjpg.part"));
+    TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(dir, "active.json"));
+    TEST_ASSERT_EQUAL_INT(1, e2e_journal_has("\"recovered\":true"));
+    TEST_ASSERT_EQUAL_INT(1, e2e_journal_has("\"close_reason\":\"recovery\""));
+    {
+        vdog_segment_final_t f;
+        memset(&f, 0, sizeof(f));
+        strcpy(f.clip_dir, dir);
+        e2e_assert_manifest_contains(&f, "\"recovered\":true");
+        e2e_assert_manifest_contains(&f, "\"close_reason\":\"recovery\"");
+    }
+    {
+        vdog_catalog_entry_t entries[4];
+        vdog_catalog_page_info_t pi;
+        memset(entries, 0, sizeof(entries));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_catalog_page(seg_sd(), &cat, NULL, 4u,
+                                                entries, 4u, &pi));
+        TEST_ASSERT_EQUAL_UINT(1u, pi.n);
+        TEST_ASSERT_EQUAL_UINT8(1u, entries[0].recovered);
+        TEST_ASSERT_EQUAL_STRING(clip_id, entries[0].clip_id);
+    }
+}
+
+void test_e2e_x03_salvage_boot_idempotent_replay(void)
+{
+    vdog_catalog_t cat;
+    char clip_id[VDOG_SEG_ID_CHARS + 1u];
+    vdog_salvage_cfg_t cfg;
+    vdog_salvage_report_t rep;
+    uint32_t lines_before;
+    e2e_recover_one(&cat, clip_id);
+    lines_before = e2e_journal_lines();
+    TEST_ASSERT_TRUE(lines_before >= 1u);
+    vdog_salvage_cfg_default(&cfg);
+    cfg.storage_prefix = PUB_ROOT_PREFIX;
+    vdog_salvage_init(&e2e_sal);
+    memset(&rep, 0, sizeof(rep));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_salvage_boot(&e2e_sal, seg_sd(), &cat, &cfg, &rep));
+    TEST_ASSERT_EQUAL_INT(VDOG_SALVAGE_VERDICT_CLEAN, (int)rep.verdict);
+    TEST_ASSERT_EQUAL_UINT32(0u, rep.clips_recovered);
+    TEST_ASSERT_EQUAL_UINT32(lines_before, e2e_journal_lines());
+}
+
+void test_e2e_x04_settings_profile_flows_into_manifest(void)
+{
+    static vdog_settings_backend_t bk;
+    vdog_settings_t s;
+    vdog_settings_patch_t p;
+    vdog_settings_update_result_t r;
+    vdog_settings_view_t view;
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_segment_config_t cfg;
+    fake_sb_init(&bk);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_init(&s, &bk));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_load(&s));
+    memset(&p, 0, sizeof(p));
+    p.expected_revision = s.revision;
+    p.has_profile = 1;
+    p.profile.width = 800u;
+    p.profile.height = 600u;
+    p.profile.fps = 15u;
+    p.profile.jpeg_quality = 63u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_update(&s, &p, &r));
+    TEST_ASSERT_EQUAL_INT(1, r.applied);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_settings_view(&s, &view));
+    TEST_ASSERT_EQUAL_UINT32(800u, view.profile.width);
+    TEST_ASSERT_EQUAL_UINT32(600u, view.profile.height);
+    TEST_ASSERT_EQUAL_UINT32(15u, view.profile.fps);
+    TEST_ASSERT_EQUAL_UINT32(63u, view.profile.jpeg_quality);
+    pub_up_root(&cat);
+    seg_default_cfg(&cfg);
+    cfg.width = (uint16_t)view.profile.width;
+    cfg.height = (uint16_t)view.profile.height;
+    cfg.nominal_fps = (uint16_t)view.profile.fps;
+    cfg.jpeg_quality = view.profile.jpeg_quality;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_init(seg_writer(), seg_sd(), &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    e2e_write_frames(1u, 400u, 1000000ull);
+    e2e_close_drain(&cat, &f);
+    e2e_assert_manifest_contains(&f, "\"width\":800");
+    e2e_assert_manifest_contains(&f, "\"height\":600");
+    e2e_assert_manifest_contains(&f, "\"nominal_fps\":15");
+    e2e_assert_manifest_contains(&f, "\"jpeg_quality\":63");
+}
+
+static uint64_t e2e_now_val;
+static int e2e_now(void *ctx, uint64_t *out)
+{
+    (void)ctx;
+    *out = e2e_now_val;
+    return VDOG_OK;
+}
+static void e2e_anchor(vdog_clock_t *c, const char *utc, uint64_t unc,
+                       vdog_seg_clock_src_t src, uint64_t at_boot)
+{
+    int applied = -1, changed = -1, jump = -1;
+    e2e_now_val = at_boot;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_accept(c, utc, unc, src,
+                                                     e2e_now, NULL,
+                                                     &applied, &changed, &jump));
+    TEST_ASSERT_EQUAL_INT(1, applied);
+}
+
+void test_e2e_x05_caller_cutover_ask_closes_clock_change(void)
+{
+    vdog_clock_t c;
+    vdog_catalog_t cat;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t rec;
+    vdog_seg_clock_t active;
+    uint32_t reason = 0u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, 60000ull));
+    e2e_anchor(&c, "2026-12-22T10:30:00.000Z", 1000ull,
+               VDOG_SEG_CLOCK_PHONE, 5000000ull);
+    pub_up_root(&cat);
+    seg_default_cfg(&cfg);
+    cfg.map_clock = vdog_clock_map_hook;
+    cfg.map_clock_ctx = &c;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&w));
+    {
+        uint8_t cut = 9u;
+        seg_mkframe(seg_frame_buf(), 400u, 5u);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(&w, seg_frame_buf(),
+                                                           400u, 5000000ull,
+                                                           &cut));
+        seg_mkframe(seg_frame_buf(), 411u, 6u);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(&w, seg_frame_buf(),
+                                                           411u, 5066667ull,
+                                                           &cut));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_map_hook(&c, 5000000ull, &active));
+    e2e_anchor(&c, "2026-12-22T10:30:04.000Z", 1000ull,
+               VDOG_SEG_CLOCK_SNTP, 9000000ull);
+    e2e_now_val = 9000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_cutover_ask(&c, &active,
+                                                          5000000ull, e2e_now,
+                                                          NULL, &reason));
+    TEST_ASSERT_EQUAL_UINT((uint32_t)VDOG_CLOCK_CUTOVER_SRC, reason);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(&w, VDOG_SEG_CLOSE_CLOCK_CHANGE));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&w, &rec));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEG_CLOSE_CLOCK_CHANGE, (int)rec.close_reason);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)VDOG_SEG_CLOCK_PHONE, (uint32_t)rec.clock.source);
+    TEST_ASSERT_EQUAL_STRING("2026-12-22T10:30:00.000Z", rec.clock.start_utc);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_drain(&w, seg_sd(), &cat,
+                                                      E2E_FW, E2E_HW, 0ull,
+                                                      16u, 3u));
+    e2e_assert_manifest_contains(&rec, "\"close_reason\":\"clock_change\"");
+}
+
+void test_e2e_x06_clock_unknown_manifest_has_no_fabricated_utc(void)
+{
+    vdog_clock_t c;
+    vdog_catalog_t cat;
+    vdog_segment_t w;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t rec;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_clock_init(&c, 50u, 60000ull));
+    pub_up_root(&cat);
+    seg_default_cfg(&cfg);
+    cfg.map_clock = vdog_clock_map_hook;
+    cfg.map_clock_ctx = &c;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_init(&w, seg_sd(), &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(&w));
+    {
+        uint8_t cut = 9u;
+        seg_mkframe(seg_frame_buf(), 400u, 7u);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_append(&w, seg_frame_buf(),
+                                                           400u, 6000000ull,
+                                                           &cut));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(&w, VDOG_SEG_CLOSE_DURATION));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_finalized(&w, &rec));
+    TEST_ASSERT_EQUAL_UINT((uint32_t)VDOG_SEG_CLOCK_UNKNOWN,
+                           (uint32_t)rec.clock.source);
+    TEST_ASSERT_EQUAL_UINT8(0u, rec.clock.has_utc);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_drain(&w, seg_sd(), &cat,
+                                                      E2E_FW, E2E_HW, 0ull,
+                                                      16u, 3u));
+    e2e_assert_manifest_contains(&rec, "\"start_utc\":null");
+    e2e_assert_manifest_contains(&rec, "\"uncertainty_ms\":null");
+}
+
+void test_e2e_x07_pruner_evicts_oldest_keeps_active(void)
+{
+    static vdog_pruner_t pru;
+    vdog_catalog_t cat;
+    vdog_segment_final_t ids[3];
+    vdog_pruner_report_t rep;
+    char dir[VDOG_SD_PATH_MAX + 1u];
+    unsigned total_evicted = 0u;
+    e2e_up_pruner(&cat);
+    for (unsigned i = 0u; i < 3u; ++i) e2e_write_one_clip(&cat, &ids[i]);
+    e2e_init_pruner(&pru, &cat);
+    e2e_pose_model_headroom(&pru, e2e_need() - 1ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_pruner_set_active(&pru, ids[2].clip_id, 1ull));
+    for (unsigned tries = 0u; tries < 6u; ++tries) {
+        int rc = vdog_pruner_run(&pru, &rep);
+        total_evicted += rep.clips_evicted;
+        if (rc == VDOG_OK || rc == VDOG_ERR_PRUNER_NO_EVICTABLE) break;
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+    }
+    TEST_ASSERT_TRUE(total_evicted >= 1u);
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(&cat, ids[0].clip_id,
+                                                         dir, sizeof(dir)));
+    TEST_ASSERT_NULL(ffs_find(dir));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(&cat, ids[1].clip_id,
+                                                         dir, sizeof(dir)));
+    TEST_ASSERT_NOT_NULL(ffs_find(dir));
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(&cat, ids[2].clip_id,
+                                                         dir, sizeof(dir)));
+    TEST_ASSERT_NOT_NULL(ffs_find(dir));
+    e2e_deinit_pruner(&pru);
+}
+
+void test_e2e_x08_no_evictable_refuses_segment_begin(void)
+{
+    static vdog_pruner_t pru;
+    vdog_catalog_t cat;
+    vdog_segment_final_t f;
+    vdog_pruner_report_t rep;
+    vdog_segment_config_t cfg;
+    unsigned before;
+    e2e_up_pruner(&cat);
+    e2e_write_one_clip(&cat, &f);
+    e2e_init_pruner(&pru, &cat);
+    e2e_pose_static_headroom(e2e_need() - 1ull);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_pruner_set_active(&pru, f.clip_id, 1ull));
+    for (unsigned tries = 0u; tries < 4u; ++tries) {
+        int rc = vdog_pruner_run(&pru, &rep);
+        if (rc == VDOG_ERR_PRUNER_NO_EVICTABLE) break;
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, rc);
+    }
+    TEST_ASSERT_EQUAL_UINT(0u, rep.clips_evicted);
+    seg_default_cfg(&cfg);
+    cfg.headroom_ok = vdog_pruner_headroom_cb;
+    cfg.headroom_ctx = &pru;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_init(seg_writer(), seg_sd(), &cfg));
+    before = ffs_node_count();
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_NO_HEADROOM,
+                          vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_UINT(before, ffs_node_count());
+    e2e_deinit_pruner(&pru);
+}
+
+typedef struct {
+    vdog_sd_t *sd;
+    vdog_catalog_t *cat;
+    vdog_pruner_t *pru;
+    vdog_segment_t *w;
+    int drain_calls;
+    int pruner_calls;
+    int card_removed_calls;
+    vdog_pruner_report_t pru_rep;
+} e2e_rec_ctx_t;
+
+static int e2e_drain_probe(void *ctx, uint64_t drops, uint32_t max_records,
+                           uint32_t max_retries)
+{
+    e2e_rec_ctx_t *c = (e2e_rec_ctx_t *)ctx;
+    c->drain_calls++;
+    return vdog_catalog_drain(c->w, c->sd, c->cat, E2E_FW, E2E_HW, drops,
+                              max_records, max_retries);
+}
+static int e2e_pruner_probe(void *ctx)
+{
+    e2e_rec_ctx_t *c = (e2e_rec_ctx_t *)ctx;
+    c->pruner_calls++;
+    return vdog_pruner_run(c->pru, &c->pru_rep);
+}
+static int e2e_begin_probe(void *ctx)
+{
+    return vdog_segment_begin(((e2e_rec_ctx_t *)ctx)->w);
+}
+static int e2e_card_removed_probe(void *ctx)
+{
+    e2e_rec_ctx_t *c = (e2e_rec_ctx_t *)ctx;
+    c->card_removed_calls++;
+    if (c->pru != NULL) (void)vdog_pruner_card_removed(c->pru);
+    (void)vdog_segment_abort(c->w);
+    return VDOG_OK;
+}
+
+static vdog_capture_t e2e_cap;
+static vdog_recorder_t e2e_rec;
+static void e2e_rec_setup(e2e_rec_ctx_t *ctx, vdog_catalog_t *cat,
+                          vdog_pruner_t *pru, uint64_t duration_target,
+                          int use_pruner_headroom, int do_begin,
+                          uint32_t seq_start)
+{
+    vdog_rec_probes_t probes;
+    vdog_rec_cfg_t rcfg;
+    vdog_sensor_config_t sensor;
+    vdog_segment_config_t scfg;
+    fr_driver_reset();
+    fr_state_reset();
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->sd = seg_sd();
+    ctx->cat = cat;
+    ctx->pru = pru;
+    ctx->w = seg_writer();
+    seg_default_cfg(&scfg);
+    scfg.clip_seq_start = seq_start;
+    if (duration_target != 0u) scfg.duration_target_us = duration_target;
+    if (use_pruner_headroom) {
+        scfg.headroom_ok = vdog_pruner_headroom_cb;
+        scfg.headroom_ctx = pru;
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_init(seg_writer(), seg_sd(), &scfg));
+    memset(&sensor, 0, sizeof(sensor));
+    sensor.profile = VDOG_SENSOR_PROFILE_VGA;
+    sensor.expected_kind = VDOG_SENSOR_KIND_OV5640;
+    sensor.nominal_fps = 15u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_init(&e2e_cap, &FR_DRIVER,
+                                                     &FR_DRV, &sensor, 1u));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_capture_start(&e2e_cap));
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.queue_capacity = 1u;
+    rcfg.wait_ms = 100u;
+    rcfg.sync_period_us = 1000000u;
+    fr_state_probes(&probes);
+    probes.drain = e2e_drain_probe;
+    probes.drain_ctx = ctx;
+    probes.pruner_run = e2e_pruner_probe;
+    probes.pruner_ctx = ctx;
+    probes.segment_begin = e2e_begin_probe;
+    probes.segment_begin_ctx = ctx;
+    probes.card_removed = e2e_card_removed_probe;
+    probes.card_removed_ctx = ctx;
+    FR_ST.drain_seg = seg_writer();
+    FR_ST.begin_seg = seg_writer();
+    FR_ST.rec = &e2e_rec;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_init(&e2e_rec, &rcfg, &probes));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_epoch_reset(&e2e_rec, &e2e_cap, seg_writer()));
+    if (do_begin) {
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    }
+}
+
+static void e2e_rec_feed(uint64_t t_us)
+{
+    uint8_t did = 0u;
+    fr_feed_valid(t_us);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&e2e_cap));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_rec_pump(&e2e_rec, &e2e_cap, seg_writer(), t_us,
+                                        &did));
+    TEST_ASSERT_EQUAL_UINT8(1u, did);
+}
+
+void test_e2e_x09_pump_cut_drains_real_catalog_once(void)
+{
+    static vdog_pruner_t pru;
+    vdog_catalog_t cat;
+    e2e_rec_ctx_t ctx;
+    vdog_catalog_entry_t entries[4];
+    vdog_catalog_page_info_t pi;
+    e2e_up_pruner(&cat);
+    e2e_init_pruner(&pru, &cat);
+    ffs_set_capacity(E2E_TOTAL_640, E2E_TOTAL_640);
+    e2e_rec_setup(&ctx, &cat, &pru, 1000u, 1, 1, 0u);
+    e2e_rec_feed(0u);
+    e2e_rec_feed(2000u);
+    TEST_ASSERT_EQUAL_INT(1, ctx.drain_calls);
+    memset(entries, 0, sizeof(entries));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 4u, entries,
+                                            4u, &pi));
+    TEST_ASSERT_EQUAL_UINT(1u, pi.n);
+    TEST_ASSERT_EQUAL_UINT64(1ull, entries[0].frame_count);
+    {
+        char dir[VDOG_SD_PATH_MAX + 1u];
+        TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(&cat, entries[0].clip_id,
+                                                             dir, sizeof(dir)));
+        TEST_ASSERT_EQUAL_UINT(1u, e2e_clip_exists(dir, "manifest.json"));
+    }
+    (void)vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_SHUTDOWN);
+    e2e_deinit_pruner(&pru);
+}
+
+void test_e2e_x10_pump_no_headroom_pruner_run_resumes(void)
+{
+    static vdog_pruner_t pru;
+    vdog_catalog_t cat;
+    e2e_rec_ctx_t ctx;
+    vdog_segment_final_t f;
+    vdog_segment_config_t cfg;
+    e2e_up_pruner(&cat);
+    e2e_write_one_clip(&cat, &f);
+    e2e_init_pruner(&pru, &cat);
+    e2e_pose_model_headroom(&pru, e2e_need() - 1ull);
+    e2e_rec_setup(&ctx, &cat, &pru, 0u, 0, 0, 0u);
+    seg_default_cfg(&cfg);
+    cfg.headroom_ok = vdog_pruner_headroom_cb;
+    cfg.headroom_ctx = &pru;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_init(seg_writer(), seg_sd(), &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_NO_HEADROOM,
+                          vdog_segment_begin(seg_writer()));
+    for (unsigned tries = 0u; tries < 4u && ctx.pru_rep.clips_evicted == 0u;
+         ++tries) {
+        uint8_t did = 0u;
+        fr_push_command(VDOG_REC_CMD_PRUNER_RUN);
+        (void)vdog_rec_pump(&e2e_rec, &e2e_cap, seg_writer(), 1000u + tries, &did);
+    }
+    TEST_ASSERT_TRUE(ctx.pruner_calls >= 1);
+    TEST_ASSERT_TRUE(ctx.pru_rep.clips_evicted >= 1u);
+    {
+        vdog_rec_telemetry_t t;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_rec_snapshot(&e2e_rec, &t));
+        TEST_ASSERT_TRUE(t.pump_iterations <= 5u);
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, (int)vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(), VDOG_SEG_CLOSE_DURATION));
+    e2e_deinit_pruner(&pru);
+}
+
+void test_e2e_x11_card_removed_aborts_and_invalidates_leases(void)
+{
+    static vdog_pruner_t pru;
+    vdog_catalog_t cat;
+    e2e_rec_ctx_t ctx;
+    vdog_segment_final_t f;
+    vdog_pruner_lease_t lease;
+    vdog_pruner_status_t st;
+    unsigned sync_before;
+    e2e_up_pruner(&cat);
+    e2e_write_one_clip(&cat, &f);
+    e2e_init_pruner(&pru, &cat);
+    /* Headroom exactly at the two-bundle bar: a free==total pose would
+     * claim allocated==0 while clips exist and the walk over-commits. */
+    e2e_pose_static_headroom(e2e_need());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_eval(&pru, &st));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_pruner_lease_grant(&pru, f.clip_id, 60u, 1000ull,
+                                                  &lease));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_pruner_set_active(&pru, f.clip_id, 1ull));
+    e2e_rec_setup(&ctx, &cat, &pru, 0u, 0, 1, 1u);
+    e2e_rec_feed(1000u);
+    sync_before = FFS_calls[FFS_OP_SYNC];
+    fr_push_command(VDOG_REC_CMD_CARD_REMOVED);
+    {
+        uint8_t did = 0u;
+        (void)vdog_rec_pump(&e2e_rec, &e2e_cap, seg_writer(), 2000u, &did);
+    }
+    TEST_ASSERT_EQUAL_INT(1, ctx.card_removed_calls);
+    TEST_ASSERT_EQUAL_UINT(sync_before, FFS_calls[FFS_OP_SYNC]);
+    TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FAULT, (int)vdog_segment_state(seg_writer()));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_NOT_FOUND,
+                          vdog_pruner_lease_check(&pru, lease, 2000ull));
+    e2e_deinit_pruner(&pru);
+}
+
+void test_e2e_x12_five_start_stop_cycles_one_tree(void)
+{
+    vdog_catalog_t cat;
+    char ids[5][VDOG_SEG_ID_CHARS + 1u];
+    vdog_catalog_entry_t entries[5];
+    vdog_catalog_page_info_t pi;
+    pub_up_root(&cat);
+    for (unsigned cycle = 0u; cycle < 5u; ++cycle) {
+        vdog_segment_config_t cfg;
+        vdog_segment_final_t f;
+        seg_default_cfg(&cfg);
+        memcpy(cfg.boot_id, "0123456789abcdef0123456789abcde", 31u);
+        cfg.boot_id[31] = (char)('0' + cycle);
+        cfg.boot_id[32] = '\0';
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_init(seg_writer(), seg_sd(), &cfg));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+        e2e_write_frames(2u, 400u, 1000000ull + cycle * 100000ull);
+        e2e_close_drain(&cat, &f);
+        strcpy(ids[cycle], f.clip_id);
+        TEST_ASSERT_EQUAL_INT(0, strncmp(cfg.boot_id, f.clip_id, 32u));
+        TEST_ASSERT_EQUAL_CHAR('-', f.clip_id[32]);
+    }
+    for (unsigned i = 0u; i < 5u; ++i) {
+        for (unsigned j = i + 1u; j < 5u; ++j) {
+            TEST_ASSERT_TRUE_MESSAGE(strcmp(ids[i], ids[j]) != 0, "distinct clip ids");
+        }
+    }
+    memset(entries, 0, sizeof(entries));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_page(seg_sd(), &cat, NULL, 5u, entries,
+                                            5u, &pi));
+    TEST_ASSERT_EQUAL_UINT(5u, pi.n);
+}
+
+#endif /* ESP_PLATFORM */
