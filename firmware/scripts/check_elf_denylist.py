@@ -55,22 +55,27 @@ def sanitize_line(line):
     return re.sub(r"/[^\s:'\"]+", lambda m: Path(m.group(0)).name, str(line))
 
 
-def splice_lines(text):
+def splice_lines_with_offsets(text):
     """C translation phase 2: remove ``\\`` + ``\\r?\\n`` splices.
 
-    Returns ``(spliced_text, line_map)`` where ``line_map[i]`` is the
-    1-based physical line on which logical line ``i`` (0-based, as
-    produced by ``splitlines()`` on the spliced text) starts. A
-    spliced newline merges two physical lines into one logical line
-    but does not consume a logical line, so later hits still report
-    their true physical line numbers. Splicing runs before any
-    lexical classification, so a token split across a splice (e.g.
-    ``f_mk\\<newline>fs``) rejoins, a line comment continued with a
-    splice keeps swallowing the next physical line, and a string or
-    char literal spanning a splice becomes one literal.
+    Returns ``(spliced_text, line_map, offset_lines)`` where
+    ``line_map[i]`` is the 1-based physical line on which logical
+    line ``i`` (0-based, as produced by ``splitlines()`` on the
+    spliced text) starts, and ``offset_lines[k]`` is the 1-based
+    physical line on which the character at spliced offset ``k``
+    originated. A spliced newline merges two physical lines into
+    one logical line but does not consume a logical line, so a
+    token starting after the splice reports the physical line it
+    actually starts on, not the logical line's first physical
+    line. Splicing runs before any lexical classification, so a
+    token split across a splice (e.g. ``f_mk\\<newline>fs``)
+    rejoins, a line comment continued with a splice keeps
+    swallowing the next physical line, and a string or char
+    literal spanning a splice becomes one literal.
     """
     out = []
     line_map = [1]
+    offset_lines = []
     physical = 1
     i, n = 0, len(text)
     while i < n:
@@ -80,11 +85,20 @@ def splice_lines(text):
         if ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
             physical += 1; i += 3; continue
         if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
-            out.append("\r\n"); physical += 1; line_map.append(physical); i += 2; continue
+            out.append("\r\n")
+            offset_lines.extend((physical, physical))
+            physical += 1; line_map.append(physical); i += 2; continue
         if ch == "\n" or ch == "\r":
-            out.append("\n"); physical += 1; line_map.append(physical); i += 1; continue
-        out.append(ch); i += 1
-    return "".join(out), line_map
+            out.append("\n"); offset_lines.append(physical)
+            physical += 1; line_map.append(physical); i += 1; continue
+        out.append(ch); offset_lines.append(physical); i += 1
+    return "".join(out), line_map, offset_lines
+
+
+def splice_lines(text):
+    """Backward-compatible wrapper: ``(spliced_text, line_map)``."""
+    spliced, line_map, _offset_lines = splice_lines_with_offsets(text)
+    return spliced, line_map
 
 
 def _strip_comments_spliced(text):
@@ -94,7 +108,10 @@ def _strip_comments_spliced(text):
     tokens are never concatenated (``int/*c*/f_mkfs()`` stays two
     tokens). String/char literals are passed through verbatim,
     including escapes, so comment markers inside literals are not
-    treated as comments.
+    treated as comments. The replacement is strictly 1:1 in length
+    and position: every output character occupies the same offset
+    as its input character, so an offset -> physical-line map built
+    for the spliced text remains valid for the stripped text.
     """
     out = []
     i, n = 0, len(text)
@@ -158,14 +175,23 @@ def source_hits(firmware_dir):
                 text = path.read_text(errors="replace")
             except OSError:
                 continue
-            spliced, line_map = splice_lines(text)
+            spliced, _line_map, offset_lines = splice_lines_with_offsets(text)
             stripped = _strip_comments_spliced(spliced)
-            for idx, line in enumerate(stripped.splitlines()):
-                lineno = line_map[idx] if idx < len(line_map) else idx + 1
-                for m in TOKEN_RE.finditer(line):
-                    hits.append((path, lineno, m.group(0)))
-                for m in EXACT_RE.finditer(line):
-                    hits.append((path, lineno, m.group(1)))
+            # Stripping is 1:1 in length/position, so offset_lines
+            # (built for the spliced text) maps every stripped offset
+            # to its exact physical line. Map match.start() of the
+            # whole stripped stream back per match, so a forbidden
+            # identifier starting on physical line 2 or 3 of a
+            # backslash-continued logical line reports that line,
+            # not the logical line's first physical line.
+            assert len(stripped) == len(spliced) == len(offset_lines)
+            found = []
+            for m in TOKEN_RE.finditer(stripped):
+                found.append((m.start(), offset_lines[m.start()], m.group(0)))
+            for m in EXACT_RE.finditer(stripped):
+                found.append((m.start(), offset_lines[m.start()], m.group(1)))
+            for _start, lineno, token in sorted(found):
+                hits.append((path, lineno, token))
     # Dedupe exact-token double counting (TOKEN_RE also covers them).
     seen = set()
     uniq = []

@@ -265,7 +265,10 @@ jobs:
               -e 's|/private/[^[:space:]]*|PATH|g' \
               -e 's|/tmp/[^[:space:]]*|PATH|g' \
               -e 's|/var/[^[:space:]]*|PATH|g' \
-              -e 's|/[^[:space:]]*/[^[:space:]]*|PATH|g' \
+              -e "s|'/[^[:space:]()\"']+|'PATH|g" \
+              -e "s|^/[^[:space:]()\"']+|PATH|g" \
+              -e "s|([[:space:]])/[^[:space:]()\"']+|\1PATH|g" \
+              -e "s|([:(=\"])/[^[:space:]()\"']+|\1PATH|g" \
               | head -20 || true
             echo "::error::native firmware tests did not all pass" >&2
             exit 1
@@ -409,7 +412,10 @@ jobs:
               -e 's|/private/[^[:space:]]*|PATH|g' \
               -e 's|/tmp/[^[:space:]]*|PATH|g' \
               -e 's|/var/[^[:space:]]*|PATH|g' \
-              -e 's|/[^[:space:]]*/[^[:space:]]*|PATH|g' \
+              -e "s|'/[^[:space:]()\"']+|'PATH|g" \
+              -e "s|^/[^[:space:]()\"']+|PATH|g" \
+              -e "s|([[:space:]])/[^[:space:]()\"']+|\1PATH|g" \
+              -e "s|([:(=\"])/[^[:space:]()\"']+|\1PATH|g" \
               | head -20 || true
             echo "::error::embedded compile-only test build failed" >&2
             exit 1
@@ -472,7 +478,10 @@ jobs:
               -e "s|$HOME|HOME|g" \
               -e "s|$GITHUB_WORKSPACE|WORKSPACE|g" \
               -e 's|/home/runner[^[:space:]]*|RUNNER|g' \
-              -e 's|/[^[:space:]]*/[^[:space:]]*|PATH|g' \
+              -e "s|'/[^[:space:]()\"']+|'PATH|g" \
+              -e "s|^/[^[:space:]()\"']+|PATH|g" \
+              -e "s|([[:space:]])/[^[:space:]()\"']+|\1PATH|g" \
+              -e "s|([:(=\"])/[^[:space:]()\"']+|\1PATH|g" \
               "$RUNNER_TEMP/inspect-tests.log" | tail -20 || true
             echo "::error::inspect tests failed" >&2
             exit 1

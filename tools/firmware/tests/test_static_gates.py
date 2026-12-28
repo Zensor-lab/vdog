@@ -153,6 +153,43 @@ def test_elf_splice_lines_mapping():
     assert line_map == [1, 3, 5]
 
 
+def test_elf_splice_offsets_map_to_physical_line():
+    spliced, line_map, offsets = elf_gate.splice_lines_with_offsets(
+        "int x; \\\nf_mkfs();\nint ok;\n")
+    assert spliced == "int x; f_mkfs();\nint ok;\n"
+    assert line_map == [1, 3, 4]
+    # f_mkfs starts after the splice, on physical line 2.
+    assert offsets[spliced.index("f_mkfs")] == 2
+    assert offsets[spliced.index("int ok")] == 3
+
+
+def test_elf_splice_identifier_starts_physical_line2_lf():
+    hits = _scan("int x; \\\nf_mkfs();\nint ok;\n")
+    assert len(hits) == 1 and hits[0][1] == 2 and hits[0][2] == "f_mkfs"
+
+
+def test_elf_splice_identifier_starts_physical_line2_crlf():
+    hits = _scan("int x; \\\r\nf_mkfs();\r\nint ok;\r\n")
+    assert len(hits) == 1 and hits[0][1] == 2 and hits[0][2] == "f_mkfs"
+
+
+def test_elf_splice_identifier_starts_physical_line3_lf():
+    hits = _scan("int \\\nx; \\\nf_mkfs();\nint ok;\n")
+    assert len(hits) == 1 and hits[0][1] == 3 and hits[0][2] == "f_mkfs"
+
+
+def test_elf_splice_identifier_starts_physical_line3_crlf():
+    hits = _scan("int \\\r\nx; \\\r\nf_mkfs();\r\nint ok;\r\n")
+    assert len(hits) == 1 and hits[0][1] == 3 and hits[0][2] == "f_mkfs"
+
+
+def test_elf_splice_identifier_after_block_comment_on_line2():
+    # The comment replacement is position-preserving, so a token
+    # after a spliced block comment still reports its physical line.
+    hits = _scan("int x; /* c */ \\\nf_mkfs();\n")
+    assert len(hits) == 1 and hits[0][1] == 2 and hits[0][2] == "f_mkfs"
+
+
 def test_elf_entry_spliced_denylisted_identifier_fails(tmp_path):
     proc = _run_elf(tmp_path, body="int f_mk\\\nfs();\n")
     assert proc.returncode != 0
@@ -165,6 +202,28 @@ def test_elf_entry_spliced_denylisted_identifier_fails(tmp_path):
 def test_elf_entry_harmless_splice_passes(tmp_path):
     proc = _run_elf(tmp_path, body="int f\\\n(void) { return 0; }\n")
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_elf_entry_continued_identifier_reports_physical_line2_lf(tmp_path):
+    proc = _run_elf(tmp_path, body="int x; \\\nf_mkfs();\nint ok;\n")
+    assert proc.returncode != 0
+    assert "core/vdog_x.c:2: f_mkfs" in proc.stdout
+    assert "core/vdog_x.c:1: f_mkfs" not in proc.stdout
+
+
+def test_elf_entry_continued_identifier_reports_physical_line2_crlf(tmp_path):
+    proc = _run_elf(tmp_path, body="int x; \\\r\nf_mkfs();\r\nint ok;\r\n")
+    assert proc.returncode != 0
+    assert "core/vdog_x.c:2: f_mkfs" in proc.stdout
+    assert "core/vdog_x.c:1: f_mkfs" not in proc.stdout
+
+
+def test_elf_entry_continued_identifier_reports_physical_line3(tmp_path):
+    proc = _run_elf(tmp_path, body="int \\\nx; \\\nf_mkfs();\n")
+    assert proc.returncode != 0
+    assert "core/vdog_x.c:3: f_mkfs" in proc.stdout
+    assert "core/vdog_x.c:1: f_mkfs" not in proc.stdout
+    assert "core/vdog_x.c:2: f_mkfs" not in proc.stdout
 
 
 def test_elf_sanitize_line_redacts_absolute_paths():
@@ -288,7 +347,8 @@ def test_stack_entry_tier1_pass_512_and_fail_513(tmp_path):
     bad = _run_stack(tmp_path, "firmware/core/vdog_x.c:1:1:fn\t513\tstatic\n",
                      _baseline(tmp_path, {}))
     assert bad.returncode != 0
-    assert "513" in bad.stdout
+    assert "513" in bad.stderr
+    assert "513" not in bad.stdout
 
 
 def test_stack_entry_tier2_growth_and_new_over_512_fail(tmp_path):
@@ -320,7 +380,9 @@ def test_stack_entry_compile_failure_output_is_sanitized(tmp_path):
                       env_extra={"FAKE_CC_FAIL": "1"})
     assert proc.returncode != 0
     assert "/home/runner" not in proc.stdout
-    assert "vdog_x.c" in proc.stdout
+    assert "/home/runner" not in proc.stderr
+    assert "vdog_x.c" in proc.stderr
+    assert "vdog_x.c" not in proc.stdout
 
 
 _ELF_SEQ = [0]
@@ -395,7 +457,8 @@ def test_stack_entry_empty_core_dir_redacts_absolute_path(tmp_path):
     assert proc.returncode != 0
     assert str(tmp_path) not in proc.stdout
     assert str(tmp_path) not in proc.stderr
-    assert "absent-core" in proc.stdout  # basename only
+    assert "absent-core" in proc.stderr  # basename only, on stderr
+    assert "absent-core" not in proc.stdout
     assert "Traceback" not in proc.stdout + proc.stderr
 
 
@@ -405,10 +468,15 @@ def test_stack_entry_missing_compiler_is_redacted_nonzero_no_traceback(tmp_path)
     (core / "vdog_x.c").write_text("int f(void){return 0;}\n")
     missing = tmp_path / "no-such-toolchain" / "xtensa-esp32s3-elf-gcc"
     proc = _run_stack_cli(tmp_path, core, missing)
-    assert proc.returncode != 0
+    assert proc.returncode == 1
     assert str(tmp_path) not in proc.stdout
     assert str(tmp_path) not in proc.stderr
     assert "Traceback" not in proc.stdout + proc.stderr
-    assert "vdog_x.c" in proc.stdout
+    # Compiler-launch OSError diagnostic: stderr only, exit 1, bounded
+    # and redacted (no absolute-path substrings on either stream).
+    assert "compiler unavailable" in proc.stderr
+    assert "vdog_x.c" in proc.stderr
+    assert "vdog_x.c" not in proc.stdout
+    assert proc.stdout == ""
     # The helper form is covered too: run_gate catches OSError directly.
     assert stack.run_gate(core, _baseline(tmp_path, {}), str(missing)) == 1

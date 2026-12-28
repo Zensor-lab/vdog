@@ -505,14 +505,29 @@ FAILURE_HANDLERS = [
     ("firmware-main", "firmware-embedded-build-only", "embedded-tests.log"),
 ]
 
+# Round 3 M3: all six failure handlers (native, embedded, inspect in
+# both workflows), including the sed-only inspect handlers.
+FAILURE_HANDLERS_ALL = FAILURE_HANDLERS + [
+    ("firmware-pr", "inspect-tests", "inspect-tests.log"),
+    ("firmware-main", "inspect-tests", "inspect-tests.log"),
+]
+
 
 def _failure_handler(name: str, job: str, log_name: str) -> str:
     for step in steps(load(name)["jobs"][job]):
         run = str(step.get("run", ""))
-        if log_name in run and "if ! pio test" in run and "grep -E" in run:
-            start = run.index("grep -E")
-            end = run.index("|| true", start) + len("|| true")
-            return run[start:end]
+        if log_name not in run or "sed -E" not in run:
+            continue
+        if "if ! pio test" not in run and "if ! uv run" not in run:
+            continue
+        start_if = run.index("if !")
+        candidates = [idx for idx in (run.find("grep -E", start_if),
+                                      run.find("sed -E", start_if)) if idx != -1]
+        if not candidates:
+            continue
+        start = min(candidates)
+        end = run.index("|| true", start) + len("|| true")
+        return run[start:end]
     raise AssertionError(f"{name}:{job} has no failure handler for {log_name}")
 
 
@@ -571,3 +586,61 @@ def test_failure_handler_redacts_absolute_paths(
         assert needle not in proc.stdout, f"{name}:{job} leaked {needle}"
         assert needle not in proc.stderr
     assert "PATH" in proc.stdout or "RUNNER_TEMP" in proc.stdout
+
+
+@pytest.mark.parametrize("name,job,log_name", FAILURE_HANDLERS_ALL)
+def test_failure_handler_redacts_root_level_paths_and_preserves_ratios(
+    name: str, job: str, log_name: str, tmp_path: Path
+) -> None:
+    """Round 3 M3: single-segment root-level paths (/firmware.elf) are
+    redacted at line start and after whitespace / :, =, (, ", ', while
+    non-path ratios (1304/1304, 1/1304, 6/6, PASS/FAIL) survive."""
+    handler = _failure_handler(name, job, log_name)
+    # The old second-slash-only fallback must be gone; the new
+    # prefix-aware fallback fragments must be present in all six.
+    assert "s|/[^[:space:]]*/[^[:space:]]*|PATH|g" not in handler
+    for needle in ('s|^/', "([[:space:]])/", "s|'/", "([:(="):
+        assert needle in handler, f"{name}:{job} handler missing {needle}"
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    nested = "/home/runner/work/vdog/firmware/test/x.c:12"
+    variants = [
+        f"[FAILED] nested {nested}",
+        "[FAILED] /firmware.elf: boom",
+        "[FAILED] path=/firmware.elf",
+        "[FAILED] (/firmware.elf)",
+        '[FAILED] "/firmware.elf"',
+        "[FAILED] '/firmware.elf'",
+        "[FAILED] a:/firmware.elf b",
+        f"[FAILED] {runner_temp / log_name} {workspace}/firmware/test/x.c {home}/x.c",
+        "/firmware.elf at line start",
+    ]
+    lines = []
+    for i in range(25):
+        line = variants[i % len(variants)]
+        if i % 3 == 0:
+            line += " 1304/1304 1/1304 6/6 PASS/FAIL"
+        lines.append(line)
+    (runner_temp / log_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    env = dict(os.environ, RUNNER_TEMP=str(runner_temp), HOME=str(home),
+               GITHUB_WORKSPACE=str(workspace))
+    proc = subprocess.run(["bash", "-c", handler], capture_output=True,
+                          text=True, env=env, cwd=str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[FAILED]" in proc.stdout
+    assert len(proc.stdout.splitlines()) <= 20  # bounded head/tail -20
+    for needle in ("/firmware.elf", "/home/", "/Users/", "/runner/",
+                   "/private/", "/tmp/", "/var/", str(tmp_path),
+                   str(runner_temp), str(workspace), str(home)):
+        assert needle not in proc.stdout, f"{name}:{job} leaked {needle}"
+        assert needle not in proc.stderr
+    # Non-path ratios and verdict tokens must not be mangled.
+    assert "1304/1304" in proc.stdout
+    assert "1/1304" in proc.stdout
+    assert "6/6" in proc.stdout
+    assert "PASS/FAIL" in proc.stdout
+    assert "PATH" in proc.stdout

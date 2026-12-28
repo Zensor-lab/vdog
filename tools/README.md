@@ -32,7 +32,7 @@ human-reviewable mirror (the test suite enforces they agree).
 | `installer/install.sh`, `installer/install.ps1` | Setup wrappers: create/reuse the isolated `.venv-installer/`, install the locked dependencies with `--require-hashes`, then exec `install.py` inside it (master plan 0.9.6) |
 | `installer/requirements-installer.{in,lock}` | Hashed end-user installer environment pins (`esptool==5.4.0`, pyserial) |
 | `templates/THIRD_PARTY_NOTICES.md` | Third-party notices source shipped as `THIRD_PARTY_NOTICES.md` |
-| `tests/` | pytest suite (704 tests collected: 698 passed, 6 skipped with `VDOG_SKIP_REAL_BUILD=1`; 704 passed with the real-baseline group run), including the real-baseline build checks and the Stage 1.13 static-gate / workflow invariant tests |
+| `tests/` | pytest suite (719 tests collected: 713 passed, 6 skipped with `VDOG_SKIP_REAL_BUILD=1`; 719 passed with the real-baseline group run), including the real-baseline build checks and the Stage 1.13 static-gate / workflow invariant tests |
 
 The release-notes source is `docs/release-notes-template.md` and the packaged
 `INSTALL.md` comes from `docs/release-installation.md`; the CI workflows pass

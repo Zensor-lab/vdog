@@ -90,14 +90,16 @@ def parse_su(text):
 def run_gate(core_dir, baseline_path, compiler):
     core_dir = Path(core_dir)
     if not baseline_path.is_file():
-        print(f"stack gate: baseline missing: {Path(baseline_path).name}")
+        print(f"stack gate: baseline missing: {Path(baseline_path).name}",
+              file=sys.stderr)
         return 1
     baseline = json.loads(baseline_path.read_text())
     ceilings = baseline.get("files", {})
     failures = []
     sources = sorted(core_dir.glob("*.c"))
     if not sources:
-        print(f"stack gate: no core sources in {Path(core_dir).name}")
+        print(f"stack gate: no core sources in {Path(core_dir).name}",
+              file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="vdog-stack-") as td:
         for src in sources:
@@ -107,24 +109,27 @@ def run_gate(core_dir, baseline_path, compiler):
                 proc = subprocess.run(cmd, capture_output=True, text=True)
             except OSError as exc:
                 # Missing / non-executable compiler: bounded, path-redacted,
-                # non-zero, no traceback.
+                # non-zero, no traceback; error diagnostics go to stderr.
                 print(f"stack gate: compiler unavailable for {src.name}: "
-                      f"{sanitize_line(str(exc)[:200])}")
+                      f"{sanitize_line(str(exc)[:200])}", file=sys.stderr)
                 return 1
             if proc.returncode != 0:
-                print(f"stack gate: compile failed for {src.name}")
+                print(f"stack gate: compile failed for {src.name}",
+                      file=sys.stderr)
                 for line in proc.stderr.splitlines()[:5]:
-                    print(f"  {sanitize_line(line)}")
+                    print(f"  {sanitize_line(line)}", file=sys.stderr)
                 return 1
             su_file = Path(td) / (src.stem + ".su")
             if not su_file.is_file():
-                print(f"stack gate: no .su produced for {src.name}")
+                print(f"stack gate: no .su produced for {src.name}",
+                      file=sys.stderr)
                 return 1
             rel = f"firmware/core/{src.name}"
             try:
                 measured = parse_su(su_file.read_text(errors="replace"))
             except ValueError as exc:
-                print(f"stack gate: FAIL - {sanitize_line(str(exc))} in {rel}")
+                print(f"stack gate: FAIL - {sanitize_line(str(exc))} in {rel}",
+                      file=sys.stderr)
                 return 1
             if rel in ceilings:
                 for func, size in sorted(measured.items()):
@@ -141,9 +146,9 @@ def run_gate(core_dir, baseline_path, compiler):
                     if size > THRESHOLD:
                         failures.append(f"{rel}: {func} exceeds Tier 1 {THRESHOLD}B ({size}B)")
     if failures:
-        print("stack gate: FAIL")
+        print("stack gate: FAIL", file=sys.stderr)
         for f in failures:
-            print(f"  {f}")
+            print(f"  {f}", file=sys.stderr)
         return 1
     print(f"stack gate: PASS ({len(sources)} core files, Tier 1 <= {THRESHOLD}B, "
           f"Tier 2 ceilings for {len(ceilings)} files)")

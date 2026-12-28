@@ -294,8 +294,7 @@ void test_e2e_x01_one_tree_capture_segment_drain_agrees(void)
     TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(f.clip_dir, "active.json"));
     /* JPEG SOF of the first stored frame agrees with the profile. */
     vlen = e2e_read_clip(f.clip_dir, "video.mjpg", video, sizeof(video));
-    TEST_ASSERT_TRUE(vlen < (int)sizeof(video));
-    video[vlen] = '\0';
+    TEST_ASSERT_TRUE(vlen >= 0);
     TEST_ASSERT_EQUAL_INT(114, vlen);
     /* SOF0: height at bytes 7-8, width at bytes 9-10. */
     TEST_ASSERT_EQUAL_UINT16(0x01e0u, (uint16_t)((video[7] << 8) | video[8]));
@@ -447,6 +446,7 @@ void test_e2e_x02_power_loss_salvage_recovers_valid_prefix(void)
     }
     TEST_ASSERT_EQUAL_UINT32(1233u, off);
     vlen = e2e_read_clip(dir, "video.mjpg", actual, sizeof(actual));
+    TEST_ASSERT_TRUE(vlen >= 0);
     TEST_ASSERT_TRUE(vlen < (int)sizeof(actual));
     TEST_ASSERT_EQUAL_INT(1233, vlen);
     TEST_ASSERT_EQUAL_INT(0, memcmp(actual, expected_payload, 1233u));
@@ -1086,7 +1086,7 @@ void test_e2e_x12_five_start_stop_cycles_one_tree(void)
     e2e_rec_ctx_t ctx;
     char ids[5][VDOG_SEG_ID_CHARS + 1u];
     char boots[5][33];
-    vdog_catalog_entry_t entries[5];
+    vdog_catalog_entry_t entries[6];
     vdog_catalog_page_info_t pi;
     unsigned i, j;
     /* One persistent tree/catalog for all five cycles. Each cycle
@@ -1146,9 +1146,14 @@ void test_e2e_x12_five_start_stop_cycles_one_tree(void)
          * just-closed clip is the one served. */
         memset(entries, 0, sizeof(entries));
         TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                              vdog_catalog_page(seg_sd(), &cat, NULL, 5u,
-                                                entries, 5u, &pi));
+                              vdog_catalog_page(seg_sd(), &cat, NULL, 6u,
+                                                entries, 6u, &pi));
         TEST_ASSERT_EQUAL_UINT(cycle + 1u, pi.n);
+        /* Capacity 6 (one spare) plus has_more==0 and an empty next
+         * cursor: a 6th row on cycle 5 would fail pi.n == cycle + 1,
+         * and any further page would fail has_more / cursor emptiness. */
+        TEST_ASSERT_EQUAL_UINT8(0u, pi.has_more);
+        TEST_ASSERT_EQUAL_UINT(0u, strlen(pi.next_cursor.clip_id));
         {
             unsigned found = 0u, k;
             for (k = 0u; k < pi.n; ++k) {
