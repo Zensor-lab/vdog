@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""ELF denylist + vdog_* allowlist gate and comment-stripped source denylist.
+
+ELF: runs xtensa-esp32s3-elf-nm (discovered via --nm, else
+$PLATFORMIO_CORE_DIR / ~/.platformio toolchain dir) on
+firmware/.pio/build/vdog_xiao_sense_proto/firmware.elf. Forbidden
+symbols are those matching FORBIDDEN_PREFIXES; the gate fails when
+(matched - committed baseline) is non-empty. Every defined extern
+vdog_* symbol must match an ALLOWLIST_PREFIXES family (Stage 1.12
+section 12.4). Source scan: strips /*...*/ and //... comments (code
+tokens and #include lines preserved) and fails on any forbidden
+token in firmware/core, firmware/components, firmware/src (excluding
+firmware/test/**, .pio/, build_gen/).
+
+Stdlib only. Exit 0 = pass; 1 = gate failure. Prints only relative
+file:line + symbol names.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+FORBIDDEN_PREFIXES = (
+    "f_mkfs", "esp_vfs_fat_format_drive",
+    "adc_oneshot_", "adc_continuous_", "adc_cali_", "adc1_", "adc2_",
+    "i2s_", "esp_wifi_", "esp_http_", "mbedtls_", "lwip_", "wifi_",
+    "adc_ll_", "regi2c_saradc_",
+)
+
+ALLOWLIST_PREFIXES = (
+    "vdog_recorder", "vdog_rec_", "vdog_sd", "vdog_segment", "vdog_hash",
+    "vdog_crc32_", "vdog_sha256_", "vdog_finalizer", "vdog_publish_",
+    "vdog_catalog", "vdog_salvage", "vdog_pruner", "vdog_prune_old",
+    "vdog_clock", "vdog_settings", "vdog_supervisor", "vdog_sup_",
+    "vdog_power", "vdog_indication", "vdog_diag", "vdog_capture",
+    "vdog_camera", "vdog_sensor", "vdog_board", "vdog_core", "vdog_mem",
+    "vdog_recovery", "vdog_straps",
+    # Stage 1.0-1.2 shipped families not covered by the prefixes above:
+    # identity (vdog_board_hw) and OTA-confirm (vdog_recovery consumer).
+    "vdog_identity_", "vdog_format_version", "vdog_ota_",
+)
+
+TOKEN_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p) + r"\w*" for p in FORBIDDEN_PREFIXES) + r")\b"
+)
+# Exact-token forms for prefixes that are whole names.
+EXACT_RE = re.compile(r"\b(f_mkfs|esp_vfs_fat_format_drive)\b")
+
+
+def strip_comments(text):
+    """Remove /*...*/ and //... comments, preserving newlines and code."""
+    out = []
+    i, n = 0, len(text)
+    state = "code"
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if ch == "/" and nxt == "*":
+                state = "block"; i += 2; continue
+            if ch == "/" and nxt == "/":
+                state = "line"; i += 2; continue
+            if ch == '"':
+                state = "string"
+            elif ch == "'":
+                state = "char"
+            out.append(ch); i += 1
+        elif state == "block":
+            if ch == "*" and nxt == "/":
+                state = "code"; i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+        elif state == "line":
+            if ch == "\n":
+                out.append("\n"); state = "code"
+            i += 1
+        elif state in ("string", "char"):
+            out.append(ch)
+            if ch == "\\" and nxt:
+                out.append(nxt); i += 2; continue
+            if (state == "string" and ch == '"') or (state == "char" and ch == "'"):
+                state = "code"
+            i += 1
+    return "".join(out)
+
+
+def source_hits(firmware_dir):
+    roots = [firmware_dir / "core", firmware_dir / "components", firmware_dir / "src"]
+    hits = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in (".c", ".h", ".cpp", ".hpp", ".cc"):
+                continue
+            if ".pio" in path.parts or "build_gen" in path.parts or "test" in path.parts:
+                continue
+            try:
+                text = path.read_text(errors="replace")
+            except OSError:
+                continue
+            stripped = strip_comments(text)
+            for lineno, line in enumerate(stripped.splitlines(), 1):
+                for m in TOKEN_RE.finditer(line):
+                    hits.append((path, lineno, m.group(0)))
+                for m in EXACT_RE.finditer(line):
+                    hits.append((path, lineno, m.group(1)))
+    # Dedupe exact-token double counting (TOKEN_RE also covers them).
+    seen = set()
+    uniq = []
+    for h in hits:
+        if h not in seen:
+            seen.add(h); uniq.append(h)
+    return uniq
+
+
+def discover_nm(explicit):
+    if explicit:
+        return explicit
+    candidates = []
+    core = os.environ.get("PLATFORMIO_CORE_DIR")
+    if core:
+        candidates.append(Path(core) / "packages" / "toolchain-xtensa-esp-elf" / "bin" / "xtensa-esp32s3-elf-nm")
+    candidates.append(Path.home() / ".platformio" / "packages" / "toolchain-xtensa-esp-elf" / "bin" / "xtensa-esp32s3-elf-nm")
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return candidates[0] if candidates else "xtensa-esp32s3-elf-nm"
+
+
+def parse_nm(output):
+    """Yield symbol names from `nm` lines (addr type name)."""
+    names = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            names.append(parts[2])
+        elif len(parts) == 2:
+            names.append(parts[1])
+    return names
+
+
+def is_forbidden(name):
+    return name.startswith(FORBIDDEN_PREFIXES)
+
+
+def is_allowlisted(name):
+    return name.startswith(ALLOWLIST_PREFIXES)
+
+
+def run_elf_gate(elf_path, baseline_path, nm):
+    if not elf_path.is_file():
+        print(f"elf gate: firmware.elf missing: {elf_path}")
+        return 1
+    if not baseline_path.is_file():
+        print(f"elf gate: baseline missing: {baseline_path}")
+        return 1
+    baseline = set()
+    for line in baseline_path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            baseline.add(line.split()[0])
+    proc = subprocess.run([nm, "--defined-only", str(elf_path)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(f"elf gate: nm failed for {elf_path}")
+        for line in proc.stderr.splitlines()[:5]:
+            print(f"  {line}")
+        return 1
+    matched = {n for n in parse_nm(proc.stdout) if is_forbidden(n)}
+    extra = sorted(matched - baseline)
+    if extra:
+        print("elf gate: FAIL - forbidden symbols not in baseline:")
+        for s in extra:
+            print(f"  {s}")
+        return 1
+    proc2 = subprocess.run([nm, "--defined-only", "--extern-only", str(elf_path)],
+                           capture_output=True, text=True)
+    if proc2.returncode != 0:
+        print("elf gate: nm --extern-only failed")
+        return 1
+    unmatched = sorted(n for n in parse_nm(proc2.stdout)
+                       if n.startswith("vdog_") and not is_allowlisted(n))
+    if unmatched:
+        print("elf gate: FAIL - vdog_* globals outside section 12.4 families:")
+        for s in unmatched:
+            print(f"  {s}")
+        return 1
+    print(f"elf gate: PASS ({len(matched)} forbidden symbols, all in baseline; "
+          f"all vdog_* globals allowlisted)")
+    return 0
+
+
+def main(argv=None):
+    script_dir = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--elf", default=str(script_dir.parent / ".pio" / "build" / "vdog_xiao_sense_proto" / "firmware.elf"))
+    parser.add_argument("--baseline", default=str(script_dir / "elf_denylist_baseline_473f8f29.txt"))
+    parser.add_argument("--nm", default=None)
+    parser.add_argument("--firmware-dir", default=str(script_dir.parent))
+    args = parser.parse_args(argv)
+    rc = 0
+    hits = source_hits(Path(args.firmware_dir))
+    if hits:
+        print("elf gate: FAIL - forbidden tokens in source (comments stripped):")
+        for path, lineno, token in hits[:20]:
+            try:
+                rel = path.relative_to(Path(args.firmware_dir).resolve())
+            except ValueError:
+                rel = path
+            print(f"  {rel}:{lineno}: {token}")
+        rc = 1
+    else:
+        print("elf gate: source denylist PASS (0 hits, comments stripped)")
+    if run_elf_gate(Path(args.elf), Path(args.baseline), discover_nm(args.nm)) != 0:
+        rc = 1
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

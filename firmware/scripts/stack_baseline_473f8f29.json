@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "baseline_commit": "473f8f29e8f7f874f35222aa91ea34978806d453",
+  "threshold_bytes": 512,
+  "note": "Tier 2 per-function ceilings; generated with xtensa-esp32s3-elf-gcc -Os -fstack-usage -std=c11 -I firmware/core at 473f8f29. Tier 1 (all other core files) is <=512B for every function.",
+  "files": {
+    "firmware/core/vdog_catalog.c": {
+      "cat_last_nl_boundary": 576,
+      "cat_manifest_stream_ok": 880,
+      "cat_scan": 1248,
+      "cat_scan_lines_impl": 1296,
+      "cat_seed_active": 1632,
+      "vdog_catalog_append": 576,
+      "vdog_catalog_append_recovered": 720,
+      "vdog_catalog_journal_health": 1392,
+      "vdog_catalog_reserve_order": 560,
+      "vdog_catalog_scan_lines": 1280,
+      "vdog_catalog_validate_active_file": 832
+    },
+    "firmware/core/vdog_finalizer.c": {
+      "fin_measure_with": 592,
+      "fin_publish": 1104,
+      "mo_quoted_file": 592,
+      "vdog_catalog_drain": 576
+    },
+    "firmware/core/vdog_prune_old.c": {
+      "po_build_cb": 1056,
+      "vdog_prune_old_run": 1152,
+      "vdog_prune_old_settle": 960
+    },
+    "firmware/core/vdog_pruner.c": {
+      "pru_pin_parse": 688,
+      "pru_protection_walk": 2416,
+      "vdog_pruner_pin": 2960,
+      "vdog_pruner_unpin": 816
+    },
+    "firmware/core/vdog_salvage.c": {
+      "sal_act_dir": 2240,
+      "sal_bill_dir_read": 592,
+      "sal_emit_row": 1616,
+      "sal_hold_order": 672,
+      "sal_quarantine": 1184,
+      "sal_read_json": 624,
+      "sal_remove_tree": 944,
+      "sal_replay_tombstones": 1200,
+      "sal_start": 2112,
+      "sal_tombstone_write": 752,
+      "sal_verify_pair": 2880,
+      "vdog_salvage_dry_run": 1984,
+      "vdog_salvage_mount": 1984,
+      "vdog_salvage_report_write": 992
+    },
+    "firmware/core/vdog_sd.c": {
+      "vdog_sd_mount": 4736
+    },
+    "firmware/core/vdog_segment.c": {
+      "finalize_segment": 544,
+      "index_emit_staged": 704,
+      "vdog_segment_append": 1376,
+      "vdog_segment_begin": 816
+    }
+  }
+}
