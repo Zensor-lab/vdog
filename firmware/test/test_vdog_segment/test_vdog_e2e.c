@@ -9,6 +9,7 @@
  */
 #ifndef ESP_PLATFORM
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +43,8 @@ extern vdog_sd_t *seg_sd(void);
 extern vdog_segment_t *seg_writer(void);
 extern uint8_t *seg_frame_buf(void);
 extern void seg_mkframe(uint8_t *b, uint32_t len, uint32_t seed);
+extern int seg_sha_hex(const uint8_t *data, size_t len,
+                       char out[VDOG_SHA256_HEX_CHARS + 1u]);
 
 static void e2e_write_frames(uint32_t frames, uint32_t base_len,
                              uint64_t t0)
@@ -111,7 +114,9 @@ static uint32_t e2e_journal_lines(void)
 static int e2e_journal_has(const char *needle)
 {
     char text[4096];
-    if (pub_journal_read(text, sizeof(text)) == 0u) return 0;
+    uint32_t len = pub_journal_read(text, sizeof(text));
+    if (len == 0u) return 0;
+    TEST_ASSERT_TRUE(len < sizeof(text)); /* pub_journal_read NUL-terminates */
     return (strstr(text, needle) != NULL) ? 1 : 0;
 }
 
@@ -121,6 +126,7 @@ static void e2e_assert_manifest_contains(const vdog_segment_final_t *f,
     static uint8_t buf[2048];
     int n = e2e_read_clip(f->clip_dir, "manifest.json", buf, sizeof(buf));
     TEST_ASSERT_TRUE(n > 0);
+    TEST_ASSERT_TRUE(n < (int)sizeof(buf));
     buf[n] = '\0';
     TEST_ASSERT_NOT_NULL_MESSAGE(strstr((char *)buf, needle), needle);
 }
@@ -288,6 +294,8 @@ void test_e2e_x01_one_tree_capture_segment_drain_agrees(void)
     TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(f.clip_dir, "active.json"));
     /* JPEG SOF of the first stored frame agrees with the profile. */
     vlen = e2e_read_clip(f.clip_dir, "video.mjpg", video, sizeof(video));
+    TEST_ASSERT_TRUE(vlen < (int)sizeof(video));
+    video[vlen] = '\0';
     TEST_ASSERT_EQUAL_INT(114, vlen);
     /* SOF0: height at bytes 7-8, width at bytes 9-10. */
     TEST_ASSERT_EQUAL_UINT16(0x01e0u, (uint16_t)((video[7] << 8) | video[8]));
@@ -295,6 +303,8 @@ void test_e2e_x01_one_tree_capture_segment_drain_agrees(void)
     /* Index rows: exactly three, each 38 bytes. */
     ilen = e2e_read_clip(f.clip_dir, "frames.jsonl", idxbuf, sizeof(idxbuf));
     TEST_ASSERT_TRUE(ilen > 0);
+    TEST_ASSERT_TRUE(ilen < (int)sizeof(idxbuf));
+    idxbuf[ilen] = '\0';
     for (i = 0; i < ilen; ++i) if (idxbuf[i] == '\n') lines++;
     TEST_ASSERT_EQUAL_UINT32(3u, lines);
     TEST_ASSERT_NOT_NULL(strstr((char *)idxbuf, "\"size\":38"));
@@ -406,37 +416,105 @@ void test_e2e_x02_power_loss_salvage_recovers_valid_prefix(void)
     vdog_catalog_t cat;
     char clip_id[VDOG_SEG_ID_CHARS + 1u];
     char dir[VDOG_SD_PATH_MAX + 1u];
+    static uint8_t expected_payload[1233];
+    static uint8_t actual[2048];
+    static char expected_index[512];
+    static char expected_manifest[2048];
+    char payload_sha[VDOG_SHA256_HEX_CHARS + 1u];
+    char index_sha[VDOG_SHA256_HEX_CHARS + 1u];
+    const uint32_t lens[3] = {400u, 411u, 422u};
+    uint32_t off = 0u;
+    int vlen, ilen, mlen, mn, i, lines = 0;
     e2e_recover_one(&cat, clip_id);
+    /* Default seg config: boot b892... seq 0, capture_order 0. */
+    TEST_ASSERT_EQUAL_STRING("b8923b565f8f13e7a4938196677b17b0-00000000",
+                             clip_id);
     TEST_ASSERT_EQUAL_INT(0, vdog_catalog_clip_dir_path(&cat, clip_id, dir,
                                                          sizeof(dir)));
     TEST_ASSERT_EQUAL_UINT(1u, e2e_clip_exists(dir, "manifest.json"));
     TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(dir, "video.mjpg.part"));
     TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(dir, "active.json"));
+    TEST_ASSERT_EQUAL_UINT(0u, e2e_clip_exists(dir, "frames.jsonl.part"));
     TEST_ASSERT_EQUAL_INT(1, e2e_journal_has("\"recovered\":true"));
     TEST_ASSERT_EQUAL_INT(1, e2e_journal_has("\"close_reason\":\"recovery\""));
-    {
-        vdog_segment_final_t f;
-        uint8_t buf[2048];
-        int vlen, ilen, i, lines = 0;
-        memset(&f, 0, sizeof(f));
-        strcpy(f.clip_dir, dir);
-        e2e_assert_manifest_contains(&f, "\"recovered\":true");
-        e2e_assert_manifest_contains(&f, "\"close_reason\":\"recovery\"");
-        /* Exact recovered manifest fields/counts: only the synced
-         * prefix survives (3 frames, 1233 payload bytes, 64x64/15/40). */
-        e2e_assert_manifest_contains(&f, "\"frame_count\":3");
-        e2e_assert_manifest_contains(&f, "\"width\":64");
-        e2e_assert_manifest_contains(&f, "\"height\":64");
-        e2e_assert_manifest_contains(&f, "\"nominal_fps\":15");
-        e2e_assert_manifest_contains(&f, "\"jpeg_quality\":40");
-        e2e_assert_manifest_contains(&f, "\"duration_us\":200001");
-        vlen = e2e_read_clip(dir, "video.mjpg", buf, sizeof(buf));
-        TEST_ASSERT_EQUAL_INT(1233, vlen);
-        ilen = e2e_read_clip(dir, "frames.jsonl", buf, sizeof(buf));
-        TEST_ASSERT_TRUE(ilen > 0);
-        for (i = 0; i < ilen; ++i) if (buf[i] == '\n') lines++;
-        TEST_ASSERT_EQUAL_INT(3, lines);
+    /* Rebuild the exact synced-prefix payload: the same three
+     * frames e2e_recover_one synced (400/411/422, seeds 1/2/3),
+     * in order. The unsynced 433-byte 4th frame must be absent. */
+    for (i = 0; i < 3; ++i) {
+        e2e_mkframe_valid(seg_frame_buf(), lens[i], (uint32_t)i + 1u);
+        memcpy(expected_payload + off, seg_frame_buf(), lens[i]);
+        off += lens[i];
     }
+    TEST_ASSERT_EQUAL_UINT32(1233u, off);
+    vlen = e2e_read_clip(dir, "video.mjpg", actual, sizeof(actual));
+    TEST_ASSERT_TRUE(vlen < (int)sizeof(actual));
+    TEST_ASSERT_EQUAL_INT(1233, vlen);
+    TEST_ASSERT_EQUAL_INT(0, memcmp(actual, expected_payload, 1233u));
+    /* Exact index: every serialized field of all 3 rows, byte-for-byte.
+     * seq/offset/size are cumulative, t_us is relative to the first
+     * frame (0/66667/133334), crc32 is over each surviving frame. */
+    expected_index[0] = '\0';
+    {
+        uint32_t offset = 0u;
+        for (i = 0; i < 3; ++i) {
+            char line[128];
+            int n = snprintf(line, sizeof(line),
+                             "{\"v\":1,\"seq\":%u,\"offset\":%" PRIu64
+                             ",\"size\":%u,\"t_us\":%" PRIu64
+                             ",\"crc32\":\"%08x\"}\n",
+                             (unsigned)i, (uint64_t)offset, lens[i],
+                             (uint64_t)i * 66667ull,
+                             vdog_crc32_buf(expected_payload + offset,
+                                            lens[i]));
+            TEST_ASSERT_TRUE(n > 0 && n < (int)sizeof(line));
+            TEST_ASSERT_TRUE(strlen(expected_index) + (size_t)n + 1u <=
+                             sizeof(expected_index));
+            strcat(expected_index, line);
+            offset += lens[i];
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(1233u, off);
+    ilen = e2e_read_clip(dir, "frames.jsonl", actual, sizeof(actual));
+    TEST_ASSERT_TRUE(ilen > 0);
+    TEST_ASSERT_TRUE(ilen < (int)sizeof(actual));
+    actual[ilen] = '\0';
+    TEST_ASSERT_EQUAL_INT((int)strlen(expected_index), ilen);
+    TEST_ASSERT_EQUAL_INT(0, memcmp(actual, expected_index, (size_t)ilen));
+    for (i = 0; i < ilen; ++i) if (actual[i] == '\n') lines++;
+    TEST_ASSERT_EQUAL_INT(3, lines);
+    TEST_ASSERT_NULL(strstr((char *)actual, "\"seq\":3"));
+    TEST_ASSERT_NULL(strstr((char *)actual, "\"size\":433"));
+    /* Complete expected recovered manifest, every field, byte-for-byte:
+     * digests are over the exact expected payload/index above, and
+     * duration_us is last relative t_us (133334) plus one 15 fps
+     * period (66667) = 200001. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          seg_sha_hex(expected_payload, 1233u, payload_sha));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          seg_sha_hex((const uint8_t *)expected_index,
+                                      strlen(expected_index), index_sha));
+    mn = snprintf(expected_manifest, sizeof(expected_manifest),
+                  "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\""
+                  ",\"boot_id\":\"b8923b565f8f13e7a4938196677b17b0\""
+                  ",\"clip_id\":\"b8923b565f8f13e7a4938196677b17b0-00000000\""
+                  ",\"capture_order\":0,\"firmware_version\":\"0.1.0\""
+                  ",\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\""
+                  ",\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15"
+                  ",\"jpeg_quality\":40}"
+                  ",\"clock\":{\"source\":\"unknown\",\"start_utc\":null"
+                  ",\"uncertainty_ms\":null}"
+                  ",\"start_boot_us\":1000000,\"duration_us\":200001"
+                  ",\"frame_count\":3,\"dropped_frames\":0"
+                  ",\"close_reason\":\"recovery\",\"recovered\":true"
+                  ",\"files\":{\"video.mjpg\":{\"bytes\":1233,\"sha256\":\"%s\"}"
+                  ",\"frames.jsonl\":{\"bytes\":%zu,\"sha256\":\"%s\"}}}\n",
+                  payload_sha, strlen(expected_index), index_sha);
+    TEST_ASSERT_TRUE(mn > 0 && mn < (int)sizeof(expected_manifest));
+    mlen = e2e_read_clip(dir, "manifest.json", actual, sizeof(actual));
+    TEST_ASSERT_TRUE(mlen > 0);
+    TEST_ASSERT_TRUE(mlen < (int)sizeof(actual));
+    TEST_ASSERT_EQUAL_INT(mn, mlen);
+    TEST_ASSERT_EQUAL_INT(0, memcmp(actual, expected_manifest, (size_t)mlen));
     {
         vdog_catalog_entry_t entries[4];
         vdog_catalog_page_info_t pi;
@@ -446,9 +524,14 @@ void test_e2e_x02_power_loss_salvage_recovers_valid_prefix(void)
                                                 entries, 4u, &pi));
         TEST_ASSERT_EQUAL_UINT(1u, pi.n);
         TEST_ASSERT_EQUAL_UINT8(1u, entries[0].recovered);
+        TEST_ASSERT_EQUAL_UINT8(0u, entries[0].protected_);
         TEST_ASSERT_EQUAL_STRING(clip_id, entries[0].clip_id);
+        TEST_ASSERT_EQUAL_STRING("recovery", entries[0].close_reason);
+        TEST_ASSERT_EQUAL_CHAR('\0', entries[0].start_utc[0]);
         TEST_ASSERT_EQUAL_UINT64(3ull, entries[0].frame_count);
         TEST_ASSERT_EQUAL_UINT64(200001ull, entries[0].duration_us);
+        TEST_ASSERT_EQUAL_UINT64(1233ull + (uint64_t)strlen(expected_index),
+                                 entries[0].bytes);
     }
 }
 
@@ -758,10 +841,19 @@ static int e2e_card_removed_probe(void *ctx)
 
 static vdog_capture_t e2e_cap;
 static vdog_recorder_t e2e_rec;
+/* Production shutdown door (test_rec_j1 shape): note the shutdown
+ * in the recorder, then shut the capture down. Driven through the
+ * pump's SHUTDOWN command, never by calling capture_shutdown alone. */
+static int e2e_shutdown_probe(void *ctx)
+{
+    (void)ctx;
+    (void)vdog_rec_note_shutdown(&e2e_rec, &e2e_cap);
+    return vdog_capture_shutdown(&e2e_cap);
+}
 static void e2e_rec_setup(e2e_rec_ctx_t *ctx, vdog_catalog_t *cat,
                           vdog_pruner_t *pru, uint64_t duration_target,
                           int use_pruner_headroom, int do_begin,
-                          uint32_t seq_start)
+                          uint32_t seq_start, const char *boot_id)
 {
     vdog_rec_probes_t probes;
     vdog_rec_cfg_t rcfg;
@@ -780,6 +872,10 @@ static void e2e_rec_setup(e2e_rec_ctx_t *ctx, vdog_catalog_t *cat,
     scfg.width = 640u;
     scfg.height = 480u;
     scfg.clip_seq_start = seq_start;
+    if (boot_id != NULL) {
+        TEST_ASSERT_EQUAL_UINT(32u, (unsigned)strlen(boot_id));
+        strcpy(scfg.boot_id, boot_id);
+    }
     if (duration_target != 0u) scfg.duration_target_us = duration_target;
     if (use_pruner_headroom) {
         scfg.headroom_ok = vdog_pruner_headroom_cb;
@@ -807,6 +903,8 @@ static void e2e_rec_setup(e2e_rec_ctx_t *ctx, vdog_catalog_t *cat,
     probes.segment_begin_ctx = ctx;
     probes.card_removed = e2e_card_removed_probe;
     probes.card_removed_ctx = ctx;
+    probes.shutdown_request = e2e_shutdown_probe;
+    probes.shutdown_ctx = ctx;
     FR_ST.drain_seg = seg_writer();
     FR_ST.begin_seg = seg_writer();
     FR_ST.rec = &e2e_rec;
@@ -840,7 +938,7 @@ void test_e2e_x09_pump_cut_drains_real_catalog_once(void)
     e2e_up_pruner(&cat);
     e2e_init_pruner(&pru, &cat);
     ffs_set_capacity(E2E_TOTAL_640, E2E_TOTAL_640);
-    e2e_rec_setup(&ctx, &cat, &pru, 1000u, 1, 1, 0u);
+    e2e_rec_setup(&ctx, &cat, &pru, 1000u, 1, 1, 0u, NULL);
     e2e_rec_feed(0u);
     e2e_rec_feed(2000u);
     TEST_ASSERT_EQUAL_INT(1, ctx.drain_calls);
@@ -882,7 +980,7 @@ void test_e2e_x10_pump_no_headroom_pruner_run_resumes(void)
     e2e_pose_model_headroom(&pru, e2e_need() + 100000ull);
     /* duration_target 1000: frame at t=2000 cutovers the t=0 clip.
      * seq_start 1: seq 0 is already taken by the victim clip. */
-    e2e_rec_setup(&ctx, &cat, &pru, 1000u, 1, 1, 1u);
+    e2e_rec_setup(&ctx, &cat, &pru, 1000u, 1, 1, 1u, NULL);
     e2e_rec_feed(0u);
     TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE, (int)vdog_segment_state(seg_writer()));
     /* Starve headroom: the next cutover's begin is denied. */
@@ -948,7 +1046,7 @@ void test_e2e_x11_card_removed_aborts_and_invalidates_leases(void)
                                                   &lease));
     TEST_ASSERT_EQUAL_INT(VDOG_OK,
                           vdog_pruner_set_active(&pru, f.clip_id, 1ull));
-    e2e_rec_setup(&ctx, &cat, &pru, 0u, 0, 1, 1u);
+    e2e_rec_setup(&ctx, &cat, &pru, 0u, 0, 1, 1u, NULL);
     e2e_rec_feed(1000u);
     /* Real supervisor, scripted boot hooks, but abort/card-removed
      * doors wired to the real segment/pruner instances. */
@@ -985,54 +1083,89 @@ void test_e2e_x11_card_removed_aborts_and_invalidates_leases(void)
 void test_e2e_x12_five_start_stop_cycles_one_tree(void)
 {
     vdog_catalog_t cat;
+    e2e_rec_ctx_t ctx;
     char ids[5][VDOG_SEG_ID_CHARS + 1u];
+    char boots[5][33];
     vdog_catalog_entry_t entries[5];
     vdog_catalog_page_info_t pi;
-    pub_up_root(&cat);
+    unsigned i, j;
+    /* One persistent tree/catalog for all five cycles. Each cycle
+     * is a full real lifecycle: e2e_rec_setup does capture_init +
+     * capture_start + recorder_init + epoch_reset + segment_begin
+     * (asserted VDOG_OK, i.e. no ID_EXISTS), one frame goes through
+     * vdog_rec_pump, and the stop goes through the pump's SHUTDOWN
+     * command into the production shutdown door. */
+    e2e_up_pruner(&cat);
     for (unsigned cycle = 0u; cycle < 5u; ++cycle) {
-        vdog_segment_config_t cfg;
+        char boot[33];
         vdog_segment_final_t f;
-        seg_default_cfg(&cfg);
-        memcpy(cfg.boot_id, "0123456789abcdef0123456789abcde", 31u);
-        cfg.boot_id[31] = (char)('0' + cycle);
-        cfg.boot_id[32] = '\0';
+        uint64_t t0 = 1000000ull + cycle * 100000ull;
+        memcpy(boot, "0123456789abcdef0123456789abcde", 31u);
+        boot[31] = (char)('0' + cycle);
+        boot[32] = '\0';
+        strcpy(boots[cycle], boot);
+        e2e_rec_setup(&ctx, &cat, NULL, 0u, 0, 1, cycle, boot);
+        e2e_rec_feed(t0);
+        fr_push_command(VDOG_REC_CMD_SHUTDOWN);
+        {
+            uint8_t did = 0u;
+            (void)vdog_rec_pump(&e2e_rec, &e2e_cap, seg_writer(),
+                                t0 + 1000ull, &did);
+        }
+        TEST_ASSERT_EQUAL_UINT8(1u, e2e_rec.shutdown_requested);
         TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                              vdog_segment_init(seg_writer(), seg_sd(), &cfg));
-        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
-        e2e_write_frames(2u, 400u, 1000000ull + cycle * 100000ull);
-        e2e_close_drain(&cat, &f);
+                              vdog_segment_close(seg_writer(),
+                                                 VDOG_SEG_CLOSE_SHUTDOWN));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_finalized(seg_writer(), &f));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_catalog_drain(seg_writer(), seg_sd(),
+                                                 &cat, E2E_FW, E2E_HW,
+                                                 0ull, 16u, 3u));
         strcpy(ids[cycle], f.clip_id);
-        TEST_ASSERT_EQUAL_INT(0, strncmp(cfg.boot_id, f.clip_id, 32u));
+        TEST_ASSERT_EQUAL_INT(0, strncmp(boot, f.clip_id, 32u));
         TEST_ASSERT_EQUAL_CHAR('-', f.clip_id[32]);
+        TEST_ASSERT_EQUAL_UINT32(1u, f.frame_count);
+        /* Quiescent boundary after every cycle: held==0, in_flight==0
+         * and the joint invariant holds (e2e_assert_clean_ownership),
+         * capture queue empty, no open fake_fs handles, no leaks. */
+        e2e_assert_clean_ownership(&e2e_cap, &e2e_rec);
+        TEST_ASSERT_EQUAL_UINT8(0u, e2e_cap.queue_len);
+        {
+            unsigned k, open_total = 0u;
+            for (k = 0u; k < FFS_MAX_NODES; ++k) {
+                if (FFS_nodes[k].exists) open_total += FFS_nodes[k].open_count;
+            }
+            TEST_ASSERT_EQUAL_UINT(0u, open_total);
+            TEST_ASSERT_EQUAL_UINT(0u, FFS_open_file_violations);
+            TEST_ASSERT_EQUAL_UINT(0u, FFS_dir_mutate_violations);
+            TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FINALIZED,
+                                  (int)vdog_segment_state(seg_writer()));
+        }
+        /* Exact expected catalog size after this cycle, and the
+         * just-closed clip is the one served. */
+        memset(entries, 0, sizeof(entries));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_catalog_page(seg_sd(), &cat, NULL, 5u,
+                                                entries, 5u, &pi));
+        TEST_ASSERT_EQUAL_UINT(cycle + 1u, pi.n);
+        {
+            unsigned found = 0u, k;
+            for (k = 0u; k < pi.n; ++k) {
+                TEST_ASSERT_EQUAL_UINT64(1ull, entries[k].frame_count);
+                if (strcmp(entries[k].clip_id, f.clip_id) == 0) found = 1u;
+            }
+            TEST_ASSERT_EQUAL_UINT(1u, found);
+        }
     }
-    for (unsigned i = 0u; i < 5u; ++i) {
-        for (unsigned j = i + 1u; j < 5u; ++j) {
+    for (i = 0u; i < 5u; ++i) {
+        for (j = i + 1u; j < 5u; ++j) {
             TEST_ASSERT_TRUE_MESSAGE(strcmp(ids[i], ids[j]) != 0, "distinct clip ids");
+            TEST_ASSERT_TRUE_MESSAGE(strcmp(boots[i], boots[j]) != 0, "fresh boot ids");
         }
-    }
-    memset(entries, 0, sizeof(entries));
-    TEST_ASSERT_EQUAL_INT(VDOG_OK,
-                          vdog_catalog_page(seg_sd(), &cat, NULL, 5u, entries,
-                                            5u, &pi));
-    TEST_ASSERT_EQUAL_UINT(5u, pi.n);
-    /* Clean resource baseline after five cycles: no open fake_fs
-     * handles, no dangling segment state, no pruner seat held. */
-    {
-        unsigned i, open_total = 0u;
-        for (i = 0u; i < FFS_MAX_NODES; ++i) {
-            if (FFS_nodes[i].exists) open_total += FFS_nodes[i].open_count;
-        }
-        TEST_ASSERT_EQUAL_UINT(0u, open_total);
-        TEST_ASSERT_EQUAL_UINT(0u, FFS_open_file_violations);
-        TEST_ASSERT_EQUAL_UINT(0u, FFS_dir_mutate_violations);
-        TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_FINALIZED,
-                              (int)vdog_segment_state(seg_writer()));
     }
 }
 
-
-extern int seg_sha_hex(const uint8_t *data, size_t len,
-                       char out[VDOG_SHA256_HEX_CHARS + 1u]);
 
 static const uint8_t e2e_golden_jpeg[] = {
     0xffu, 0xd8u, 0xffu, 0xe0u, 0x00u, 0x10u, 0x4au, 0x46u, 0x49u, 0x46u, 0x00u, 0x01u, 0x01u, 0x00u, 0x00u, 0x01u, 0x00u, 0x01u, 0x00u, 0x00u, 0xffu, 0xdbu, 0x00u, 0x43u, 0x00u, 0x05u, 0x03u, 0x04u, 0x04u, 0x04u, 0x03u, 0x05u, 0x04u, 0x04u, 0x04u, 0x05u, 0x05u, 0x05u, 0x06u, 0x07u, 0x0cu, 0x08u, 0x07u, 0x07u, 0x07u, 0x07u, 0x0fu, 0x0bu, 0x0bu, 0x09u, 0x0cu, 0x11u, 0x0fu, 0x12u, 0x12u, 0x11u, 0x0fu, 0x11u, 0x11u, 0x13u, 0x16u, 0x1cu, 0x17u, 0x13u, 0x14u, 0x1au, 0x15u, 0x11u, 0x11u, 0x18u, 0x21u, 0x18u, 0x1au, 0x1du, 0x1du, 0x1fu, 0x1fu, 0x1fu, 0x13u, 0x17u, 0x22u, 0x24u, 0x22u, 0x1eu, 0x24u, 0x1cu, 0x1eu, 0x1fu, 0x1eu, 0xffu, 0xc0u, 0x00u, 0x0bu, 0x08u, 0x00u, 0x10u, 0x00u, 0x10u, 0x01u, 0x01u, 0x11u, 0x00u, 0xffu, 0xc4u, 0x00u, 0x15u, 0x00u, 0x01u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x07u, 0x00u, 0xffu, 0xc4u, 0x00u, 0x18u, 0x10u, 0x00u, 0x02u, 0x03u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x06u, 0x23u, 0x32u, 0xa1u, 0xffu, 0xdau, 0x00u, 0x08u, 0x01u, 0x01u, 0x00u, 0x00u, 0x3fu, 0x00u, 0x11u, 0x4bu, 0x58u, 0xa4u, 0x78u, 0x36u, 0xa5u, 0xacu, 0x52u, 0x3cu, 0x24u, 0xb5u, 0x8au, 0x47u, 0x83u, 0x6au, 0x5au, 0xc5u, 0x23u, 0xc3u, 0xffu, 0xd9u

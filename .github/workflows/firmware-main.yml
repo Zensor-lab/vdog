@@ -253,8 +253,20 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
           if ! pio test -d firmware -e native > "$RUNNER_TEMP/native-tests.log" 2>&1; then
+            # Redacted diagnostics only: strip absolute paths (see inspect-tests).
             grep -E "\[(FAILED|Errored)\]|Status +FAILED" \
-              "$RUNNER_TEMP/native-tests.log" | head -20 || true
+              "$RUNNER_TEMP/native-tests.log" | sed -E \
+              -e "s|$RUNNER_TEMP|RUNNER_TEMP|g" \
+              -e "s|$HOME|HOME|g" \
+              -e "s|$GITHUB_WORKSPACE|WORKSPACE|g" \
+              -e 's|/home/[^[:space:]]*|PATH|g' \
+              -e 's|/Users/[^[:space:]]*|PATH|g' \
+              -e 's|/runner/[^[:space:]]*|PATH|g' \
+              -e 's|/private/[^[:space:]]*|PATH|g' \
+              -e 's|/tmp/[^[:space:]]*|PATH|g' \
+              -e 's|/var/[^[:space:]]*|PATH|g' \
+              -e 's|/[^[:space:]]*/[^[:space:]]*|PATH|g' \
+              | head -20 || true
             echo "::error::native firmware tests did not all pass" >&2
             exit 1
           fi
@@ -385,8 +397,20 @@ jobs:
           if ! pio test -d firmware -e vdog_xiao_sense_proto \
               --without-uploading --without-testing \
               > "$RUNNER_TEMP/embedded-tests.log" 2>&1; then
+            # Redacted diagnostics only: strip absolute paths (see inspect-tests).
             grep -E "\[(FAILED|Errored)\]|Status +FAILED" \
-              "$RUNNER_TEMP/embedded-tests.log" | head -20 || true
+              "$RUNNER_TEMP/embedded-tests.log" | sed -E \
+              -e "s|$RUNNER_TEMP|RUNNER_TEMP|g" \
+              -e "s|$HOME|HOME|g" \
+              -e "s|$GITHUB_WORKSPACE|WORKSPACE|g" \
+              -e 's|/home/[^[:space:]]*|PATH|g' \
+              -e 's|/Users/[^[:space:]]*|PATH|g' \
+              -e 's|/runner/[^[:space:]]*|PATH|g' \
+              -e 's|/private/[^[:space:]]*|PATH|g' \
+              -e 's|/tmp/[^[:space:]]*|PATH|g' \
+              -e 's|/var/[^[:space:]]*|PATH|g' \
+              -e 's|/[^[:space:]]*/[^[:space:]]*|PATH|g' \
+              | head -20 || true
             echo "::error::embedded compile-only test build failed" >&2
             exit 1
           fi

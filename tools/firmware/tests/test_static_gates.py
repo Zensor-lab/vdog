@@ -85,7 +85,8 @@ def test_elf_strip_comments_preserves_code_and_newlines():
 
 def test_elf_strip_comments_adjacent_tokens_not_concatenated():
     out = elf_gate.strip_comments("int/*c*/f_mkfs();")
-    assert "int f_mkfs();" in out or "int  f_mkfs();" in out
+    # Comments are replaced by spaces, so the tokens stay separated.
+    assert out.split() == ["int", "f_mkfs();"]
     assert "intf_mkfs" not in out
     # The adjacent-token case must be caught by the source scan.
     assert any(h[2] == "f_mkfs" for h in _scan("int/*c*/f_mkfs();\n"))
@@ -99,13 +100,19 @@ def test_elf_strip_comments_multiline_block_comment():
 
 
 def test_elf_strip_comments_backslash_continued_line_comment():
-    # A backslash-spliced line comment swallows the next physical line.
+    # Phase 2 splicing merges the comment and the next physical line
+    # into one logical line, so the line comment still swallows it.
     src = "// trailing comment \\\nf_mkfs();\nint ok;\n"
     out = elf_gate.strip_comments(src)
-    assert "f_mkfs" not in out and out.count("\n") == src.count("\n")
+    assert "f_mkfs" not in out
+    assert out.count("\n") == src.count("\n") - 1  # one splice removed
     # A block comment inside a string literal is not a comment.
     out2 = elf_gate.strip_comments('const char *s = "/* f_mkfs */"; int x;\n')
     assert "f_mkfs" in out2  # inside a literal: preserved as code text
+    # A string literal spanning a splice joins into one literal, and a
+    # comment after the closing quote is still stripped.
+    out3 = elf_gate.strip_comments('const char *s = "ab\\\ncd"; /* f_mkfs */\n')
+    assert '"abcd"' in out3 and "f_mkfs" not in out3
 
 
 def _scan(body):
@@ -116,6 +123,48 @@ def _scan(body):
         (fw / "core").mkdir(parents=True)
         (fw / "core" / "vdog_x.c").write_text(body)
         return elf_gate.source_hits(fw)
+
+
+def test_elf_splice_denylisted_identifier_split_lf():
+    hits = _scan("int f_mk\\\nfs();\nint ok;\n")
+    assert len(hits) == 1 and hits[0][1] == 1 and hits[0][2] == "f_mkfs"
+
+
+def test_elf_splice_denylisted_identifier_split_crlf_physical_line():
+    hits = _scan("int a;\r\nint f_mk\\\r\nfs();\r\nint ok;\r\n")
+    assert len(hits) == 1 and hits[0][1] == 2 and hits[0][2] == "f_mkfs"
+
+
+def test_elf_splice_preserves_physical_line_mapping_after_splice():
+    # The spliced token starts on physical 1; the next hit is on
+    # physical 3, not logical line 2.
+    hits = _scan("int f_mk\\\nfs();\nint f_mkfs();\n")
+    assert [h[1] for h in hits] == [1, 3]
+    assert all(h[2] == "f_mkfs" for h in hits)
+
+
+def test_elf_splice_harmless_code_passes():
+    assert _scan("int f\\\n(void) { return 0; }\n") == []
+
+
+def test_elf_splice_lines_mapping():
+    spliced, line_map = elf_gate.splice_lines("a\\\nb\nc\\\r\nd\ne")
+    assert spliced == "ab\ncd\ne"
+    assert line_map == [1, 3, 5]
+
+
+def test_elf_entry_spliced_denylisted_identifier_fails(tmp_path):
+    proc = _run_elf(tmp_path, body="int f_mk\\\nfs();\n")
+    assert proc.returncode != 0
+    assert "core/vdog_x.c:1: f_mkfs" in proc.stdout
+    proc = _run_elf(tmp_path, body="int a;\r\nint f_mk\\\r\nfs();\r\n")
+    assert proc.returncode != 0
+    assert "core/vdog_x.c:2: f_mkfs" in proc.stdout
+
+
+def test_elf_entry_harmless_splice_passes(tmp_path):
+    proc = _run_elf(tmp_path, body="int f\\\n(void) { return 0; }\n")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_elf_sanitize_line_redacts_absolute_paths():
@@ -320,3 +369,46 @@ def test_elf_entry_forbidden_symbol_delta_and_unmatched_vdog_fail(tmp_path):
 def test_elf_entry_nm_failure_and_missing_fail(tmp_path):
     assert _run_elf(tmp_path, nm_fail=True).returncode != 0
     assert _run_elf(tmp_path, nm_missing=True).returncode != 0
+
+
+def test_elf_entry_missing_nm_leaks_no_absolute_path(tmp_path):
+    proc = _run_elf(tmp_path, nm_missing=True)
+    assert proc.returncode != 0
+    assert str(tmp_path) not in proc.stdout
+    assert str(tmp_path) not in proc.stderr
+    assert "Traceback" not in proc.stdout + proc.stderr
+
+
+def _run_stack_cli(tmp_path, core_dir, compiler):
+    baseline = _baseline(tmp_path, {})
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / "check_stack_usage.py"),
+         "--compiler", str(compiler), "--core-dir", str(core_dir),
+         "--baseline", str(baseline)],
+        capture_output=True, text=True)
+
+
+def test_stack_entry_empty_core_dir_redacts_absolute_path(tmp_path):
+    empty = tmp_path / "absent-core"
+    empty.mkdir()
+    proc = _run_stack_cli(tmp_path, empty, "gcc")
+    assert proc.returncode != 0
+    assert str(tmp_path) not in proc.stdout
+    assert str(tmp_path) not in proc.stderr
+    assert "absent-core" in proc.stdout  # basename only
+    assert "Traceback" not in proc.stdout + proc.stderr
+
+
+def test_stack_entry_missing_compiler_is_redacted_nonzero_no_traceback(tmp_path):
+    core = tmp_path / "core"
+    core.mkdir()
+    (core / "vdog_x.c").write_text("int f(void){return 0;}\n")
+    missing = tmp_path / "no-such-toolchain" / "xtensa-esp32s3-elf-gcc"
+    proc = _run_stack_cli(tmp_path, core, missing)
+    assert proc.returncode != 0
+    assert str(tmp_path) not in proc.stdout
+    assert str(tmp_path) not in proc.stderr
+    assert "Traceback" not in proc.stdout + proc.stderr
+    assert "vdog_x.c" in proc.stdout
+    # The helper form is covered too: run_gate catches OSError directly.
+    assert stack.run_gate(core, _baseline(tmp_path, {}), str(missing)) == 1

@@ -97,13 +97,20 @@ def run_gate(core_dir, baseline_path, compiler):
     failures = []
     sources = sorted(core_dir.glob("*.c"))
     if not sources:
-        print(f"stack gate: no core sources in {core_dir}")
+        print(f"stack gate: no core sources in {Path(core_dir).name}")
         return 1
     with tempfile.TemporaryDirectory(prefix="vdog-stack-") as td:
         for src in sources:
             obj = Path(td) / (src.stem + ".o")
             cmd = [compiler, *FLAGS, "-I", str(core_dir), "-c", str(src), "-o", str(obj)]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+            except OSError as exc:
+                # Missing / non-executable compiler: bounded, path-redacted,
+                # non-zero, no traceback.
+                print(f"stack gate: compiler unavailable for {src.name}: "
+                      f"{sanitize_line(str(exc)[:200])}")
+                return 1
             if proc.returncode != 0:
                 print(f"stack gate: compile failed for {src.name}")
                 for line in proc.stderr.splitlines()[:5]:

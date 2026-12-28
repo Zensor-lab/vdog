@@ -10,7 +10,9 @@ complements, and does not replace, these assertions.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -488,3 +490,84 @@ def test_workflow_source_records_ownership_boundaries() -> None:
         text = _RAW[name]
         assert "Branch protection" in text
         assert "OWNER" in text
+
+
+# ---------------------------------------------------------------------------
+# Round 2 #9: failure-handler diagnostics must not leak absolute paths.
+# The handlers are executed verbatim (extracted from the parsed YAML)
+# against a controlled failing log containing absolute paths.
+# ---------------------------------------------------------------------------
+
+FAILURE_HANDLERS = [
+    ("firmware-pr", "firmware-host-tests", "native-tests.log"),
+    ("firmware-pr", "firmware-embedded-build-only", "embedded-tests.log"),
+    ("firmware-main", "firmware-host-tests", "native-tests.log"),
+    ("firmware-main", "firmware-embedded-build-only", "embedded-tests.log"),
+]
+
+
+def _failure_handler(name: str, job: str, log_name: str) -> str:
+    for step in steps(load(name)["jobs"][job]):
+        run = str(step.get("run", ""))
+        if log_name in run and "if ! pio test" in run and "grep -E" in run:
+            start = run.index("grep -E")
+            end = run.index("|| true", start) + len("|| true")
+            return run[start:end]
+    raise AssertionError(f"{name}:{job} has no failure handler for {log_name}")
+
+
+@pytest.mark.parametrize("name,job,log_name", FAILURE_HANDLERS)
+def test_failure_handler_redacts_absolute_paths(
+    name: str, job: str, log_name: str, tmp_path: Path
+) -> None:
+    handler = _failure_handler(name, job, log_name)
+    # Structural: the handler pipes through a path-redacting sed, bounded.
+    for needle in (
+        "sed -E",
+        "$RUNNER_TEMP|RUNNER_TEMP",
+        "$HOME|HOME",
+        "$GITHUB_WORKSPACE|WORKSPACE",
+        "s|/home/",
+        "s|/Users/",
+        "s|/runner/",
+        "s|/private/",
+        "s|/tmp/",
+        "s|/var/",
+        "| head -20",
+    ):
+        assert needle in handler, f"{name}:{job} handler missing {needle}"
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    absolute_paths = [
+        "/home/runner/work/vdog/firmware/test/x.c:12",
+        "/Users/timtang/orca/workspaces/vdog/firmware/test/x.c",
+        "/runner/work/vdog/firmware/test/x.c",
+        "/private/var/folders/ab/cd/T/vdog/x.c",
+        "/tmp/vdog-stack-abc/x.c",
+        "/var/tmp/vdog/x.c",
+        str(runner_temp / log_name),
+        str(workspace / "firmware/test/x.c"),
+        str(home / "x.c"),
+    ]
+    lines = [
+        f"vdog_xiao_sense_proto:test_vdog_segment [FAILED] {absolute_paths[i % len(absolute_paths)]}"
+        for i in range(25)
+    ]
+    (runner_temp / log_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    env = dict(os.environ, RUNNER_TEMP=str(runner_temp), HOME=str(home),
+               GITHUB_WORKSPACE=str(workspace))
+    proc = subprocess.run(["bash", "-c", handler], capture_output=True,
+                          text=True, env=env, cwd=str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[FAILED]" in proc.stdout and "test_vdog_segment" in proc.stdout
+    assert len(proc.stdout.splitlines()) <= 20  # bounded head -20
+    for needle in ("/home/", "/Users/", "/runner/", "/private/", "/tmp/",
+                   "/var/", str(tmp_path), str(runner_temp), str(workspace),
+                   str(home)):
+        assert needle not in proc.stdout, f"{name}:{job} leaked {needle}"
+        assert needle not in proc.stderr
+    assert "PATH" in proc.stdout or "RUNNER_TEMP" in proc.stdout

@@ -55,14 +55,46 @@ def sanitize_line(line):
     return re.sub(r"/[^\s:'\"]+", lambda m: Path(m.group(0)).name, str(line))
 
 
-def strip_comments(text):
-    """Remove /*...*/ and //... comments, preserving newlines and code.
+def splice_lines(text):
+    """C translation phase 2: remove ``\\`` + ``\\r?\\n`` splices.
 
-    A block comment is replaced by a single space so adjacent tokens
-    are never concatenated (``int/*c*/f_mkfs()`` stays two tokens).
-    Backslash-newline splices are honoured in code and line comments:
-    a line comment continued with ``\\`` keeps swallowing the next
-    physical line. String/char literals are passed through verbatim.
+    Returns ``(spliced_text, line_map)`` where ``line_map[i]`` is the
+    1-based physical line on which logical line ``i`` (0-based, as
+    produced by ``splitlines()`` on the spliced text) starts. A
+    spliced newline merges two physical lines into one logical line
+    but does not consume a logical line, so later hits still report
+    their true physical line numbers. Splicing runs before any
+    lexical classification, so a token split across a splice (e.g.
+    ``f_mk\\<newline>fs``) rejoins, a line comment continued with a
+    splice keeps swallowing the next physical line, and a string or
+    char literal spanning a splice becomes one literal.
+    """
+    out = []
+    line_map = [1]
+    physical = 1
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            physical += 1; i += 2; continue
+        if ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+            physical += 1; i += 3; continue
+        if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+            out.append("\r\n"); physical += 1; line_map.append(physical); i += 2; continue
+        if ch == "\n" or ch == "\r":
+            out.append("\n"); physical += 1; line_map.append(physical); i += 1; continue
+        out.append(ch); i += 1
+    return "".join(out), line_map
+
+
+def _strip_comments_spliced(text):
+    """Lexical comment stripping on already phase-2-spliced text.
+
+    Comments are replaced by spaces (newlines preserved) so adjacent
+    tokens are never concatenated (``int/*c*/f_mkfs()`` stays two
+    tokens). String/char literals are passed through verbatim,
+    including escapes, so comment markers inside literals are not
+    treated as comments.
     """
     out = []
     i, n = 0, len(text)
@@ -72,12 +104,9 @@ def strip_comments(text):
         nxt = text[i + 1] if i + 1 < n else ""
         if state == "code":
             if ch == "/" and nxt == "*":
-                out.append(" ")
-                state = "block"; i += 2; continue
+                out.append("  "); state = "block"; i += 2; continue
             if ch == "/" and nxt == "/":
-                state = "line"; i += 2; continue
-            if ch == "\\" and nxt == "\n":
-                out.append("\n"); i += 2; continue
+                out.append("  "); state = "line"; i += 2; continue
             if ch == '"':
                 state = "string"
             elif ch == "'":
@@ -85,16 +114,13 @@ def strip_comments(text):
             out.append(ch); i += 1
         elif state == "block":
             if ch == "*" and nxt == "/":
-                state = "code"; i += 2
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
+                out.append("  "); state = "code"; i += 2; continue
+            out.append("\n" if ch == "\n" else " "); i += 1
         elif state == "line":
-            if ch == "\\" and nxt == "\n":
-                out.append("\n"); i += 2; continue
             if ch == "\n":
                 out.append("\n"); state = "code"
+            else:
+                out.append(" ")
             i += 1
         elif state in ("string", "char"):
             out.append(ch)
@@ -104,6 +130,17 @@ def strip_comments(text):
                 state = "code"
             i += 1
     return "".join(out)
+
+
+def strip_comments(text):
+    """Phase 2 splice first, then strip /*...*/ and //... comments.
+
+    The returned text is in logical (spliced) lines: a spliced
+    ``\\<newline>`` no longer appears. Use :func:`source_hits` for
+    physical line numbers; :func:`splice_lines` exposes the mapping.
+    """
+    spliced, _line_map = splice_lines(text)
+    return _strip_comments_spliced(spliced)
 
 
 def source_hits(firmware_dir):
@@ -121,8 +158,10 @@ def source_hits(firmware_dir):
                 text = path.read_text(errors="replace")
             except OSError:
                 continue
-            stripped = strip_comments(text)
-            for lineno, line in enumerate(stripped.splitlines(), 1):
+            spliced, line_map = splice_lines(text)
+            stripped = _strip_comments_spliced(spliced)
+            for idx, line in enumerate(stripped.splitlines()):
+                lineno = line_map[idx] if idx < len(line_map) else idx + 1
                 for m in TOKEN_RE.finditer(line):
                     hits.append((path, lineno, m.group(0)))
                 for m in EXACT_RE.finditer(line):
@@ -239,7 +278,11 @@ def main(argv=None):
             try:
                 rel = path.relative_to(Path(args.firmware_dir).resolve())
             except ValueError:
-                rel = path
+                try:
+                    rel = path.relative_to(Path(args.firmware_dir))
+                except ValueError:
+                    # Never leak an absolute host path: basename only.
+                    rel = Path(path.name)
             print(f"  {rel}:{lineno}: {token}")
         rc = 1
     else:
