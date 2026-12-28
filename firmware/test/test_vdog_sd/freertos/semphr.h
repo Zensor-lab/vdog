@@ -14,7 +14,9 @@ typedef void *SemaphoreHandle_t;
 typedef int BaseType_t;
 #define pdTRUE  1
 #define pdFALSE 0
+#ifndef portMAX_DELAY
 #define portMAX_DELAY ((unsigned)0xFFFFFFFFu)
+#endif
 
 typedef struct {
     int held;   /* nesting depth of the owner; 0 = free. The real target
@@ -42,12 +44,36 @@ static inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void)
     return (stub_semaphore_t *)s ? (SemaphoreHandle_t)s : NULL;
 }
 
+/* Injectable deterministic timeouts (Round 3 H8): defined in
+ * fake_recorder_idf.c; fr_sem_fail_next(n) makes the next n takes
+ * return pdFALSE without touching held depth. */
+extern int fr_sem_fail_next_count;
+/* Capture-mutex-only failures (Round 4 B2): defined in
+ * fake_recorder_idf.c. fr_cap_mutex_handle identifies the adapter's
+ * capture mutex; the next fr_cap_fail_next_count takes of ONLY that
+ * handle fail, leaving the telemetry mutex unaffected. */
+extern int fr_cap_fail_next_count;
+extern int fr_cap_fail_delay_count;
+extern void *fr_cap_mutex_handle;
+
 static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t h,
                                                  unsigned t)
 {
     stub_semaphore_t *s = (stub_semaphore_t *)h;
     (void)t;
     if (s == NULL) {
+        return pdFALSE;
+    }
+    if (fr_cap_mutex_handle != NULL && (void *)h == fr_cap_mutex_handle &&
+        fr_cap_fail_delay_count > 0) {
+        fr_cap_fail_delay_count--;
+    } else if (fr_cap_fail_next_count > 0 && fr_cap_mutex_handle != NULL &&
+               (void *)h == fr_cap_mutex_handle) {
+        fr_cap_fail_next_count--;
+        return pdFALSE;
+    }
+    if (fr_sem_fail_next_count > 0) {
+        fr_sem_fail_next_count--;
         return pdFALSE;
     }
     s->held++;

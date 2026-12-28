@@ -1997,6 +1997,14 @@ uint32_t vdog_segment_persisted_frames(const vdog_segment_t *w)
     return (w == NULL || w->inited == 0u) ? 0u : w->persisted_frames;
 }
 
+uint32_t vdog_segment_current_frames(const vdog_segment_t *w)
+{
+    if (w == NULL || w->inited == 0u || w->state != VDOG_SEGMENT_ACTIVE) {
+        return 0u;
+    }
+    return w->seq;
+}
+
 int vdog_segment_current_id(const vdog_segment_t *w,
                             char clip_id_out[VDOG_SEG_ID_CHARS + 1u],
                             char clip_dir_out[VDOG_SD_PATH_MAX + 1u])

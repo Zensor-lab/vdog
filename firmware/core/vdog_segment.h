@@ -490,6 +490,11 @@ int vdog_segment_metrics(const vdog_segment_t *w,
                          vdog_segment_metrics_t *out);
 /* Frames 0..N-1 persisted; N==seq means everything retained is acked. */
 uint32_t vdog_segment_persisted_frames(const vdog_segment_t *w);
+/* Current-clip frames retained in THIS segment. Exact state
+ * semantics (Stage 1.12 B5.4 / CF-L2): NULL or uninitialised -> 0;
+ * state other than VDOG_SEGMENT_ACTIVE (IDLE, FINALIZED, FAULT) ->
+ * 0; ACTIVE -> w->seq. Never cumulative across segments. */
+uint32_t vdog_segment_current_frames(const vdog_segment_t *w);
 /* Copy the current segment id (valid while ACTIVE/FINALIZED until
  * consumed). VDOG_OK / VDOG_ERR_SEG_STATE. out may be NULL parts. */
 int vdog_segment_current_id(const vdog_segment_t *w, char clip_id_out[

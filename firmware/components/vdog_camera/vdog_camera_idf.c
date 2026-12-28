@@ -25,7 +25,8 @@
 #define CAMERA_JPEG_QUALITY 12
 
 static camera_config_t assemble_config(const vdog_capture_pin_map_t *map,
-                                       vdog_sensor_profile_t profile)
+                                       vdog_sensor_profile_t profile,
+                                       uint32_t jpeg_quality)
 {
     camera_config_t cfg;
 
@@ -55,7 +56,7 @@ static camera_config_t assemble_config(const vdog_capture_pin_map_t *map,
     cfg.pixel_format = PIXFORMAT_JPEG;   /* media-v1 payload class only   */
     cfg.frame_size = (profile == VDOG_SENSOR_PROFILE_SVGA) ? FRAMESIZE_SVGA
                                                            : FRAMESIZE_VGA;
-    cfg.jpeg_quality = CAMERA_JPEG_QUALITY;
+    cfg.jpeg_quality = (uint8_t)jpeg_quality;
     cfg.fb_count = CAMERA_DRIVER_FB_COUNT;      /* two-buffer start point  */
     cfg.fb_location = CAMERA_FB_IN_PSRAM;       /* 8 MB octal PSRAM        */
     cfg.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
@@ -254,7 +255,7 @@ int vdog_camera_init(vdog_camera_handle_t *h,
     h->config = *config;
     h->map = *map;
 
-    cam_cfg = assemble_config(map, config->profile);
+    cam_cfg = assemble_config(map, config->profile, CAMERA_JPEG_QUALITY);
     for (attempt = 1u; attempt <= VDOG_CAMERA_INIT_RETRY_MAX; ++attempt) {
         uint32_t before = psram_free_now();
 
@@ -287,6 +288,79 @@ int vdog_camera_init(vdog_camera_handle_t *h,
     /* Retries exhausted: last-ditch deinit, then a clean failure that
      * keeps cap usable — shutdown-after-failed-init drains nothing (never
      * started) and is an idempotent VDOG_OK, not a lost driver pointer. */
+    (void)esp_camera_deinit();
+    h->driver_ready = 0u;
+    h->probed_ok = 0u;
+    h->fb_bytes = 0u;
+    vdog_capture_owner_release(&s_cam_owner, h);
+    return VDOG_ERR_CAMERA_INIT;
+}
+
+int vdog_camera_init_once(vdog_camera_handle_t *h,
+                          const vdog_sensor_config_t *config,
+                          const vdog_capture_pin_map_t *map,
+                          uint8_t queue_capacity,
+                          uint32_t jpeg_quality)
+{
+    camera_config_t cam_cfg;
+    const char *why = NULL;
+    esp_err_t err;
+    int r;
+
+    if (jpeg_quality < 1u || jpeg_quality > VDOG_CAMERA_IDF_MAX_JPEG_QUALITY) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (h == NULL || config == NULL || map == NULL) {
+        return VDOG_ERR_INVALID_ARG;
+    }
+    if (vdog_capture_owner_claim(&s_cam_owner, h) != VDOG_OK) {
+        return VDOG_ERR_CAMERA_OWNED;
+    }
+    h->driver_ready = 0u;
+    h->probed_ok = 0u;
+    h->defer_deinit = 0u;
+    h->sealed = 0u;
+    h->fb_live = 0u;
+    h->fb_live_peak = 0u;
+    h->fb_bytes = 0u;
+    h->init_attempts = 1u;
+    h->ts_fallback_count = 0u;
+    memset(&h->probed, 0, sizeof(h->probed));
+    r = vdog_sensor_check_config(config);
+    if (r != VDOG_OK) {
+        vdog_capture_owner_release(&s_cam_owner, h);
+        return r;
+    }
+    r = vdog_capture_check_pin_map(map, &why);
+    if (r != VDOG_OK) {
+        vdog_capture_owner_release(&s_cam_owner, h);
+        return r;
+    }
+    r = vdog_capture_init(&h->cap, &g_capture_driver, h, config,
+                          queue_capacity);
+    if (r != VDOG_OK) {
+        vdog_capture_owner_release(&s_cam_owner, h);
+        return r;
+    }
+    h->config = *config;
+    h->map = *map;
+    cam_cfg = assemble_config(map, config->profile, jpeg_quality);
+    {
+        uint32_t before = psram_free_now();
+        (void)esp_camera_deinit();
+        err = esp_camera_init(&cam_cfg);
+        if (err == ESP_OK) {
+            uint32_t after = psram_free_now();
+            h->fb_bytes = (before > after)
+                              ? (before - after) / CAMERA_DRIVER_FB_COUNT
+                              : 0u;
+            h->fb_live = 0u;
+            h->fb_live_peak = 0u;
+            h->driver_ready = 1u;
+            (void)vdog_capture_refresh_alloc(&h->cap);
+            return VDOG_OK;
+        }
+    }
     (void)esp_camera_deinit();
     h->driver_ready = 0u;
     h->probed_ok = 0u;
@@ -443,5 +517,20 @@ void vdog_camera_heap_facts(const vdog_camera_handle_t *h,
     if (int_free_min != NULL) {
         *int_free_min =
             (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    }
+}
+
+void vdog_camera_heap_largest_free(const vdog_camera_handle_t *h,
+                                   uint32_t *psram_largest_free,
+                                   uint32_t *int_largest_free)
+{
+    (void)h;
+    if (psram_largest_free != NULL) {
+        *psram_largest_free =
+            (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    }
+    if (int_largest_free != NULL) {
+        *int_largest_free =
+            (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     }
 }

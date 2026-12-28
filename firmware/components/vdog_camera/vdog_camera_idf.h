@@ -76,6 +76,23 @@ int vdog_camera_init(vdog_camera_handle_t *h,
                      const vdog_capture_pin_map_t *map,
                      uint8_t queue_capacity);
 
+#define VDOG_CAMERA_IDF_MAX_JPEG_QUALITY 63u
+#define VDOG_CAMERA_IDF_DEFAULT_JPEG_QUALITY 12u
+
+/* Stage 1.12 H5 additive: ONE attempt, no internal retry (the
+ * supervisor owns retries, <=3). Round 1 (M2): jpeg_quality must
+ * be 1..63 (esp32-camera 2.1.9 driver range); 0 or >63 is refused
+ * with VDOG_ERR_INVALID_ARG before narrowing (never masked with
+ * 0x3f). The adapter resolves the virgin settings default 80 to
+ * VDOG_CAMERA_IDF_DEFAULT_JPEG_QUALITY before calling here.
+ * vdog_camera_init() (hardcoded quality 12, 3 retries) is
+ * unchanged. */
+int vdog_camera_init_once(vdog_camera_handle_t *h,
+                          const vdog_sensor_config_t *config,
+                          const vdog_capture_pin_map_t *map,
+                          uint8_t queue_capacity,
+                          uint32_t jpeg_quality);
+
 /* Classify the frame source's detected sensor ID through the portable
  * acceptance model (MEASURED tag). Returns the vdog_sensor_accept_probe
  * verdict (VDOG_OK only for a probed OV5640/OV3660) and, on a successful
@@ -119,6 +136,13 @@ int vdog_camera_metrics(const vdog_camera_handle_t *h,
 void vdog_camera_heap_facts(const vdog_camera_handle_t *h,
                             uint32_t *psram_free, uint32_t *psram_free_min,
                             uint32_t *int_free, uint32_t *int_free_min);
+
+/* Stage 1.12 CF-M2: largest free blocks (ESP-IDF v6.1 spelling
+ * heap_caps_get_largest_free_block). PSRAM-first argument order,
+ * matching vdog_camera_heap_facts. out params may be NULL. */
+void vdog_camera_heap_largest_free(const vdog_camera_handle_t *h,
+                                   uint32_t *psram_largest_free,
+                                   uint32_t *int_largest_free);
 
 #ifdef __cplusplus
 }

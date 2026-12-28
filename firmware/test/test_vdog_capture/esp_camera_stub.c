@@ -109,4 +109,10 @@ int64_t esp_timer_get_time(void)
     return (int64_t)esp_stub.now_us;
 }
 
+
+uint32_t heap_caps_get_largest_free_block(size_t cap)
+{
+    return (cap == MALLOC_CAP_SPIRAM) ? esp_stub.psram_free : 200000u;
+}
+
 #endif /* !ESP_PLATFORM */

@@ -15,6 +15,7 @@
 
 uint32_t heap_caps_get_free_size(size_t cap);
 uint32_t heap_caps_get_minimum_free_size(size_t cap);
+uint32_t heap_caps_get_largest_free_block(size_t cap);
 
 #endif /* !ESP_PLATFORM */
 

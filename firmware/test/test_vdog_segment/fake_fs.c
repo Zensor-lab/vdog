@@ -1735,6 +1735,17 @@ void ffs_scenario_fat32(uint32_t total_sectors)
     bpb_fat32(s_lba0, total_sectors);
 }
 
+void ffs_scenario_corrupt(uint32_t total_sectors)
+{
+    /* No valid boot sector signature: the real vdog_sd mount
+     * classification must refuse with CORRUPT, zero writes. */
+    s_present = 1u;
+    s_total_sectors = total_sectors;
+    s_fs_total = (uint64_t)total_sectors * 512ull;
+    s_fs_free = s_fs_total - (s_fs_total / 4ull);
+    memset(s_lba0, 0, sizeof(s_lba0));
+}
+
 void ffs_reset(void)
 {
     unsigned i;

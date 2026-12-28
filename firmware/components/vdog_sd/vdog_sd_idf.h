@@ -105,6 +105,11 @@ typedef struct {
  * CS21). Performs no driver calls at all. */
 int vdog_sd_idf_setup(vdog_sd_idf_t *a);
 
+/* Stage 1.12 B1 additive: retarget the record prefix before any mount
+ * (e.g. "/vdog/v1/"). setup() alone hardcodes NULL -> "/recordings/",
+ * which the segment writer refuses. Only from READY, before mount. */
+int vdog_sd_idf_setup_prefix(vdog_sd_idf_t *a, const char *record_prefix);
+
 /* The vtable the core runs on (stable, process-wide; one SD socket). */
 const vdog_sd_driver_t *vdog_sd_idf_driver(void);
 
@@ -150,6 +155,13 @@ void vdog_sd_idf_host_reset_quarantine(void);
 #endif
 
 const vdog_sd_idf_diag_t *vdog_sd_idf_diag(void);
+/* Most recent completed SD op class in completion order (classes as in
+ * vdog_rec_sd_stats_view_t: 0=mount, 1=read, 2=write, 3=sync,
+ * 4=truncate). Only the class is tracked here: the duration is read
+ * from the vdog_sd core's stats.<class>.last_us, never from a single
+ * driver sub-call. Returns 1 when a completion has been stamped,
+ * else 0. */
+int vdog_sd_idf_last_completed(uint32_t *cls);
 
 #ifdef __cplusplus
 }
