@@ -258,7 +258,7 @@ jobs:
           fi
           grep -E "[0-9]+ test cases: [0-9]+ succeeded" \
             "$RUNNER_TEMP/native-tests.log"
-          total="$(grep -E "^[0-9]+ test cases: [0-9]+ succeeded" \
+          total="$(grep -oE "[0-9]+ test cases: [0-9]+ succeeded" \
             "$RUNNER_TEMP/native-tests.log" | awk '{s += $4} END {print s}')"
           echo "native test cases succeeded (total): $total"
           if [ "$total" -lt 1304 ]; then
