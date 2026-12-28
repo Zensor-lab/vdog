@@ -10,7 +10,9 @@ complements, and does not replace, these assertions.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ PINNED_ACTIONS = {
 }
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 STABLE_CHECKS = ("firmware-build", "firmware-host-tests", "firmware-package-tests")
+STAGE_1_13_CHECKS = ("firmware-embedded-build-only", "inspect-tests")
 _RAW: dict[str, str] = {}
 
 
@@ -144,7 +147,7 @@ def test_pr_builds_the_immutable_head_sha_not_the_merge_ref() -> None:
         "synchronize",
         "ready_for_review",
     ]
-    for check in STABLE_CHECKS:
+    for check in STABLE_CHECKS + STAGE_1_13_CHECKS:
         job = workflow["jobs"][check]
         checkout = steps(job)[0]
         assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
@@ -227,7 +230,7 @@ def test_main_builds_the_event_sha_and_publishes_only_on_canonical_push() -> Non
     workflow = load("firmware-main")
     on = triggers(workflow)
     assert on["push"]["branches"] == ["main"]
-    for check in STABLE_CHECKS:
+    for check in STABLE_CHECKS + STAGE_1_13_CHECKS:
         checkout = steps(workflow["jobs"][check])[0]
         assert checkout["with"]["ref"] == "${{ github.sha }}"
     publish = workflow["jobs"]["publish"]
@@ -334,9 +337,310 @@ def test_both_workflows_build_the_same_pinned_toolchain() -> None:
         assert "requirements-dev.lock" in build, name
 
 
+# ---------------------------------------------------------------------------
+# Stage 1.13 WP-4: new jobs, static gates, X-01..X-13 / SKIPPED assertions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_stage_1_13_jobs_exist_with_constant_names_and_parity(name: str) -> None:
+    workflow = load(name)
+    assert set(workflow["jobs"]) >= set(STABLE_CHECKS) | set(STAGE_1_13_CHECKS)
+    assert "firmware-static-gates" not in workflow["jobs"]
+    for check in STAGE_1_13_CHECKS:
+        job = workflow["jobs"][check]
+        assert job["name"] == check
+        assert "${{" not in str(job["name"])
+        assert job["runs-on"] == "ubuntu-24.04"
+        assert job["timeout-minutes"] == (
+            45 if check == "firmware-embedded-build-only" else 15
+        )
+
+
+def test_stage_1_13_job_parity_between_pr_and_main() -> None:
+    pr, main = load("firmware-pr"), load("firmware-main")
+    for check in STAGE_1_13_CHECKS:
+        assert pr["jobs"][check]["runs-on"] == main["jobs"][check]["runs-on"]
+        assert pr["jobs"][check]["timeout-minutes"] == main["jobs"][check][
+            "timeout-minutes"
+        ]
+
+
+STATIC_GATE_STEPS = [
+    ("Core purity gate", "check_core_purity.py"),
+    ("Board config gate", "check_board_config.py"),
+    ("Stack usage gate", "check_stack_usage.py"),
+    ("ELF denylist gate", "check_elf_denylist.py"),
+]
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_firmware_build_has_four_named_static_gate_steps_in_order(name: str) -> None:
+    steps_list = steps(load(name)["jobs"]["firmware-build"])
+    build_idx = next(
+        i for i, s in enumerate(steps_list) if "pio run -d firmware -e vdog_xiao_sense_proto" in str(s.get("run", ""))
+    )
+    gate_idx = [
+        i for i, s in enumerate(steps_list)
+        if any(s.get("name") == title for title, _ in STATIC_GATE_STEPS)
+    ]
+    assert len(gate_idx) == 4, f"{name} must have exactly four named static-gate steps"
+    assert all(i > build_idx for i in gate_idx)
+    assert [steps_list[i]["name"] for i in gate_idx] == [t for t, _ in STATIC_GATE_STEPS]
+    for i, (_, script) in zip(gate_idx, STATIC_GATE_STEPS):
+        assert script in str(steps_list[i].get("run", "")), (name, script)
+    board = str(steps_list[gate_idx[1]].get("run", ""))
+    assert "--sdkconfig firmware/.pio/build/vdog_xiao_sense_proto/config/sdkconfig.json" in board
+    assert "--board seeed_xiao_esp32s3" in board
+    assert 'uv run --python "$VDOG_PYTHON" python firmware/scripts/check_stack_usage.py' in str(
+        steps_list[gate_idx[2]].get("run", ""))
+    elf = str(steps_list[gate_idx[3]].get("run", ""))
+    assert "check_elf_denylist.py" in elf
+    assert "firmware/.pio/build/vdog_xiao_sense_proto/firmware.elf" in elf
+    assert "elf_denylist_baseline_473f8f29.txt" in elf
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_host_tests_assert_all_e2e_cases_and_1304(name: str) -> None:
+    host = "\n".join(
+        str(s.get("run", "")) for s in steps(load(name)["jobs"]["firmware-host-tests"])
+    )
+    assert "pio test -d firmware -e native >" in host
+    assert 'tee "$RUNNER_TEMP/native-tests.log"' not in host
+    assert "test_e2e_x${n}_" in host
+    assert "1304" in host
+    assert "test_e2e_x01_*..test_e2e_x13_*" in host
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_embedded_job_asserts_13_skipped_and_build_only_wording(name: str) -> None:
+    job = load(name)["jobs"]["firmware-embedded-build-only"]
+    body = "\n".join(str(s.get("run", "")) for s in steps(job))
+    assert "pio test -d firmware -e vdog_xiao_sense_proto" in body
+    assert "--without-uploading --without-testing" in body
+    assert "BUILD-only — compiled embedded tests were NOT executed on hardware" in body
+    assert "vdog_xiao_sense_proto:${suite} [SKIPPED]" in body
+    for suite in (
+        "test_vdog_board", "test_vdog_capture", "test_vdog_console_rx",
+        "test_vdog_core", "test_vdog_hash", "test_vdog_mem",
+        "test_vdog_ota_confirm", "test_vdog_recovery", "test_vdog_sd",
+        "test_vdog_sd_led", "test_vdog_segment", "test_vdog_sensor",
+        "test_vdog_straps",
+    ):
+        assert suite in body
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_inspect_job_uses_pinned_lockfile(name: str) -> None:
+    body = "\n".join(
+        str(s.get("run", "")) for s in steps(load(name)["jobs"]["inspect-tests"])
+    )
+    assert 'uv run --python "$VDOG_PYTHON"' in body
+    assert "--with-requirements tools/firmware/requirements-dev.lock" in body
+    assert "pytest tools/inspect/tests -q" in body
+
+
+PINNED_UV_VERSION = "0.9.28"
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_every_setup_uv_step_pins_the_exact_uv_version(name: str) -> None:
+    count = 0
+    for job_name, job in load(name)["jobs"].items():
+        for step in steps(job):
+            if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                count += 1
+                assert step.get("with", {}).get("version") == PINNED_UV_VERSION, (
+                    f"{name}:{job_name} setup-uv must pin version {PINNED_UV_VERSION}")
+    assert count >= 5
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_inspect_job_requires_pytest_summary_and_redacts_paths(name: str) -> None:
+    body = "\n".join(
+        str(s.get("run", "")) for s in steps(load(name)["jobs"]["inspect-tests"])
+    )
+    # The pytest -q summary must be REQUIRED (fail if missing), not `|| true`.
+    assert 'grep -Eq "^[0-9]+ passed"' in body
+    assert 'missing pytest -q summary line' in body
+    assert 'grep -E "^[0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log" || true' not in body
+    # Failure diagnostics are path-redacted before printing.
+    assert "$RUNNER_TEMP|RUNNER_TEMP" in body
+    assert "$HOME|HOME" in body
+    assert "$GITHUB_WORKSPACE|WORKSPACE" in body
+
+
+def test_pr_workflow_contains_no_platformio_cache() -> None:
+    assert "actions/cache" not in _RAW["firmware-pr"]
+    assert "actions/cache" in _RAW["firmware-main"]
+
+
+def test_publish_needs_unchanged_by_stage_1_13() -> None:
+    publish = load("firmware-main")["jobs"]["publish"]
+    assert publish["needs"] == [
+        "firmware-build",
+        "firmware-host-tests",
+        "firmware-package-tests",
+    ]
+
+
 def test_workflow_source_records_ownership_boundaries() -> None:
     """The OWNER branch-protection decision stays documented, not asserted."""
     for name in WORKFLOWS:
         text = _RAW[name]
         assert "Branch protection" in text
         assert "OWNER" in text
+
+
+# ---------------------------------------------------------------------------
+# Round 2 #9: failure-handler diagnostics must not leak absolute paths.
+# The handlers are executed verbatim (extracted from the parsed YAML)
+# against a controlled failing log containing absolute paths.
+# ---------------------------------------------------------------------------
+
+FAILURE_HANDLERS = [
+    ("firmware-pr", "firmware-host-tests", "native-tests.log"),
+    ("firmware-pr", "firmware-embedded-build-only", "embedded-tests.log"),
+    ("firmware-main", "firmware-host-tests", "native-tests.log"),
+    ("firmware-main", "firmware-embedded-build-only", "embedded-tests.log"),
+]
+
+# Round 3 M3: all six failure handlers (native, embedded, inspect in
+# both workflows), including the sed-only inspect handlers.
+FAILURE_HANDLERS_ALL = FAILURE_HANDLERS + [
+    ("firmware-pr", "inspect-tests", "inspect-tests.log"),
+    ("firmware-main", "inspect-tests", "inspect-tests.log"),
+]
+
+
+def _failure_handler(name: str, job: str, log_name: str) -> str:
+    for step in steps(load(name)["jobs"][job]):
+        run = str(step.get("run", ""))
+        if log_name not in run or "sed -E" not in run:
+            continue
+        if "if ! pio test" not in run and "if ! uv run" not in run:
+            continue
+        start_if = run.index("if !")
+        candidates = [idx for idx in (run.find("grep -E", start_if),
+                                      run.find("sed -E", start_if)) if idx != -1]
+        if not candidates:
+            continue
+        start = min(candidates)
+        end = run.index("|| true", start) + len("|| true")
+        return run[start:end]
+    raise AssertionError(f"{name}:{job} has no failure handler for {log_name}")
+
+
+@pytest.mark.parametrize("name,job,log_name", FAILURE_HANDLERS)
+def test_failure_handler_redacts_absolute_paths(
+    name: str, job: str, log_name: str, tmp_path: Path
+) -> None:
+    handler = _failure_handler(name, job, log_name)
+    # Structural: the handler pipes through a path-redacting sed, bounded.
+    for needle in (
+        "sed -E",
+        "$RUNNER_TEMP|RUNNER_TEMP",
+        "$HOME|HOME",
+        "$GITHUB_WORKSPACE|WORKSPACE",
+        "s|/home/",
+        "s|/Users/",
+        "s|/runner/",
+        "s|/private/",
+        "s|/tmp/",
+        "s|/var/",
+        "| head -20",
+    ):
+        assert needle in handler, f"{name}:{job} handler missing {needle}"
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    absolute_paths = [
+        "/home/runner/work/vdog/firmware/test/x.c:12",
+        "/Users/timtang/orca/workspaces/vdog/firmware/test/x.c",
+        "/runner/work/vdog/firmware/test/x.c",
+        "/private/var/folders/ab/cd/T/vdog/x.c",
+        "/tmp/vdog-stack-abc/x.c",
+        "/var/tmp/vdog/x.c",
+        str(runner_temp / log_name),
+        str(workspace / "firmware/test/x.c"),
+        str(home / "x.c"),
+    ]
+    lines = [
+        f"vdog_xiao_sense_proto:test_vdog_segment [FAILED] {absolute_paths[i % len(absolute_paths)]}"
+        for i in range(25)
+    ]
+    (runner_temp / log_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    env = dict(os.environ, RUNNER_TEMP=str(runner_temp), HOME=str(home),
+               GITHUB_WORKSPACE=str(workspace))
+    proc = subprocess.run(["bash", "-c", handler], capture_output=True,
+                          text=True, env=env, cwd=str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[FAILED]" in proc.stdout and "test_vdog_segment" in proc.stdout
+    assert len(proc.stdout.splitlines()) <= 20  # bounded head -20
+    for needle in ("/home/", "/Users/", "/runner/", "/private/", "/tmp/",
+                   "/var/", str(tmp_path), str(runner_temp), str(workspace),
+                   str(home)):
+        assert needle not in proc.stdout, f"{name}:{job} leaked {needle}"
+        assert needle not in proc.stderr
+    assert "PATH" in proc.stdout or "RUNNER_TEMP" in proc.stdout
+
+
+@pytest.mark.parametrize("name,job,log_name", FAILURE_HANDLERS_ALL)
+def test_failure_handler_redacts_root_level_paths_and_preserves_ratios(
+    name: str, job: str, log_name: str, tmp_path: Path
+) -> None:
+    """Round 3 M3: single-segment root-level paths (/firmware.elf) are
+    redacted at line start and after whitespace / :, =, (, ", ', while
+    non-path ratios (1304/1304, 1/1304, 6/6, PASS/FAIL) survive."""
+    handler = _failure_handler(name, job, log_name)
+    # The old second-slash-only fallback must be gone; the new
+    # prefix-aware fallback fragments must be present in all six.
+    assert "s|/[^[:space:]]*/[^[:space:]]*|PATH|g" not in handler
+    for needle in ('s|^/', "([[:space:]])/", "s|'/", "([:(="):
+        assert needle in handler, f"{name}:{job} handler missing {needle}"
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    nested = "/home/runner/work/vdog/firmware/test/x.c:12"
+    variants = [
+        f"[FAILED] nested {nested}",
+        "[FAILED] /firmware.elf: boom",
+        "[FAILED] path=/firmware.elf",
+        "[FAILED] (/firmware.elf)",
+        '[FAILED] "/firmware.elf"',
+        "[FAILED] '/firmware.elf'",
+        "[FAILED] a:/firmware.elf b",
+        f"[FAILED] {runner_temp / log_name} {workspace}/firmware/test/x.c {home}/x.c",
+        "/firmware.elf at line start",
+    ]
+    lines = []
+    for i in range(25):
+        line = variants[i % len(variants)]
+        if i % 3 == 0:
+            line += " 1304/1304 1/1304 6/6 PASS/FAIL"
+        lines.append(line)
+    (runner_temp / log_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    env = dict(os.environ, RUNNER_TEMP=str(runner_temp), HOME=str(home),
+               GITHUB_WORKSPACE=str(workspace))
+    proc = subprocess.run(["bash", "-c", handler], capture_output=True,
+                          text=True, env=env, cwd=str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[FAILED]" in proc.stdout
+    assert len(proc.stdout.splitlines()) <= 20  # bounded head/tail -20
+    for needle in ("/firmware.elf", "/home/", "/Users/", "/runner/",
+                   "/private/", "/tmp/", "/var/", str(tmp_path),
+                   str(runner_temp), str(workspace), str(home)):
+        assert needle not in proc.stdout, f"{name}:{job} leaked {needle}"
+        assert needle not in proc.stderr
+    # Non-path ratios and verdict tokens must not be mangled.
+    assert "1304/1304" in proc.stdout
+    assert "1/1304" in proc.stdout
+    assert "6/6" in proc.stdout
+    assert "PASS/FAIL" in proc.stdout
+    assert "PATH" in proc.stdout

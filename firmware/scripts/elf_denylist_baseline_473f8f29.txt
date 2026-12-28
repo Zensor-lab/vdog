@@ -1,0 +1,29 @@
+# ELF denylist baseline audited at 473f8f29 (firmware.elf, xtensa-esp32s3-elf-nm).
+# Only exact forbidden symbols present at the baseline; gate fails on any
+# matched forbidden symbol not listed here. Approved transitive IDF
+# exceptions (entropy RNG adc_ll_/regi2c_saradc_, disabled-format f_mkfs)
+# are carried here explicitly so delta == 0 is auditable.
+adc_ll_digi_set_pattern_table
+esp_vfs_fat_format_drive
+f_mkfs
+mbedtls_calloc
+mbedtls_calloc_func
+mbedtls_free
+mbedtls_free_func
+mbedtls_mutex_lock
+mbedtls_mutex_lock_ptr
+mbedtls_mutex_unlock
+mbedtls_mutex_unlock_ptr
+mbedtls_platform_zeroize
+mbedtls_psa_crypto_free
+mbedtls_psa_crypto_init_include_impl
+mbedtls_threading_psa_globaldata_mutex
+mbedtls_threading_psa_rngdata_mutex
+mbedtls_zeroize_and_free
+regi2c_saradc_disable
+regi2c_saradc_enable
+wifi_get_macaddr
+wifi_is_started
+wifi_rf_phy_disable
+wifi_rf_phy_enable
+wifi_sta_rx_probe_req

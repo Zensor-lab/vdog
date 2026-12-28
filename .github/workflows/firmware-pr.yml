@@ -135,6 +135,7 @@ jobs:
         # astral-sh/setup-uv v7.6.0. No cache on PR jobs (trusted-main only).
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          version: "0.9.28"
           enable-cache: false
           python-version: ${{ env.VDOG_PYTHON }}
 
@@ -155,6 +156,30 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           pio run -d firmware -e vdog_xiao_sense_proto
           pio run -d firmware -e vdog_xiao_sense_proto -t size
+
+      - name: Core purity gate
+        run: |
+          set -euo pipefail
+          python3 firmware/scripts/check_core_purity.py
+
+      - name: Board config gate
+        run: |
+          set -euo pipefail
+          python3 firmware/scripts/check_board_config.py \
+            --sdkconfig firmware/.pio/build/vdog_xiao_sense_proto/config/sdkconfig.json \
+            --board seeed_xiao_esp32s3
+
+      - name: Stack usage gate
+        run: |
+          set -euo pipefail
+          uv run --python "$VDOG_PYTHON" python firmware/scripts/check_stack_usage.py
+
+      - name: ELF denylist gate
+        run: |
+          set -euo pipefail
+          uv run --python "$VDOG_PYTHON" python firmware/scripts/check_elf_denylist.py \
+            --elf firmware/.pio/build/vdog_xiao_sense_proto/firmware.elf \
+            --baseline firmware/scripts/elf_denylist_baseline_473f8f29.txt
 
       - name: Export, package and validate the installation ZIP
         env:
@@ -202,7 +227,8 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # firmware-host-tests: portable native firmware tests only (7 tests).
+  # firmware-host-tests: portable native firmware tests (1291 baseline
+  # cases plus Stage 1.13 X-01..X-13; total succeeded must be >= 1304).
   # ---------------------------------------------------------------------------
   firmware-host-tests:
     name: firmware-host-tests
@@ -219,6 +245,7 @@ jobs:
       - name: Install uv and the qualified CPython 3.12
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          version: "0.9.28"
           enable-cache: false
           python-version: ${{ env.VDOG_PYTHON }}
 
@@ -235,13 +262,45 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           # Separate build directory (scripts/test_build_isolation.py): the
           # release build in firmware-build is never touched by pio test.
-          pio test -d firmware -e native | tee "$RUNNER_TEMP/native-tests.log"
-          grep -E "[0-9]+ test cases: [0-9]+ succeeded" \
-            "$RUNNER_TEMP/native-tests.log"
-          if grep -E "\[(FAILED|Errored)\]|Status +FAILED" "$RUNNER_TEMP/native-tests.log"; then
+          # Redirect to a log and print only sanitized summary lines.
+          if ! pio test -d firmware -e native > "$RUNNER_TEMP/native-tests.log" 2>&1; then
+            # Redacted diagnostics only: strip absolute paths (see inspect-tests).
+            grep -E "\[(FAILED|Errored)\]|Status +FAILED" \
+              "$RUNNER_TEMP/native-tests.log" | sed -E \
+              -e "s|$RUNNER_TEMP|RUNNER_TEMP|g" \
+              -e "s|$HOME|HOME|g" \
+              -e "s|$GITHUB_WORKSPACE|WORKSPACE|g" \
+              -e 's|/home/[^[:space:]]*|PATH|g' \
+              -e 's|/Users/[^[:space:]]*|PATH|g' \
+              -e 's|/runner/[^[:space:]]*|PATH|g' \
+              -e 's|/private/[^[:space:]]*|PATH|g' \
+              -e 's|/tmp/[^[:space:]]*|PATH|g' \
+              -e 's|/var/[^[:space:]]*|PATH|g' \
+              -e "s|'/[^[:space:]()\"']+|'PATH|g" \
+              -e "s|^/[^[:space:]()\"']+|PATH|g" \
+              -e "s|([[:space:]])/[^[:space:]()\"']+|\1PATH|g" \
+              -e "s|([:(=\"])/[^[:space:]()\"']+|\1PATH|g" \
+              | head -20 || true
             echo "::error::native firmware tests did not all pass" >&2
             exit 1
           fi
+          grep -E "[0-9]+ test cases: [0-9]+ succeeded" \
+            "$RUNNER_TEMP/native-tests.log"
+          total="$(grep -oE "[0-9]+ test cases: [0-9]+ succeeded" \
+            "$RUNNER_TEMP/native-tests.log" | awk '{s += $4} END {print s}')"
+          echo "native test cases succeeded (total): $total"
+          if [ "$total" -lt 1304 ]; then
+            echo "::error::native succeeded total $total < 1304 (1291 baseline + 13 Stage 1.13)" >&2
+            exit 1
+          fi
+          for n in 01 02 03 04 05 06 07 08 09 10 11 12 13; do
+            if ! grep -E "test_e2e_x${n}_.*(\[PASSED\]|:PASS)" \
+                "$RUNNER_TEMP/native-tests.log" > /dev/null; then
+              echo "::error::missing passing test_e2e_x${n}_* in native log" >&2
+              exit 1
+            fi
+          done
+          echo "native firmware tests: PASS (all test_e2e_x01_*..test_e2e_x13_* passed)"
 
   # ---------------------------------------------------------------------------
   # firmware-package-tests: host-side release tooling suite. The real-baseline
@@ -263,6 +322,7 @@ jobs:
       - name: Install uv and the qualified CPython 3.12
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          version: "0.9.28"
           enable-cache: false
           python-version: ${{ env.VDOG_PYTHON }}
 
@@ -274,3 +334,133 @@ jobs:
           uv run --python "$VDOG_PYTHON" \
             --with-requirements tools/firmware/requirements-dev.lock \
             pytest tools/firmware/tests
+
+  # ---------------------------------------------------------------------------
+  # firmware-embedded-build-only: compile/link the embedded test image only.
+  # BUILD-only — compiled embedded tests were NOT executed on hardware.
+  # ---------------------------------------------------------------------------
+  firmware-embedded-build-only:
+    name: firmware-embedded-build-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout the immutable PR head SHA
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install uv and the qualified CPython 3.12
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.9.28"
+          enable-cache: false
+          python-version: ${{ env.VDOG_PYTHON }}
+
+      - name: Install pinned PlatformIO Core 6.2.0
+        run: |
+          set -euo pipefail
+          uv tool install --python "$VDOG_PYTHON" "platformio==${VDOG_PLATFORMIO_CORE}"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/pio" --version
+
+      - name: Embedded test image (compile/link only, never executed)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          if ! pio test -d firmware -e vdog_xiao_sense_proto \
+              --without-uploading --without-testing \
+              > "$RUNNER_TEMP/embedded-tests.log" 2>&1; then
+            # Redacted diagnostics only: strip absolute paths (see inspect-tests).
+            grep -E "\[(FAILED|Errored)\]|Status +FAILED" \
+              "$RUNNER_TEMP/embedded-tests.log" | sed -E \
+              -e "s|$RUNNER_TEMP|RUNNER_TEMP|g" \
+              -e "s|$HOME|HOME|g" \
+              -e "s|$GITHUB_WORKSPACE|WORKSPACE|g" \
+              -e 's|/home/[^[:space:]]*|PATH|g' \
+              -e 's|/Users/[^[:space:]]*|PATH|g' \
+              -e 's|/runner/[^[:space:]]*|PATH|g' \
+              -e 's|/private/[^[:space:]]*|PATH|g' \
+              -e 's|/tmp/[^[:space:]]*|PATH|g' \
+              -e 's|/var/[^[:space:]]*|PATH|g' \
+              -e "s|'/[^[:space:]()\"']+|'PATH|g" \
+              -e "s|^/[^[:space:]()\"']+|PATH|g" \
+              -e "s|([[:space:]])/[^[:space:]()\"']+|\1PATH|g" \
+              -e "s|([:(=\"])/[^[:space:]()\"']+|\1PATH|g" \
+              | head -20 || true
+            echo "::error::embedded compile-only test build failed" >&2
+            exit 1
+          fi
+          for suite in test_vdog_board test_vdog_capture test_vdog_console_rx \
+              test_vdog_core test_vdog_hash test_vdog_mem test_vdog_ota_confirm \
+              test_vdog_recovery test_vdog_sd test_vdog_sd_led test_vdog_segment \
+              test_vdog_sensor test_vdog_straps; do
+            if ! grep -F "vdog_xiao_sense_proto:${suite} [SKIPPED]" \
+                "$RUNNER_TEMP/embedded-tests.log" > /dev/null; then
+              echo "::error::missing [SKIPPED] for ${suite}" >&2
+              exit 1
+            fi
+          done
+          if grep -E "\[(FAILED|Errored|PASSED)\]" "$RUNNER_TEMP/embedded-tests.log" > /dev/null; then
+            echo "::error::embedded build-only run must have 0 failures and 0 executed tests" >&2
+            exit 1
+          fi
+          {
+            echo "## Embedded test build (BUILD-only)"
+            echo ""
+            echo "BUILD-only — compiled embedded tests were NOT executed on hardware"
+            echo ""
+            echo "All 13 suites: [SKIPPED], 0 failures, 0 executed tests."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "embedded build-only: PASS - all 13 suites [SKIPPED] (BUILD-only — compiled embedded tests were NOT executed on hardware)"
+
+  # ---------------------------------------------------------------------------
+  # inspect-tests: desktop inspection tooling tests (Stage 1.13 Q1/Q10).
+  # ---------------------------------------------------------------------------
+  inspect-tests:
+    name: inspect-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the immutable PR head SHA
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install uv and the qualified CPython 3.12
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.9.28"
+          enable-cache: false
+          python-version: ${{ env.VDOG_PYTHON }}
+
+      - name: Inspect tests (pinned CPython 3.12 environment)
+        run: |
+          set -euo pipefail
+          if ! uv run --python "$VDOG_PYTHON" \
+              --with-requirements tools/firmware/requirements-dev.lock \
+              pytest tools/inspect/tests -q \
+              > "$RUNNER_TEMP/inspect-tests.log" 2>&1; then
+            # Redacted diagnostics only: strip runner/home/workspace paths.
+            sed -E \
+              -e "s|$RUNNER_TEMP|RUNNER_TEMP|g" \
+              -e "s|$HOME|HOME|g" \
+              -e "s|$GITHUB_WORKSPACE|WORKSPACE|g" \
+              -e 's|/home/runner[^[:space:]]*|RUNNER|g' \
+              -e "s|'/[^[:space:]()\"']+|'PATH|g" \
+              -e "s|^/[^[:space:]()\"']+|PATH|g" \
+              -e "s|([[:space:]])/[^[:space:]()\"']+|\1PATH|g" \
+              -e "s|([:(=\"])/[^[:space:]()\"']+|\1PATH|g" \
+              "$RUNNER_TEMP/inspect-tests.log" | tail -20 || true
+            echo "::error::inspect tests failed" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^[0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log"; then
+            echo "::error::inspect tests: missing pytest -q summary line" >&2
+            exit 1
+          fi
+          grep -E "^[0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log"
+          echo "inspect-tests: PASS"
