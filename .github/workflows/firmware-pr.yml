@@ -425,9 +425,9 @@ jobs:
             echo "::error::inspect tests failed" >&2
             exit 1
           fi
-          if ! grep -Eq "^=+ [0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log"; then
+          if ! grep -Eq "^[0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log"; then
             echo "::error::inspect tests: missing pytest -q summary line" >&2
             exit 1
           fi
-          grep -E "^=+ [0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log"
+          grep -E "^[0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log"
           echo "inspect-tests: PASS"

@@ -459,9 +459,9 @@ def test_inspect_job_requires_pytest_summary_and_redacts_paths(name: str) -> Non
         str(s.get("run", "")) for s in steps(load(name)["jobs"]["inspect-tests"])
     )
     # The pytest -q summary must be REQUIRED (fail if missing), not `|| true`.
-    assert 'grep -Eq "^=+ [0-9]+ passed"' in body
+    assert 'grep -Eq "^[0-9]+ passed"' in body
     assert 'missing pytest -q summary line' in body
-    assert 'grep -E "^=+ [0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log" || true' not in body
+    assert 'grep -E "^[0-9]+ passed" "$RUNNER_TEMP/inspect-tests.log" || true' not in body
     # Failure diagnostics are path-redacted before printing.
     assert "$RUNNER_TEMP|RUNNER_TEMP" in body
     assert "$HOME|HOME" in body
