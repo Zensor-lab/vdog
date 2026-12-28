@@ -794,4 +794,87 @@ void test_e2e_x12_five_start_stop_cycles_one_tree(void)
     TEST_ASSERT_EQUAL_UINT(5u, pi.n);
 }
 
+
+extern int seg_sha_hex(const uint8_t *data, size_t len,
+                       char out[VDOG_SHA256_HEX_CHARS + 1u]);
+
+static const uint8_t e2e_golden_jpeg[] = {
+    0xffu, 0xd8u, 0xffu, 0xe0u, 0x00u, 0x10u, 0x4au, 0x46u, 0x49u, 0x46u, 0x00u, 0x01u, 0x01u, 0x00u, 0x00u, 0x01u, 0x00u, 0x01u, 0x00u, 0x00u, 0xffu, 0xdbu, 0x00u, 0x43u, 0x00u, 0x05u, 0x03u, 0x04u, 0x04u, 0x04u, 0x03u, 0x05u, 0x04u, 0x04u, 0x04u, 0x05u, 0x05u, 0x05u, 0x06u, 0x07u, 0x0cu, 0x08u, 0x07u, 0x07u, 0x07u, 0x07u, 0x0fu, 0x0bu, 0x0bu, 0x09u, 0x0cu, 0x11u, 0x0fu, 0x12u, 0x12u, 0x11u, 0x0fu, 0x11u, 0x11u, 0x13u, 0x16u, 0x1cu, 0x17u, 0x13u, 0x14u, 0x1au, 0x15u, 0x11u, 0x11u, 0x18u, 0x21u, 0x18u, 0x1au, 0x1du, 0x1du, 0x1fu, 0x1fu, 0x1fu, 0x13u, 0x17u, 0x22u, 0x24u, 0x22u, 0x1eu, 0x24u, 0x1cu, 0x1eu, 0x1fu, 0x1eu, 0xffu, 0xc0u, 0x00u, 0x0bu, 0x08u, 0x00u, 0x10u, 0x00u, 0x10u, 0x01u, 0x01u, 0x11u, 0x00u, 0xffu, 0xc4u, 0x00u, 0x15u, 0x00u, 0x01u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x07u, 0x00u, 0xffu, 0xc4u, 0x00u, 0x18u, 0x10u, 0x00u, 0x02u, 0x03u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x06u, 0x23u, 0x32u, 0xa1u, 0xffu, 0xdau, 0x00u, 0x08u, 0x01u, 0x01u, 0x00u, 0x00u, 0x3fu, 0x00u, 0x11u, 0x4bu, 0x58u, 0xa4u, 0x78u, 0x36u, 0xa5u, 0xacu, 0x52u, 0x3cu, 0x24u, 0xb5u, 0x8au, 0x47u, 0x83u, 0x6au, 0x5au, 0xc5u, 0x23u, 0xc3u, 0xffu, 0xd9u
+};
+
+void test_e2e_x13_golden_fixture_byte_exact(void)
+{
+    vdog_catalog_t cat;
+    vdog_segment_config_t cfg;
+    vdog_segment_final_t f;
+    char sha[VDOG_SHA256_HEX_CHARS + 1u];
+    const char *names[3] = {"manifest.json", "frames.jsonl", "video.mjpg"};
+    const uint32_t lens[3] = {728u, 211u, 549u};
+    const uint64_t ts[3] = {1000000ull, 1066667ull, 1133334ull};
+    static uint8_t want[2048];
+    static uint8_t got[2048];
+    pub_up_root(&cat);
+    seg_default_cfg(&cfg);
+    cfg.width = 16u;
+    cfg.height = 16u;
+    cfg.nominal_fps = 15u;
+    cfg.jpeg_quality = 40u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_init(seg_writer(), seg_sd(), &cfg));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_begin(seg_writer()));
+    for (unsigned i = 0u; i < 3u; ++i) {
+        uint8_t cut = 9u;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_segment_append(seg_writer(),
+                                                  e2e_golden_jpeg,
+                                                  sizeof(e2e_golden_jpeg),
+                                                  ts[i], &cut));
+    }
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_close(seg_writer(),
+                                             VDOG_SEG_CLOSE_DURATION));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_segment_finalized(seg_writer(), &f));
+    TEST_ASSERT_EQUAL_STRING("b8923b565f8f13e7a4938196677b17b0-00000000",
+                             f.clip_id);
+    TEST_ASSERT_EQUAL_UINT64(0ull, f.capture_order);
+    TEST_ASSERT_EQUAL_UINT64(549ull, f.payload_bytes);
+    TEST_ASSERT_EQUAL_UINT64(211ull, f.index_bytes);
+    TEST_ASSERT_EQUAL_UINT32(3u, f.frame_count);
+    TEST_ASSERT_EQUAL_UINT64(200001ull, f.duration_us);
+    TEST_ASSERT_EQUAL_STRING(
+        "362446535c8736f9217e37241c93f45740330df6bb16586c7f5bcca80ea8b7eb",
+        f.payload_sha256);
+    TEST_ASSERT_EQUAL_STRING(
+        "272cf43f7e54ab2aa075c6a16a07d088a5887d0266fc56559dbc47c4e063f92b",
+        f.index_sha256);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_drain(seg_writer(), seg_sd(), &cat,
+                                             E2E_FW, E2E_HW, 0ull, 16u, 3u));
+    for (unsigned i = 0u; i < 3u; ++i) {
+        char host[160];
+        FILE *fp;
+        size_t rd;
+        snprintf(host, sizeof(host),
+                 "test/test_vdog_segment/fixtures/recorder-e2e/%s", names[i]);
+        fp = fopen(host, "rb");
+        TEST_ASSERT_NOT_NULL_MESSAGE(fp, host);
+        rd = fread(want, 1, sizeof(want), fp);
+        TEST_ASSERT_EQUAL_INT(0, fclose(fp));
+        TEST_ASSERT_EQUAL_UINT32(lens[i], (uint32_t)rd);
+        TEST_ASSERT_EQUAL_INT((int)lens[i],
+                              e2e_read_clip(f.clip_dir, names[i], got,
+                                            sizeof(got)));
+        TEST_ASSERT_EQUAL_MEMORY(want, got, lens[i]);
+    }
+    {
+        int n = e2e_read_clip(f.clip_dir, "manifest.json", got, sizeof(got));
+        TEST_ASSERT_EQUAL_INT(728, n);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, seg_sha_hex(got, (size_t)n, sha));
+        TEST_ASSERT_EQUAL_STRING(
+            "d29b748720f23e03edf9c99bd42f6d5fc9dd53a55069b8c8f9440212fe9da333",
+            sha);
+    }
+}
+
 #endif /* ESP_PLATFORM */

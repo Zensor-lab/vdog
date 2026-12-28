@@ -1646,6 +1646,7 @@ void test_e2e_x09_pump_cut_drains_real_catalog_once(void);
 void test_e2e_x10_pump_no_headroom_pruner_run_resumes(void);
 void test_e2e_x11_card_removed_aborts_and_invalidates_leases(void);
 void test_e2e_x12_five_start_stop_cycles_one_tree(void);
+void test_e2e_x13_golden_fixture_byte_exact(void);
 #define SEG_HOST_E2E_TEST_LIST(X) \
     X(test_e2e_x01_one_tree_capture_segment_drain_agrees) \
     X(test_e2e_x02_power_loss_salvage_recovers_valid_prefix) \
@@ -1659,6 +1660,7 @@ void test_e2e_x12_five_start_stop_cycles_one_tree(void);
     X(test_e2e_x10_pump_no_headroom_pruner_run_resumes) \
     X(test_e2e_x11_card_removed_aborts_and_invalidates_leases) \
     X(test_e2e_x12_five_start_stop_cycles_one_tree) \
+    X(test_e2e_x13_golden_fixture_byte_exact)
 #endif /* ESP_PLATFORM */
 
 #ifdef ESP_PLATFORM
