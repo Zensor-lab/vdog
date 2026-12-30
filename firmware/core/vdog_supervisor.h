@@ -219,6 +219,11 @@ typedef struct {
     /* Step 7 returned a compaction-residue refusal (unlicensed
      * .old) and Step 8 salvage has not yet re-evaluated it. */
     uint8_t settle_needs_salvage;
+    /* Salvage already ran for this mount: a residue re-settle
+     * must not route to salvage twice, and Step 7 success after
+     * a salvage must not re-run Step 8. */
+    uint8_t settle_resalvage_done;
+    uint8_t salvage_ran;
     uint8_t mounted;
     uint8_t recording;
     /* Writer ownership survives fault latching until

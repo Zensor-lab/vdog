@@ -255,6 +255,9 @@ static int sup_run(vdog_supervisor_t *s)
                 s->mounted = 1;
                 s->next_step = 5u;
                 s->step_attempts = 0;
+                s->settle_needs_salvage = 0u;
+                s->settle_resalvage_done = 0u;
+                s->salvage_ran = 0u;
                 break;
             }
             if (rc == VDOG_ERR_SD_UNSUPPORTED) {
@@ -310,7 +313,9 @@ static int sup_run(vdog_supervisor_t *s)
         case 7: {
             int rc = s->hooks.compact_settle(s->hooks.settle_ctx);
             if (rc == VDOG_OK) {
-                s->next_step = 8u;
+                /* Salvage already ran for this mount (A-03
+                 * re-evaluation): do not re-run Step 8. */
+                s->next_step = s->salvage_ran ? 9u : 8u;
                 s->step_attempts = 0;
                 break;
             }
@@ -330,16 +335,17 @@ static int sup_run(vdog_supervisor_t *s)
                 sup_park(s, now);
                 return VDOG_ERR_SUP_INIT;
             }
-            if (rc == VDOG_ERR_PRUNER_STATE && !s->settle_needs_salvage) {
+            if (rc == VDOG_ERR_PRUNER_STATE && !s->settle_resalvage_done) {
                 /* A-03: unlicensed compaction residue (e.g. a
                  * catalog.jsonl.old with no sealing intent). The
                  * settle's ownership refusal stands - nothing was
                  * settled or deleted - but the state requires
                  * salvage, which owns .old recovery. Route to
                  * Step 8 once; Step 8 success re-runs this settle
-                 * cleanly before recording. A second refusal
-                 * latches as a storage fault. */
+                 * cleanly before recording. A refusal after that
+                 * resalvage latches as a storage fault. */
                 s->settle_needs_salvage = 1u;
+                s->settle_resalvage_done = 1u;
                 s->next_step = 8u;
                 s->step_attempts = 0;
                 s->salvage_passes = 0;
@@ -358,6 +364,7 @@ static int sup_run(vdog_supervisor_t *s)
              * expires on healthy progress. */
             rc = s->hooks.salvage_boot(s->hooks.salvage_ctx);
             if (rc == VDOG_OK) {
+                s->salvage_ran = 1u;
                 if (s->settle_needs_salvage) {
                     /* Re-evaluate the compaction residue cleanly
                      * (A-03) before any recording step. */
@@ -521,7 +528,10 @@ int vdog_sup_boot(vdog_supervisor_t *s)
 {
     uint64_t now = 0;
 
-    if (!sup_valid(s) || s->state != SUP_BOOTING) {
+    /* Step 8 leaves SUP_RECOVERING while parked between salvage
+     * passes (B-02); resuming a parked boot accepts both states. */
+    if (!sup_valid(s) ||
+        (s->state != SUP_BOOTING && s->state != SUP_RECOVERING)) {
         return VDOG_ERR_SUP_STATE;
     }
     if (s->have_deadline) {
@@ -787,6 +797,8 @@ int vdog_sup_on_card_removed(vdog_supervisor_t *s)
     s->step_attempts = 0;
     s->salvage_passes = 0;
     s->settle_needs_salvage = 0u;
+    s->settle_resalvage_done = 0u;
+    s->salvage_ran = 0u;
     s->metrics.card_removals += 1u;
     s->state = SUP_STORAGE_FAULT;
     s->fault_code = (uint8_t)VDOG_SUP_FAULT_NO_CARD;
@@ -840,6 +852,8 @@ int vdog_sup_on_card_inserted(vdog_supervisor_t *s)
     s->step_attempts = 0;
     s->salvage_passes = 0;
     s->settle_needs_salvage = 0u;
+    s->settle_resalvage_done = 0u;
+    s->salvage_ran = 0u;
     s->state = SUP_BOOTING;
     s->fault_code = (uint8_t)VDOG_SUP_FAULT_NONE;
     s->err_code = 0;

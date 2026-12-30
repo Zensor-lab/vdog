@@ -242,7 +242,7 @@ void test_rec_c3_storage_error_release_once(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_from[FFS_OP_WRITE] = 2;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
                           vdog_capture_step(&R_CAP));
@@ -268,7 +268,7 @@ void test_rec_a01_first_frame_publish_failure_rebegins(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_at[FFS_OP_WRITE] = 1u; /* first publish write only */
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
                           vdog_capture_step(&R_CAP));
@@ -285,9 +285,16 @@ void test_rec_a01_first_frame_publish_failure_rebegins(void)
     }
     FFS_fail_at[FFS_OP_WRITE] = 0;
     /* The fresh segment records the next frame. */
-    rec_feed_pump(2000u);
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
     {
+        uint8_t did = 0u;
         vdog_segment_metrics_t m;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u,
+                                            &did));
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
         TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &m));
         TEST_ASSERT_EQUAL_UINT64(1u, m.frames_retained);
     }
@@ -300,7 +307,7 @@ void test_rec_a01_first_frame_publish_failure_faults_when_rebegin_refused(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_at[FFS_OP_WRITE] = 1u;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     FR_ST.begin_allowed = 0;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
@@ -908,7 +915,7 @@ void test_rec_j2_shutdown_writer_stalled(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_from[FFS_OP_WRITE] = 2;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     (void)vdog_capture_step(&R_CAP);
     {
@@ -1628,7 +1635,7 @@ void test_rec_w1_pending_release_outcome_deferred(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_from[FFS_OP_WRITE] = 2;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
                           vdog_capture_step(&R_CAP));

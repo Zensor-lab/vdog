@@ -241,7 +241,9 @@ void test_sup_b7_salvage_budget_resumes(void)
      * looping synchronously through every pass. */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
     TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
-    TEST_ASSERT_EQUAL_INT(SUP_BOOTING, s.state);
+    /* Parked between salvage passes in SUP_RECOVERING; sup_boot
+     * resumes it (B-02). */
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, s.state);
     f.now_us = 1100000ull; /* before the 250 ms park deadline */
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
     TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);

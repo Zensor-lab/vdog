@@ -1690,6 +1690,9 @@ void test_sup_b6_entropy_error_or_all_zero_refuses(void);
 void test_sup_b7_salvage_budget_resumes(void);
 void test_sup_b8_salvage_refusal_is_recovery_required(void);
 void test_sup_b9_salvage_pass_exhaustion_latches(void);
+void test_boot_a02_more_than_4096_entries_reaches_salvage(void);
+void test_boot_a03_unlicensed_old_routes_to_salvage(void);
+void test_boot_a05_licensed_settle_multi_grant(void);
 void test_sup_x1_salvage_pass_per_writer_feed(void);
 void test_sup_x2_catalog_scan_incomplete_routes_to_salvage(void);
 void test_sup_x3_catalog_hard_error_still_latches(void);
@@ -1822,6 +1825,9 @@ void test_diag_cpp_smoke(void);
     X(test_sup_b7_salvage_budget_resumes) \
     X(test_sup_b8_salvage_refusal_is_recovery_required) \
     X(test_sup_b9_salvage_pass_exhaustion_latches) \
+    X(test_boot_a02_more_than_4096_entries_reaches_salvage) \
+    X(test_boot_a03_unlicensed_old_routes_to_salvage) \
+    X(test_boot_a05_licensed_settle_multi_grant) \
     X(test_sup_x1_salvage_pass_per_writer_feed) \
     X(test_sup_x2_catalog_scan_incomplete_routes_to_salvage) \
     X(test_sup_x3_catalog_hard_error_still_latches) \

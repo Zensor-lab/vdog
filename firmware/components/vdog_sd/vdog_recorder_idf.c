@@ -1356,7 +1356,9 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
     if (c->camera_stop_pending) {
         (void)rec_shutdown_capture(c);
     }
-    if (!c->recording && rec_sup_state(c) == SUP_BOOTING) {
+    if (!c->recording &&
+        (rec_sup_state(c) == SUP_BOOTING ||
+         rec_sup_state(c) == SUP_RECOVERING)) {
         (void)vdog_sup_boot(&c->sup);
     }
     (void)vdog_supervisor_idf_now_us(NULL, &now_us);
