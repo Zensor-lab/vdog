@@ -57,9 +57,27 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name,
         return pdFALSE;
     }
     if (out != NULL) {
-        *out = (TaskHandle_t)(uintptr_t)0x1000u;
+        *out = (TaskHandle_t)((uintptr_t)0x1000u *
+                              (uintptr_t)(FR_IDF.task_create_calls));
+        if (FR_IDF.task_create_calls <= 4) {
+            FR_IDF.created_handle[FR_IDF.task_create_calls - 1] = *out;
+        }
+    }
+    if (FR_IDF.run_task_on_create && fn != NULL && param != NULL) {
+        /* Schedule the task up to its host barrier exactly once:
+         * the entry subscribes to the TWDT, one writer/producer
+         * step runs (host_task_stop_after_one), then it stops. */
+        fn(param);
     }
     return pdTRUE;
+}
+
+void vTaskDelete(TaskHandle_t task)
+{
+    FR_IDF.task_delete_calls++;
+    FR_IDF.last_deleted_task = task;
+    FR_IDF.event_seq += 1u;
+    FR_IDF.task_delete_seq = FR_IDF.event_seq;
 }
 
 void vTaskDelay(TickType_t ticks)
@@ -148,6 +166,15 @@ esp_err_t esp_task_wdt_add(void *task)
 {
     (void)task;
     FR_IDF.wdt_add_calls++;
+    return 0;
+}
+
+esp_err_t esp_task_wdt_delete(void *task)
+{
+    FR_IDF.wdt_delete_calls++;
+    FR_IDF.last_wdt_deleted = task;
+    FR_IDF.event_seq += 1u;
+    FR_IDF.wdt_delete_seq = FR_IDF.event_seq;
     return 0;
 }
 

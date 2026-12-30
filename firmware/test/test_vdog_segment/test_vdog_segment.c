@@ -1501,6 +1501,8 @@ void test_rec_b3_invalid_released_in_step(void);
 void test_rec_c1_normal_release_once(void);
 void test_rec_c2_drop_on_flush_release_once(void);
 void test_rec_c3_storage_error_release_once(void);
+void test_rec_a01_first_frame_publish_failure_rebegins(void);
+void test_rec_a01_first_frame_publish_failure_faults_when_rebegin_refused(void);
 void test_rec_c4_forged_release_refused(void);
 void test_rec_c5_empty_pop(void);
 void test_rec_d1_producer_invariant(void);
@@ -1572,6 +1574,8 @@ void test_rec_cpp_smoke(void);
     X(test_rec_c1_normal_release_once) \
     X(test_rec_c2_drop_on_flush_release_once) \
     X(test_rec_c3_storage_error_release_once) \
+    X(test_rec_a01_first_frame_publish_failure_rebegins) \
+    X(test_rec_a01_first_frame_publish_failure_faults_when_rebegin_refused) \
     X(test_rec_c4_forged_release_refused) \
     X(test_rec_c5_empty_pop) \
     X(test_rec_d1_producer_invariant) \

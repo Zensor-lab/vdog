@@ -369,6 +369,7 @@ static int hk_salvage_boot(void *ctx)
     vdog_salvage_cfg_default(&cfg);
     cfg.storage_prefix = VDOG_REC_IDF_STORAGE_PREFIX;
     cfg.verify_hash = 1u;
+    cfg.budget_bytes = VDOG_REC_IDF_SALVAGE_BUDGET_BYTES;
     if (c->salvage_budget_override != 0u) {
         cfg.budget_bytes = c->salvage_budget_override;
     }
@@ -542,7 +543,6 @@ static int hk_segment_begin(void *ctx)
     if (rc == VDOG_OK) {
         hk_pruner_set_active_begin(c);
     } else if (rc == VDOG_ERR_SEG_NO_HEADROOM) {
-        c->pruner_pending = 1u;
         c->rec.pruner_pending = 1u;
     }
     return rc;
@@ -1479,12 +1479,26 @@ static void rec_unclaim_sd(void)
     (void)vdog_sd_idf_shutdown(&s_ctx.sd_idf);
     s_ctx.sd_idf.setup_done = 0u;
 }
+/* B-01: unsubscribe from the task watchdog BEFORE deleting a
+ * task. A task that subscribed via esp_task_wdt_add() in its
+ * entry point must not be deleted while still subscribed. */
+static void rec_delete_task(void *handle)
+{
+    if (handle != NULL) {
+        (void)esp_task_wdt_delete((TaskHandle_t)handle);
+        (void)vTaskDelete((TaskHandle_t)handle);
+    }
+}
+
 static void rec_teardown_handles(void)
 {
-#ifdef ESP_PLATFORM
     if (s_ctx.writer_task != NULL) {
-        (void)vTaskDelete((TaskHandle_t)s_ctx.writer_task);
+        rec_delete_task(s_ctx.writer_task);
     }
+    if (s_ctx.producer_task != NULL) {
+        rec_delete_task(s_ctx.producer_task);
+    }
+#ifdef ESP_PLATFORM
     if (s_ctx.capture_mutex != NULL) {
         (void)vSemaphoreDelete((SemaphoreHandle_t)s_ctx.capture_mutex);
     }
@@ -1586,7 +1600,7 @@ int vdog_recorder_idf_start(void)
     sup_cfg.retry_backoff_us = 250000ull;
     sup_cfg.cam_max_retries = 3u;
     sup_cfg.cam_recovery_period_us = 1000000ull;
-    sup_cfg.salvage_max_passes = 16u;
+    sup_cfg.salvage_max_passes = 64u; /* 64 x 1 MiB bounded passes */
     sup_cfg.low_power_mv = 0u;
     rc = vdog_supervisor_init(&s_ctx.sup, &hooks, &sup_cfg);
     if (rc != VDOG_OK) {
@@ -1618,22 +1632,34 @@ int vdog_recorder_idf_start(void)
     s_ctx.writer_stack = VDOG_REC_IDF_WRITER_STACK;
     s_ctx.producer_prio = VDOG_REC_IDF_PRODUCER_PRIO;
     s_ctx.producer_stack = VDOG_REC_IDF_PRODUCER_STACK;
-    if (xTaskCreate(writer_task, "writer", VDOG_REC_IDF_WRITER_STACK,
-                    &s_ctx, VDOG_REC_IDF_WRITER_PRIO,
-                    (TaskHandle_t *)&s_ctx.writer_task) != pdTRUE) {
-        rec_teardown_handles();
-        rec_unclaim_sd();
-        rec_startup_fail(VDOG_ERR_INVALID_ARG);
-        return VDOG_ERR_INVALID_ARG;
-    }
-    if (xTaskCreate(producer_task, "producer",
-                    VDOG_REC_IDF_PRODUCER_STACK, &s_ctx,
-                    VDOG_REC_IDF_PRODUCER_PRIO,
-                    (TaskHandle_t *)&s_ctx.producer_task) != pdTRUE) {
-        rec_teardown_handles();
-        rec_unclaim_sd();
-        rec_startup_fail(VDOG_ERR_INVALID_ARG);
-        return VDOG_ERR_INVALID_ARG;
+    {
+        /* B-01: create both tasks into locals and register them
+         * in s_ctx only after BOTH succeed. On Producer failure
+         * the Writer is unsubscribed from the TWDT and deleted
+         * via its local handle (rec_teardown_handles would see
+         * no registered task and skip it). */
+        TaskHandle_t writer_handle = NULL;
+        TaskHandle_t producer_handle = NULL;
+        if (xTaskCreate(writer_task, "writer", VDOG_REC_IDF_WRITER_STACK,
+                        &s_ctx, VDOG_REC_IDF_WRITER_PRIO,
+                        &writer_handle) != pdTRUE) {
+            rec_teardown_handles();
+            rec_unclaim_sd();
+            rec_startup_fail(VDOG_ERR_INVALID_ARG);
+            return VDOG_ERR_INVALID_ARG;
+        }
+        if (xTaskCreate(producer_task, "producer",
+                        VDOG_REC_IDF_PRODUCER_STACK, &s_ctx,
+                        VDOG_REC_IDF_PRODUCER_PRIO,
+                        &producer_handle) != pdTRUE) {
+            rec_delete_task(writer_handle);
+            rec_teardown_handles();
+            rec_unclaim_sd();
+            rec_startup_fail(VDOG_ERR_INVALID_ARG);
+            return VDOG_ERR_INVALID_ARG;
+        }
+        s_ctx.writer_task = writer_handle;
+        s_ctx.producer_task = producer_handle;
     }
     /* Round 4 H4: publish an initial coherent snapshot under
      * telemetry_mutex BEFORE releasing the task startup barrier,

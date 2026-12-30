@@ -41,6 +41,10 @@ extern "C" {
 #define VDOG_REC_IDF_WAIT_MS 100u
 #define VDOG_REC_IDF_CMD_DEPTH 4u
 #define VDOG_REC_IDF_STORAGE_PREFIX "/vdog/v1/"
+/* B-02: one bounded salvage pass per supervisor return. 1 MiB of
+ * billed work is well under the 5 s task-watchdog interval on the
+ * pinned SD clock; larger recoveries resume across passes. */
+#define VDOG_REC_IDF_SALVAGE_BUDGET_BYTES (1024u * 1024u)
 
 typedef enum {
     VDOG_REC_IDF_CMD_SHUTDOWN = 1,
@@ -93,7 +97,6 @@ typedef struct vdog_recorder_idf_ctx {
     uint8_t tasks_ready;
     uint8_t capture_lock_failed;
     uint8_t salvage_initialized;
-    uint8_t pruner_pending;
     uint64_t pool_waits;
     uint32_t sd_last_class; /* latest driver-stamped SD op class */
     void *telemetry_mutex;

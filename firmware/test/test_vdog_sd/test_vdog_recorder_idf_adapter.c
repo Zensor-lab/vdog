@@ -565,10 +565,25 @@ void test_rec_idf_r7_publish_drain_empty_state(void)
 
 void test_rec_idf_r8_writer_pruner_pending(void)
 {
+    vdog_sup_hooks_t hooks;
+    vdog_recorder_idf_ctx_t *c = ctx();
     idf_up();
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
-    ctx()->pruner_pending = 1u;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(ctx()));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.catalog_init(hooks.catalog_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.pruner_init(hooks.pruner_ctx));
+    /* A-11: drive the real recorder flag (not the removed
+     * ctx-only field) and prove a pruner pass actually ran:
+     * the report sentinel must be replaced by the pass's own
+     * status and the pending flag cleared. */
+    c->sup.state = SUP_STORAGE_FAULT; /* no sup_boot / camera start */
+    memset(&c->pruner_report, 0xA5, sizeof(c->pruner_report));
+    c->rec.pruner_pending = 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT8(0u, c->rec.pruner_pending);
+    TEST_ASSERT_NOT_EQUAL(0xA5A5A5A5, (unsigned)c->pruner_report.state);
     idf_down();
 }
 
@@ -624,7 +639,21 @@ void test_rec_idf_q4_start_producer_failure_rolls_back(void)
     vdog_rec_telemetry_t tel;
     idf_up();
     FR_IDF.task_fail_at = 2;
+    /* B-01: schedule the Writer up to the startup barrier so it
+     * subscribes to the TWDT before Producer creation fails. */
+    FR_IDF.run_task_on_create = 1;
+    ctx()->host_task_stop_after_one = 1u;
     TEST_ASSERT_NOT_EQUAL(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_TRUE(FR_IDF.wdt_add_calls >= 1);
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.wdt_delete_calls);
+    TEST_ASSERT_EQUAL_INT(1, FR_IDF.task_delete_calls);
+    TEST_ASSERT_TRUE(FR_IDF.wdt_delete_seq < FR_IDF.task_delete_seq);
+    TEST_ASSERT_EQUAL_PTR(FR_IDF.created_handle[0],
+                          FR_IDF.last_wdt_deleted);
+    TEST_ASSERT_EQUAL_PTR(FR_IDF.created_handle[0],
+                          FR_IDF.last_deleted_task);
+    TEST_ASSERT_NULL(ctx()->writer_task);
+    TEST_ASSERT_NULL(ctx()->producer_task);
     TEST_ASSERT_EQUAL_UINT8(0u, ctx()->tasks_ready);
     TEST_ASSERT_EQUAL_UINT8(0u, ctx()->started);
     TEST_ASSERT_EQUAL_UINT8(0u, ctx()->sd_idf.setup_done);

@@ -5,6 +5,15 @@
 typedef struct {
     int task_create_calls;
     int task_fail_at; /* 1-based call index to fail; 0 = never */
+    int run_task_on_create; /* run fn once on successful create */
+    int wdt_delete_calls;
+    void *last_wdt_deleted;
+    int task_delete_calls;
+    void *last_deleted_task;
+    void *created_handle[4];
+    unsigned event_seq; /* monotonic order stamp for wdt/task deletes */
+    unsigned wdt_delete_seq;
+    unsigned task_delete_seq;
     uint32_t last_prio[4];
     uint32_t last_stack[4];
     char last_name[4][16];
