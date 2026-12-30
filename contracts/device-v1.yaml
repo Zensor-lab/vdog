@@ -1461,6 +1461,7 @@ components:
         - files
       properties:
         v:
+          type: integer
           const: 1
         device_id:
           $ref: '#/components/schemas/DeviceId'

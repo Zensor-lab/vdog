@@ -211,6 +211,11 @@ def validate_package_bytes(
         except ValidationError as exc:
             failures.append(str(exc))
     if manifest is not None:
+        if not isinstance(manifest, dict):
+            failures.append(
+                f"{MANIFEST_FILE}: root must be a JSON object, "
+                f"got {type(manifest).__name__}"
+            )
         failures.extend(validate_manifest(manifest))
         failures.extend(_schema_errors(manifest))
 
@@ -251,7 +256,7 @@ def validate_package_bytes(
                 )
 
     # --- manifest.files coverage ---------------------------------------------
-    if manifest is not None and isinstance(manifest.get("files"), list):
+    if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
         covered = {
             entry["path"]: entry
             for entry in manifest["files"]
@@ -295,6 +300,11 @@ def validate_package_bytes(
             failures.append(str(exc))
     layout_ok = False
     if layout_doc is not None:
+        if not isinstance(layout_doc, dict):
+            failures.append(
+                f"{FLASH_LAYOUT_FILE}: root must be a JSON object, "
+                f"got {type(layout_doc).__name__}"
+            )
         layout_errors = validate_flash_layout(layout_doc)
         failures.extend(layout_errors)
         layout_ok = not layout_errors

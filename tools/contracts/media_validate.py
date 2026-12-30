@@ -66,6 +66,18 @@ _CLIP_ID = re.compile(r"\A[0-9a-f]{32}-[0-9a-f]{8}\Z")
 _RFC3339_MS_Z = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\Z")
 _UTF8_BOM = b"\xef\xbb\xbf"
 
+
+def _is_exact_version(value: Any) -> bool:
+    """True only for the JSON integer ``1`` itself, excluding ``bool``.
+
+    Python's ``True == 1`` would let ``"v": true`` pass a plain equality
+    check, and ``1.0``/``Decimal("1.0")`` would too; the version field is an
+    exact integer, so the type must be ``int`` (not ``bool``) and the value
+    must equal :data:`MEDIA_VERSION`.
+    """
+    return type(value) is int and value == MEDIA_VERSION
+
+
 #: Every suppressed schema keyword must name the dedicated check that reports it
 #: more precisely, and each of those checks has to be exercised by a committed
 #: vector (``tests/test_error_codes.py``). A pair with no dedicated code here is a
@@ -73,6 +85,7 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 #: that test either: this table is the only way a keyword can be silenced.
 FRAME_DEDICATED_RULES: Final[Mapping[tuple[str, str], tuple[str, ...]]] = {
     ("v", "const"): (E.VERSION_UNSUPPORTED,),
+    ("v", "type"): (E.VERSION_UNSUPPORTED,),
     ("size", "minimum"): (E.FRAME_SIZE_INVALID,),
     ("size", "maximum"): (E.FRAME_SIZE_INVALID,),
     ("t_us", "minimum"): (E.FRAME_T_US_TOO_LARGE,),
@@ -91,6 +104,7 @@ FRAME_DEDICATED_RULES: Final[Mapping[tuple[str, str], tuple[str, ...]]] = {
 
 MANIFEST_DEDICATED_RULES: Final[Mapping[tuple[str, str], tuple[str, ...]]] = {
     ("v", "const"): (E.VERSION_UNSUPPORTED,),
+    ("v", "type"): (E.VERSION_UNSUPPORTED,),
     ("device_id", "pattern"): (E.ID_SYNTAX_INVALID,),
     ("boot_id", "pattern"): (E.ID_SYNTAX_INVALID,),
     ("clip_id", "pattern"): (E.ID_SYNTAX_INVALID, E.CLIP_BOOT_PREFIX_MISMATCH),
@@ -133,6 +147,7 @@ _MANIFEST_SUPPRESSED: frozenset[tuple[str, str]] = frozenset(MANIFEST_DEDICATED_
 MANIFEST_WIRE_SUPPRESSED: frozenset[tuple[str, str]] = frozenset(
     {
         ("v", "const"),
+        ("v", "type"),
         ("device_id", "pattern"),
         ("device_id", "type"),
         ("boot_id", "pattern"),
@@ -763,7 +778,7 @@ def _record_bound_violations(record: Mapping[str, Any], location: str) -> list[V
     """Bounds checked explicitly so each one reports its own stable code."""
     found: list[Violation] = []
 
-    if record.get("v") != MEDIA_VERSION:
+    if not _is_exact_version(record.get("v")):
         # An index line written by a future writer is not this contract's record.
         found.append(
             Violation(E.VERSION_UNSUPPORTED, location, f"record v {record.get('v')!r}")
@@ -880,7 +895,7 @@ def validate_manifest_fields(
     # so each rule below judges a member that is actually there. Without that gate a
     # body of `{"v": 1}` would be reported six times over for the shape it never
     # claimed, and the one finding that describes it would be buried.
-    if record.get("v") != MEDIA_VERSION:
+    if not _is_exact_version(record.get("v")):
         found.append(
             Violation(E.VERSION_UNSUPPORTED, location_prefix, f"v {record.get('v')!r}")
         )
@@ -1102,7 +1117,7 @@ def _validate_manifest(
 def _validate_active_record(record: Mapping[str, Any], schema: Mapping[str, Any]) -> list[Violation]:
     """Active-state record rules from media-format.md §5."""
     found: list[Violation] = []
-    if record.get("v") != MEDIA_VERSION:
+    if not _is_exact_version(record.get("v")):
         found.append(Violation(E.VERSION_UNSUPPORTED, "active", f"v {record.get('v')!r}"))
     for field_name in ("device_id", "boot_id"):
         value = record.get(field_name)
@@ -1257,7 +1272,7 @@ def _validate_checksums(fixture_dir: Path, committed: list[str]) -> list[Violati
         document = json.loads(path.read_bytes().decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         return [Violation(E.CHECKSUMS_SCHEMA, name, str(error).replace("\n", " "))]
-    if not isinstance(document, Mapping) or document.get("v") != MEDIA_VERSION:
+    if not isinstance(document, Mapping) or not _is_exact_version(document.get("v")):
         return [Violation(E.CHECKSUMS_SCHEMA, name, "must be an object with v: 1")]
     entries = document.get("files")
     if not isinstance(entries, Mapping):

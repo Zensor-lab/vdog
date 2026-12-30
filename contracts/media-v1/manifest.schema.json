@@ -24,7 +24,7 @@
     "files"
   ],
   "properties": {
-    "v": { "const": 1 },
+    "v": { "type": "integer", "const": 1 },
     "device_id": { "$ref": "#/$defs/device_id" },
     "boot_id": { "$ref": "#/$defs/boot_id" },
     "clip_id": { "$ref": "#/$defs/clip_id" },

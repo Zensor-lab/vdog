@@ -467,6 +467,36 @@ def test_written_ranges_must_not_touch_nvs(tmp_path: Path) -> None:
     assert any("NVS" in f for f in failures)
 
 
+def test_non_object_manifest_root_rejected(package) -> None:
+    """``manifest.json`` as ``[]`` is a structured failure, not an AttributeError."""
+    import tempfile
+
+    _zip_path, _sha, payload, manifest = package
+    tampered = dict(payload)
+    tampered["manifest.json"] = b"[]"
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "out.zip"
+        # rezip() derives the root from manifest.json, which is now ``[]``,
+        # so hand it the original build_id explicitly.
+        support.rezip(target, tampered, build_id=manifest["build_id"])
+        failures = validate_package_bytes(
+            target.read_bytes(), run_installer_check=False
+        )
+    assert failures, "a non-object manifest root must be rejected"
+    assert any(
+        "manifest.json" in f and "JSON object" in f for f in failures
+    ), failures
+
+
+def test_non_object_flash_layout_root_rejected(package) -> None:
+    _zip_path, _sha, payload, _manifest = package
+    tampered = dict(payload)
+    tampered["flash/flash-layout.json"] = b"[]"
+    failures = validate_package_bytes(_bytes_of(tampered), run_installer_check=False)
+    assert failures
+    assert any("flash-layout.json" in f for f in failures), failures
+
+
 def test_installer_check_failure_is_reported(package) -> None:
     # A sabotaged packaged install.py (hashes recomputed consistently) must
     # be caught by executing it inside an isolated clean directory.
