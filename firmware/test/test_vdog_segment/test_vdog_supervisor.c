@@ -9,6 +9,7 @@
 #include "fake_supervisor_hooks.h"
 #include "vdog_diag.h"
 #include "vdog_indication.h"
+#include "vdog_pruner.h"
 #include "vdog_salvage.h"
 #include "vdog_sd.h"
 #include "vdog_segment.h"
