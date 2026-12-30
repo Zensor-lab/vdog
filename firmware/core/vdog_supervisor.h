@@ -111,6 +111,8 @@ typedef struct {
     uint32_t cam_max_retries;       /* 0 refused; default 3 */
     uint64_t cam_recovery_period_us; /* 0 selects 1000000; cap 10000000 */
     uint32_t salvage_max_passes;    /* 0 selects 16 */
+    uint32_t settle_max_grants;     /* 0 selects 64: bounded Step 7
+                                       BUDGET parks before latching */
     uint32_t low_power_mv;          /* 0 disabled; sole threshold owner */
 } vdog_sup_cfg_t;
 
@@ -214,6 +216,9 @@ typedef struct {
     uint8_t next_step; /* 1..11, 12 = done */
     uint32_t step_attempts;
     uint32_t salvage_passes;
+    /* Step 7 returned a compaction-residue refusal (unlicensed
+     * .old) and Step 8 salvage has not yet re-evaluated it. */
+    uint8_t settle_needs_salvage;
     uint8_t mounted;
     uint8_t recording;
     /* Writer ownership survives fault latching until

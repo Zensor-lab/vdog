@@ -106,8 +106,16 @@ static int fake_settle(void *ctx)
 static int fake_salvage(void *ctx)
 {
     fake_sup_t *f = (fake_sup_t *)ctx;
+    int rc;
     fake_log(f, FAKE_STEP_SALVAGE);
-    return fake_next(f->salvage_rc, &f->salvage_calls, VDOG_OK);
+    if (f->salvage_calls < FAKE_SUP_MAX_SCRIPT) {
+        f->salvage_call_times[f->salvage_calls] = f->now_us;
+    }
+    rc = fake_next(f->salvage_rc, &f->salvage_calls, VDOG_OK);
+    /* Simulate the wall-clock cost of one bounded pass: the caller
+     * (Writer) feeds the TWDT only when this call returns. */
+    f->now_us += f->salvage_advance_us;
+    return rc;
 }
 
 static int fake_cam(void *ctx)
