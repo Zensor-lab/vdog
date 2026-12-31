@@ -1561,6 +1561,7 @@ def test_installer_rejects_missing_required_manifest_field(field: str) -> None:
         ("hardware_verified int 0", ("hardware_verified",), 0),
         ("hardware_verified int 1", ("hardware_verified",), 1),
         ("recording_available int 0", ("recording_available",), 0),
+        ("recording_available int 1", ("recording_available",), 1),
         ("device_ota_available int 1", ("device_ota_available",), 1),
         ("expected_flash_bytes bool", ("expected_flash_bytes",), True),
         ("toolchain.platformio_core int", ("toolchain", "platformio_core"), 620),
@@ -1576,7 +1577,7 @@ def test_installer_rejects_missing_required_manifest_field(field: str) -> None:
     ids=[
         "package-format-version-bool", "package-format-version-string",
         "hardware-verified-0", "hardware-verified-1",
-        "recording-available-0", "device-ota-available-1",
+        "recording-available-0", "recording-available-1", "device-ota-available-1",
         "expected-flash-bytes-bool",
         "platformio-core-int", "platformio-core-float",
         "platformio-core-null", "platformio-core-bool",

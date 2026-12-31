@@ -12,10 +12,15 @@ that harm will be detected or prevented.
 
 ## Project status
 
-**Early prototype.** A minimal firmware build and portable host tests are
-available; camera recording, the mobile app, backend, PCB and enclosure remain
-planned. Device operation, cost, 72-hour retention, image quality,
-battery runtime and wearable suitability remain engineering gates.
+**Early prototype.** The compiled firmware auto-starts its recorder on
+every boot (SD qualification, salvage, camera initialisation and recording
+when an eligible card and an OV5640 are present), and portable host tests
+are available; the mobile app, backend, PCB and enclosure remain planned.
+`hardware_verified` is still `false`: physical hardware / Part B
+qualification is paused, so device operation, cost, 72-hour retention,
+image quality, battery runtime and wearable suitability remain engineering
+gates. Compiled recorder boot behaviour is not physical hardware
+qualification.
 
 The current prototype uses **Seeed Studio XIAO ESP32S3 Sense** and starts with
 **32GB FAT32 microSD**. PlatformIO officially supports the XIAO base-board target
@@ -24,7 +29,12 @@ Sense peripherals still need hardware tests. See [PlatformIO support](docs/platf
 
 Use the camera shipped with the acquired Sense revision after identification:
 current Seeed documentation describes fixed-focus OV5640/OV3660 shipments;
-OV2640 belongs to older units. The onboard microphone remains unused: v1 has
+OV2640 belongs to older units. The compiled recorder requires an OV5640:
+it sets the expected sensor kind to OV5640 at camera initialisation and
+refuses capture on an OV3660, even though the underlying camera driver
+family also supports OV3660 and either sensor may ship. That driver-family
+support is distinct from recorder qualification and from device
+qualification. The onboard microphone remains unused: v1 has
 no audio recording. Nominal **3.7V 1000mAh**, approximately **1–2h per charge**,
 mainly SD recording and on-demand Wi-Fi remain the targets, not measured results.
 
@@ -77,8 +87,9 @@ Two ways to put firmware on a supported board:
   [prototype installation guide](docs/installation.md) for tool setup, build,
   USB upload, port selection and BOOT/RESET recovery.
 
-Both routes install the same four validated flash segments and neither provides
-device OTA or a recording feature. For development, start with the
+Both routes install the same four validated flash segments. Neither provides
+device OTA, but both install the auto-starting recorder described above
+(`recording_available=true`, `hardware_verified=false`). For development, start with the
 [documentation guide](docs/README.md), then
 [Stage 0 of the implementation plan](docs/plans/implementation-plan.md). It
 qualifies the board/toolchain, wiring, card format and recording quality before
@@ -102,18 +113,22 @@ pio run -d firmware -e vdog_xiao_sense_proto -t size
 pio test -d firmware -e native                 # host tests (HOST evidence)
 ```
 
-These commands compile and host-test only. This proto has no camera, SD,
-network or radio runtime. USB upload instructions are in the
-[installation guide](docs/installation.md); upload and device operation remain
-unverified here.
+These commands compile and host-test only. The compiled image contains
+the auto-starting recorder (camera, SD and supervisor code), but build and
+host evidence alone do not prove it runs on a board: USB upload
+instructions are in the
+[installation guide](docs/installation.md); upload and device operation
+remain unverified here, and physical hardware / Part B qualification is
+paused (`hardware_verified=false`).
 
 ### Firmware CI and prebuilt releases
 
 [Stage 0.9](docs/plans/0.9-firmware-ci-release.md) is live on `main` via
 `.github/workflows/`:
 
-- every PR runs the stable checks `firmware-build`, `firmware-host-tests` and
-  `firmware-package-tests` against the immutable PR head SHA and uploads
+- every PR runs the stable checks `firmware-build`, `firmware-host-tests`,
+  `firmware-package-tests`, `firmware-embedded-build-only`, `inspect-tests`
+  and `contracts-validation` against the immutable PR head SHA and uploads
   `vdog-xiao-sense-pr-<number>-<sha12>-run<id>-a<attempt>` (14-day retention);
 - every push to `main` rebuilds that exact SHA from source and, once all three
   checks pass, a separate `publish` job creates the immutable
@@ -125,8 +140,10 @@ unverified here.
   commit SHA and no checkout persists credentials.
 
 Releases remain **prototype/pre-release** evidence: BUILD/HOST only,
-`hardware_verified=false`, no recording and no device OTA. Installing on real
-hardware is still a separate, deferred gate (CI-T15). Branch protection on
+`hardware_verified=false`, `recording_available=true` (the compiled image
+auto-starts the recorder on boot) and no device OTA. Installing on real
+hardware is still a separate, deferred gate (CI-T15) and physical hardware
+/ Part B qualification is paused. Branch protection on
 `main` is active (owner-approved 2026-11-28: strict, requiring the four
 checks `firmware-build`, `firmware-host-tests`, `firmware-package-tests` and
 `contracts-validation`). The hosted workflows have run for real and

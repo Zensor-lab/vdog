@@ -43,7 +43,9 @@ The owner's 2026-11-20 delivery requirements add firmware CI on every PR, the
 latest PR head hash in build names, and automatic Git tags plus installable
 GitHub Releases after successful main builds. The detailed
 [Stage 0.9 plan](../plans/0.9-firmware-ci-release.md) defines the implementation;
-these workflows and packaged installers are not yet present.
+these workflows and packaged installers are implemented and live on `main`
+(Stage 1.13 also merged), with Part B / hardware soak qualification paused
+and `hardware_verified` still `false`.
 
 | Classification | Decision | Treatment |
 | --- | --- | --- |

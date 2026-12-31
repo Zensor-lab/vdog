@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -72,6 +73,70 @@ def sha256_bytes(data: bytes) -> str:
 
 def package_root_name(build_id: str) -> str:
     return f"vdog-xiao-sense-{build_id}"
+
+
+#: Canonical repository location used for packaged Markdown links that point
+#: at documents outside the ZIP bundle (INSTALL.md / RELEASE_NOTES.md).
+BUNDLE_DOC_BASE_URL = "https://github.com/Zensor-lab/vdog/blob/main"
+
+_MARKDOWN_LINK_RE = re.compile(r"\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+
+
+def rewrite_bundle_markdown_links(data: bytes, *, dest: str,
+                                  source_path: Path) -> bytes:
+    """Make a packaged Markdown file's links work inside the ZIP bundle.
+
+    Relative links in the repository sources (``docs/release-installation.md``
+    links to ``installation.md``) point at files that do not exist beside
+    ``INSTALL.md`` / ``RELEASE_NOTES.md`` in the bundle. Rewrite them:
+
+    * ``RELEASE_NOTES.md`` links to the installation guide become
+      ``INSTALL.md`` (inside the bundle);
+    * every other relative ``.md`` link becomes a canonical GitHub
+      repository URL;
+    * absolute URLs, anchors and non-Markdown targets are left unchanged.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+
+    def _replace(match: re.Match[str]) -> str:
+        target = match.group(1)
+        if dest == "RELEASE_NOTES.md" and target.split("#", 1)[0] in (
+            "release-installation.md", "docs/release-installation.md",
+            f"{BUNDLE_DOC_BASE_URL}/docs/release-installation.md",
+        ):
+            _path, sep, fragment = target.partition("#")
+            return f"](INSTALL.md{sep}{fragment})"
+        if target.startswith(("http://", "https://", "mailto:", "#")):
+            return match.group(0)
+        path, sep, fragment = target.partition("#")
+        if not path:
+            return match.group(0)
+        if dest == "RELEASE_NOTES.md" and path in (
+            "release-installation.md", "docs/release-installation.md",
+        ):
+            new_target = "INSTALL.md"
+        elif path.lower().endswith(".md"):
+            candidate = Path(source_path).parent / path
+            try:
+                repo_relative = candidate.resolve().relative_to(
+                    REPO_ROOT.resolve()
+                ).as_posix()
+            except (OSError, ValueError):
+                stripped = path
+                while stripped.startswith(("./", "../")):
+                    stripped = stripped[3:] if stripped.startswith("../") \
+                        else stripped[2:]
+                repo_relative = stripped if stripped.startswith("docs/") \
+                    else f"docs/{stripped}"
+            new_target = f"{BUNDLE_DOC_BASE_URL}/{repo_relative}"
+        else:
+            return match.group(0)
+        return f"]({new_target}{sep}{fragment})"
+
+    return _MARKDOWN_LINK_RE.sub(_replace, text).encode("utf-8")
 
 
 def _auto_kind(build_id: str) -> tuple[str, int | None]:
@@ -249,6 +314,9 @@ def build_payload(
     ):
         data = read_source(path, dest=dest)
         if data is not None:
+            if dest in ("INSTALL.md", "RELEASE_NOTES.md"):
+                data = rewrite_bundle_markdown_links(data, dest=dest,
+                                                     source_path=Path(path))
             supplied[dest] = data
 
     csv_bytes = read_source(partition_csv, dest="flash/partitions.csv")
@@ -290,7 +358,7 @@ def build_payload(
         "firmware_version": contract.FIRMWARE_VERSION,
         "release_channel": contract.RELEASE_CHANNEL,
         "hardware_verified": False,
-        "recording_available": False,
+        "recording_available": True,
         "device_ota_available": False,
         "source": source,
         "build_id": build_meta["build_id"],

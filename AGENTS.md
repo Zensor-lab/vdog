@@ -1,18 +1,28 @@
 # Agent instructions
 
-Read `.agent/PROJECT.md`, the relevant specifications, assigned plan, and nearby
-code before changing files. More specific directory instructions take precedence.
+Read [`docs/project-profile.md`](docs/project-profile.md) first — it is the
+tracked primary project reference (product facts, current state and working
+commands) — then the relevant specifications, assigned plan, and nearby code
+before changing files. More specific directory instructions take precedence.
 Use `docs/specs/` for requirements, `docs/plans/` for task plans, and `docs/tasks/`
-for optional notes/reports. Create documents only when needed.
+for optional notes/reports. Create documents only when needed. The local
+OpenCode files (`.agent/PROJECT.md`, `opencode.jsonc`, `.opencode/`) are
+gitignored, optional local setup only: a checkout without them is complete,
+and `.agent/PROJECT.md` points here / to `docs/project-profile.md` when
+present locally.
 
 Keep `README.md` focused on the project: purpose, features, application setup,
 usage, and project documentation. Maintain agent setup and operating guidance here.
 
-## Template setup
+## Local OpenCode setup (optional)
 
-1. Fill in [`.agent/PROJECT.md`](.agent/PROJECT.md) with your product, stack,
-   working commands, and constraints.
-2. Review [`opencode.jsonc`](opencode.jsonc). Replace the example provider endpoint,
+The tracked project facts live in [`docs/project-profile.md`](docs/project-profile.md);
+the files below are gitignored local setup prerequisites, not part of the
+shipped project, and work without them:
+
+1. Locally, fill in `.agent/PROJECT.md` with a pointer to
+   `docs/project-profile.md` (product, stack, working commands, constraints).
+2. Locally, review `opencode.jsonc`. Replace the example provider endpoint,
    model, and limits, keeping model IDs synchronized across agent profiles.
 3. Add your source, dependencies, tests, and CI. Add project documentation as needed.
 4. Start `opencode` from the repository root and give `main/project-lead` a task.
@@ -22,10 +32,11 @@ usage, and project documentation. Maintain agent setup and operating guidance he
 | Location | Purpose |
 | --- | --- |
 | `AGENTS.md` | Shared operating rules and delivery workflow |
-| `.agent/PROJECT.md` | Project facts and commands to complete |
-| `.opencode/agents/main/` | Primary project lead |
-| `.opencode/agents/subagents/` | Specialist developers, reviewers, test engineer, reporter |
-| `.opencode/skills/` | Worktree and Graphify workflows |
+| `docs/project-profile.md` | Tracked primary project reference: facts, current state and commands |
+| `.agent/PROJECT.md` (local only) | Optional local pointer to `docs/project-profile.md` |
+| `.opencode/agents/main/` (local only) | Optional local OpenCode primary project lead |
+| `.opencode/agents/subagents/` (local only) | Optional local OpenCode specialists |
+| `.opencode/skills/` (local only) | Optional local OpenCode worktree / Graphify workflows |
 | `docs/specs/` | Accepted requirements, created when needed |
 | `docs/plans/` | Task plans, created when needed |
 | `docs/tasks/` | Optional task notes and reports, created when needed |
@@ -68,7 +79,9 @@ Run `git diff --check` after edits. The starter has no application test suite;
 missing application checks remain unverified. Discovery and configuration checks
 do not verify model inference or live delegation.
 
-Skills remain in `.opencode/skills/` and instructions remain in `AGENTS.md`.
+When a local OpenCode setup is present, skills remain in `.opencode/skills/`
+and instructions remain in `AGENTS.md`; without that optional local setup,
+read `docs/project-profile.md` and the tracked docs directly.
 This template defines no plugins, MCP servers, server API integrations,
 or terminal UI settings to migrate. V1 plugin implementations need porting to
 the v2 API if added later; a generated, ignored `.opencode/package.json` containing
@@ -79,13 +92,13 @@ those separately without treating them as template dependencies.
 
 For ESP32 firmware, route work to `subagents/esp32-developer` and its matching
 `subagents/esp32-reviewer`. They support existing PlatformIO projects using
-Arduino or ESP-IDF. Fill in `.agent/PROJECT.md` with the exact chip/board,
-framework/platform versions, supported `platformio.ini` environments, wiring,
-and build/test commands. Identify authorized device operations and device/port
+Arduino or ESP-IDF. Record the exact chip/board, framework/platform
+versions, supported `platformio.ini` environments, wiring, and build/test
+commands in the tracked `docs/project-profile.md` (locally, `.agent/PROJECT.md`
+may point there). Identify authorized device operations and device/port
 when hardware checks are needed. Build and host-test results are separate from
 hardware verification. See the [PlatformIO test command reference](https://docs.platformio.org/en/latest/core/userguide/cmd_test.html)
-for build-only and device test options. This template does not include firmware,
-board defaults, or a PlatformIO installation.
+for build-only and device test options.
 
 ## Shared rules
 
@@ -145,11 +158,14 @@ For a named branch update, fetch its remote counterpart when available, commit
 the plan there, and release that branch; do not rebase, merge, or rewrite history
 unless requested.
 
-Developers follow `.opencode/skills/using-git-worktrees/SKILL.md`. Use the exact
-supplied branch with its committed plan in an isolated worktree; do not create
-another branch or worktree inside an existing worktree. Reviewers inspect the
-same developer worktree. Read-only and documentation-only work needs no new
-worktree. Do not remove worktrees or alter the user's branch without permission.
+Developers follow the using-git-worktrees skill
+(`.opencode/skills/using-git-worktrees/SKILL.md`, when a local OpenCode setup
+is present; otherwise use an isolated `git worktree` on the exact supplied
+branch). Use the exact supplied branch with its committed plan in an isolated
+worktree; do not create another branch or worktree inside an existing worktree.
+Reviewers inspect the same developer worktree. Read-only and documentation-only
+work needs no new worktree. Do not remove worktrees or alter the user's branch
+without permission.
 
 Developers implement every applicable criterion, run relevant checks, and delegate
 review of non-trivial code changes to their matching reviewer from that worktree.
@@ -187,9 +203,11 @@ perform PR actions. Do not merge without user direction.
 
 ## Optional graph context
 
-For broad discovery, use `.opencode/skills/graphify/SKILL.md` when useful. Prefer
-bounded queries of a relevant worktree-local graph, verify findings in current
-source, and fall back to targeted `rg` for missing/stale graphs or poor results.
+For broad discovery, use the local OpenCode graphify skill
+(`.opencode/skills/graphify/SKILL.md`, optional local setup) when present.
+Prefer bounded queries of a relevant worktree-local graph, verify findings in
+current source, and fall back to targeted `rg` for missing/stale graphs or poor
+results.
 Required context and known files can be read directly. Role permissions still
 apply; reporter consumes supplied excerpts without shell.
 
@@ -204,10 +222,10 @@ graphify extract . --code-only --no-cluster
 graphify query "How does authentication reach storage?" --budget 1500
 ```
 
-The package is `graphifyy`; the executable is `graphify`. The included
-[Graphify skill](.opencode/skills/graphify/SKILL.md) covers queries, refreshes,
-fallbacks, and role boundaries. No upstream installer, plugin, or hook is required.
-Code-only indexing runs locally without an API key and skips docs/media; read
-specifications and plans directly. Generated `graphify-out/` directories are ignored.
-The empty starter has no application code to index. Performance gains depend on
-the project and are unmeasured here.
+The package is `graphifyy`; the executable is `graphify`. The local OpenCode
+Graphify skill (`.opencode/skills/graphify/SKILL.md`, when present) covers
+queries, refreshes, fallbacks, and role boundaries. No upstream installer,
+plugin, or hook is required. Code-only indexing runs locally without an API
+key and skips docs/media; read specifications and plans directly. Generated
+`graphify-out/` directories are ignored. Performance gains depend on the
+project and are unmeasured here.

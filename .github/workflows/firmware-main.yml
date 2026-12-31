@@ -18,8 +18,11 @@
 # Concurrency groups per event SHA with cancel-in-progress: false, so two rapid
 # merges each keep an independent chance to tag and publish (0.9.13).
 #
-# Branch protection/merge policy remains an OWNER decision: `main` is currently
-# unprotected and this file changes nothing there.
+# Branch protection on `main` is active (verified via the GitHub API):
+# strict, requiring `firmware-build`, `firmware-host-tests`,
+# `firmware-package-tests` and `contracts-validation`, with
+# `enforce_admins=true`, force-pushes and deletions disabled. This file
+# changes nothing there; merges land only after the required checks pass.
 
 name: firmware-main
 

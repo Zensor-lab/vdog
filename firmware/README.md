@@ -7,12 +7,11 @@ command/exit-code matrix live in
 [docs/specs/firmware.md](../docs/specs/firmware.md). This README covers the
 project layout, how to build/test it and what the build gates enforce.
 
-Status: package 1.2 **Part A** (BUILD/HOST evidence: memory baseline,
-sanitized identity, strap gate) plus the Item #17 P1-4 health-gated OTA
-check-in. Everything here is **BUILD** (cross-compile) or **HOST** (native
-test) evidence. No device was connected, flashed, monitored or erased — the
-1.2 Part B device session (boot-mode drill, strap evidence, owner
-measurements) stays owner-gated and is parked; it needs the identified unit
+Status: Stages 1.1–1.13 merged (BUILD/HOST evidence, including the
+auto-starting recorder; `hardware_verified` stays `false`). Everything here
+is **BUILD** (cross-compile) or **HOST** (native test) evidence. No device
+was connected, flashed, monitored or erased — Part B / hardware soak
+qualification stays owner-gated and paused; it needs the identified unit
 and explicit authorization.
 
 ## Environments
@@ -47,7 +46,7 @@ authorized in this package; see the plan's non-goals.
 | Path | Owns |
 | --- | --- |
 | `core/` | portable pure-C11 modules, no SDK/OS headers, C++-consumer-safe: `vdog_core.{h,c}` (semantic version), `vdog_board.{h,c}` (board profile + identity gate), and since 1.2 `vdog_mem.{h,c}` (memory baseline with per-field MEASURED/CONFIGURED evidence tags), `vdog_recovery.{h,c}` (boot-mode classifier + structurally sanitized identity line — MAC tail only + the pure OTA-confirm health gate), `vdog_straps.{h,c}` (strap/reserved/candidate claim gate; GPIO21 stays unclaimed, microphone disabled), since 1.3 `vdog_sensor.{h,c}` (sensor-identity model: PID classification with strict MEASURED/CONFIGURED evidence discipline, qualified profiles, configured bounds) and `vdog_capture.{h,c}` (driver-vtable capture core: media-v1-bounded JPEG structure validation over the exact T.81 SOF set, bounded queue with consumer-token ownership, MEASURED fps/memory/drop counters, camera pin-map claim gate), and since 1.4 `vdog_sd.{h,c}` (driver-vtable SD storage qualification core: reviewed pin/claim gate, MBR/BPB FAT32 classification by geometry only, no-format and no-pre-qualification-write invariants that are mechanical — the vtable has no raw-write and no format entry — 64-bit capacity sanity, chunked explicit-offset read/write/sync/truncate, generation-checked handles, per-op latency measured from the injected clock only) and `vdog_sd_led.{h,c}` (GPIO21 SD-CS / user-LED single-owner arbitration with unforgeable generation tokens and the pad-write gate every blink/heartbeat/PWM path must pass). Built by `native` via `lib_deps` **and** by the target through the component wrappers |
-| `components/vdog_core/`, `components/vdog_board/` | thin IDF-component wrappers (`idf_component_register`) that expose `core/` under a namespaced component name; `components/vdog_board/vdog_board_idf.c` is the target-side adapter that turns `CONFIG_*` macros into a profile; `vdog_board_hw.{h,c}` (1.2) is the read-only memory/identity adapter (chip queries only, no pin driving, no strap claims, no microphone init); `components/vdog_camera/` (1.3) is the camera adapter component — `vdog_camera_idf.c` is the only translation unit allowed to include the pinned `esp_camera.h`/`sensor.h`, and it is link-only (never called from `main.c`) ; `components/vdog_sd/` (1.4) is the SD adapter component — `vdog_sd_idf.c` is the only translation unit allowed to include the pinned SD-over-SPI/sdmmc/FatFs headers, it keeps the raw card path separate from the filesystem path and pins `format_if_mount_failed = false`, and it is link-only (never called from `main.c`) |
+| `components/vdog_core/`, `components/vdog_board/` | thin IDF-component wrappers (`idf_component_register`) that expose `core/` under a namespaced component name; `components/vdog_board/vdog_board_idf.c` is the target-side adapter that turns `CONFIG_*` macros into a profile; `vdog_board_hw.{h,c}` (1.2) is the read-only memory/identity adapter (chip queries only, no pin driving, no strap claims, no microphone init); `components/vdog_camera/` (1.3) is the camera adapter component — `vdog_camera_idf.c` is the only translation unit allowed to include the pinned `esp_camera.h`/`sensor.h`, and is reached at runtime through the recorder's camera-initialisation hook (OV5640 expected) ; `components/vdog_sd/` (1.4) is the SD adapter component — `vdog_sd_idf.c` is the only translation unit allowed to include the pinned SD-over-SPI/sdmmc/FatFs headers, it keeps the raw card path separate from the filesystem path and pins `format_if_mount_failed = false`, and is set up by `vdog_recorder_idf_start()` on boot |
 | `src/` | IDF `main` component (`main.c`, `idf_component.yml` with the pinned camera dependency) |
 | `test/test_vdog_core/`, `test/test_vdog_board/`, `test/test_vdog_mem/`, `test/test_vdog_recovery/`, `test/test_vdog_straps/`, `test/test_vdog_ota_confirm/`, `test/test_vdog_sensor/`, `test/test_vdog_capture/`, `test/test_vdog_sd/`, `test/test_vdog_sd_led/` | Unity host tests + C++ consumer smoke TUs (1304 host cases: 1291 baseline plus the 13 Stage 1.13 cross-module `test_e2e_x01_*`..`test_e2e_x13_*` cases in `test/test_vdog_segment/`; the `test_vdog_ota_confirm` half drives the target's OTA check-in adapter against a recording SDK fake; the `test_vdog_sensor` half pins the portable sensor-identity model; the `test_vdog_capture` half drives the capture core through a fake driver vtable — fixed two-buffer pool, tracked allocator, crafted media-v1/ITU-T T.81 JPEGs; the `test_vdog_sd` half drives the storage core against a scripted card model (MBR/superfloppy/exFAT/FAT16/FAT12/unformatted/GPT images, capacity lies, write lies, mid-op removal) and compiles the REAL `components/vdog_sd` adapter against an SDK emulation, counting every mount/open/write so refusal paths are proven to touch nothing; the `test_vdog_sd_led` half pins the GPIO21 pad-arbitration token model); `pio test -e native` is the only host harness — the embedded `--without-uploading --without-testing` run is compile/link qualification only (`[SKIPPED]`, never execution) |
 | `scripts/` | build-time generators and gates (below) |
@@ -197,10 +196,20 @@ the bootloader writes the valid sequence record before the app starts, so
 that refusal is normal (full bench interpretation in
 [docs/hardware-identity.md §2.1](../docs/hardware-identity.md)).
 
-## No pins, no peripherals, no camera/SD code
+## Recorder auto-start, OV5640-only capture, hardware still unverified
 
-Nothing in this package configures or drives a GPIO, mounts a card, touches
-the camera at runtime or initializes the microphone. The only pin text is the
+`src/main.c` calls `vdog_recorder_idf_start()` on every boot, after the OTA
+check-in: the recorder initialises NVS, sets up the SD path, binds the
+supervisor and starts its writer and producer tasks. Recording proceeds
+only through the supervisor's SD qualification, salvage/recovery and
+camera-initialisation steps. Camera initialisation sets the expected
+sensor kind to OV5640, so capture is refused on an OV3660 even though the
+pinned driver family supports OV3660; driver-family support is distinct
+from this recorder requirement and from device qualification. The
+microphone is not initialised. This is compiled/boot behaviour only:
+`hardware_verified` remains `false` and physical hardware / Part B
+qualification is paused — no boot, capture or SD result on a board is
+claimed here. The only pin text in the portable core is the
 `PROVISIONAL` comment block in `core/vdog_board.h`, which records that
 [hardware/prototype-a/pin-map.csv](../hardware/prototype-a/pin-map.csv) is
 candidate-only (`CANDIDATE_NOT_APPROVED`, wiring not approved) and that its

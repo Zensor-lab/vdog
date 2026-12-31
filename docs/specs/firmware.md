@@ -20,8 +20,11 @@ Framework/compiler/camera/board versions,
 inputs; Arduino `qio_opi` flags do not configure ESP-IDF.
 
 Target the acquired XIAO/Sense revision and camera. Current units may have
-fixed-focus OV5640 or OV3660; older OV2640 needs its own qualification. Verify
-sensor detection and driver configuration; preserve media-v1 bounds and the
+fixed-focus OV5640 or OV3660; older OV2640 needs its own qualification. The
+compiled recorder build hard-requires OV5640: camera initialisation expects
+OV5640 and refuses capture on OV3660, distinct from the driver family's
+support for both sensors and from device qualification. Verify sensor
+detection and driver configuration; preserve media-v1 bounds and the
 VGA/SVGA measurement matrix. The Sense microphone stays unused/no audio capture.
 Native USB/BOOT recovery replaces the classic UART-only assumption. Do not reuse
 classic camera pins, 4MB partitions, old SDMMC or external 5V-boost defaults.
@@ -270,13 +273,18 @@ Only the last requires and can demonstrate actual peripheral behavior.
 ## 10. Build and installation distribution
 
 Implementation of PR-20/PR-21 is specified by the
-[Stage 0.9 CI/release plan](../plans/0.9-firmware-ci-release.md). Every PR builds
-its exact head SHA with a hash-bearing build/artifact name. Successful main
-builds create immutable `firmware-main-<sha12>` tags and complete installation
-Releases with generated flash layouts, supporting images, manifests/checksums,
-instructions and cross-platform installer scripts. The pipeline remains planned.
+[Stage 0.9 CI/release plan](../plans/0.9-firmware-ci-release.md) and is
+implemented and live on `main` (Stages 1.1–1.13 merged; Part B / hardware
+soak paused). Every PR builds its exact head SHA with a hash-bearing
+build/artifact name. Successful main builds create immutable
+`firmware-main-<sha12>` tags and complete installation Releases with
+generated flash layouts, supporting images, manifests/checksums,
+instructions and cross-platform installer scripts.
 
-Keep semantic firmware version separate from source/build identity. Initial
-bootstrap Releases are prototype pre-releases and do not implement recording
-or signed device OTA. USB factory/recovery installation is separate from the
-Stage 2 OTA contract; neither tag creation nor checksums replace signatures.
+Keep semantic firmware version separate from source/build identity.
+Prototype Releases are pre-releases whose compiled image auto-starts the
+recorder on boot (`recording_available=true`, OV5640-only capture) but do
+not provide signed device OTA and are not hardware-verified
+(`hardware_verified=false`). USB factory/recovery installation is separate
+from the Stage 2 OTA contract; neither tag creation nor checksums replace
+signatures.

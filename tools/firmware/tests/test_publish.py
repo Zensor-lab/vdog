@@ -1144,3 +1144,41 @@ def test_token_never_follows_a_cross_host_redirect() -> None:
     blob = _redirect("https://api.github.com/repos/x/y",
                      "https://objects.githubusercontent.com/asset/1")
     assert blob is not None and not blob.has_header("Authorization")
+
+
+def _publishable_main_manifest() -> dict:
+    doc = support.valid_manifest_doc(kind="main", sha=MAIN_SHA_A)
+    doc["ci"] = {"run_id": 1, "attempt": 1}
+    return doc
+
+
+def test_check_manifest_identity_accepts_recording_available_true() -> None:
+    """The compiled image auto-starts the recorder on boot."""
+    assert publish.check_manifest_identity(
+        _publishable_main_manifest(), full_sha=MAIN_SHA_A
+    ) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "needle"),
+    [
+        ("recording_available", False, "recording_available must be true"),
+        ("hardware_verified", True, "hardware_verified must be false"),
+        ("device_ota_available", True, "device_ota_available must be false"),
+    ],
+)
+def test_check_manifest_identity_rejects_wrong_capability_flags(
+    field: str, value: bool, needle: str
+) -> None:
+    doc = _publishable_main_manifest()
+    doc[field] = value
+    errors = publish.check_manifest_identity(doc, full_sha=MAIN_SHA_A)
+    assert any(needle in error for error in errors), errors
+
+
+def test_release_body_aligns_recording_and_hardware_flags() -> None:
+    body = publish.release_body(_publishable_main_manifest(), "# notes\n")
+    assert "`recording_available: true`" in body
+    assert "`hardware_verified: false`" in body
+    assert "auto-starts the recorder on boot" in body
+    assert "It does not record" not in body

@@ -32,20 +32,20 @@ The application does not become a mandatory proxy for recording. The backend
 does not become the source of truth for device ownership or local availability.
 Offline operation remains a first-class state throughout all stages.
 
-## 2. Proposed source layout
+## 2. Source layout (shipped state, Stage 1.13 merged)
 
-| Future location | Responsibility |
-| --- | --- |
-| `firmware/` | PlatformIO/ESP-IDF C++ components, partitions, board definitions, host tests |
-| `hardware/` | Revisioned schematic, BOM, pin table, layout, enclosure and assembly artifacts |
-| `app/` | Flutter/Dart mobile app, platform integrations, parser/player and tests |
-| `backend/` | Rust API/worker, migrations, storage, deployment examples |
-| `contracts/` | JSON schemas, OpenAPI, valid/invalid fixtures and API examples |
-| `tools/` | Media inspection, recording analysis, provisioning and bench utilities |
-| `docs/` | Requirements, plans, measured evidence and operating documentation |
+| Location | State | Responsibility |
+| --- | --- | --- |
+| `firmware/` | Implemented through Stage 1.13 (BUILD/HOST; auto-starting recorder compiled, `hardware_verified=false`, Part B paused) | PlatformIO/ESP-IDF C components, partitions, board definitions, host tests |
+| `hardware/` | Preparation only | Revisioned schematic, BOM, pin table, layout, enclosure and assembly artifacts |
+| `app/` | Planned | Flutter/Dart mobile app, platform integrations, parser/player and tests |
+| `backend/` | Planned | Rust API/worker, migrations, storage, deployment examples |
+| `contracts/` | Implemented (0.6 merged) | JSON schemas, OpenAPI, valid/invalid fixtures and API examples |
+| `tools/` | Implemented | Firmware release packaging/installer, contracts validation, media inspection |
+| `docs/` | Implemented | Requirements, plans, measured evidence and operating documentation |
 
-These directories are planned; only the documentation exists today. Do not add
-empty application skeletons merely to make a diagram look implemented.
+`app/` and `backend/` are still planned; do not add empty application skeletons
+merely to make a diagram look implemented.
 
 ## 3. Device ownership and resource boundaries
 
@@ -75,16 +75,17 @@ recorded. Record actual timestamps, counts, gaps and faults.
 7. All media processing takes bounded inputs; uploaded files, filenames and
    parameters are untrusted even on a home network.
 
-## 5. Toolchain baseline and first dependency gate
+## 5. Toolchain baseline (shipped in 0.2, extended through 1.13)
 
-Propose PlatformIO with ESP-IDF C++ for FreeRTOS, camera, SD, HTTPS and OTA control;
-Flutter/Dart for both mobile OSes; Rust with Axum/Tokio/SQLite for self-hosting;
-FFmpeg with the required vid.stab filters for host post-processing. Exact versions
-and lockfiles are selected in package 0.2 after verifying a compatible combination.
-Do not equate current upstream ESP-IDF with the version packaged by PlatformIO.
-Upstream XIAO board/framework support has been checked from official sources;
-platform 8.0.0 is a candidate, not a passed project build. Configure Sense camera,
-8MB flash/octal PSRAM, SPI storage and USB separately; see the support document.
+PlatformIO with ESP-IDF C for FreeRTOS, camera, SD and OTA control; Flutter/Dart
+for both mobile OSes (planned); Rust with Axum/Tokio/SQLite for self-hosting
+(planned); FFmpeg with the required vid.stab filters for host post-processing
+(planned). Package 0.2 selected and qualified the pinned combination:
+`platformio/espressif32@8.0.0` / ESP-IDF v6.1.0 with 8MB flash, octal PSRAM,
+Sense camera, SPI storage and USB configured separately. Do not equate current
+upstream ESP-IDF with the version packaged by PlatformIO. See the support
+document. The firmware build/release pipeline (Stage 0.9) is implemented and
+live on `main`; Part B / hardware soak qualification remains paused.
 
 
 The existing firmware role explicitly expects an existing PlatformIO project.

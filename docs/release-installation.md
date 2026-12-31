@@ -5,7 +5,7 @@ XIAO ESP32S3 Sense** (8MB flash / 8MB octal PSRAM) from a GitHub Release. You
 do **not** need PlatformIO, ESP-IDF, a compiler, or a copy of this repository.
 
 If you want to build from source with PlatformIO instead, use the separate
-[source-build guide](installation.md); it stays the documented developer route.
+[source-build guide](https://github.com/Zensor-lab/vdog/blob/main/docs/installation.md); it stays the documented developer route.
 
 ## What this release is — and is not
 
@@ -15,9 +15,10 @@ Read this before installing anything.
 | --- | --- |
 | Product | vdog prototype firmware `0.2.0-proto` for the XIAO ESP32S3 Sense |
 | `release_channel` | `prototype` — pre-release, published as a GitHub pre-release |
-| Recording / camera / SD / Wi-Fi | **Not implemented.** The bundle does not record |
+| Recording / camera / SD | **Compiled and auto-started on boot.** `recording_available` is `true`: `app_main()` calls the recorder startup after the OTA check-in, which sets up SD, binds the supervisor and starts the writer/producer tasks; recording then proceeds only through SD qualification, salvage and OV5640-only camera initialisation |
+| Wi-Fi / app | **Not provided.** No Wi-Fi or app feature ships in this bundle |
 | Device OTA | **Not provided.** Installation is a USB serial install only |
-| `hardware_verified` | `false` — no physical-device verification evidence yet |
+| `hardware_verified` | `false` — no physical-device verification evidence yet; physical hardware / Part B qualification is paused. Compiled recorder boot behaviour is not hardware qualification |
 | Evidence level | BUILD/HOST only: the images were cross-compiled and host-tested |
 | Installed/verified on a board by CI | **No.** Device installation is a separate, still deferred gate (master plan 0.9.15: CI-T15 stays UNVERIFIED) |
 
@@ -30,7 +31,7 @@ security fuse, and it never runs a full-chip erase.
 
 **Unplug the battery pack before connecting USB.** The XIAO has an onboard
 charger; the project power policy requires disconnecting the pack before any
-USB servicing ([power policy](specs/firmware.md#6-power-settings-and-time)).
+USB servicing ([power policy](https://github.com/Zensor-lab/vdog/blob/main/docs/specs/firmware.md#6-power-settings-and-time)).
 
 You need:
 
@@ -41,8 +42,10 @@ You need:
 - **Python 3.12** and [`uv`](https://docs.astral.sh/uv/) on the computer. The
   setup wrapper creates its own isolated environment; it never installs into
   your global Python and never needs administrator rights. Other Python
-  versions are not qualified for this bundle. A 32GB microSD card is **not**
-  needed: this prototype does not record.
+  versions are not qualified for this bundle. A genuine 32GB FAT32 microSD
+  card is needed for recording (the installer itself does not need one);
+  without an eligible card and an OV5640 the recorder starts but does not
+  record.
 
 ## 1. Download the release bundle
 
@@ -131,11 +134,15 @@ copies a virtual environment around, and never pipes a downloaded script into a
 shell.
 
 ```sh
-sh ./install.sh check           # macOS / Linux (Git Bash works on Windows too)
+sh ./install.sh check           # macOS / Linux / WSL only
 ```
 
 The ZIP stores files without the executable bit, so invoke the wrapper through
-`sh`; run `chmod +x install.sh` once if you prefer `./install.sh`.
+`sh`; run `chmod +x install.sh` once if you prefer `./install.sh`. On Windows
+use `install.ps1` instead: `install.sh` hard-codes the POSIX venv path
+`bin/python`, while a Windows venv created by `uv` uses
+`Scripts\python.exe`, so `install.sh` (including from Git Bash) is not a
+supported Windows route.
 
 ```powershell
 # Windows: if scripts are blocked in your session, allow them for that process:
@@ -159,7 +166,11 @@ straight through, so every command below works with either of them.
 ## 4. Check the bundle (no port is opened)
 
 ```sh
-sh ./install.sh check
+sh ./install.sh check            # macOS / Linux / WSL
+```
+
+```powershell
+.\install.ps1 check              # Windows
 ```
 
 This validates every file against `manifest.json`, `SHA256SUMS`,
@@ -377,10 +388,14 @@ build_id=… source_sha=…
   is the explicit unpublished identity and must never be presented as a
   release.
 
-`<sha12>` must equal the suffix of the file you downloaded and the `tag` field
-in `VERSION.json`. These are expected console messages from the built image;
-they do **not** prove camera capture, SD recording, radio behaviour or any
-other device function — that verification is still outstanding.
+`<sha12>` must equal the suffix of the file you downloaded and the
+`source_sha_short` field in `VERSION.json`, for both PR artifacts and
+release builds. Check the `tag` field only for main releases: it is
+`firmware-main-<sha12>` there, and `null` on PR (and local) builds, so a
+PR tester must not compare against `tag`. These are expected console
+messages from the built image; they do **not** prove camera capture, SD
+recording, radio behaviour or any other device function — that
+verification is still outstanding (`hardware_verified` remains `false`).
 
 ## 9. If something goes wrong
 
@@ -397,8 +412,8 @@ other device function — that verification is still outstanding.
 | Secure boot / flash encryption is reported | Stop. This prototype route does not install onto protected devices and provides no security bypass |
 | An install failed partway | **Stop first.** If it failed before any write (connection or classification stage), rerunning the same validated command is safe. If it failed during or after a write, do NOT blindly rerun: verify the physical board is the one you plugged in and that an interrupted vdog install actually happened — rerun only what you are sure was your own failed session |
 | `port … disappeared mid-session` | The installer holds ONE verified connection for the whole run (classification, consent, writes, read-back, reset), so the native USB port should not move; if the connection drops it never continues and never follows a renumbered path. Run `sh ./install.sh ports` and rerun with the **current** path |
-| `on-device partition table is unreadable/unknown` (exit 3) | **Stop — do not rerun to force it through.** A generic unknown-table refusal is never routed into an overwrite: verify the physical board is the expected XIAO ESP32S3 Sense and whether an interrupted vdog install actually happened. If (and only if) confirmed, recovery uses the separately authorized route (re-flash from a source build per [installation.md](installation.md), which writes the table from scratch); otherwise leave the device untouched and investigate |
-| `refusing: NVS partition contains settings` (exit 3) | **Stop — the read-only classification found non-erased bytes in the NVS partition (`0x9000..0xEFFF`) and refused before writing anything.** Blankness has to be provable across the **whole** partition, so this fires even when the on-device partition table matches the bundle byte-for-byte. Two readings qualify and the installer cannot tell them apart: the board is provisioned/paired, **or** those bytes are leftovers from earlier non-vdog firmware (a factory test image, an Arduino sketch or any other ESP-IDF build all write NVS). The refusal deliberately does not claim which. Rerunning changes nothing. If the owner confirms the unit is a disposable development board and that nothing in its NVS is worth keeping, the one-time recovery happens **outside this installer** — which never erases and never touches NVS — with the qualified esptool 5.4.0, run through the documented private environment (§3): back the region up first (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> read-flash 0x9000 0x6000 nvs-backup.bin`), then blank exactly that region (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> erase-region 0x9000 0x6000`; those commands show the **default POSIX** venv path — PowerShell uses `.\.venv-installer\Scripts\python.exe`, a custom §3 venv location uses `<venv>/bin/python` or `<venv>\Scripts\python.exe`) and rerun `sh ./install.sh inspect --port <current port>`; the source-build upload route ([installation.md](installation.md), `pio run -d firmware -e vdog_xiao_sense_proto -t upload`) is the other authorized path. That erase destroys anything the board was configured with, so it is never a reflex, and a device that may have been paired goes to the separately qualified preservation route instead. From Stage 1.9 on the firmware itself owns NVS (`nvs_flash_init()`); until a package adds NVS-aware inspection — treating **initialized pages that contain no settings** as not-`settings` — or the qualified preservation route, this refusal stays this strict. Note for that future inspection: on the pinned ESP-IDF, `nvs_flash_init()` alone on a fully-erased healthy partition leaves the region's bytes erased until something actually writes pages and keys, so an unused partition still reads all-`0xFF` after init — a byte-blank scan cannot distinguish "initialized, no settings" from "untouched", and the check must be page/namespace-aware rather than byte-based |
+| `on-device partition table is unreadable/unknown` (exit 3) | **Stop — do not rerun to force it through.** A generic unknown-table refusal is never routed into an overwrite: verify the physical board is the expected XIAO ESP32S3 Sense and whether an interrupted vdog install actually happened. If (and only if) confirmed, recovery uses the separately authorized route (re-flash from a source build per [installation.md](https://github.com/Zensor-lab/vdog/blob/main/docs/installation.md), which writes the table from scratch); otherwise leave the device untouched and investigate |
+| `refusing: NVS partition contains settings` (exit 3) | **Stop — the read-only classification found non-erased bytes in the NVS partition (`0x9000..0xEFFF`) and refused before writing anything.** Blankness has to be provable across the **whole** partition, so this fires even when the on-device partition table matches the bundle byte-for-byte. Two readings qualify and the installer cannot tell them apart: the board is provisioned/paired, **or** those bytes are leftovers from earlier non-vdog firmware (a factory test image, an Arduino sketch or any other ESP-IDF build all write NVS). The refusal deliberately does not claim which. Rerunning changes nothing. If the owner confirms the unit is a disposable development board and that nothing in its NVS is worth keeping, the one-time recovery happens **outside this installer** — which never erases and never touches NVS — with the qualified esptool 5.4.0, run through the documented private environment (§3): back the region up first (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> read-flash 0x9000 0x6000 nvs-backup.bin`), then blank exactly that region (`./.venv-installer/bin/python -m esptool --chip esp32s3 --port <current port> erase-region 0x9000 0x6000`; those commands show the **default POSIX** venv path — PowerShell uses `.\.venv-installer\Scripts\python.exe`, a custom §3 venv location uses `<venv>/bin/python` or `<venv>\Scripts\python.exe`) and rerun `sh ./install.sh inspect --port <current port>`; the source-build upload route ([installation.md](https://github.com/Zensor-lab/vdog/blob/main/docs/installation.md), `pio run -d firmware -e vdog_xiao_sense_proto -t upload`) is the other authorized path. That erase destroys anything the board was configured with, so it is never a reflex, and a device that may have been paired goes to the separately qualified preservation route instead. From Stage 1.9 on the firmware itself owns NVS (`nvs_flash_init()`); until a package adds NVS-aware inspection — treating **initialized pages that contain no settings** as not-`settings` — or the qualified preservation route, this refusal stays this strict. Note for that future inspection: on the pinned ESP-IDF, `nvs_flash_init()` alone on a fully-erased healthy partition leaves the region's bytes erased until something actually writes pages and keys, so an unused partition still reads all-`0xFF` after init — a byte-blank scan cannot distinguish "initialized, no settings" from "untouched", and the check must be page/namespace-aware rather than byte-based |
 | `uv: command not found` | Install `uv`, or export `VDOG_INSTALLER_UV=/path/to/uv`, then rerun |
 
 ## 10. What the installer will never do
@@ -410,7 +425,8 @@ other device function — that verification is still outstanding.
   offset outside the four validated segments;
 - no global Python installation, no `sudo`/administrator elevation, no copied
   virtual environment, and no download-and-execute pipe;
-- no device OTA and no recording feature — neither exists in this prototype.
+- no device OTA. The installed image does auto-start its recorder on boot
+  (see the status table above); the installer itself never records.
 
 To go back to a source-built image, use the
-[source-build guide](installation.md) and its PlatformIO upload route.
+[source-build guide](https://github.com/Zensor-lab/vdog/blob/main/docs/installation.md) and its PlatformIO upload route.
