@@ -488,6 +488,60 @@ def test_non_object_manifest_root_rejected(package) -> None:
     ), failures
 
 
+def _recompute_sha256sums(payload: dict[str, bytes]) -> dict[str, bytes]:
+    """Recompute only SHA256SUMS, leaving every other payload byte intact.
+
+    A non-object manifest cannot go through ``with_resolved_hashes`` (it
+    reads ``manifest["images"]``), but a *complete* package whose checksums
+    all match is exactly the case the null-root bug reached the assert on:
+    every checksum pass must succeed so only the root check can refuse it.
+    """
+    tampered = dict(payload)
+    tampered["SHA256SUMS"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {path}\n"
+        for path, data in sorted(tampered.items())
+        if path != "SHA256SUMS"
+    ).encode("utf-8")
+    return tampered
+
+
+@pytest.mark.parametrize(
+    ("raw", "type_name"),
+    [
+        (b"[]", "list"),
+        (b"null", "NoneType"),
+        (b'"string"', "str"),
+        (b"1", "int"),
+        (b"true", "bool"),
+        (b"false", "bool"),
+    ],
+    ids=["array", "null", "string", "integer", "true", "false"],
+)
+def test_non_object_manifest_root_rejected_with_matching_checksums(
+    package, raw: bytes, type_name: str
+) -> None:
+    """Every non-object manifest root is a structured failure, never a crash.
+
+    In particular ``null`` parsed successfully, so it must not be conflated
+    with a parse failure (both were ``None``) and fall through to the
+    manifest-dependent checks. With SHA256SUMS recomputed to match, the
+    *only* failure is the root check itself.
+    """
+    import tempfile
+
+    _zip_path, _sha, payload, manifest = package
+    tampered = _recompute_sha256sums({**payload, "manifest.json": raw})
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "out.zip"
+        support.rezip(target, tampered, build_id=manifest["build_id"])
+        failures = validate_package_bytes(
+            target.read_bytes(), run_installer_check=False
+        )
+    assert failures == [
+        f"manifest.json: root must be a JSON object, got {type_name}"
+    ], failures
+
+
 def test_non_object_flash_layout_root_rejected(package) -> None:
     _zip_path, _sha, payload, _manifest = package
     tampered = dict(payload)

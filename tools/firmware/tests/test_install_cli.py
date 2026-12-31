@@ -104,6 +104,42 @@ def test_package_helpers_reject_non_object_manifest_root(installed_package) -> N
     assert exc.value.code == inst.EXIT_PACKAGE_INVALID
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [b"[]", b"null", b'"string"', b"1", b"true", b"false"],
+    ids=["array", "null", "string", "integer", "true", "false"],
+)
+def test_non_object_manifest_roots_rejected_everywhere(
+    installed_package, raw: bytes
+) -> None:
+    """Parity with validate_package: no non-object root crashes the installer.
+
+    ``[]`` was covered before; ``null`` and the scalar roots exercise the
+    same dict guard through every entry point that reads the manifest —
+    the standalone validator, ``Package.validate``/``build_id``,
+    ``log_identity`` and ``cmd_check`` — each as a structured
+    ``InstallerError`` with the package-invalid exit code.
+    """
+    root, _payload, _manifest = installed_package
+    (root / "manifest.json").write_bytes(raw)
+    assert inst.validate_manifest(json.loads(raw)) == ["manifest.json: not an object"]
+    package = inst.Package(root)
+    for call in (package.validate, package.build_id):
+        with pytest.raises(inst.InstallerError) as exc:
+            call()
+        assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+        assert "not an object" in str(exc.value)
+    a, _lines = app(root)
+    with pytest.raises(inst.InstallerError) as exc:
+        a.log_identity()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+    with pytest.raises(inst.InstallerError) as exc:
+        a.cmd_check()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+
+
 def test_ports_lists_without_selecting(installed_package) -> None:
     root, _payload, _manifest = installed_package
     a, lines = app(root, ports_provider=lambda: [("/dev/cu.usbmodem1", "USB")])

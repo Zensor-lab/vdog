@@ -68,14 +68,17 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 
 
 def _is_exact_version(value: Any) -> bool:
-    """True only for the JSON integer ``1`` itself, excluding ``bool``.
+    """True only for the JSON integer ``1``, in any JSON number notation.
 
-    Python's ``True == 1`` would let ``"v": true`` pass a plain equality
-    check, and ``1.0``/``Decimal("1.0")`` would too; the version field is an
-    exact integer, so the type must be ``int`` (not ``bool``) and the value
-    must equal :data:`MEDIA_VERSION`.
+    ``type: integer`` accepts an integral number however it is spelled, so
+    ``1``, ``1.0`` and ``1e0`` (parsed as ``Decimal("1.0")``/``Decimal("1E+0")``
+    by the record parsers) are all the version ``1``; refusing the latter two
+    would reject schema-valid records. The JSON-integer predicate
+    :func:`_is_int` already excludes ``bool`` (``True == 1`` in Python) and
+    non-integral numbers such as ``1.5``, so it plus a value equality check
+    is exactly the version gate.
     """
-    return type(value) is int and value == MEDIA_VERSION
+    return _is_int(value) and value == MEDIA_VERSION
 
 
 #: Every suppressed schema keyword must name the dedicated check that reports it
