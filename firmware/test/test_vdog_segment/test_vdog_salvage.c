@@ -3081,6 +3081,101 @@ void test_sal_r1_01_index_part_equal_grants_finish(void)
                                   "published clip keeps its journal row");
 }
 
+/* R2-01 (A-14): a non-budget error in the post-verification .part
+ * cleanup must retire the completed-verification checkpoint, exactly as
+ * VDOG_OK does. sal_clear_parts() is posed to fail its first payload
+ * .part removal with VDOG_SD_DRV_NO_MEM, which the sd core maps to
+ * VDOG_ERR_DRIVER (-82): terminal, not a budget pause. If the
+ * checkpoint survived, a stale vf_active would outlive a cleanup that
+ * never finished; the error must surface and the checkpoint must be
+ * retired, and a subsequent boot on the same session must converge
+ * cleanly from a fresh verification. */
+void test_sal_r2_01_clear_parts_error_retires_verification_checkpoint(void)
+{
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    uint8_t pay[1024];
+    uint8_t idx[1024];
+    vdog_salvage_cfg_t cfg;
+    vdog_catalog_t cat;
+    int n;
+    int rc;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* Copy each final to its .part spelling at the declared size, with
+     * no active.json: the deep-verified no-active branch verifies the
+     * .part spelling and then calls sal_clear_parts(). */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    n = ffs_read_back(path, pay, sizeof(pay));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)n));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, idx, sizeof(idx));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idx, (uint32_t)n));
+
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    ffs_path_arm(VDOG_PUB_PAYLOAD_PART, -1, NULL);
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP] */
+    FFS_fail_at_path[FFS_OP_REMOVE] = 1;
+#endif
+    FFS_fail_rc[FFS_OP_REMOVE] = VDOG_SD_DRV_NO_MEM;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    FFS_fail_rc[FFS_OP_REMOVE] = 0;
+    ffs_path_arm(NULL, 0, NULL);
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_DRIVER, rc,
+        "non-budget .part cleanup error surfaces as VDOG_ERR_DRIVER "
+        "[R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+        0u, sal.vf_active,
+        "cleanup error retires the completed-verification checkpoint "
+        "[R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.vf_inframe,
+                                    "cleanup error retires vf_inframe "
+                                    "[R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "cleanup error refuses the mount "
+                                    "[R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "refused payload .part remains [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+
+    /* Same session, no re-init: the retired checkpoint must not poison
+     * the next boot, which re-verifies and retires both .part files. */
+    memset(&R, 0, sizeof(R));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R),
+        "subsequent boot converges after cleanup error [R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "mount allowed on retry [R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "valid manifest without active "
+                                    "preserved on retry [R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.vf_active,
+                                    "checkpoint stays retired after "
+                                    "clean boot [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "payload .part retired on retry [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "index .part retired on retry [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+}
+
 /* [R1-7] the same shape with the final media corrupted by SAME-LENGTH
  * bytes: stat cannot see it, only the hash can. The manifest is NOT
  * trusted, the clip is archived with its evidence, and active.json is

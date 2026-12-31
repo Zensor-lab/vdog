@@ -5205,8 +5205,9 @@ static int sal_clear_parts(sal_t *S, const char *dir)
     }
     /* [R1-01] cleanup finished: the completed-verification checkpoint
      * that a budget pause inside this loop would have resumed from is
-     * no longer owed. Every non-OK return above keeps it, so a paused
-     * sal_clear_parts() resumes on the EOF hop, not a full re-read.   */
+     * no longer owed. A non-OK return above keeps it only until its
+     * call site, which retires it on every non-budget error [R2-01];
+     * only a budget pause resumes on the EOF hop, not a full re-read. */
     if (S->sal != NULL) {
         S->sal->vf_active = 0u;
         S->sal->vf_inframe = 0u;
@@ -5616,6 +5617,14 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                         return rc;
                     }
                     rc = sal_clear_parts(S, dir);
+                    /* [R2-01] a terminal cleanup error is not a budget
+                     * pause: retire the completed-verification checkpoint
+                     * on VDOG_OK and on every non-budget error; only
+                     * VDOG_ERR_SALVAGE_BUDGET keeps it for the EOF hop. */
+                    if (rc != VDOG_ERR_SALVAGE_BUDGET && S->sal != NULL) {
+                        S->sal->vf_active = 0u;
+                        S->sal->vf_inframe = 0u;
+                    }
                     if (rc != VDOG_OK) {
                         c->first_error = rc;
                         return rc;
@@ -5750,6 +5759,14 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                  * clear, and probing would only spend grant. */
                 if (pay_p.present != 0u || idx_p.present != 0u) {
                     rc = sal_clear_parts(S, dir);
+                    /* [R2-01] a terminal cleanup error is not a budget
+                     * pause: retire the completed-verification checkpoint
+                     * on VDOG_OK and on every non-budget error; only
+                     * VDOG_ERR_SALVAGE_BUDGET keeps it for the EOF hop. */
+                    if (rc != VDOG_ERR_SALVAGE_BUDGET && S->sal != NULL) {
+                        S->sal->vf_active = 0u;
+                        S->sal->vf_inframe = 0u;
+                    }
                     if (rc != VDOG_OK) {
                         c->first_error = rc;
                         return rc;
@@ -5856,6 +5873,14 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                     c->frame_count = p.frames;
                     conflict = 0u;
                     rc = sal_clear_parts(S, dir);
+                    /* [R2-01] a terminal cleanup error is not a budget
+                     * pause: retire the completed-verification checkpoint
+                     * on VDOG_OK and on every non-budget error; only
+                     * VDOG_ERR_SALVAGE_BUDGET keeps it for the EOF hop. */
+                    if (rc != VDOG_ERR_SALVAGE_BUDGET && S->sal != NULL) {
+                        S->sal->vf_active = 0u;
+                        S->sal->vf_inframe = 0u;
+                    }
                     if (rc != VDOG_OK) {
                         c->first_error = rc;
                         return rc;
