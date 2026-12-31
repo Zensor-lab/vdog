@@ -33,6 +33,8 @@ typedef struct {
     uint32_t settle_calls;
     int salvage_rc[FAKE_SUP_MAX_SCRIPT];
     uint32_t salvage_calls;
+    uint64_t salvage_advance_us; /* fake-clock advance per salvage call */
+    uint64_t salvage_call_times[FAKE_SUP_MAX_SCRIPT];
     int cam_rc[FAKE_SUP_MAX_SCRIPT];
     uint32_t cam_calls;
     int seg_init_rc[FAKE_SUP_MAX_SCRIPT];

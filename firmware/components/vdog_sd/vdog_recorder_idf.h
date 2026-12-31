@@ -41,6 +41,10 @@ extern "C" {
 #define VDOG_REC_IDF_WAIT_MS 100u
 #define VDOG_REC_IDF_CMD_DEPTH 4u
 #define VDOG_REC_IDF_STORAGE_PREFIX "/vdog/v1/"
+/* B-02: one bounded salvage pass per supervisor return. 1 MiB of
+ * billed work is well under the 5 s task-watchdog interval on the
+ * pinned SD clock; larger recoveries resume across passes. */
+#define VDOG_REC_IDF_SALVAGE_BUDGET_BYTES (1024u * 1024u)
 
 typedef enum {
     VDOG_REC_IDF_CMD_SHUTDOWN = 1,
@@ -93,7 +97,6 @@ typedef struct vdog_recorder_idf_ctx {
     uint8_t tasks_ready;
     uint8_t capture_lock_failed;
     uint8_t salvage_initialized;
-    uint8_t pruner_pending;
     uint64_t pool_waits;
     uint32_t sd_last_class; /* latest driver-stamped SD op class */
     void *telemetry_mutex;
@@ -126,6 +129,24 @@ typedef struct vdog_recorder_idf_ctx {
     /* Host-only: task entry points stop after one iteration when
      * set (never set on target). */
     uint8_t host_task_stop_after_one;
+    /* R3 Writer-iteration recovery-grant guard (adapter only; the
+     * core stays pure). writer_recovery_grant_used is set when a
+     * granting entry (sup_boot resume, pump sup_tick, or card
+     * reinsertion) runs in the current Writer iteration, so any
+     * further recovery entry defers to the next iteration and the
+     * Writer loop feeds the TWDT in between. writer_sup_tick_suppressed
+     * is set only for the command-drain pump that precedes a booting
+     * sup_boot attempt, so queued cancellations are serviced before
+     * any recovery grant. Both are reset at each Writer step. */
+    uint8_t writer_recovery_grant_used;
+    uint8_t writer_sup_tick_suppressed;
+    /* R4-01: a CARD_INSERTED that arrives while the per-iteration
+     * grant is already spent is deferred here (not run) and executed
+     * once, as the next iteration's grant, after the Writer loop has
+     * fed the TWDT. CARD_REMOVED / SHUTDOWN clear it so a cancelled
+     * insertion never runs. Reset only by execution or cancellation,
+     * never by the per-iteration grant reset. */
+    uint8_t writer_card_inserted_pending;
 } vdog_recorder_idf_ctx_t;
 
 /* Single entry from main.c. Performs the only nvs_flash_init()

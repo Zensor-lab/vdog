@@ -7,7 +7,8 @@
 
 #include <string.h>
 
-#include "vdog_pruner.h"  /* VDOG_ERR_PRUNER_NO_EVICTABLE */
+#include "vdog_catalog.h" /* VDOG_ERR_CAT_SCAN_INCOMPLETE */
+#include "vdog_pruner.h"  /* VDOG_ERR_PRUNER_NO_EVICTABLE, _BUDGET, _STATE */
 #include "vdog_salvage.h" /* VDOG_ERR_SALVAGE_BUDGET */
 
 #define SUP_STEP_DONE 12u
@@ -36,6 +37,19 @@ static void sup_park(vdog_supervisor_t *s, uint64_t now)
 {
     s->have_deadline = 1;
     s->next_retry_us = now + s->cfg.retry_backoff_us;
+}
+
+/* Park from post-hook time (R1-01): a hook that consumed wall
+ * time (e.g. a 4 s salvage pass) must not leave next_retry_us
+ * in the past, or the next caller (the Writer pump's sup_tick)
+ * would grant again in the same Writer iteration with no TWDT
+ * feed between passes. On a clock failure the pre-hook time is
+ * kept; the caller still returns to the Writer loop, which
+ * feeds the TWDT before any resume attempt. */
+static void sup_park_fresh(vdog_supervisor_t *s, uint64_t *now)
+{
+    (void)sup_now(s, now);
+    sup_park(s, *now);
 }
 
 /* Increment the 32-hex boot_id as a big-endian hex
@@ -214,7 +228,7 @@ static int sup_run(vdog_supervisor_t *s)
             if (s->step_attempts + 1u < VDOG_SUP_BOOT_ID_ATTEMPTS) {
                 s->step_attempts += 1u;
                 s->metrics.init_retries += 1u;
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
@@ -254,6 +268,9 @@ static int sup_run(vdog_supervisor_t *s)
                 s->mounted = 1;
                 s->next_step = 5u;
                 s->step_attempts = 0;
+                s->settle_needs_salvage = 0u;
+                s->settle_resalvage_done = 0u;
+                s->salvage_ran = 0u;
                 break;
             }
             if (rc == VDOG_ERR_SD_UNSUPPORTED) {
@@ -264,7 +281,7 @@ static int sup_run(vdog_supervisor_t *s)
             if (s->step_attempts + 1u < s->cfg.max_step_retries) {
                 s->step_attempts += 1u;
                 s->metrics.init_retries += 1u;
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             sup_latch(s, SUP_STORAGE_FAULT,
@@ -274,55 +291,118 @@ static int sup_run(vdog_supervisor_t *s)
                       rc);
             return rc;
         }
-        case 5:
-        case 6:
-        case 7: {
-            int (*fn)(void *) = NULL;
-            void *ctx = NULL;
-            int rc;
-
-            if (s->next_step == 5u) {
-                fn = s->hooks.catalog_init;
-                ctx = s->hooks.catalog_ctx;
-            } else if (s->next_step == 6u) {
-                fn = s->hooks.pruner_init;
-                ctx = s->hooks.pruner_ctx;
-            } else {
-                fn = s->hooks.compact_settle;
-                ctx = s->hooks.settle_ctx;
+        case 5: {
+            int rc = s->hooks.catalog_init(s->hooks.catalog_ctx);
+            if (rc == VDOG_ERR_CAT_SCAN_INCOMPLETE) {
+                /* Deferred seed (A-02): the bounded active.json scan
+                 * ran out before proving a reservation cursor, but the
+                 * catalog binding stands (have_order == 0). That is a
+                 * deferral, not a card fault: pruner_init is card-free
+                 * and the settle is metadata-only, so continue through
+                 * them into Step 8, where salvage's broader scan owns
+                 * the reseed. Genuine catalog errors still latch. */
+                s->next_step = 6u;
+                s->step_attempts = 0;
+                break;
             }
-            rc = fn(ctx);
             if (rc != VDOG_OK) {
                 sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
                 return rc;
             }
-            s->next_step += 1u;
+            s->next_step = 6u;
+            s->step_attempts = 0;
             break;
         }
-        case 8: {
-            s->state = SUP_RECOVERING;
-            for (;;) {
-                int rc = s->hooks.salvage_boot(s->hooks.salvage_ctx);
-                if (rc == VDOG_OK) {
-                    s->next_step = 9u;
-                    s->step_attempts = 0;
-                    break;
-                }
-                if (rc == VDOG_ERR_SALVAGE_BUDGET) {
-                    s->salvage_passes += 1u;
-                    s->metrics.salvage_passes += 1u;
-                    if (s->salvage_passes >= s->cfg.salvage_max_passes) {
-                        sup_latch(s, SUP_STORAGE_FAULT,
-                                  VDOG_SUP_FAULT_RECOVERY_REQUIRED, rc);
-                        return rc;
-                    }
-                    continue;
-                }
-                sup_latch(s, SUP_STORAGE_FAULT,
-                          VDOG_SUP_FAULT_RECOVERY_REQUIRED, rc);
+        case 6: {
+            int rc = s->hooks.pruner_init(s->hooks.pruner_ctx);
+            if (rc != VDOG_OK) {
+                sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
                 return rc;
             }
+            s->next_step = 7u;
+            s->step_attempts = 0;
             break;
+        }
+        case 7: {
+            int rc = s->hooks.compact_settle(s->hooks.settle_ctx);
+            if (rc == VDOG_OK) {
+                /* Salvage already ran for this mount (A-03
+                 * re-evaluation): do not re-run Step 8. */
+                s->next_step = s->salvage_ran ? 9u : 8u;
+                s->step_attempts = 0;
+                break;
+            }
+            if (rc == VDOG_ERR_PRUNER_BUDGET) {
+                /* A-05: a licensed cold verification parks on its
+                 * normal per-call grant and resumes from its cursor
+                 * on the next call. Park (watchdog pacing) and
+                 * re-enter, bounded by settle_max_grants so a
+                 * genuine stall still latches. */
+                s->step_attempts += 1u;
+                s->metrics.init_retries += 1u;
+                if (s->step_attempts >= s->cfg.settle_max_grants) {
+                    sup_latch(s, SUP_STORAGE_FAULT,
+                              VDOG_SUP_FAULT_SD_IO, rc);
+                    return rc;
+                }
+                sup_park_fresh(s, &now);
+                return VDOG_ERR_SUP_INIT;
+            }
+            if (rc == VDOG_ERR_PRUNER_STATE && !s->settle_resalvage_done) {
+                /* A-03: unlicensed compaction residue (e.g. a
+                 * catalog.jsonl.old with no sealing intent). The
+                 * settle's ownership refusal stands - nothing was
+                 * settled or deleted - but the state requires
+                 * salvage, which owns .old recovery. Route to
+                 * Step 8 once; Step 8 success re-runs this settle
+                 * cleanly before recording. A refusal after that
+                 * resalvage latches as a storage fault. */
+                s->settle_needs_salvage = 1u;
+                s->settle_resalvage_done = 1u;
+                s->next_step = 8u;
+                s->step_attempts = 0;
+                s->salvage_passes = 0;
+                break;
+            }
+            sup_latch(s, SUP_STORAGE_FAULT, VDOG_SUP_FAULT_SD_IO, rc);
+            return rc;
+        }
+        case 8: {
+            int rc;
+            s->state = SUP_RECOVERING;
+            /* B-02: exactly ONE bounded salvage pass per sup_run.
+             * A BUDGET park returns to the caller (the Writer loop
+             * feeds the task watchdog between passes) instead of
+             * looping synchronously until the 5 s TWDT interval
+             * expires on healthy progress. */
+            rc = s->hooks.salvage_boot(s->hooks.salvage_ctx);
+            if (rc == VDOG_OK) {
+                s->salvage_ran = 1u;
+                if (s->settle_needs_salvage) {
+                    /* Re-evaluate the compaction residue cleanly
+                     * (A-03) before any recording step. */
+                    s->settle_needs_salvage = 0u;
+                    s->next_step = 7u;
+                } else {
+                    s->next_step = 9u;
+                }
+                s->step_attempts = 0;
+                break;
+            }
+            if (rc == VDOG_ERR_SALVAGE_BUDGET) {
+                s->salvage_passes += 1u;
+                s->metrics.salvage_passes += 1u;
+                if (s->salvage_passes >= s->cfg.salvage_max_passes) {
+                    sup_latch(s, SUP_STORAGE_FAULT,
+                              VDOG_SUP_FAULT_RECOVERY_REQUIRED, rc);
+                    return rc;
+                }
+                sup_park_fresh(s, &now);
+                return VDOG_ERR_SUP_INIT;
+            }
+            sup_latch(s, SUP_STORAGE_FAULT,
+                      VDOG_SUP_FAULT_RECOVERY_REQUIRED, rc);
+            return rc;
         }
         case 9: {
             int rc = s->hooks.cam_init(s->hooks.cam_ctx);
@@ -334,7 +414,7 @@ static int sup_run(vdog_supervisor_t *s)
             if (s->step_attempts + 1u < s->cfg.cam_max_retries) {
                 s->step_attempts += 1u;
                 s->metrics.init_retries += 1u;
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             s->cam_recovery_next_us = now + s->cfg.cam_recovery_period_us;
@@ -391,6 +471,8 @@ static int sup_run(vdog_supervisor_t *s)
                 s->state = SUP_STORAGE_FULL;
                 s->fault_code = (uint8_t)VDOG_SUP_FAULT_NO_EVICTABLE;
                 s->err_code = rc;
+                /* Post-hook deadline, as in sup_park_fresh. */
+                (void)sup_now(s, &now);
                 s->next_retry_us = now + s->cfg.retry_backoff_us;
                 return rc;
             }
@@ -445,6 +527,9 @@ int vdog_supervisor_init(vdog_supervisor_t *s,
     if (c.salvage_max_passes == 0u) {
         c.salvage_max_passes = 16u;
     }
+    if (c.settle_max_grants == 0u) {
+        c.settle_max_grants = 64u;
+    }
     s->magic = VDOG_SUP_MAGIC;
     s->state = SUP_BOOTING;
     s->fault_code = (uint8_t)VDOG_SUP_FAULT_NONE;
@@ -458,7 +543,10 @@ int vdog_sup_boot(vdog_supervisor_t *s)
 {
     uint64_t now = 0;
 
-    if (!sup_valid(s) || s->state != SUP_BOOTING) {
+    /* Step 8 leaves SUP_RECOVERING while parked between salvage
+     * passes (B-02); resuming a parked boot accepts both states. */
+    if (!sup_valid(s) ||
+        (s->state != SUP_BOOTING && s->state != SUP_RECOVERING)) {
         return VDOG_ERR_SUP_STATE;
     }
     if (s->have_deadline) {
@@ -723,6 +811,9 @@ int vdog_sup_on_card_removed(vdog_supervisor_t *s)
     s->next_step = 4u;
     s->step_attempts = 0;
     s->salvage_passes = 0;
+    s->settle_needs_salvage = 0u;
+    s->settle_resalvage_done = 0u;
+    s->salvage_ran = 0u;
     s->metrics.card_removals += 1u;
     s->state = SUP_STORAGE_FAULT;
     s->fault_code = (uint8_t)VDOG_SUP_FAULT_NO_CARD;
@@ -775,6 +866,9 @@ int vdog_sup_on_card_inserted(vdog_supervisor_t *s)
     s->next_step = 4u;
     s->step_attempts = 0;
     s->salvage_passes = 0;
+    s->settle_needs_salvage = 0u;
+    s->settle_resalvage_done = 0u;
+    s->salvage_ran = 0u;
     s->state = SUP_BOOTING;
     s->fault_code = (uint8_t)VDOG_SUP_FAULT_NONE;
     s->err_code = 0;

@@ -707,6 +707,19 @@ static void dispatch_fault(vdog_recorder_t *r, int rc,
         }
         return;
     }
+    /* A-01: an abandoned first-frame publish leaves the segment
+     * IDLE, not FAULT. Codes outside the SD band (ACTIVE_PUBLISH
+     * -88, ID_EXISTS -94, ORDER -86, STATE -84, ...) would otherwise
+     * never dispatch, leaving the pump stalled at the non-ACTIVE
+     * early return while the supervisor still reports RECORDING.
+     * NO_HEADROOM is handled by the pruner path, not a fault. */
+    if (w != NULL && rc < 0 && rc != VDOG_ERR_SEG_NO_HEADROOM &&
+        vdog_segment_state(w) == VDOG_SEGMENT_IDLE) {
+        if (r->probes.on_fault != NULL) {
+            (void)r->probes.on_fault(r->probes.on_fault_ctx, rc);
+        }
+        return;
+    }
     if (rc == VDOG_ERR_SEG_FAULTED || (rc >= -83 && rc <= -64)) {
         if (r->probes.on_fault != NULL) {
             (void)r->probes.on_fault(r->probes.on_fault_ctx, rc);
@@ -1009,7 +1022,27 @@ int vdog_rec_pump(vdog_recorder_t *r, vdog_capture_t *cap,
             if (rc == VDOG_ERR_SEG_NO_HEADROOM) {
                 r->pruner_pending = 1u;
             }
-            dispatch_fault(r, rc, w);
+            {
+                int recovered = 0;
+                if (rc < 0 && rc != VDOG_ERR_SEG_NO_HEADROOM &&
+                    w != NULL &&
+                    vdog_segment_state(w) == VDOG_SEGMENT_IDLE) {
+                    /* A-01: the first-frame publish abandoned this
+                     * segment (burned clip ID). One bounded fresh-ID
+                     * re-begin: if it restores ACTIVE, recording
+                     * resumes on the next frame and this frame's
+                     * loss is already counted; if it still fails,
+                     * dispatch_fault surfaces an IDLE abandonment
+                     * as a truthful fault instead of stalling
+                     * silently. */
+                    maybe_rebegin(r, w);
+                    recovered = (vdog_segment_state(w) ==
+                                 VDOG_SEGMENT_ACTIVE) ? 1 : 0;
+                }
+                if (!recovered) {
+                    dispatch_fault(r, rc, w);
+                }
+            }
             if (r->pruner_pending && rc == VDOG_ERR_SEG_NO_HEADROOM &&
                 !r->pending_release_valid) {
                 int prc = pruner_one_pass(r);

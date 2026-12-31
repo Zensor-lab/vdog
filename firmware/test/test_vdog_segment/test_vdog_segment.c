@@ -1501,6 +1501,8 @@ void test_rec_b3_invalid_released_in_step(void);
 void test_rec_c1_normal_release_once(void);
 void test_rec_c2_drop_on_flush_release_once(void);
 void test_rec_c3_storage_error_release_once(void);
+void test_rec_a01_first_frame_publish_failure_rebegins(void);
+void test_rec_a01_first_frame_publish_failure_faults_when_rebegin_refused(void);
 void test_rec_c4_forged_release_refused(void);
 void test_rec_c5_empty_pop(void);
 void test_rec_d1_producer_invariant(void);
@@ -1572,6 +1574,8 @@ void test_rec_cpp_smoke(void);
     X(test_rec_c1_normal_release_once) \
     X(test_rec_c2_drop_on_flush_release_once) \
     X(test_rec_c3_storage_error_release_once) \
+    X(test_rec_a01_first_frame_publish_failure_rebegins) \
+    X(test_rec_a01_first_frame_publish_failure_faults_when_rebegin_refused) \
     X(test_rec_c4_forged_release_refused) \
     X(test_rec_c5_empty_pop) \
     X(test_rec_d1_producer_invariant) \
@@ -1686,6 +1690,16 @@ void test_sup_b6_entropy_error_or_all_zero_refuses(void);
 void test_sup_b7_salvage_budget_resumes(void);
 void test_sup_b8_salvage_refusal_is_recovery_required(void);
 void test_sup_b9_salvage_pass_exhaustion_latches(void);
+void test_boot_a02_more_than_4096_entries_reaches_salvage(void);
+void test_boot_a03_unlicensed_old_routes_to_salvage(void);
+void test_boot_a05_licensed_settle_multi_grant(void);
+void test_sup_x1_salvage_pass_per_writer_feed(void);
+void test_sup_x2_catalog_scan_incomplete_routes_to_salvage(void);
+void test_sup_x3_catalog_hard_error_still_latches(void);
+void test_sup_x4_settle_state_routes_to_salvage_once(void);
+void test_sup_x5_settle_state_after_salvage_latches(void);
+void test_sup_x6_settle_budget_parks_and_resumes(void);
+void test_sup_x7_settle_budget_ceiling_latches(void);
 void test_sup_b10_cam_exhaustion_and_tick_recovery(void);
 void test_sup_b11_no_headroom_maps_to_storage_full(void);
 void test_sup_b12_tick_before_deadline_does_no_work(void);
@@ -1811,6 +1825,16 @@ void test_diag_cpp_smoke(void);
     X(test_sup_b7_salvage_budget_resumes) \
     X(test_sup_b8_salvage_refusal_is_recovery_required) \
     X(test_sup_b9_salvage_pass_exhaustion_latches) \
+    X(test_boot_a02_more_than_4096_entries_reaches_salvage) \
+    X(test_boot_a03_unlicensed_old_routes_to_salvage) \
+    X(test_boot_a05_licensed_settle_multi_grant) \
+    X(test_sup_x1_salvage_pass_per_writer_feed) \
+    X(test_sup_x2_catalog_scan_incomplete_routes_to_salvage) \
+    X(test_sup_x3_catalog_hard_error_still_latches) \
+    X(test_sup_x4_settle_state_routes_to_salvage_once) \
+    X(test_sup_x5_settle_state_after_salvage_latches) \
+    X(test_sup_x6_settle_budget_parks_and_resumes) \
+    X(test_sup_x7_settle_budget_ceiling_latches) \
     X(test_sup_b10_cam_exhaustion_and_tick_recovery) \
     X(test_sup_b11_no_headroom_maps_to_storage_full) \
     X(test_sup_b12_tick_before_deadline_does_no_work) \

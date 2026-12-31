@@ -9,6 +9,7 @@
 #include "fake_supervisor_hooks.h"
 #include "vdog_diag.h"
 #include "vdog_indication.h"
+#include "vdog_pruner.h"
 #include "vdog_salvage.h"
 #include "vdog_sd.h"
 #include "vdog_segment.h"
@@ -235,7 +236,22 @@ void test_sup_b7_salvage_budget_resumes(void)
     f.salvage_rc[0] = VDOG_ERR_SALVAGE_BUDGET;
     f.salvage_rc[1] = VDOG_ERR_SALVAGE_BUDGET;
     f.salvage_rc[2] = VDOG_OK;
-    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    /* B-02: one bounded pass per sup_run - a BUDGET park returns
+     * (the Writer feeds the TWDT between passes) instead of
+     * looping synchronously through every pass. */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+    /* Parked between salvage passes in SUP_RECOVERING; sup_boot
+     * resumes it (B-02). */
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, s.state);
+    f.now_us = 1100000ull; /* before the 250 ms park deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+    f.now_us = 2000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(2, f.salvage_calls);
+    f.now_us = 3000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
     TEST_ASSERT_EQUAL_UINT32(3, f.salvage_calls);
     TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
 }
@@ -268,8 +284,166 @@ void test_sup_b9_salvage_pass_exhaustion_latches(void)
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_supervisor_init(&s, &hooks, &cfg));
     f.salvage_rc[0] = VDOG_ERR_SALVAGE_BUDGET;
     f.salvage_rc[1] = VDOG_ERR_SALVAGE_BUDGET;
-    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+    f.now_us = 2000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SALVAGE_BUDGET, vdog_sup_tick(&s));
     TEST_ASSERT_EQUAL_UINT32(2, f.salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+}
+
+void test_sup_x1_salvage_pass_per_writer_feed(void)
+{
+    /* Fake-clock proof (B-02 / R1-01): each salvage pass simulates
+     * 4 s of work, below the 5 s TWDT interval. The supervisor must
+     * return after ONE pass so the Writer can feed between passes;
+     * a synchronous loop would let one sup_boot call consume
+     * 12 s of simulated work with no feed in between. The park
+     * deadline is taken from post-pass time (R1-01), so the Writer
+     * waits out the 250 ms backoff after each pass before ticking. */
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+    uint64_t feeds[4];
+    uint64_t max_gap = 0u;
+    uint32_t i;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.salvage_rc[0] = VDOG_ERR_SALVAGE_BUDGET;
+    f.salvage_rc[1] = VDOG_ERR_SALVAGE_BUDGET;
+    f.salvage_rc[2] = VDOG_OK;
+    f.salvage_advance_us = 4000000ull;
+    feeds[0] = f.now_us; /* Writer feeds before sup_boot */
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+    f.now_us += 300000ull; /* past the post-pass 250 ms deadline */
+    feeds[1] = f.now_us;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(2, f.salvage_calls);
+    f.now_us += 300000ull;
+    feeds[2] = f.now_us;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(3, f.salvage_calls);
+    feeds[3] = f.now_us;
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    for (i = 1u; i < 4u; ++i) {
+        TEST_ASSERT_TRUE(feeds[i] > feeds[i - 1u]); /* forward progress */
+        if (feeds[i] - feeds[i - 1u] > max_gap) {
+            max_gap = feeds[i] - feeds[i - 1u];
+        }
+    }
+    TEST_ASSERT_TRUE(max_gap <= 4999999ull);
+    TEST_ASSERT_EQUAL_UINT64(4300000ull, f.salvage_call_times[1] -
+                                        f.salvage_call_times[0]);
+}
+
+void test_sup_x2_catalog_scan_incomplete_routes_to_salvage(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.catalog_rc[0] = VDOG_ERR_CAT_SCAN_INCOMPLETE;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    TEST_ASSERT_EQUAL_UINT32(1, f.catalog_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.pruner_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.settle_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+    TEST_ASSERT_EQUAL_INT(5, f.log[4]);
+    TEST_ASSERT_EQUAL_INT(6, f.log[5]);
+    TEST_ASSERT_EQUAL_INT(7, f.log[6]);
+    TEST_ASSERT_EQUAL_INT(8, f.log[7]);
+}
+
+void test_sup_x3_catalog_hard_error_still_latches(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.catalog_rc[0] = VDOG_ERR_SD_IO;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_IO, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(0, f.salvage_calls);
+}
+
+void test_sup_x4_settle_state_routes_to_salvage_once(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.settle_rc[0] = VDOG_ERR_PRUNER_STATE;
+    f.settle_rc[1] = VDOG_OK;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.settle_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+}
+
+void test_sup_x5_settle_state_after_salvage_latches(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.settle_rc[0] = VDOG_ERR_PRUNER_STATE;
+    f.settle_rc[1] = VDOG_ERR_PRUNER_STATE;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_STATE, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
+    TEST_ASSERT_EQUAL_UINT32(2, f.settle_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+}
+
+void test_sup_x6_settle_budget_parks_and_resumes(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    f.settle_rc[0] = VDOG_ERR_PRUNER_BUDGET;
+    f.settle_rc[1] = VDOG_ERR_PRUNER_BUDGET;
+    f.settle_rc[2] = VDOG_OK;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
+    TEST_ASSERT_EQUAL_UINT32(1, f.settle_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_BOOTING, s.state);
+    f.now_us = 2000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(2, f.settle_calls);
+    f.now_us = 3000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(3, f.settle_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_RECORDING, s.state);
+}
+
+void test_sup_x7_settle_budget_ceiling_latches(void)
+{
+    fake_sup_t f;
+    vdog_supervisor_t s;
+    vdog_sup_hooks_t hooks;
+    vdog_sup_cfg_t cfg;
+
+    make_sup(&f, &s, &hooks, &cfg);
+    cfg.settle_max_grants = 2u;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_supervisor_init(&s, &hooks, &cfg));
+    f.settle_rc[0] = VDOG_ERR_PRUNER_BUDGET;
+    f.settle_rc[1] = VDOG_ERR_PRUNER_BUDGET;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
+    f.now_us = 2000000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_PRUNER_BUDGET, vdog_sup_tick(&s));
+    TEST_ASSERT_EQUAL_UINT32(2, f.settle_calls);
     TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, s.state);
 }
 
