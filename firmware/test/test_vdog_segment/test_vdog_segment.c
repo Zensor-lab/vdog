@@ -840,6 +840,7 @@ void test_sal_publish_keeps_wide_quality(void);
 void test_sal_stale_active_yields_to_verified_manifest(void);
 void test_sal_duplicate_spelling_quarantine_uses_manifest_order(void);
 void test_sal_valid_manifest_without_active_clears_matching_parts(void);
+void test_sal_r1_01_index_part_equal_grants_finish(void);
 void test_sal_same_length_media_corruption_keeps_active(void);
 void test_sal_lone_final_file_without_records_is_archived(void);
 void test_sal_foreign_child_in_active_clip_is_archived(void);
@@ -2294,6 +2295,7 @@ void test_diag_cpp_smoke(void);
     X(test_sal_stale_active_yields_to_verified_manifest) \
     X(test_sal_duplicate_spelling_quarantine_uses_manifest_order) \
     X(test_sal_valid_manifest_without_active_clears_matching_parts)                                                           \
+    X(test_sal_r1_01_index_part_equal_grants_finish) \
     X(test_sal_same_length_media_corruption_keeps_active)                                                           \
     X(test_sal_lone_final_file_without_records_is_archived)                                                           \
     X(test_sal_foreign_child_in_active_clip_is_archived)                                                           \

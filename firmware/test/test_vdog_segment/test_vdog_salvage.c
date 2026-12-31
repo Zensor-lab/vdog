@@ -3024,6 +3024,63 @@ void test_sal_valid_manifest_without_active_clears_matching_parts(void)
     TEST_ASSERT_NOT_NULL(ffs_find(path));
 }
 
+/* R1-01 (A-14): a valid published clip with no active.json and only an
+ * index-only frames.jsonl.part residue must finish under repeated FIXED
+ * 972-byte grants. The deep verification costs ~949 bytes, so a grant
+ * that pays for verification leaves too little for sal_clear_parts()'s
+ * probes: if the verifier retired its checkpoint on success, every
+ * retry re-read the same 949 bytes and stalled on VDOG_ERR_SALVAGE_BUDGET
+ * with the .part still in place. Completion must be bounded, the mount
+ * allowed, and the residue gone. */
+void test_sal_r1_01_index_part_equal_grants_finish(void)
+{
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    uint8_t idx[1024];
+    vdog_salvage_cfg_t cfg;
+    unsigned i;
+    int n;
+    int rc;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* Index-only residue: copy the final index to its .part spelling at
+     * the declared size, leaving no active.json and no payload .part. */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, idx, sizeof(idx));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idx, (uint32_t)n));
+
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 972ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    for (i = 0u; i < 32u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal 972-byte grants finish the "
+                                  "post-verification .part cleanup [R1-01]");
+    TEST_ASSERT_TRUE_MESSAGE(i < 32u,
+                             "completion is bounded under equal grants");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "mount allowed after cleanup [R1-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "valid manifest without active preserved");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "index .part residue retired [R1-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has(cid),
+                                  "published clip keeps its journal row");
+}
+
 /* [R1-7] the same shape with the final media corrupted by SAME-LENGTH
  * bytes: stat cannot see it, only the hash can. The manifest is NOT
  * trusted, the clip is archived with its evidence, and active.json is

@@ -1896,7 +1896,28 @@ static int sal_verify_pair(sal_t *S, const char *pay_path, const char *idx_path,
     out->last_t_us = last_t;
     out->psha = psha;
     out->xsha = xsha;
-    SAL_VF_LEAVE(VDOG_OK); /* the walk is over: retire the checkpoint       */
+    if (S->sal != NULL && complete != 0u) {
+        /* [R1-01] a COMPLETE walk leaves the checkpoint standing at EOF:
+         * a budget pause in the post-verification cleanup that follows
+         * (sal_clear_parts) must resume by hopping straight to EOF and
+         * re-answering from the digests above, never by re-reading every
+         * media byte. The checkpoint is retired only once that cleanup
+         * finishes (sal_clear_parts); an incomplete walk retires it as
+         * before, since its resume re-walks the unproven tail anyway.    */
+        (void)strncpy(S->sal->vf_key, pay_path,
+                      sizeof(S->sal->vf_key) - 1u);
+        S->sal->vf_key[sizeof(S->sal->vf_key) - 1u] = '\0';
+        S->sal->vf_frames = frames;
+        S->sal->vf_payload = payload;
+        S->sal->vf_index = index;
+        S->sal->vf_last_t = last_t;
+        S->sal->vf_psha = psha;
+        S->sal->vf_xsha = xsha;
+        S->sal->vf_inframe = 0u;
+        S->sal->vf_active = 1u;
+    } else {
+        SAL_VF_LEAVE(VDOG_OK);
+    }
     return VDOG_OK;
 }
 
@@ -5181,6 +5202,14 @@ static int sal_clear_parts(sal_t *S, const char *dir)
         if (rc != VDOG_OK) {
             return rc;
         }
+    }
+    /* [R1-01] cleanup finished: the completed-verification checkpoint
+     * that a budget pause inside this loop would have resumed from is
+     * no longer owed. Every non-OK return above keeps it, so a paused
+     * sal_clear_parts() resumes on the EOF hop, not a full re-read.   */
+    if (S->sal != NULL) {
+        S->sal->vf_active = 0u;
+        S->sal->vf_inframe = 0u;
     }
     return VDOG_OK;
 }
