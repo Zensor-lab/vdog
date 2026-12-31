@@ -140,6 +140,13 @@ typedef struct vdog_recorder_idf_ctx {
      * any recovery grant. Both are reset at each Writer step. */
     uint8_t writer_recovery_grant_used;
     uint8_t writer_sup_tick_suppressed;
+    /* R4-01: a CARD_INSERTED that arrives while the per-iteration
+     * grant is already spent is deferred here (not run) and executed
+     * once, as the next iteration's grant, after the Writer loop has
+     * fed the TWDT. CARD_REMOVED / SHUTDOWN clear it so a cancelled
+     * insertion never runs. Reset only by execution or cancellation,
+     * never by the per-iteration grant reset. */
+    uint8_t writer_card_inserted_pending;
 } vdog_recorder_idf_ctx_t;
 
 /* Single entry from main.c. Performs the only nvs_flash_init()

@@ -910,6 +910,30 @@ static int rec_command_pop(void *ctx, vdog_rec_command_t *out)
     return VDOG_OK;
 }
 
+/* R4-01: run a deferred CARD_INSERTED once the grant is free.
+ * The grant is marked BEFORE vdog_sup_on_card_inserted, unconditionally
+ * (VDOG_OK, BUDGET park, SD_IO latch or any other return all consume
+ * the iteration's grant), never from a post-hoc state-change check.
+ * No-op while the grant is spent, so a deferral recorded during a
+ * drain is not executed until the next Writer iteration. */
+static void rec_execute_deferred_card_inserted(vdog_recorder_idf_ctx_t *c)
+{
+    int rc;
+    if (!c->writer_card_inserted_pending ||
+        c->writer_recovery_grant_used ||
+        c->sup.magic != VDOG_SUP_MAGIC) {
+        return;
+    }
+    c->writer_card_inserted_pending = 0u;
+    c->writer_recovery_grant_used = 1u;
+    rc = vdog_sup_on_card_inserted(&c->sup);
+    if (rc != VDOG_OK) {
+        return;
+    }
+    c->recording = 0u;
+    c->salvage_initialized = 0u;
+}
+
 static int rec_sup_tick(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
@@ -920,8 +944,17 @@ static int rec_sup_tick(void *ctx)
      * next iteration so the Writer loop feeds the TWDT in between.
      * A deferred tick keeps its deadline due, so nothing is lost;
      * a pre-deadline tick is a genuine stall and still grants
-     * nothing when it does run. */
-    if (c->writer_sup_tick_suppressed || c->writer_recovery_grant_used) {
+     * nothing when it does run. R4-01: a deferred CARD_INSERTED is
+     * served here, after process_commands has already serviced any
+     * queued cancellation, instead of a sup_tick grant. */
+    if (c->writer_sup_tick_suppressed) {
+        return VDOG_OK;
+    }
+    if (c->writer_card_inserted_pending && !c->writer_recovery_grant_used) {
+        rec_execute_deferred_card_inserted(c);
+        return VDOG_OK;
+    }
+    if (c->writer_recovery_grant_used) {
         return VDOG_OK;
     }
     c->writer_recovery_grant_used = 1u;
@@ -1032,6 +1065,9 @@ static int rec_on_fault(void *ctx, int rc)
         /* NO_CARD check first, before any SD_IO mapping. */
         if (vdog_sd_state(&c->sd_idf.core) == VDOG_SD_NO_CARD ||
             rc == VDOG_ERR_SD_NO_CARD) {
+            /* R4-01: a fault-driven removal also cancels a
+             * deferred insertion. */
+            c->writer_card_inserted_pending = 0u;
             /* Exact ordered card-removal sequence: capture stop
              * (sticky on capture-mutex timeout, Round 4 B2),
              * supervisor, then SD notify. */
@@ -1132,6 +1168,8 @@ static int rec_segment_begin(void *ctx)
 static int rec_card_removed(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    /* R4-01: a removal cancels any deferred insertion. */
+    c->writer_card_inserted_pending = 0u;
     /* recording clears only when the capture stop succeeds. */
     (void)rec_shutdown_capture(c);
     /* Supervisor FIRST (abort/drain/pruner notify), then SD notify. */
@@ -1150,31 +1188,21 @@ static int rec_card_inserted(void *ctx)
      * accepts the insertion; clearing first would make the Writer
      * re-start the already-running camera and latch CAM_INIT. */
     if (c->sup.magic == VDOG_SUP_MAGIC) {
-        /* R3-01: a reinsertion that actually re-enters sup_run
-         * (mount through salvage/settle) is a recovery grant for
-         * this Writer iteration, so the pump's sup_tick and any
-         * later sup_boot defer. A deadline-gated no-op (state,
-         * step, deadline and counters all unchanged) ran no
-         * hook, so it does not consume the iteration's grant. */
-        uint8_t before_state = c->sup.state;
-        uint8_t before_step = c->sup.next_step;
-        uint8_t before_deadline = c->sup.have_deadline;
-        uint64_t before_retry = c->sup.next_retry_us;
-        uint8_t before_fault = c->sup.fault_code;
-        int before_err = c->sup.err_code;
-        uint64_t before_salvage = c->sup.metrics.salvage_passes;
-        uint64_t before_retries = c->sup.metrics.init_retries;
-        int rc = vdog_sup_on_card_inserted(&c->sup);
-        if (rc != VDOG_OK) {
+        /* R4-01: guard before entry. If this iteration's grant is
+         * already spent, do not invoke sup_run; defer the insertion
+         * to the next iteration, after an intervening TWDT feed.
+         * Otherwise mark the grant BEFORE the call, unconditionally:
+         * a BUDGET park or SD_IO latch returns non-OK and must still
+         * consume the grant (the old post-hoc VDOG_OK state-change
+         * check missed exactly those returns). */
+        if (c->writer_recovery_grant_used) {
+            c->writer_card_inserted_pending = 1u;
             return VDOG_OK;
         }
-        if (c->sup.state != before_state || c->sup.next_step != before_step ||
-            c->sup.have_deadline != before_deadline ||
-            c->sup.next_retry_us != before_retry ||
-            c->sup.fault_code != before_fault || c->sup.err_code != before_err ||
-            c->sup.metrics.salvage_passes != before_salvage ||
-            c->sup.metrics.init_retries != before_retries) {
-            c->writer_recovery_grant_used = 1u;
+        c->writer_card_inserted_pending = 0u;
+        c->writer_recovery_grant_used = 1u;
+        if (vdog_sup_on_card_inserted(&c->sup) != VDOG_OK) {
+            return VDOG_OK;
         }
     }
     c->recording = 0u;
@@ -1184,6 +1212,8 @@ static int rec_card_inserted(void *ctx)
 static int rec_shutdown_request(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    /* R4-01: shutdown cancels any deferred insertion. */
+    c->writer_card_inserted_pending = 0u;
     (void)rec_shutdown_capture(c);
     if (c->sup.magic == VDOG_SUP_MAGIC) {
         (void)vdog_sup_request_shutdown(&c->sup, 0);
@@ -1416,13 +1446,21 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
         (void)vdog_supervisor_idf_now_us(NULL, &now_us);
         (void)vdog_rec_pump(&c->rec, &c->cam.cap, &c->seg, now_us, &did);
         c->writer_sup_tick_suppressed = 0u;
+        /* R4-01: a deferred insertion carried from the previous
+         * iteration is this iteration's grant, ahead of any boot
+         * resume. It is a no-op while the grant is spent, so one
+         * recorded in this drain waits for the next iteration. */
         if (!c->writer_recovery_grant_used && !c->recording &&
-            (rec_sup_state(c) == SUP_BOOTING ||
-             rec_sup_state(c) == SUP_RECOVERING)) {
+            c->writer_card_inserted_pending) {
+            rec_execute_deferred_card_inserted(c);
+        } else if (!c->writer_recovery_grant_used && !c->recording &&
+                   (rec_sup_state(c) == SUP_BOOTING ||
+                    rec_sup_state(c) == SUP_RECOVERING)) {
+            /* Mark BEFORE sup_boot, unconditionally: a BUDGET park
+             * or SD_IO latch returns non-OK and must still consume
+             * the grant. */
+            c->writer_recovery_grant_used = 1u;
             (void)vdog_sup_boot(&c->sup);
-            if (c->sup.magic == VDOG_SUP_MAGIC && c->sup.have_deadline) {
-                c->writer_recovery_grant_used = 1u;
-            }
         }
         /* Parked, stalled, cancelled or latched: the drain above
          * already ran the pump, so publish/feed and return. Only

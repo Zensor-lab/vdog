@@ -2342,6 +2342,158 @@ void test_rec_idf_r3_writer_due_card_removed_zero_grants(void)
     r1_teardown();
 }
 
+/* R4-01: REMOVE, INSERT, INSERT in one due Writer iteration after a
+ * parked Step 8. The first insertion's salvage returns SD_IO after
+ * 4 s (non-OK): it must still consume the iteration's grant, so the
+ * second insertion is deferred, not granted, in that iteration.
+ * The deferred insertion then runs next iteration (BUDGET, 4 s)
+ * after an intervening TWDT feed. */
+static void r4_prime_deferred(vdog_recorder_idf_ctx_t *c, int first_script)
+{
+    r1_prime_step8(c, 64u);
+    r1_salvage_script[1] = first_script;
+    r1_salvage_script[2] = VDOG_ERR_SALVAGE_BUDGET;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    c->sup.has_settings_revision = 1;
+    c->sup.settings_revision = 1u;
+    strcpy(c->sup.boot_id, "0123456789abcdef0123456789abcdef");
+    FR_IDF.wdt_clock_us += 300000ull; /* past the 5.25 s deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_REMOVED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_INSERTED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_INSERTED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* Strictly one grant in this iteration: the first insertion. */
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->writer_card_inserted_pending);
+}
+
+void test_rec_idf_r4_writer_double_insert_deferred_after_sd_io(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    int wdt_before_deferred;
+    r4_prime_deferred(c, VDOG_ERR_SD_IO);
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_RECOVERY_REQUIRED,
+                          c->sup.fault_code);
+    TEST_ASSERT_EQUAL_UINT64(5300000ull, r1_salvage_entry_us[1]);
+    wdt_before_deferred = FR_IDF.wdt_reset_calls;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* Deferred insertion ran next iteration as its single grant. */
+    TEST_ASSERT_EQUAL_UINT32(3u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->writer_card_inserted_pending);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.have_deadline);
+    TEST_ASSERT_EQUAL_UINT64(4000000ull,
+                             r1_salvage_entry_us[2] -
+                                 r1_salvage_entry_us[1]);
+    TEST_ASSERT_TRUE(r1_salvage_wdt_at_entry[2] > wdt_before_deferred);
+    TEST_ASSERT_TRUE(r1_salvage_wdt_at_entry[2] >
+                     r1_salvage_wdt_at_entry[1]);
+    r1_assert_max_feed_gap_below_twdt();
+    r1_teardown();
+}
+
+/* R4-01 probe 2: REMOVE, INSERT(BUDGET), 300 ms PRUNER_RUN. The
+ * BUDGET return must mark the grant spent, so the post-drain boot
+ * resume does not grant a second salvage pass in this iteration. */
+void test_rec_idf_r4_writer_insert_budget_blocks_boot_same_iteration(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r1_prime_step8(c, 64u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    c->sup.has_settings_revision = 1;
+    c->sup.settings_revision = 1u;
+    strcpy(c->sup.boot_id, "0123456789abcdef0123456789abcdef");
+    c->rec.probes.pruner_run = r3_fake_slow_pruner;
+    c->rec.probes.pruner_ctx = NULL;
+    c->rec_probes.pruner_run = r3_fake_slow_pruner;
+    c->rec_probes.pruner_ctx = NULL;
+    r3_pruner_calls = 0u;
+    FR_IDF.wdt_clock_us += 300000ull; /* past the 5.25 s deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_REMOVED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_INSERTED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_PRUNER_RUN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r3_pruner_calls);
+    /* Exactly one grant this iteration: the insertion's BUDGET
+     * pass (entry 5.3 s, park to 9.55 s). The slow pruner then
+     * moves the clock to 9.6 s, past the deadline, but sup_boot
+     * must not grant again here. */
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT64(5300000ull, r1_salvage_entry_us[1]);
+    TEST_ASSERT_EQUAL_UINT64(9550000ull, c->sup.next_retry_us);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.have_deadline);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->writer_card_inserted_pending);
+    /* Progress is not lost: the next iteration grants the resume. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(3u, r1_salvage_calls);
+    r1_assert_max_feed_gap_below_twdt();
+    r1_teardown();
+}
+
+/* R4-01: a deferred INSERT cancelled by a subsequent CARD_REMOVED
+ * is cleared, so the next iterations grant nothing. */
+void test_rec_idf_r4_writer_deferred_insert_cancelled_by_removal(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r4_prime_deferred(c, VDOG_ERR_SALVAGE_BUDGET);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_REMOVED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->writer_card_inserted_pending);
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_NO_CARD, c->sup.fault_code);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->sup.mounted);
+    FR_IDF.wdt_clock_us += 12600000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->writer_card_inserted_pending);
+    r1_teardown();
+}
+
+/* R4-01: a deferred INSERT cancelled by SHUTDOWN is cleared, so
+ * the next iterations grant nothing. */
+void test_rec_idf_r4_writer_deferred_insert_cancelled_by_shutdown(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r4_prime_deferred(c, VDOG_ERR_SALVAGE_BUDGET);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->writer_card_inserted_pending);
+    TEST_ASSERT_EQUAL_INT(SUP_SHUTTING_DOWN, c->sup.state);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.shutdown_requested);
+    FR_IDF.wdt_clock_us += 12600000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->writer_card_inserted_pending);
+    r1_teardown();
+}
+
 #else
 void test_rec_idf_m1_hook_binding(void) {}
 void test_rec_idf_m2_pinned_priorities(void) {}
@@ -2402,4 +2554,8 @@ void test_rec_idf_r3_writer_slow_pruner_one_grant_per_iteration(void) {}
 void test_rec_idf_r3_writer_removal_reinsertion_one_grant(void) {}
 void test_rec_idf_r3_writer_due_shutdown_zero_grants(void) {}
 void test_rec_idf_r3_writer_due_card_removed_zero_grants(void) {}
+void test_rec_idf_r4_writer_double_insert_deferred_after_sd_io(void) {}
+void test_rec_idf_r4_writer_insert_budget_blocks_boot_same_iteration(void) {}
+void test_rec_idf_r4_writer_deferred_insert_cancelled_by_removal(void) {}
+void test_rec_idf_r4_writer_deferred_insert_cancelled_by_shutdown(void) {}
 #endif
