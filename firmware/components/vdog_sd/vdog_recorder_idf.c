@@ -1367,11 +1367,26 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
          * a stale deadline and grant a second pass in this same
          * iteration. The next iteration resumes the boot. */
         if (c->sup.magic == VDOG_SUP_MAGIC && c->sup.have_deadline) {
+            /* R2-01: drain queued recorder commands through the
+             * pump on every parked iteration, including
+             * pre-deadline iterations where sup_boot granted
+             * nothing. process_commands runs before the pump's
+             * sup_tick, so a shutdown/card-removal processed
+             * here changes supervisor state before sup_tick can
+             * resume, and the fresh post-grant deadline keeps
+             * sup_tick from granting a second pass in this
+             * iteration. Returning after the pump preserves the
+             * R1-01 bound: at most one grant per Writer
+             * iteration, with a TWDT feed between passes. */
+            (void)vdog_supervisor_idf_now_us(NULL, &now_us);
+            (void)vdog_rec_pump(&c->rec, &c->cam.cap, &c->seg, now_us, &did);
             rec_publish_allowed(c);
             rec_publish_telemetry(c);
             (void)rec_indicate(c);
             (void)esp_task_wdt_reset();
-            rec_wait_notify(c->writer_task);
+            if (!did) {
+                rec_wait_notify(c->writer_task);
+            }
             (void)esp_task_wdt_reset();
             return VDOG_OK;
         }
