@@ -1026,7 +1026,7 @@ void test_sal_report_write_refuses_long_prefix_and_excess_candidates(void)
     vdog_catalog_t cat;
     vdog_salvage_report_t rep;
     char prefix[128];
-    char path[160];
+    char path[192];
     char dir[160];
     size_t i;
     int rc;
@@ -2936,7 +2936,7 @@ void test_sal_duplicate_spelling_quarantine_uses_manifest_order(void)
     char path[VDOG_SD_PATH_MAX + 48u];
     char q[VDOG_SD_PATH_MAX + 96u];
     char side[2048];
-    static uint8_t pay[2048];
+    uint8_t pay[1024];
     vdog_manifest_facts_t fx;
     uint8_t ok = 0u;
     int n;
@@ -2991,8 +2991,8 @@ void test_sal_valid_manifest_without_active_clears_matching_parts(void)
 {
     char cid[64];
     char path[VDOG_SD_PATH_MAX + 48u];
-    static uint8_t pay[2048];
-    static uint8_t idx[2048];
+    uint8_t pay[1024];
+    uint8_t idx[1024];
     int n;
     vdog_catalog_t cat;
 
