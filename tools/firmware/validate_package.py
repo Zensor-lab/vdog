@@ -202,17 +202,31 @@ def validate_package_bytes(
         failures.append(f"payload: unexpected file: {name}")
 
     # --- manifest ------------------------------------------------------------
-    manifest: dict[str, Any] | None = None
+    # A sentinel, not None: a successfully parsed JSON ``null`` is a parsed
+    # value that must be rejected as a non-object root, whereas a parse
+    # failure is reported by the except branch below. Conflating the two
+    # (both read as ``None``) skipped the root check for ``null`` and let a
+    # complete package with matching checksums reach the assert below.
+    _unparsed: Any = object()
+    manifest: Any = _unparsed
+    manifest_parsed = False
     if MANIFEST_FILE not in payload:
         failures.append("payload: manifest.json missing")
     else:
         try:
             manifest = _load_json(payload[MANIFEST_FILE], what=MANIFEST_FILE)
+            manifest_parsed = True
         except ValidationError as exc:
             failures.append(str(exc))
-    if manifest is not None:
-        failures.extend(validate_manifest(manifest))
-        failures.extend(_schema_errors(manifest))
+    if manifest_parsed:
+        if not isinstance(manifest, dict):
+            failures.append(
+                f"{MANIFEST_FILE}: root must be a JSON object, "
+                f"got {type(manifest).__name__}"
+            )
+        else:
+            failures.extend(validate_manifest(manifest))
+            failures.extend(_schema_errors(manifest))
 
     # --- SHA256SUMS -----------------------------------------------------------
     if SHA256SUMS_FILE in payload:
@@ -251,7 +265,7 @@ def validate_package_bytes(
                 )
 
     # --- manifest.files coverage ---------------------------------------------
-    if manifest is not None and isinstance(manifest.get("files"), list):
+    if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
         covered = {
             entry["path"]: entry
             for entry in manifest["files"]
@@ -277,7 +291,11 @@ def validate_package_bytes(
         # Content-level checks below depend on a sane manifest/payload set.
         return failures
 
-    assert manifest is not None
+    if not isinstance(manifest, dict):
+        # Unreachable in practice: a missing, unparseable or non-object
+        # manifest already appended a failure above and returned. Guard
+        # rather than assert so a parsed JSON ``null`` can never crash here.
+        return failures
     build_id = manifest["build_id"]
     if root != f"vdog-xiao-sense-{build_id}":
         failures.append(
@@ -295,6 +313,11 @@ def validate_package_bytes(
             failures.append(str(exc))
     layout_ok = False
     if layout_doc is not None:
+        if not isinstance(layout_doc, dict):
+            failures.append(
+                f"{FLASH_LAYOUT_FILE}: root must be a JSON object, "
+                f"got {type(layout_doc).__name__}"
+            )
         layout_errors = validate_flash_layout(layout_doc)
         failures.extend(layout_errors)
         layout_ok = not layout_errors

@@ -6,6 +6,7 @@ write-range restrictions, and the contract.py/install.py drift check."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -68,6 +69,112 @@ def test_check_detects_missing_file(installed_package) -> None:
         a.cmd_check()
     assert exc.value.code == inst.EXIT_PACKAGE_INVALID
     assert "install.sh" in str(exc.value)
+
+
+def test_check_rejects_non_object_manifest_root(installed_package) -> None:
+    """A JSON array root is an invalid package, never an AttributeError.
+
+    ``log_identity`` runs before ``validate`` and used to call ``.get`` on
+    the parsed root unconditionally; ``[]`` must surface as a structured
+    ``InstallerError`` with the package-invalid exit code.
+    """
+    root, _payload, _manifest = installed_package
+    (root / "manifest.json").write_bytes(b"[]")
+    a, _lines = app(root)
+    with pytest.raises(inst.InstallerError) as exc:
+        a.cmd_check()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+
+
+def test_package_helpers_reject_non_object_manifest_root(installed_package) -> None:
+    root, _payload, _manifest = installed_package
+    (root / "manifest.json").write_bytes(b"[]")
+    package = inst.Package(root)
+    with pytest.raises(inst.InstallerError) as exc:
+        package.validate()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+    with pytest.raises(inst.InstallerError) as exc:
+        package.build_id()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+    a, _lines = app(root)
+    with pytest.raises(inst.InstallerError) as exc:
+        a.log_identity()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+
+
+def _regenerate_sha256sums(root: Path) -> None:
+    """Rewrite ``SHA256SUMS`` for the extracted files under ``root``.
+
+    Mirrors ``_recompute_sha256sums`` in ``test_validate_package.py``:
+    sorted relative paths, two-space separator, ``SHA256SUMS`` itself
+    excluded. After a manifest replacement this keeps every checksum
+    matching, so only the non-object root check can refuse the package.
+    """
+    entries = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == "SHA256SUMS":
+            continue
+        entries.append((rel, hashlib.sha256(path.read_bytes()).hexdigest()))
+    (root / "SHA256SUMS").write_text(
+        "".join(f"{digest}  {rel}\n" for rel, digest in sorted(entries)),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"[]", b"null", b'"string"', b"1", b"true", b"false"],
+    ids=["array", "null", "string", "integer", "true", "false"],
+)
+def test_non_object_manifest_roots_rejected_everywhere(
+    installed_package, raw: bytes
+) -> None:
+    """Parity with validate_package: no non-object root crashes the installer.
+
+    ``[]`` was covered before; ``null`` and the scalar roots exercise the
+    same dict guard through every entry point that reads the manifest —
+    the standalone validator, ``Package.validate``/``build_id``,
+    ``log_identity`` and ``cmd_check`` — each as a structured
+    ``InstallerError`` with the package-invalid exit code.
+
+    ``SHA256SUMS`` is regenerated after replacing ``manifest.json`` so a
+    stale checksum cannot mask the root validation; every error below
+    must therefore be the root error, never a checksum mismatch.
+    """
+    root, _payload, _manifest = installed_package
+    (root / "manifest.json").write_bytes(raw)
+    _regenerate_sha256sums(root)
+    for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, rel = line.split("  ", 1)
+        assert hashlib.sha256((root / rel).read_bytes()).hexdigest() == digest
+    assert inst.validate_manifest(json.loads(raw)) == ["manifest.json: not an object"]
+    package = inst.Package(root)
+    for call in (package.validate, package.build_id):
+        with pytest.raises(inst.InstallerError) as exc:
+            call()
+        assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+        assert "not an object" in str(exc.value)
+        assert "sha256" not in str(exc.value).lower()
+        assert "SHA256SUMS" not in str(exc.value)
+    a, _lines = app(root)
+    with pytest.raises(inst.InstallerError) as exc:
+        a.log_identity()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+    assert "sha256" not in str(exc.value).lower()
+    assert "SHA256SUMS" not in str(exc.value)
+    with pytest.raises(inst.InstallerError) as exc:
+        a.cmd_check()
+    assert exc.value.code == inst.EXIT_PACKAGE_INVALID
+    assert "not an object" in str(exc.value)
+    assert "sha256" not in str(exc.value).lower()
+    assert "SHA256SUMS" not in str(exc.value)
 
 
 def test_ports_lists_without_selecting(installed_package) -> None:
@@ -1410,6 +1517,84 @@ def test_installer_manifest_validators_match_contract(name, mutate, substring, _
         f"drift on mutation {name!r}: contract={contract_errors!r} "
         f"installer={installer_errors!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "schema", "package_format_version", "product", "product_slug",
+        "hardware_class", "board", "environment", "target",
+        "expected_flash_bytes", "firmware_version", "release_channel",
+        "hardware_verified", "recording_available", "device_ota_available",
+        "source", "build_id", "tag", "ci", "toolchain", "flash", "images",
+        "partition_table", "flash_layout_file", "files",
+    ],
+)
+def test_installer_rejects_missing_required_manifest_field(field: str) -> None:
+    """Deleting any required key must reject in installer and contract alike.
+
+    ``ci`` and ``tag`` are the discriminating cases: their section validators
+    treat a missing value like a valid ``None``, so only a required-keys
+    check refuses them.
+    """
+    jsonschema = pytest.importorskip("jsonschema")
+    base = support.valid_manifest_doc()
+    assert inst.validate_manifest(base) == []
+    assert contract.validate_manifest(base) == []
+    mutated = support.valid_manifest_doc()
+    del mutated[field]
+    assert contract.validate_manifest(mutated), field
+    assert inst.validate_manifest(mutated), field
+    schema = json.loads(
+        (support.REPO_ROOT / "contracts" / "firmware-release-v1.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert list(jsonschema.Draft202012Validator(schema).iter_errors(mutated)), field
+
+
+@pytest.mark.parametrize(
+    ("name", "path", "value"),
+    [
+        ("package_format_version bool", ("package_format_version",), True),
+        ("package_format_version string", ("package_format_version",), "1"),
+        ("hardware_verified int 0", ("hardware_verified",), 0),
+        ("hardware_verified int 1", ("hardware_verified",), 1),
+        ("recording_available int 0", ("recording_available",), 0),
+        ("device_ota_available int 1", ("device_ota_available",), 1),
+        ("expected_flash_bytes bool", ("expected_flash_bytes",), True),
+        ("toolchain.platformio_core int", ("toolchain", "platformio_core"), 620),
+        ("toolchain.platformio_core float", ("toolchain", "platformio_core"), 6.2),
+        ("toolchain.platformio_core null", ("toolchain", "platformio_core"), None),
+        ("toolchain.platformio_core bool", ("toolchain", "platformio_core"), True),
+        ("flash.size_bytes bool", ("flash", "size_bytes"), True),
+        ("flash.size_bytes string", ("flash", "size_bytes"), "8388608"),
+        ("source.dirty int", ("source", "dirty"), 0),
+        ("ci.run_id bool", ("ci",), {"run_id": True, "attempt": 1}),
+        ("images offset bool", ("images", 0, "offset"), True),
+    ],
+    ids=[
+        "package-format-version-bool", "package-format-version-string",
+        "hardware-verified-0", "hardware-verified-1",
+        "recording-available-0", "device-ota-available-1",
+        "expected-flash-bytes-bool",
+        "platformio-core-int", "platformio-core-float",
+        "platformio-core-null", "platformio-core-bool",
+        "flash-size-bytes-bool", "flash-size-bytes-string",
+        "source-dirty-int", "ci-run-id-bool", "images-offset-bool",
+    ],
+)
+def test_installer_rejects_type_mutated_manifest_fields(name: str, path, value) -> None:
+    """Strict types: ``True == 1`` and ``0 == False`` must not pass as pins."""
+    base = support.valid_manifest_doc()
+    assert inst.validate_manifest(base) == []
+    mutated = support.valid_manifest_doc()
+    node = mutated
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    assert contract.validate_manifest(mutated), name
+    assert inst.validate_manifest(mutated), name
 
 
 def test_installer_valid_pr_and_main_manifests() -> None:

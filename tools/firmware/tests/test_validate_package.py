@@ -467,6 +467,90 @@ def test_written_ranges_must_not_touch_nvs(tmp_path: Path) -> None:
     assert any("NVS" in f for f in failures)
 
 
+def test_non_object_manifest_root_rejected(package) -> None:
+    """``manifest.json`` as ``[]`` is a structured failure, not an AttributeError."""
+    import tempfile
+
+    _zip_path, _sha, payload, manifest = package
+    tampered = dict(payload)
+    tampered["manifest.json"] = b"[]"
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "out.zip"
+        # rezip() derives the root from manifest.json, which is now ``[]``,
+        # so hand it the original build_id explicitly.
+        support.rezip(target, tampered, build_id=manifest["build_id"])
+        failures = validate_package_bytes(
+            target.read_bytes(), run_installer_check=False
+        )
+    assert failures, "a non-object manifest root must be rejected"
+    assert any(
+        "manifest.json" in f and "JSON object" in f for f in failures
+    ), failures
+
+
+def _recompute_sha256sums(payload: dict[str, bytes]) -> dict[str, bytes]:
+    """Recompute only SHA256SUMS, leaving every other payload byte intact.
+
+    A non-object manifest cannot go through ``with_resolved_hashes`` (it
+    reads ``manifest["images"]``), but a *complete* package whose checksums
+    all match is exactly the case the null-root bug reached the assert on:
+    every checksum pass must succeed so only the root check can refuse it.
+    """
+    tampered = dict(payload)
+    tampered["SHA256SUMS"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {path}\n"
+        for path, data in sorted(tampered.items())
+        if path != "SHA256SUMS"
+    ).encode("utf-8")
+    return tampered
+
+
+@pytest.mark.parametrize(
+    ("raw", "type_name"),
+    [
+        (b"[]", "list"),
+        (b"null", "NoneType"),
+        (b'"string"', "str"),
+        (b"1", "int"),
+        (b"true", "bool"),
+        (b"false", "bool"),
+    ],
+    ids=["array", "null", "string", "integer", "true", "false"],
+)
+def test_non_object_manifest_root_rejected_with_matching_checksums(
+    package, raw: bytes, type_name: str
+) -> None:
+    """Every non-object manifest root is a structured failure, never a crash.
+
+    In particular ``null`` parsed successfully, so it must not be conflated
+    with a parse failure (both were ``None``) and fall through to the
+    manifest-dependent checks. With SHA256SUMS recomputed to match, the
+    *only* failure is the root check itself.
+    """
+    import tempfile
+
+    _zip_path, _sha, payload, manifest = package
+    tampered = _recompute_sha256sums({**payload, "manifest.json": raw})
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "out.zip"
+        support.rezip(target, tampered, build_id=manifest["build_id"])
+        failures = validate_package_bytes(
+            target.read_bytes(), run_installer_check=False
+        )
+    assert failures == [
+        f"manifest.json: root must be a JSON object, got {type_name}"
+    ], failures
+
+
+def test_non_object_flash_layout_root_rejected(package) -> None:
+    _zip_path, _sha, payload, _manifest = package
+    tampered = dict(payload)
+    tampered["flash/flash-layout.json"] = b"[]"
+    failures = validate_package_bytes(_bytes_of(tampered), run_installer_check=False)
+    assert failures
+    assert any("flash-layout.json" in f for f in failures), failures
+
+
 def test_installer_check_failure_is_reported(package) -> None:
     # A sabotaged packaged install.py (hashes recomputed consistently) must
     # be caught by executing it inside an isolated clean directory.

@@ -321,6 +321,36 @@ def test_main_package_job_checks_lockfiles() -> None:
     assert "--require-hashes" in body
 
 
+def test_pr_package_job_runs_clean_hash_locked_installer_smoke() -> None:
+    """D-02: PR CI must run the same hash-locked installer install as main.
+
+    A lockfile whose hashes drift must fail a PR, not only a main push:
+    the PR job creates a fresh venv, installs with ``--require-hashes``,
+    and smoke-imports esptool/serial from that clean environment.
+    """
+    job = load("firmware-pr")["jobs"]["firmware-package-tests"]
+    body = "\n".join(str(s.get("run", "")) for s in steps(job))
+    assert 'uv venv --python "$VDOG_PYTHON" "$RUNNER_TEMP/installer-env-check"' in body
+    assert 'VIRTUAL_ENV="$RUNNER_TEMP/installer-env-check" uv pip install' in body
+    assert "--require-hashes -r tools/firmware/installer/requirements-installer.lock" in body
+    assert '"$RUNNER_TEMP/installer-env-check/bin/python" -c' in body
+    assert "import esptool, serial" in body
+    assert "esptool.__version__" in body
+    assert (
+        "--installer-lock tools/firmware/installer/requirements-installer.lock" in body
+    )
+    # Parity with main: the same commands appear in the main package job.
+    main_job = load("firmware-main")["jobs"]["firmware-package-tests"]
+    main_body = "\n".join(str(s.get("run", "")) for s in steps(main_job))
+    for needle in (
+        'uv venv --python "$VDOG_PYTHON" "$RUNNER_TEMP/installer-env-check"',
+        "--require-hashes -r tools/firmware/installer/requirements-installer.lock",
+        "import esptool, serial",
+    ):
+        assert needle in body, needle
+        assert needle in main_body, needle
+
+
 def test_both_workflows_build_the_same_pinned_toolchain() -> None:
     pr, main = load("firmware-pr"), load("firmware-main")
     for check in STABLE_CHECKS:

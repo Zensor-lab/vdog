@@ -221,6 +221,18 @@ def validate_manifest(data: Any) -> list[str]:
     for field in data:
         if field not in known_manifest_fields:
             errors.append(f"manifest: unknown field {field!r}")
+    # Required keys: a missing field is an error even when its section
+    # validator would otherwise treat ``None`` (e.g. ``ci``) as valid.
+    for field in (
+        "schema", "package_format_version", "product", "product_slug",
+        "hardware_class", "board", "environment", "target",
+        "expected_flash_bytes", "firmware_version", "release_channel",
+        "hardware_verified", "recording_available", "device_ota_available",
+        "source", "build_id", "tag", "ci", "toolchain", "flash", "images",
+        "partition_table", "flash_layout_file", "files",
+    ):
+        if field not in data:
+            errors.append(f"manifest: missing required field {field!r}")
     consts = {
         "schema": "firmware-release-v1",
         "package_format_version": 1,
@@ -239,12 +251,17 @@ def validate_manifest(data: Any) -> list[str]:
         "flash_layout_file": "flash/flash-layout.json",
     }
     for field, want in consts.items():
-        if data.get(field) != want:
+        # Exact type, not just equality: ``True == 1`` and ``0 == False``
+        # in Python, so a bool/int swap must not pass as the pinned value.
+        if data.get(field) != want or type(data.get(field)) is not type(want):
             errors.append(f"manifest.{field}: must be {want!r}, got {data.get(field)!r}")
     source = data.get("source")
     if not isinstance(source, dict):
         errors.append("manifest.source: must be an object")
     else:
+        for field in ("kind", "sha", "sha_short", "dirty"):
+            if field not in source:
+                errors.append(f"manifest.source: missing {field!r}")
         for field in source:
             if field not in {
                 "kind", "sha", "sha_short", "pr_number", "base_sha", "dirty"
@@ -259,15 +276,27 @@ def validate_manifest(data: Any) -> list[str]:
         if source.get("dirty") is not False:
             errors.append("manifest.source.dirty: must be false")
         if kind == "pr":
-            if not _is_int(source.get("pr_number")) or source["pr_number"] < 1:
+            if not _is_int(source.get("pr_number")) or not (
+                1 <= source["pr_number"] <= 2_147_483_647
+            ):
                 errors.append("manifest.source.pr_number: invalid")
             base = source.get("base_sha")
             if not isinstance(base, str) or not re.match(r"\A[0-9a-f]{40}\Z", base):
                 errors.append("manifest.source.base_sha: pr kind requires full SHA")
             elif base == sha:
                 errors.append("manifest.source.base_sha: base SHA must differ from head SHA")
-        if kind == "local" and (sha != "local" or source.get("sha_short") != "local"):
-            errors.append("manifest.source: local kind must use 'local' identity")
+        if kind == "local":
+            if sha != "local" or source.get("sha_short") != "local":
+                errors.append("manifest.source: local kind must use 'local' identity")
+            if source.get("pr_number") is not None:
+                errors.append("manifest.source.pr_number: must be null for local kind")
+            if source.get("base_sha") is not None:
+                errors.append("manifest.source.base_sha: must be null for local kind")
+        if kind == "main":
+            if "pr_number" in source and source.get("pr_number") is not None:
+                errors.append("manifest.source.pr_number: must be null for main kind")
+            if "base_sha" in source and source.get("base_sha") is not None:
+                errors.append("manifest.source.base_sha: must be null for main kind")
         if kind in ("pr", "main") and isinstance(sha, str) and re.match(r"\A[0-9a-f]{40}\Z", sha):
             if source.get("sha_short") != sha[:12]:
                 errors.append("manifest.source.sha_short: does not match sha")
@@ -312,6 +341,12 @@ def validate_manifest(data: Any) -> list[str]:
         ):
             if toolchain.get(field) != want:
                 errors.append(f"manifest.toolchain.{field}: must be {want!r}")
+        pcore = toolchain.get("platformio_core")
+        if not isinstance(pcore, str) or not (1 <= len(pcore) <= 64):
+            errors.append(
+                f"manifest.toolchain.platformio_core: must be a 1..64 char string, "
+                f"got {pcore!r}"
+            )
     flash = data.get("flash")
     if not isinstance(flash, dict):
         errors.append("manifest.flash: must be an object")
@@ -323,7 +358,9 @@ def validate_manifest(data: Any) -> list[str]:
         if set(flash) != set(want_flash):
             errors.append("manifest.flash: keys must be mode/size/freq/size_bytes")
         for field, want in want_flash.items():
-            if flash.get(field) != want:
+            if flash.get(field) != want or (
+                field == "size_bytes" and not _is_int(flash.get(field))
+            ):
                 errors.append(f"manifest.flash.{field}: must be {want!r}, got {flash.get(field)!r}")
     images = data.get("images")
     seen: set[str] = set()
@@ -390,6 +427,7 @@ def validate_manifest(data: Any) -> list[str]:
                     or not isinstance(entry.get("subtype"), str)
                     or not _is_int(entry.get("offset"))
                     or not _is_int(entry.get("size"))
+                    or entry["offset"] < 0
                     or entry["size"] < 1
                 ):
                     errors.append(f"manifest.partition_table.entries: invalid entry {entry!r}")
@@ -716,7 +754,13 @@ class Package:
             raise InstallerError(f"package: {rel} invalid JSON: {exc}", EXIT_PACKAGE_INVALID) from exc
 
     def build_id(self) -> str:
-        return str(self.load_json("manifest.json").get("build_id"))
+        manifest = self.load_json("manifest.json")
+        if not isinstance(manifest, dict):
+            raise InstallerError(
+                "package: manifest.json: not an object",
+                EXIT_PACKAGE_INVALID,
+            )
+        return str(manifest.get("build_id"))
 
     def validate(self) -> dict[str, Any]:
         """Full offline validation of the package. Raises InstallerError."""
@@ -727,8 +771,17 @@ class Package:
         if failures:
             raise InstallerError("\n".join(failures), EXIT_PACKAGE_INVALID)
         manifest = self.load_json("manifest.json")
+        if not isinstance(manifest, dict):
+            raise InstallerError(
+                "package: manifest.json: not an object", EXIT_PACKAGE_INVALID
+            )
         failures.extend(validate_manifest(manifest))
         layout = self.load_json("flash/flash-layout.json")
+        if not isinstance(layout, dict):
+            raise InstallerError(
+                "package: flash/flash-layout.json: not an object",
+                EXIT_PACKAGE_INVALID,
+            )
         failures.extend(validate_flash_layout(layout))
         if failures:
             raise InstallerError("\n".join(failures), EXIT_PACKAGE_INVALID)
@@ -765,6 +818,9 @@ class Package:
 
         # Version.json identity agreement.
         version = self.load_json("VERSION.json")
+        if not isinstance(version, dict):
+            failures.append("package: VERSION.json: not an object")
+            raise InstallerError("\n".join(failures), EXIT_PACKAGE_INVALID)
         source = manifest["source"]
         for field, want in (
             ("build_id", manifest["build_id"]),
@@ -1784,6 +1840,10 @@ class InstallerApp:
     # -- identity logging -----------------------------------------------------
     def log_identity(self) -> None:
         manifest = self.package.load_json("manifest.json")
+        if not isinstance(manifest, dict):
+            raise InstallerError(
+                "package: manifest.json: not an object", EXIT_PACKAGE_INVALID
+            )
         source = manifest.get("source", {}) if isinstance(manifest, dict) else {}
         self.out(
             f"vdog package: {manifest.get('product_slug')!r} build_id={manifest.get('build_id')} "

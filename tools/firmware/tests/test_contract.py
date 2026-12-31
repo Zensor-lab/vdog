@@ -58,6 +58,31 @@ def test_valid_flash_layout_accepted() -> None:
     assert contract.validate_flash_layout(support.valid_layout_doc()) == []
 
 
+def test_idf_version_pinned_in_schema_contract_and_installer() -> None:
+    """C-05 parity: the schema, contract.py and install.py pin v6.1.0 only.
+
+    The schema used to accept any string (e.g. v6.0.0) while both Python
+    validators rejected it.
+    """
+    from tools.firmware.installer import install as inst
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    assert schema["properties"]["toolchain"]["properties"]["idf_version"] == {
+        "const": contract.TOOLCHAIN_IDF_VERSION
+    }
+    assert contract.TOOLCHAIN_IDF_VERSION == "v6.1.0"
+    good = support.valid_manifest_doc()
+    assert good["toolchain"]["idf_version"] == "v6.1.0"
+    assert contract.validate_manifest(good) == []
+    assert schema_errors(good) == []
+    assert inst.validate_manifest(good) == []
+    bad = copy.deepcopy(good)
+    bad["toolchain"]["idf_version"] = "v6.0.0"
+    assert any("idf_version" in e for e in contract.validate_manifest(bad))
+    assert schema_errors(bad), "schema must reject v6.0.0"
+    assert any("idf_version" in e for e in inst.validate_manifest(bad))
+
+
 def test_non_dict_documents_rejected() -> None:
     assert contract.validate_manifest([])
     assert contract.validate_flash_layout(None)

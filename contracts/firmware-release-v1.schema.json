@@ -119,7 +119,7 @@
       "properties": {
         "platformio_core": { "type": "string", "minLength": 1, "maxLength": 64 },
         "platform": { "const": "platformio/espressif32@8.0.0" },
-        "idf_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "idf_version": { "const": "v6.1.0" },
         "esptool_version": { "const": "5.4.0" }
       }
     },

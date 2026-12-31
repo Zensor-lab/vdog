@@ -163,6 +163,42 @@ def test_export_rejects_bad_flash_args_flag_line(tmp_path: Path) -> None:
     assert any("first line" in e for e in exc.value.errors)
 
 
+_DEFAULT_FLASH_ARGS_ENTRIES = (
+    "0x0 bootloader/bootloader.bin\n"
+    "0x8000 partition_table/partition-table.bin\n"
+    "0xf000 ota_data_initial.bin\n"
+    "0x20000 vdog_firmware.bin\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("flag", "bad_value", "field"),
+    [
+        ("--flash-mode", "qio", "flash_mode"),
+        ("--flash-freq", "40m", "flash_freq"),
+        ("--flash-size", "4MB", "flash_size"),
+    ],
+    ids=["mode", "freq", "size"],
+)
+def test_export_rejects_flash_args_flag_disagreeing_with_flasher_args(
+    tmp_path: Path, flag: str, bad_value: str, field: str
+) -> None:
+    """The flag *values* must agree, not just parse: a stale ``flash_args``
+    for a different mode/freq/size must not certify flasher_args.json."""
+    defaults = {"--flash-mode": "dio", "--flash-freq": "80m", "--flash-size": "8MB"}
+    first = " ".join(f"{k} {bad_value if k == flag else defaults[k]}" for k in defaults)
+    build_dir = support.write_build_dir(
+        tmp_path / "vdog_xiao_sense_proto",
+        flash_args=first + "\n" + _DEFAULT_FLASH_ARGS_ENTRIES,
+    )
+    with pytest.raises(ContractError) as exc:
+        _export(build_dir)
+    messages = " ".join(exc.value.errors)
+    assert field in messages, messages
+    assert bad_value in messages, messages
+    assert "disagrees" in messages, messages
+
+
 def test_export_rejects_ota_size_mismatch(tmp_path: Path) -> None:
     build_dir = support.write_build_dir(
         tmp_path / "vdog_xiao_sense_proto",
