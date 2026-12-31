@@ -913,6 +913,18 @@ static int rec_command_pop(void *ctx, vdog_rec_command_t *out)
 static int rec_sup_tick(void *ctx)
 {
     vdog_recorder_idf_ctx_t *c = (vdog_recorder_idf_ctx_t *)ctx;
+    /* R3-01: one recovery-grant attempt per Writer iteration across
+     * every entry path. During the pre-boot command drain the tick
+     * is suppressed outright, and once a grant (card reinsertion
+     * or an earlier tick) has run, a second tick defers to the
+     * next iteration so the Writer loop feeds the TWDT in between.
+     * A deferred tick keeps its deadline due, so nothing is lost;
+     * a pre-deadline tick is a genuine stall and still grants
+     * nothing when it does run. */
+    if (c->writer_sup_tick_suppressed || c->writer_recovery_grant_used) {
+        return VDOG_OK;
+    }
+    c->writer_recovery_grant_used = 1u;
     return vdog_sup_tick(&c->sup);
 }
 
@@ -1137,9 +1149,33 @@ static int rec_card_inserted(void *ctx)
      * clear recording/salvage state until the supervisor actually
      * accepts the insertion; clearing first would make the Writer
      * re-start the already-running camera and latch CAM_INIT. */
-    if (c->sup.magic == VDOG_SUP_MAGIC &&
-        vdog_sup_on_card_inserted(&c->sup) != VDOG_OK) {
-        return VDOG_OK;
+    if (c->sup.magic == VDOG_SUP_MAGIC) {
+        /* R3-01: a reinsertion that actually re-enters sup_run
+         * (mount through salvage/settle) is a recovery grant for
+         * this Writer iteration, so the pump's sup_tick and any
+         * later sup_boot defer. A deadline-gated no-op (state,
+         * step, deadline and counters all unchanged) ran no
+         * hook, so it does not consume the iteration's grant. */
+        uint8_t before_state = c->sup.state;
+        uint8_t before_step = c->sup.next_step;
+        uint8_t before_deadline = c->sup.have_deadline;
+        uint64_t before_retry = c->sup.next_retry_us;
+        uint8_t before_fault = c->sup.fault_code;
+        int before_err = c->sup.err_code;
+        uint64_t before_salvage = c->sup.metrics.salvage_passes;
+        uint64_t before_retries = c->sup.metrics.init_retries;
+        int rc = vdog_sup_on_card_inserted(&c->sup);
+        if (rc != VDOG_OK) {
+            return VDOG_OK;
+        }
+        if (c->sup.state != before_state || c->sup.next_step != before_step ||
+            c->sup.have_deadline != before_deadline ||
+            c->sup.next_retry_us != before_retry ||
+            c->sup.fault_code != before_fault || c->sup.err_code != before_err ||
+            c->sup.metrics.salvage_passes != before_salvage ||
+            c->sup.metrics.init_retries != before_retries) {
+            c->writer_recovery_grant_used = 1u;
+        }
     }
     c->recording = 0u;
     c->salvage_initialized = 0u;
@@ -1345,6 +1381,9 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
     if (c == NULL) {
         return VDOG_ERR_INVALID_ARG;
     }
+    /* R3: fresh recovery-grant budget for this Writer iteration. */
+    c->writer_recovery_grant_used = 0u;
+    c->writer_sup_tick_suppressed = 0u;
     (void)esp_task_wdt_reset();
     if (!c->tasks_ready) {
         rec_wait_notify(c->writer_task);
@@ -1359,27 +1398,38 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
     if (!c->recording &&
         (rec_sup_state(c) == SUP_BOOTING ||
          rec_sup_state(c) == SUP_RECOVERING)) {
-        (void)vdog_sup_boot(&c->sup);
-        /* R1-01: a parked boot means sup_boot just consumed a
-         * bounded grant (e.g. a multi-second Step 7/8 pass).
-         * Return to the Writer loop - feeding the TWDT below -
-         * before the pump can run: pump's sup_tick could resume
-         * a stale deadline and grant a second pass in this same
-         * iteration. The next iteration resumes the boot. */
-        if (c->sup.magic == VDOG_SUP_MAGIC && c->sup.have_deadline) {
-            /* R2-01: drain queued recorder commands through the
-             * pump on every parked iteration, including
-             * pre-deadline iterations where sup_boot granted
-             * nothing. process_commands runs before the pump's
-             * sup_tick, so a shutdown/card-removal processed
-             * here changes supervisor state before sup_tick can
-             * resume, and the fresh post-grant deadline keeps
-             * sup_tick from granting a second pass in this
-             * iteration. Returning after the pump preserves the
-             * R1-01 bound: at most one grant per Writer
-             * iteration, with a TWDT feed between passes. */
-            (void)vdog_supervisor_idf_now_us(NULL, &now_us);
-            (void)vdog_rec_pump(&c->rec, &c->cam.cap, &c->seg, now_us, &did);
+        /* R3-01/R3-02: drain queued commands BEFORE any recovery
+         * grant in this iteration, with the pump's sup_tick
+         * suppressed. process_commands therefore services queued
+         * shutdown/card-removal cancellations (and a slow pruner
+         * command, whose elapsed time can no longer consume the
+         * fresh 250 ms backoff and re-arm a second grant) before
+         * sup_boot can resume a due deadline, and a card
+         * reinsertion in the same drain is the iteration's single
+         * grant. Only when no grant ran and the supervisor is
+         * still booting/recovering may sup_boot grant once; the
+         * post-grant tail returns to the Writer loop, feeding the
+         * TWDT before the next iteration can grant again. A
+         * pre-deadline drain is a genuine stall: sup_boot grants
+         * nothing and the deadline is preserved. */
+        c->writer_sup_tick_suppressed = 1u;
+        (void)vdog_supervisor_idf_now_us(NULL, &now_us);
+        (void)vdog_rec_pump(&c->rec, &c->cam.cap, &c->seg, now_us, &did);
+        c->writer_sup_tick_suppressed = 0u;
+        if (!c->writer_recovery_grant_used && !c->recording &&
+            (rec_sup_state(c) == SUP_BOOTING ||
+             rec_sup_state(c) == SUP_RECOVERING)) {
+            (void)vdog_sup_boot(&c->sup);
+            if (c->sup.magic == VDOG_SUP_MAGIC && c->sup.have_deadline) {
+                c->writer_recovery_grant_used = 1u;
+            }
+        }
+        /* Parked, stalled, cancelled or latched: the drain above
+         * already ran the pump, so publish/feed and return. Only
+         * a completed boot (SUP_RECORDING) falls through to the
+         * pump below for camera start and frame work; the tick
+         * there is a no-op in RECORDING. */
+        if (rec_sup_state(c) != SUP_RECORDING) {
             rec_publish_allowed(c);
             rec_publish_telemetry(c);
             (void)rec_indicate(c);

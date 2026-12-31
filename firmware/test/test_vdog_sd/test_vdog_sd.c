@@ -180,6 +180,10 @@ extern void test_rec_idf_r1_writer_salvage_exhaustion_latches(void);
 extern void test_rec_idf_r2_writer_shutdown_parked_boot(void);
 extern void test_rec_idf_r2_writer_card_removed_parked_boot_pre_deadline(void);
 extern void test_rec_idf_r2_writer_multi_pass_feed_gaps(void);
+extern void test_rec_idf_r3_writer_slow_pruner_one_grant_per_iteration(void);
+extern void test_rec_idf_r3_writer_removal_reinsertion_one_grant(void);
+extern void test_rec_idf_r3_writer_due_shutdown_zero_grants(void);
+extern void test_rec_idf_r3_writer_due_card_removed_zero_grants(void);
 extern void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void);
 extern void test_rec_idf_x4_pump_drains_two_within_single_charge(void);
 extern void test_rec_idf_y1_sd_last_us_from_core_class(void);
@@ -2739,6 +2743,10 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_r2_writer_shutdown_parked_boot); \
     RUN_TEST(test_rec_idf_r2_writer_card_removed_parked_boot_pre_deadline); \
     RUN_TEST(test_rec_idf_r2_writer_multi_pass_feed_gaps); \
+    RUN_TEST(test_rec_idf_r3_writer_slow_pruner_one_grant_per_iteration); \
+    RUN_TEST(test_rec_idf_r3_writer_removal_reinsertion_one_grant); \
+    RUN_TEST(test_rec_idf_r3_writer_due_shutdown_zero_grants); \
+    RUN_TEST(test_rec_idf_r3_writer_due_card_removed_zero_grants); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

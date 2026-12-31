@@ -2193,6 +2193,155 @@ void test_rec_idf_r2_writer_multi_pass_feed_gaps(void)
     r1_teardown();
 }
 
+/* R3-01(a): a queued pruner command consuming 300 ms in a due-
+ * deadline Writer iteration must not re-arm a second salvage
+ * grant in that same iteration. The drain runs first, so the
+ * resume grants exactly once, after the pruner, with a TWDT
+ * feed between passes. */
+static uint32_t r3_pruner_calls;
+static int r3_fake_slow_pruner(void *ctx)
+{
+    (void)ctx;
+    r3_pruner_calls += 1u;
+    FR_IDF.wdt_clock_us += 300000ull; /* 300 ms command */
+    return VDOG_OK;
+}
+
+void test_rec_idf_r3_writer_slow_pruner_one_grant_per_iteration(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r1_prime_step8(c, 64u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT64(5250000ull, c->sup.next_retry_us);
+    /* The pump uses the probes copied into c->rec at init. */
+    c->rec.probes.pruner_run = r3_fake_slow_pruner;
+    c->rec.probes.pruner_ctx = NULL;
+    c->rec_probes.pruner_run = r3_fake_slow_pruner;
+    c->rec_probes.pruner_ctx = NULL;
+    r3_pruner_calls = 0u;
+    FR_IDF.wdt_clock_us += 300000ull; /* past the 5.25 s deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_PRUNER_RUN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r3_pruner_calls);
+    /* Exactly one grant in this iteration: the resume after the
+     * slow pruner, not a second sup_tick grant past the fresh
+     * deadline. Entry at 5.3 s + 300 ms pruner, pass to 9.6 s. */
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT64(5600000ull, r1_salvage_entry_us[1]);
+    TEST_ASSERT_EQUAL_UINT64(4600000ull,
+                             r1_salvage_entry_us[1] - r1_salvage_entry_us[0]);
+    TEST_ASSERT_EQUAL_UINT64(9850000ull, c->sup.next_retry_us);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.have_deadline);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    TEST_ASSERT_TRUE(r1_salvage_wdt_at_entry[1] >
+                     r1_salvage_wdt_at_entry[0]);
+    r1_assert_max_feed_gap_below_twdt();
+    r1_teardown();
+}
+
+/* R3-01(b): a queued removal followed by reinsertion in a due-
+ * deadline Writer iteration must grant at most once. The drain
+ * services both commands before any boot resume, so the
+ * reinsertion's re-entry is the iteration's single grant. */
+void test_rec_idf_r3_writer_removal_reinsertion_one_grant(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r1_prime_step8(c, 64u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    /* Prime parks directly at Step 8, so Steps 1-3 never ran;
+     * a reinsertion legally requires their products. */
+    c->sup.has_settings_revision = 1;
+    c->sup.settings_revision = 1u;
+    strcpy(c->sup.boot_id, "0123456789abcdef0123456789abcdef");
+    FR_IDF.wdt_clock_us += 300000ull; /* past the 5.25 s deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_REMOVED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_INSERTED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* Exactly one grant: the reinsertion's Step 8 pass, not a
+     * boot resume plus a reinsertion pass in the same iteration. */
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT64(5300000ull, r1_salvage_entry_us[1]);
+    TEST_ASSERT_EQUAL_UINT64(4300000ull,
+                             r1_salvage_entry_us[1] - r1_salvage_entry_us[0]);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.have_deadline);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    TEST_ASSERT_EQUAL_UINT32(8u, c->sup.next_step);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.mounted);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_QUALIFIED, vdog_sd_state(&c->sd_idf.core));
+    TEST_ASSERT_TRUE(c->sup.metrics.card_removals >= 1u);
+    TEST_ASSERT_TRUE(r1_salvage_wdt_at_entry[1] >
+                     r1_salvage_wdt_at_entry[0]);
+    r1_assert_max_feed_gap_below_twdt();
+    r1_teardown();
+}
+
+/* R3-02: a shutdown queued at a due retry deadline is serviced
+ * before any recovery resume, so zero further grants execute. */
+void test_rec_idf_r3_writer_due_shutdown_zero_grants(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r1_prime_step8(c, 64u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    FR_IDF.wdt_clock_us += 300000ull; /* past the 5.25 s deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_SHUTDOWN));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_INT(SUP_SHUTTING_DOWN, c->sup.state);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->rec.shutdown_requested);
+    TEST_ASSERT_TRUE(c->rec.tel.start_stop_cycles >= 1u);
+    TEST_ASSERT_TRUE(FR_IDF.camera_shutdown_calls >= 1);
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    FR_IDF.wdt_clock_us += 12600000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_SHUTTING_DOWN, c->sup.state);
+    r1_teardown();
+}
+
+/* R3-02: a card removal queued at a due retry deadline is
+ * serviced before any recovery resume, unmounting immediately
+ * with zero further grants. */
+void test_rec_idf_r3_writer_due_card_removed_zero_grants(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r1_prime_step8(c, 64u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    FR_IDF.wdt_clock_us += 300000ull; /* past the 5.25 s deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_command(
+                              VDOG_REC_IDF_CMD_CARD_REMOVED));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_NO_CARD, c->sup.fault_code);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->sup.mounted);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->sup.segment_ready);
+    TEST_ASSERT_EQUAL_UINT8(0u, c->sup.have_deadline);
+    TEST_ASSERT_EQUAL_UINT32(4u, c->sup.next_step);
+    TEST_ASSERT_TRUE(c->sup.metrics.card_removals >= 1u);
+    TEST_ASSERT_TRUE(c->rec.tel.sd_card_removals >= 1u);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, vdog_sd_state(&c->sd_idf.core));
+    FR_IDF.wdt_clock_us += 12600000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SD_NO_CARD, vdog_sd_state(&c->sd_idf.core));
+    r1_teardown();
+}
+
 #else
 void test_rec_idf_m1_hook_binding(void) {}
 void test_rec_idf_m2_pinned_priorities(void) {}
@@ -2249,4 +2398,8 @@ void test_rec_idf_r1_writer_salvage_exhaustion_latches(void) {}
 void test_rec_idf_r2_writer_shutdown_parked_boot(void) {}
 void test_rec_idf_r2_writer_card_removed_parked_boot_pre_deadline(void) {}
 void test_rec_idf_r2_writer_multi_pass_feed_gaps(void) {}
+void test_rec_idf_r3_writer_slow_pruner_one_grant_per_iteration(void) {}
+void test_rec_idf_r3_writer_removal_reinsertion_one_grant(void) {}
+void test_rec_idf_r3_writer_due_shutdown_zero_grants(void) {}
+void test_rec_idf_r3_writer_due_card_removed_zero_grants(void) {}
 #endif

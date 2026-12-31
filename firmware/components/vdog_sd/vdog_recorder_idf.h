@@ -129,6 +129,17 @@ typedef struct vdog_recorder_idf_ctx {
     /* Host-only: task entry points stop after one iteration when
      * set (never set on target). */
     uint8_t host_task_stop_after_one;
+    /* R3 Writer-iteration recovery-grant guard (adapter only; the
+     * core stays pure). writer_recovery_grant_used is set when a
+     * granting entry (sup_boot resume, pump sup_tick, or card
+     * reinsertion) runs in the current Writer iteration, so any
+     * further recovery entry defers to the next iteration and the
+     * Writer loop feeds the TWDT in between. writer_sup_tick_suppressed
+     * is set only for the command-drain pump that precedes a booting
+     * sup_boot attempt, so queued cancellations are serviced before
+     * any recovery grant. Both are reset at each Writer step. */
+    uint8_t writer_recovery_grant_used;
+    uint8_t writer_sup_tick_suppressed;
 } vdog_recorder_idf_ctx_t;
 
 /* Single entry from main.c. Performs the only nvs_flash_init()
