@@ -198,6 +198,25 @@ def test_the_pr_builds_the_immutable_head_commit() -> None:
     assert "ref" not in steps(job("contracts-main"))[0].get("with", {})
 
 
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_every_setup_uv_step_pins_the_exact_uv_version(name: str) -> None:
+    """D-06: contracts workflows pin uv like the firmware workflows do.
+
+    An unpinned setup-uv step could install a different uv than the one
+    whose lockfile behaviour the suite was qualified against.
+    """
+    pinned = "0.9.28"
+    count = 0
+    for workflow_job in load(name)["jobs"].values():
+        for step in steps(workflow_job):
+            if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                count += 1
+                assert step.get("with", {}).get("version") == pinned, (
+                    f"{name} setup-uv must pin version {pinned}"
+                )
+    assert count >= 1, f"{name} has no setup-uv step"
+
+
 def test_neither_workflow_filters_paths() -> None:
     """A required check may not be left permanently "Expected" by a path filter.
 

@@ -189,23 +189,33 @@ def _resolve_role_files(build_dir: Path, flasher: dict[str, Any],
     return resolved
 
 
-def _check_flash_args_text(build_dir: Path, flasher: dict[str, Any],
-                           errors: list[str]) -> dict[str, str]:
-    """Validate the generated ``flash_args`` text against flasher_args.json."""
+def _check_flash_args_text(
+    build_dir: Path, flasher: dict[str, Any], errors: list[str]
+) -> tuple[dict[str, str], dict[str, str] | None]:
+    """Validate the generated ``flash_args`` text against flasher_args.json.
+
+    Returns the offset->path entry mapping and the parsed first-line flags
+    (``flash_mode``/``flash_freq``/``flash_size``), or ``None`` flags when the
+    first line does not parse. The caller compares those flags against
+    ``flasher_args.json`` ``flash_settings`` before exporting: parsing the
+    flag shapes without comparing their values would let a stale ``flash_args``
+    certify a different mode, frequency or size than the builder recorded.
+    """
     path = build_dir / FLASH_ARGS_TEXT_FILE
     if not path.is_file():
         _error(errors, f"missing required builder metadata {path}")
-        return {}
+        return {}, None
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         _error(errors, f"cannot read {path}: {exc}")
-        return {}
+        return {}, None
     mapping: dict[str, str] = {}
     if not lines:
         _error(errors, f"{path}: empty")
-        return mapping
+        return mapping, None
     first = lines[0].strip()
+    flags: dict[str, str] | None = None
     match = re.fullmatch(
         r"--flash-mode (\S+) --flash-freq (\S+) --flash-size (\S+)", first
     )
@@ -214,6 +224,12 @@ def _check_flash_args_text(build_dir: Path, flasher: dict[str, Any],
             errors,
             f"{path}: first line must be the esptool flash flags line, got {first!r}",
         )
+    else:
+        flags = {
+            "flash_mode": match.group(1),
+            "flash_freq": match.group(2),
+            "flash_size": match.group(3),
+        }
     for line in lines[1:]:
         line = line.strip()
         if not line:
@@ -224,7 +240,7 @@ def _check_flash_args_text(build_dir: Path, flasher: dict[str, Any],
             continue
         offset_key = hex(int(parts[0], 16))
         mapping[offset_key] = parts[1]
-    return mapping
+    return mapping, flags
 
 
 def _canonical_offset_keys(flasher: dict[str, Any], errors: list[str]) -> dict[str, int]:
@@ -262,7 +278,9 @@ def export_flash_layout(
     _check_build_dir_root_bins(build_dir, errors)
     flasher = _load_flasher_args(build_dir, errors)
     role_files = _resolve_role_files(build_dir, flasher, errors) if flasher else {}
-    flash_args_map = _check_flash_args_text(build_dir, flasher, errors) if flasher else {}
+    flash_args_map, flash_args_flags = (
+        _check_flash_args_text(build_dir, flasher, errors) if flasher else ({}, None)
+    )
     if errors:
         raise ContractError(errors)
 
@@ -305,6 +323,25 @@ def export_flash_layout(
             f"flash_args entries {sorted(normalized_got.items())} conflict with "
             f"flasher_args.json {sorted(normalized_expected.items())}",
         )
+    # The flag *values* must agree too, not just the entry mapping: a
+    # flash_args written for qio/40m/4MB beside flasher_args.json's
+    # dio/80m/8MB must not certify the builder's upload parameters.
+    if flash_args_flags is not None:
+        for field in ("flash_mode", "flash_freq", "flash_size"):
+            got = flash_args_flags.get(field)
+            want = upload[field]
+            # Mode/frequency are case-normalized the same way ``upload`` is;
+            # size is compared exactly as written.
+            if field != "flash_size":
+                got_cmp = got.lower() if isinstance(got, str) else got
+            else:
+                got_cmp = got
+            if got_cmp != want:
+                _error(
+                    errors,
+                    f"flash_args {field} {got!r} disagrees with flasher_args.json "
+                    f"flash_settings.{field} {want!r}",
+                )
     if errors:
         raise ContractError(errors)
 

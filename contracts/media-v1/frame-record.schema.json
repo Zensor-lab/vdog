@@ -9,6 +9,7 @@
   "properties": {
     "v": {
       "description": "Media contract version; unsupported major versions are rejected.",
+      "type": "integer",
       "const": 1
     },
     "seq": {

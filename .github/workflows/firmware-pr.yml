@@ -335,6 +335,22 @@ jobs:
             --with-requirements tools/firmware/requirements-dev.lock \
             pytest tools/firmware/tests
 
+      - name: Installer lockfile hash-locked install and import smoke
+        run: |
+          set -euo pipefail
+          # Same clean hash-locked setup as firmware-main.yml: the installer
+          # lock must be fully pinned and fully hashed, and uv must accept
+          # those hashes on this interpreter in a fresh venv.
+          uv run --python "$VDOG_PYTHON" \
+            --with-requirements tools/firmware/requirements-dev.lock \
+            python -m tools.firmware.check_lockfiles \
+              --installer-lock tools/firmware/installer/requirements-installer.lock
+          uv venv --python "$VDOG_PYTHON" "$RUNNER_TEMP/installer-env-check"
+          VIRTUAL_ENV="$RUNNER_TEMP/installer-env-check" uv pip install \
+            --require-hashes -r tools/firmware/installer/requirements-installer.lock
+          "$RUNNER_TEMP/installer-env-check/bin/python" -c \
+            "import esptool, serial; print('installer env OK:', esptool.__version__)"
+
   # ---------------------------------------------------------------------------
   # firmware-embedded-build-only: compile/link the embedded test image only.
   # BUILD-only — compiled embedded tests were NOT executed on hardware.

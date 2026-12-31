@@ -939,6 +939,10 @@ def _violating_value(node: dict, keyword: str) -> object:
     """A value that breaks exactly this keyword and no other."""
     if keyword == "const":
         return 3 if node.get("const") == 2 else 2
+    if keyword == "type":
+        # A bool is the discriminating value for an integer version: it
+        # compares equal to 1 in Python, so only an exact-type check refuses it.
+        return True
     if keyword == "maximum":
         return node["maximum"] + 1
     if keyword == "minimum":
@@ -2325,3 +2329,160 @@ def test_a_truncated_walk_states_no_close_time_even_when_it_looks_whole(tmp_path
             E.FRAME_LINE_MALFORMED,
             E.DURATION_LE_FINAL_T_US,
         ], (low, [violation.render() for violation in found])
+
+
+# --- C-01: "v" is the exact integer 1, never a bool -------------------------
+
+@pytest.mark.parametrize(
+    ("record_kind", "value"),
+    [
+        ("manifest", True),
+        ("manifest", False),
+        ("active", True),
+        ("active", False),
+        ("frame", True),
+        ("frame", False),
+    ],
+    ids=["manifest-true", "manifest-false", "active-true", "active-false",
+         "frame-true", "frame-false"],
+)
+def test_boolean_version_is_refused_in_every_record_kind(
+    tmp_path, schemas, record_kind: str, value: bool
+) -> None:
+    """``True == 1`` in Python, so a plain equality check admits ``"v": true``.
+
+    Each of the three record kinds must refuse both booleans with exactly
+    ``VERSION_UNSUPPORTED`` — the dedicated check, not a schema duplicate —
+    while the integer ``1`` validates (the corpus proves the positive side).
+    """
+    if record_kind == "manifest":
+        files = _baseline_files_without_checksums()
+        record = json.loads(files[MANIFEST_NAME])
+        record["v"] = value
+        files[MANIFEST_NAME] = json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n"
+        entry = synthetic_media_entry(tmp_path, f"manifest-v-{str(value).lower()}", files)
+    elif record_kind == "active":
+        files = _active_files()
+        record = json.loads(files[ACTIVE_NAME])
+        record["v"] = value
+        files[ACTIVE_NAME] = json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n"
+        entry = synthetic_media_entry(
+            tmp_path, f"active-v-{str(value).lower()}", files, kind="active"
+        )
+    else:
+        files = _baseline_files_without_checksums()
+        lines = files[INDEX_NAME].split(b"\n")
+        record = json.loads(lines[0])
+        record["v"] = value
+        lines[0] = json.dumps(record, separators=(",", ":")).encode("utf-8")
+        files[INDEX_NAME] = b"\n".join(lines)
+        _repoint_manifest_entry(files, INDEX_NAME)
+        entry = synthetic_media_entry(tmp_path, f"frame-v-{str(value).lower()}", files)
+    observed = {violation.code for violation in validate_media_fixture(tmp_path, entry, schemas)}
+    assert observed == {E.VERSION_UNSUPPORTED}, (record_kind, value, sorted(observed))
+
+
+def _rewrite_version_raw(data: bytes, notation: str) -> bytes:
+    """Rewrite the first ``"v":1`` in raw JSON bytes as another spelling.
+
+    ``json.dumps`` cannot emit ``1e0``, so the notation must go into the
+    bytes themselves — exactly what a writer using that spelling produces
+    and what ``parse_float=decimal.Decimal`` then hands the validator.
+    """
+    replaced, count = re.subn(rb'"v":1', b'"v":' + notation.encode("utf-8"), data, count=1)
+    assert count == 1, (notation, data[:80])
+    return replaced
+
+
+def _version_notation_files(record_kind: str, notation: str) -> dict[str, bytes]:
+    """Baseline files with one record's ``v`` rewritten to ``notation``."""
+    if record_kind == "manifest":
+        files = _baseline_files_without_checksums()
+        files[MANIFEST_NAME] = _rewrite_version_raw(files[MANIFEST_NAME], notation)
+    elif record_kind == "active":
+        files = _active_files()
+        files[ACTIVE_NAME] = _rewrite_version_raw(files[ACTIVE_NAME], notation)
+    else:
+        files = _baseline_files_without_checksums()
+        lines = files[INDEX_NAME].split(b"\n")
+        lines[0] = _rewrite_version_raw(lines[0], notation)
+        files[INDEX_NAME] = b"\n".join(lines)
+        _repoint_manifest_entry(files, INDEX_NAME)
+    return files
+
+
+@pytest.mark.parametrize("record_kind", ["manifest", "active", "frame"])
+@pytest.mark.parametrize("notation", ["1.0", "1e0"], ids=["1.0", "1e0"])
+def test_integral_float_version_spellings_validate(
+    tmp_path, schemas, record_kind: str, notation: str
+) -> None:
+    """``"v": 1.0`` and ``"v": 1e0`` are schema-valid JSON integers equal to 1.
+
+    The dedicated version check must accept every integral spelling, in
+    every record kind, and leave the whole segment clean — not merely
+    avoid ``VERSION_UNSUPPORTED`` while flagging something else.
+    """
+    files = _version_notation_files(record_kind, notation)
+    entry = synthetic_media_entry(
+        tmp_path,
+        f"{record_kind}-v-{notation}",
+        files,
+        kind="active" if record_kind == "active" else "clip",
+    )
+    found = validate_media_fixture(tmp_path, entry, schemas)
+    assert found == [], (record_kind, notation, [v.render() for v in found])
+
+
+@pytest.mark.parametrize("record_kind", ["manifest", "active", "frame"])
+@pytest.mark.parametrize("notation", ["true", "false", "1.5"], ids=["true", "false", "1.5"])
+def test_non_integer_version_spellings_are_refused(
+    tmp_path, schemas, record_kind: str, notation: str
+) -> None:
+    """Booleans and non-integral numbers are not the version, in any kind.
+
+    ``true``/``false`` would pass a bare ``== 1`` check for ``true``;
+    ``1.5`` is integral in no notation. Each must earn exactly
+    ``VERSION_UNSUPPORTED`` — the dedicated check, not a schema duplicate.
+    """
+    files = _version_notation_files(record_kind, notation)
+    entry = synthetic_media_entry(
+        tmp_path,
+        f"{record_kind}-v-{notation}",
+        files,
+        kind="active" if record_kind == "active" else "clip",
+    )
+    observed = {violation.code for violation in validate_media_fixture(tmp_path, entry, schemas)}
+    assert observed == {E.VERSION_UNSUPPORTED}, (record_kind, notation, sorted(observed))
+
+
+def test_is_exact_version_accepts_integral_spellings_only() -> None:
+    """Direct parity for the gate behind all three record kinds."""
+    from tools.contracts.media_validate import _is_exact_version
+
+    assert _is_exact_version(1)
+    assert _is_exact_version(1.0)
+    assert _is_exact_version(decimal.Decimal("1.0"))
+    assert _is_exact_version(decimal.Decimal("1e0"))
+    assert not _is_exact_version(True)
+    assert not _is_exact_version(False)
+    assert not _is_exact_version(1.5)
+    assert not _is_exact_version(decimal.Decimal("1.5"))
+    assert not _is_exact_version(2)
+    assert not _is_exact_version("1")
+    assert not _is_exact_version(None)
+
+
+@pytest.mark.parametrize("schema_name", ["manifest", "active", "frame"], ids=["manifest", "active", "frame"])
+@pytest.mark.parametrize("value", [True, False], ids=["true", "false"])
+def test_media_schemas_reject_boolean_version(schemas: dict, schema_name: str, value: bool) -> None:
+    """The published schemas themselves type ``v`` as an integer, not only ``const``."""
+    from tools.contracts.schema_docs import schema_error_report
+
+    instance: dict = {"v": value}
+    if schema_name == "frame":
+        instance.update(
+            {"seq": 0, "offset": 0, "size": 1, "t_us": 0, "crc32": "00000000"}
+        )
+    pairs = {(prop, keyword) for prop, keyword, _ in schema_error_report(schemas[schema_name], instance)}
+    assert ("v", "type") in pairs, (schema_name, value, sorted(pairs))
+    assert ("v", "const") in pairs, (schema_name, value, sorted(pairs))

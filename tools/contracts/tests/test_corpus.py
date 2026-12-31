@@ -202,6 +202,29 @@ def test_the_docs_quote_the_actual_corpus_and_suite_counts(index: list[dict]) ->
             assert needle in text, f"{path} does not quote {needle!r}"
 
 
+def test_the_readme_media_fixture_counts_match_the_tree(index: list[dict]) -> None:
+    """C-06: the README table quotes the real media subtotals, not stale ones."""
+    valid_dirs = sorted(
+        path.name for path in (FIXTURES / "media" / "valid").iterdir() if path.is_dir()
+    )
+    invalid_dirs = sorted(
+        path.name for path in (FIXTURES / "media" / "invalid").iterdir() if path.is_dir()
+    )
+    # The directory count and the index count must agree with each other.
+    assert len(valid_dirs) == len(
+        [entry for entry in index if str(entry["id"]).startswith("media/valid/")]
+    )
+    assert len(invalid_dirs) == len(
+        [entry for entry in index if str(entry["id"]).startswith("media/invalid/")]
+    )
+    readme = (REPO_ROOT / "contracts" / "README.md").read_text(encoding="utf-8")
+    assert f"{len(valid_dirs)} finalized and in-progress segments" in readme
+    assert f"{len(invalid_dirs)} single-defect segments" in readme
+    # The stale figures this test exists to keep out must not return.
+    assert "18 finalized and in-progress segments" not in readme
+    assert "72 single-defect segments" not in readme
+
+
 def test_the_readme_error_envelope_is_the_published_one() -> None:
     """A consumer implementing from the README must produce a body we accept."""
     import yaml
