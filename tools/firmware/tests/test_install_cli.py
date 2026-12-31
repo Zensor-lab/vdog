@@ -6,6 +6,7 @@ write-range restrictions, and the contract.py/install.py drift check."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -104,6 +105,28 @@ def test_package_helpers_reject_non_object_manifest_root(installed_package) -> N
     assert exc.value.code == inst.EXIT_PACKAGE_INVALID
 
 
+def _regenerate_sha256sums(root: Path) -> None:
+    """Rewrite ``SHA256SUMS`` for the extracted files under ``root``.
+
+    Mirrors ``_recompute_sha256sums`` in ``test_validate_package.py``:
+    sorted relative paths, two-space separator, ``SHA256SUMS`` itself
+    excluded. After a manifest replacement this keeps every checksum
+    matching, so only the non-object root check can refuse the package.
+    """
+    entries = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == "SHA256SUMS":
+            continue
+        entries.append((rel, hashlib.sha256(path.read_bytes()).hexdigest()))
+    (root / "SHA256SUMS").write_text(
+        "".join(f"{digest}  {rel}\n" for rel, digest in sorted(entries)),
+        encoding="utf-8",
+    )
+
+
 @pytest.mark.parametrize(
     "raw",
     [b"[]", b"null", b'"string"', b"1", b"true", b"false"],
@@ -119,9 +142,17 @@ def test_non_object_manifest_roots_rejected_everywhere(
     the standalone validator, ``Package.validate``/``build_id``,
     ``log_identity`` and ``cmd_check`` — each as a structured
     ``InstallerError`` with the package-invalid exit code.
+
+    ``SHA256SUMS`` is regenerated after replacing ``manifest.json`` so a
+    stale checksum cannot mask the root validation; every error below
+    must therefore be the root error, never a checksum mismatch.
     """
     root, _payload, _manifest = installed_package
     (root / "manifest.json").write_bytes(raw)
+    _regenerate_sha256sums(root)
+    for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, rel = line.split("  ", 1)
+        assert hashlib.sha256((root / rel).read_bytes()).hexdigest() == digest
     assert inst.validate_manifest(json.loads(raw)) == ["manifest.json: not an object"]
     package = inst.Package(root)
     for call in (package.validate, package.build_id):
@@ -129,15 +160,21 @@ def test_non_object_manifest_roots_rejected_everywhere(
             call()
         assert exc.value.code == inst.EXIT_PACKAGE_INVALID
         assert "not an object" in str(exc.value)
+        assert "sha256" not in str(exc.value).lower()
+        assert "SHA256SUMS" not in str(exc.value)
     a, _lines = app(root)
     with pytest.raises(inst.InstallerError) as exc:
         a.log_identity()
     assert exc.value.code == inst.EXIT_PACKAGE_INVALID
     assert "not an object" in str(exc.value)
+    assert "sha256" not in str(exc.value).lower()
+    assert "SHA256SUMS" not in str(exc.value)
     with pytest.raises(inst.InstallerError) as exc:
         a.cmd_check()
     assert exc.value.code == inst.EXIT_PACKAGE_INVALID
     assert "not an object" in str(exc.value)
+    assert "sha256" not in str(exc.value).lower()
+    assert "SHA256SUMS" not in str(exc.value)
 
 
 def test_ports_lists_without_selecting(installed_package) -> None:
