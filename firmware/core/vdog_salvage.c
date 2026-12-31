@@ -5459,8 +5459,15 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
         }
     }
     {
-        const uint64_t *ord = (act.present != 0u) ? &g_active.capture_order
-                                                  : (const uint64_t *)0;
+        /* Only a valid active record for THIS clip may lend its order; an
+         * invalid/foreign active.json must never pass a bogus capture_order
+         * to quarantine. Fall back to the manifest's order when it is the
+         * one witness that did validate. */
+        const uint64_t *ord =
+            (a_ok != 0u && strcmp(g_active.clip_id, clip_id) == 0)
+                ? &g_active.capture_order
+                : ((m_ok != 0u) ? &g_facts.capture_order
+                                : (const uint64_t *)0);
 
         /* [R2-7] a canonical manifest whose BOTH finals sit on the card at
          * the declared sizes is manifest PRECEDENCE (plan §4.4; frozen
@@ -5705,6 +5712,18 @@ static int sal_act_dir(sal_t *S, const char *clip_id, uint8_t tombstoned,
                                                   VDOG_SALVAGE_R_AMBIGUOUS,
                                                   &g_facts.capture_order, c,
                                                   VDOG_OK, wm);
+                    }
+                }
+                /* Deep verification has succeeded (a .part spelling was
+                 * present): retire matching .part leftovers now, instead of
+                 * leaving them to trigger a full SHA-256 re-scan on every
+                 * future boot. With no .part files there is nothing to
+                 * clear, and probing would only spend grant. */
+                if (pay_p.present != 0u || idx_p.present != 0u) {
+                    rc = sal_clear_parts(S, dir);
+                    if (rc != VDOG_OK) {
+                        c->first_error = rc;
+                        return rc;
                     }
                 }
                 {
@@ -9538,12 +9557,14 @@ int vdog_salvage_report_write(vdog_sd_t *sd, const vdog_catalog_t *cat,
     char tmp[VDOG_SD_PATH_MAX];
     sal_t shim;
     sal_w_t w;
-    size_t dl;
     uint32_t i;
     int rc;
 
     if (sd == NULL || cat == NULL || report == NULL) {
         return VDOG_ERR_INVALID_ARG;
+    }
+    if (report->n_candidates > VDOG_SALVAGE_CANDIDATE_MAX) {
+        return VDOG_ERR_INVALID_ARG; /* candidate[] has no room past the cap */
     }
     if (vdog_catalog_rel_path(cat, VDOG_SALVAGE_DIR_REL, dir,
                               sizeof(dir)) != 0) {
@@ -9553,14 +9574,13 @@ int vdog_salvage_report_write(vdog_sd_t *sd, const vdog_catalog_t *cat,
     if (rc != VDOG_OK) {
         return rc;
     }
-    dl = strlen(dir);
-    if (dl + 1u >= sizeof(path)) {
-        return VDOG_ERR_BUFFER_TOO_SMALL;
+    /* Bounds-checked join: the old manual copy only reserved the slash, so
+     * a recovery dir of 84..91 chars overflowed path[] by 1..8 bytes when
+     * "report.json" was appended. */
+    rc = sal_join(path, sizeof(path), dir, VDOG_SALVAGE_REPORT_NAME);
+    if (rc != VDOG_OK) {
+        return rc;
     }
-    (void)memcpy(path, dir, dl);
-    path[dl] = '/';
-    (void)memcpy(path + dl + 1u, VDOG_SALVAGE_REPORT_NAME,
-                 strlen(VDOG_SALVAGE_REPORT_NAME) + 1u);
     rc = sal_concat(tmp, sizeof(tmp), path, ".tmp");
     if (rc != VDOG_OK) {
         return rc; /* tmp and final are NEVER the same path [B2-3]          */
