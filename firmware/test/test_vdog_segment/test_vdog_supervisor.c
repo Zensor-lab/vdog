@@ -294,11 +294,13 @@ void test_sup_b9_salvage_pass_exhaustion_latches(void)
 
 void test_sup_x1_salvage_pass_per_writer_feed(void)
 {
-    /* Fake-clock proof (B-02): each salvage pass simulates 4 s of
-     * work, below the 5 s TWDT interval. The supervisor must return
-     * after ONE pass so the Writer can feed between passes; a
-     * synchronous loop would let one sup_boot call consume
-     * 12 s of simulated work with no feed in between. */
+    /* Fake-clock proof (B-02 / R1-01): each salvage pass simulates
+     * 4 s of work, below the 5 s TWDT interval. The supervisor must
+     * return after ONE pass so the Writer can feed between passes;
+     * a synchronous loop would let one sup_boot call consume
+     * 12 s of simulated work with no feed in between. The park
+     * deadline is taken from post-pass time (R1-01), so the Writer
+     * waits out the 250 ms backoff after each pass before ticking. */
     fake_sup_t f;
     vdog_supervisor_t s;
     vdog_sup_hooks_t hooks;
@@ -315,9 +317,11 @@ void test_sup_x1_salvage_pass_per_writer_feed(void)
     feeds[0] = f.now_us; /* Writer feeds before sup_boot */
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_boot(&s));
     TEST_ASSERT_EQUAL_UINT32(1, f.salvage_calls);
+    f.now_us += 300000ull; /* past the post-pass 250 ms deadline */
     feeds[1] = f.now_us;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SUP_INIT, vdog_sup_tick(&s));
     TEST_ASSERT_EQUAL_UINT32(2, f.salvage_calls);
+    f.now_us += 300000ull;
     feeds[2] = f.now_us;
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_tick(&s));
     TEST_ASSERT_EQUAL_UINT32(3, f.salvage_calls);
@@ -330,7 +334,7 @@ void test_sup_x1_salvage_pass_per_writer_feed(void)
         }
     }
     TEST_ASSERT_TRUE(max_gap <= 4999999ull);
-    TEST_ASSERT_EQUAL_UINT64(4000000ull, f.salvage_call_times[1] -
+    TEST_ASSERT_EQUAL_UINT64(4300000ull, f.salvage_call_times[1] -
                                         f.salvage_call_times[0]);
 }
 

@@ -39,6 +39,19 @@ static void sup_park(vdog_supervisor_t *s, uint64_t now)
     s->next_retry_us = now + s->cfg.retry_backoff_us;
 }
 
+/* Park from post-hook time (R1-01): a hook that consumed wall
+ * time (e.g. a 4 s salvage pass) must not leave next_retry_us
+ * in the past, or the next caller (the Writer pump's sup_tick)
+ * would grant again in the same Writer iteration with no TWDT
+ * feed between passes. On a clock failure the pre-hook time is
+ * kept; the caller still returns to the Writer loop, which
+ * feeds the TWDT before any resume attempt. */
+static void sup_park_fresh(vdog_supervisor_t *s, uint64_t *now)
+{
+    (void)sup_now(s, now);
+    sup_park(s, *now);
+}
+
 /* Increment the 32-hex boot_id as a big-endian hex
  * integer. Same-boot card reinitialization re-runs
  * segment_init, and the frozen writer restarts its
@@ -215,7 +228,7 @@ static int sup_run(vdog_supervisor_t *s)
             if (s->step_attempts + 1u < VDOG_SUP_BOOT_ID_ATTEMPTS) {
                 s->step_attempts += 1u;
                 s->metrics.init_retries += 1u;
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             sup_latch(s, SUP_FAULT, VDOG_SUP_FAULT_BOOT_INIT,
@@ -268,7 +281,7 @@ static int sup_run(vdog_supervisor_t *s)
             if (s->step_attempts + 1u < s->cfg.max_step_retries) {
                 s->step_attempts += 1u;
                 s->metrics.init_retries += 1u;
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             sup_latch(s, SUP_STORAGE_FAULT,
@@ -332,7 +345,7 @@ static int sup_run(vdog_supervisor_t *s)
                               VDOG_SUP_FAULT_SD_IO, rc);
                     return rc;
                 }
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             if (rc == VDOG_ERR_PRUNER_STATE && !s->settle_resalvage_done) {
@@ -384,7 +397,7 @@ static int sup_run(vdog_supervisor_t *s)
                               VDOG_SUP_FAULT_RECOVERY_REQUIRED, rc);
                     return rc;
                 }
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             sup_latch(s, SUP_STORAGE_FAULT,
@@ -401,7 +414,7 @@ static int sup_run(vdog_supervisor_t *s)
             if (s->step_attempts + 1u < s->cfg.cam_max_retries) {
                 s->step_attempts += 1u;
                 s->metrics.init_retries += 1u;
-                sup_park(s, now);
+                sup_park_fresh(s, &now);
                 return VDOG_ERR_SUP_INIT;
             }
             s->cam_recovery_next_us = now + s->cfg.cam_recovery_period_us;
@@ -458,6 +471,8 @@ static int sup_run(vdog_supervisor_t *s)
                 s->state = SUP_STORAGE_FULL;
                 s->fault_code = (uint8_t)VDOG_SUP_FAULT_NO_EVICTABLE;
                 s->err_code = rc;
+                /* Post-hook deadline, as in sup_park_fresh. */
+                (void)sup_now(s, &now);
                 s->next_retry_us = now + s->cfg.retry_backoff_us;
                 return rc;
             }

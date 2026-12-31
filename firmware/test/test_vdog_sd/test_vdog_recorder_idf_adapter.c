@@ -1948,6 +1948,148 @@ void test_rec_idf_r8_mount_classification_stamps_mount(void)
     idf_down();
 }
 
+/* R1-01 (B-02 Writer-iteration double-grant): fake-clock salvage
+ * through the real Writer step and recorder pump. Each scripted
+ * pass consumes 4 s of fake time and returns BUDGET, so a second
+ * grant in the same Writer iteration would leave an 8 s TWDT gap. */
+static uint32_t r1_salvage_calls;
+static uint64_t r1_salvage_entry_us[8];
+static int r1_salvage_wdt_at_entry[8];
+static int r1_salvage_script[8];
+
+static int64_t r1_timer_us(void)
+{
+    return (int64_t)FR_IDF.wdt_clock_us;
+}
+
+static int r1_fake_salvage(void *ctx)
+{
+    uint32_t idx;
+    (void)ctx;
+    idx = r1_salvage_calls;
+    if (idx < 8u) {
+        r1_salvage_entry_us[idx] = FR_IDF.wdt_clock_us;
+        r1_salvage_wdt_at_entry[idx] = FR_IDF.wdt_reset_calls;
+    }
+    r1_salvage_calls += 1u;
+    FR_IDF.wdt_clock_us += 4000000ull; /* one progressing 4 s pass */
+    return (idx < 8u) ? r1_salvage_script[idx]
+                      : VDOG_ERR_SALVAGE_BUDGET;
+}
+
+static void r1_prime_step8(vdog_recorder_idf_ctx_t *c,
+                           uint32_t salvage_max_passes)
+{
+    vdog_sup_hooks_t hooks;
+    uint32_t i;
+    idf_up();
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_start());
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_recorder_idf_build_hooks(c, &hooks));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.sd_mount(hooks.sd_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.catalog_init(hooks.catalog_ctx));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, hooks.pruner_init(hooks.pruner_ctx));
+    r1_salvage_calls = 0u;
+    for (i = 0u; i < 8u; ++i) {
+        r1_salvage_script[i] = VDOG_ERR_SALVAGE_BUDGET;
+        r1_salvage_entry_us[i] = 0u;
+        r1_salvage_wdt_at_entry[i] = 0;
+    }
+    FR_IDF.wdt_clock_us = 1000000ull;
+    FR_IDF.wdt_reset_calls = 0;
+    esp_sd_stub_set_timer_override(r1_timer_us);
+    /* Park the supervisor at Step 8 on a mounted card; the fake
+     * salvage hook owns the pass cost from here. */
+    c->sup.next_step = 8u;
+    c->sup.state = SUP_BOOTING;
+    c->sup.mounted = 1u;
+    c->sup.have_deadline = 0u;
+    c->sup.step_attempts = 0;
+    c->sup.salvage_passes = 0;
+    c->sup.salvage_ran = 0u;
+    c->sup.settle_needs_salvage = 0u;
+    c->sup.settle_resalvage_done = 0u;
+    c->sup.cfg.salvage_max_passes = salvage_max_passes;
+    c->sup.hooks.salvage_boot = r1_fake_salvage;
+    c->sup.hooks.salvage_ctx = NULL;
+}
+
+static void r1_teardown(void)
+{
+    esp_sd_stub_set_timer_override(NULL);
+    idf_down();
+}
+
+static void r1_assert_max_feed_gap_below_twdt(void)
+{
+    uint64_t max_gap = 0u;
+    int i;
+    TEST_ASSERT_TRUE(FR_IDF.wdt_reset_calls >= 2);
+    for (i = 1; i < FR_IDF.wdt_reset_calls; ++i) {
+        if (FR_IDF.wdt_reset_times[i] > FR_IDF.wdt_reset_times[i - 1]) {
+            uint64_t gap = FR_IDF.wdt_reset_times[i] -
+                           FR_IDF.wdt_reset_times[i - 1];
+            if (gap > max_gap) {
+                max_gap = gap;
+            }
+        }
+    }
+    TEST_ASSERT_TRUE(max_gap < 5000000ull);
+}
+
+void test_rec_idf_r1_writer_one_salvage_pass_per_iteration(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    r1_prime_step8(c, 64u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* Exactly one grant: the pump's sup_tick must not grant a
+     * second pass in this same Writer iteration. */
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.have_deadline);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    /* Post-pass deadline: entry 1,000,000 + 4 s pass + 250 ms. */
+    TEST_ASSERT_EQUAL_UINT64(1000000ull + 4000000ull + 250000ull,
+                             c->sup.next_retry_us);
+    /* Genuine stall: a step before the deadline grants nothing. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    FR_IDF.wdt_clock_us += 300000ull; /* past the post-pass deadline */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_UINT8(1u, c->sup.have_deadline);
+    /* A TWDT feed landed between the two pass entries, and the
+     * entries are 4.3 s apart, below the 5 s timeout. */
+    TEST_ASSERT_TRUE(r1_salvage_wdt_at_entry[1] >
+                     r1_salvage_wdt_at_entry[0]);
+    TEST_ASSERT_EQUAL_UINT64(4300000ull,
+                             r1_salvage_entry_us[1] -
+                                 r1_salvage_entry_us[0]);
+    r1_assert_max_feed_gap_below_twdt();
+    r1_teardown();
+}
+
+void test_rec_idf_r1_writer_salvage_exhaustion_latches(void)
+{
+    vdog_recorder_idf_ctx_t *c = ctx();
+    vdog_sup_metrics_t m;
+    r1_prime_step8(c, 2u);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    TEST_ASSERT_EQUAL_UINT32(1u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_RECOVERING, c->sup.state);
+    FR_IDF.wdt_clock_us += 300000ull;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_recorder_idf_writer_step(c));
+    /* Second BUDGET pass exhausts the grant budget: latch, and
+     * no further pass is granted in the same iteration. */
+    TEST_ASSERT_EQUAL_UINT32(2u, r1_salvage_calls);
+    TEST_ASSERT_EQUAL_INT(SUP_STORAGE_FAULT, c->sup.state);
+    TEST_ASSERT_EQUAL_INT(VDOG_SUP_FAULT_RECOVERY_REQUIRED,
+                          c->sup.fault_code);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sup_metrics(&c->sup, &m));
+    TEST_ASSERT_TRUE(m.faults_latched >= 1u);
+    r1_assert_max_feed_gap_below_twdt();
+    r1_teardown();
+}
+
 #else
 void test_rec_idf_m1_hook_binding(void) {}
 void test_rec_idf_m2_pinned_priorities(void) {}
@@ -1999,4 +2141,6 @@ void test_rec_idf_r8_mount_classification_stamps_mount(void) {}
 void test_rec_idf_r9_writer_drop_stop_folds(void) {}
 void test_rec_idf_r11_camera_owned_refusal_no_rebase(void) {}
 void test_rec_idf_r11_duplicate_card_inserted_preserves_recording(void) {}
+void test_rec_idf_r1_writer_one_salvage_pass_per_iteration(void) {}
+void test_rec_idf_r1_writer_salvage_exhaustion_latches(void) {}
 #endif

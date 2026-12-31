@@ -1360,6 +1360,21 @@ int vdog_recorder_idf_writer_step(vdog_recorder_idf_ctx_t *c)
         (rec_sup_state(c) == SUP_BOOTING ||
          rec_sup_state(c) == SUP_RECOVERING)) {
         (void)vdog_sup_boot(&c->sup);
+        /* R1-01: a parked boot means sup_boot just consumed a
+         * bounded grant (e.g. a multi-second Step 7/8 pass).
+         * Return to the Writer loop - feeding the TWDT below -
+         * before the pump can run: pump's sup_tick could resume
+         * a stale deadline and grant a second pass in this same
+         * iteration. The next iteration resumes the boot. */
+        if (c->sup.magic == VDOG_SUP_MAGIC && c->sup.have_deadline) {
+            rec_publish_allowed(c);
+            rec_publish_telemetry(c);
+            (void)rec_indicate(c);
+            (void)esp_task_wdt_reset();
+            rec_wait_notify(c->writer_task);
+            (void)esp_task_wdt_reset();
+            return VDOG_OK;
+        }
     }
     (void)vdog_supervisor_idf_now_us(NULL, &now_us);
     (void)vdog_rec_pump(&c->rec, &c->cam.cap, &c->seg, now_us, &did);

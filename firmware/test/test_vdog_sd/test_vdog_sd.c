@@ -175,6 +175,8 @@ extern void test_rec_idf_x1_stop_folds_retained_pending_release(void);
 extern void test_rec_idf_r9_writer_drop_stop_folds(void);
 extern void test_rec_idf_r11_camera_owned_refusal_no_rebase(void);
 extern void test_rec_idf_r11_duplicate_card_inserted_preserves_recording(void);
+extern void test_rec_idf_r1_writer_one_salvage_pass_per_iteration(void);
+extern void test_rec_idf_r1_writer_salvage_exhaustion_latches(void);
 extern void test_rec_idf_x3_carry_consumed_on_close_and_unresolved(void);
 extern void test_rec_idf_x4_pump_drains_two_within_single_charge(void);
 extern void test_rec_idf_y1_sd_last_us_from_core_class(void);
@@ -2729,6 +2731,8 @@ void test_cpp_smoke_linkage(void)
     RUN_TEST(test_rec_idf_r9_writer_drop_stop_folds); \
     RUN_TEST(test_rec_idf_r11_camera_owned_refusal_no_rebase); \
     RUN_TEST(test_rec_idf_r11_duplicate_card_inserted_preserves_recording); \
+    RUN_TEST(test_rec_idf_r1_writer_one_salvage_pass_per_iteration); \
+    RUN_TEST(test_rec_idf_r1_writer_salvage_exhaustion_latches); \
     RUN_TEST(test_sup_idf_n1_timer_negative_maps_minus_170);           \
     RUN_TEST(test_sup_idf_n1_timer_positive_passes_through);           \
     RUN_TEST(test_sup_idf_n2_entropy_bracket_order);                   \

@@ -180,6 +180,11 @@ esp_err_t esp_task_wdt_delete(void *task)
 
 esp_err_t esp_task_wdt_reset(void)
 {
+    if (FR_IDF.wdt_reset_calls < (int)(sizeof(FR_IDF.wdt_reset_times) /
+                                       sizeof(FR_IDF.wdt_reset_times[0]))) {
+        FR_IDF.wdt_reset_times[FR_IDF.wdt_reset_calls] =
+            FR_IDF.wdt_clock_us;
+    }
     FR_IDF.wdt_reset_calls++;
     return 0;
 }

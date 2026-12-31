@@ -22,6 +22,12 @@ typedef struct {
     int camera_state; /* 0 uninit, 1 inited, 2 started */
     int wdt_add_calls;
     int wdt_reset_calls;
+    /* R1-01 host instrumentation: fake-clock value recorded at
+     * each esp_task_wdt_reset() (wdt_clock_us is the single
+     * source the test's timer override returns), so a test can
+     * measure the maximum inter-feed interval. */
+    uint64_t wdt_clock_us;
+    uint64_t wdt_reset_times[128];
     int heap_calls;
     uint32_t psram_free;
     uint32_t psram_free_min;
