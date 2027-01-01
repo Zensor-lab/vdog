@@ -54,6 +54,10 @@ and the [ESP-IDF v6.1 configuration reference](https://docs.espressif.com/projec
 1. Inventory base/Sense PCB revisions, sensor ID, lens/flex and exact card. Current
    Seeed documentation describes OV5640 fixed-focus/OV3660 transition shipments;
    OV2640 belongs to older units. Do not hardcode the former AI-Thinker camera map.
+   The compiled recorder hard-requires OV5640: camera initialisation sets the
+   expected sensor kind to OV5640 and refuses capture on an OV3660. That is
+   distinct from the pinned driver family supporting both sensors, and from
+   device qualification (`hardware_verified` stays `false`).
 2. Use the reviewed XIAO DVP/SCCB wiring and a pinned driver supporting the actual
    sensor. Start with the existing JPEG VGA/SVGA measurement matrix, not the
    camera's maximum megapixel mode. Media v1 bounds still apply.

@@ -427,10 +427,17 @@ def check_manifest_identity(manifest: dict[str, Any], *, full_sha: str) -> list[
         errors.append(f"publish: manifest release_channel "
                       f"{manifest.get('release_channel')!r} is not the prototype channel; "
                       "promotion is a separate gated decision")
-    for field_name in ("hardware_verified", "recording_available", "device_ota_available"):
+    # The compiled image auto-starts its recorder on boot, so
+    # recording_available is true; hardware_verified stays false because
+    # physical-device / Part B qualification is still paused.
+    for field_name in ("hardware_verified", "device_ota_available"):
         if manifest.get(field_name) is not False:
             errors.append(f"publish: manifest {field_name} must be false for a prototype "
-                          "bootstrap release (CI-09)")
+                          "release (CI-09)")
+    if manifest.get("recording_available") is not True:
+        errors.append("publish: manifest recording_available must be true for a "
+                      "prototype release whose compiled image auto-starts the "
+                      "recorder on boot")
     if manifest.get("ci") is None:
         errors.append("publish: manifest ci is null; a publishable main build carries "
                       "run_id/attempt from the workflow that built it")
@@ -457,14 +464,18 @@ def release_body(manifest: dict[str, Any], notes_text: str) -> str:
         f"{manifest['toolchain']['idf_version']}, esptool "
         f"{manifest['toolchain']['esptool_version']}",
         "",
-        "**Prototype / build-host evidence only.** This bootstrap release is",
+        "**Prototype / build-host evidence only.** This release is",
         f"`release_channel: {manifest['release_channel']}`,",
         f"`hardware_verified: {str(manifest['hardware_verified']).lower()}`,",
         f"`recording_available: {str(manifest['recording_available']).lower()}`,",
         f"`device_ota_available: {str(manifest['device_ota_available']).lower()}`.",
-        "It does not record, offers no device OTA, and has no physical-device",
-        "verification evidence. Install it only on a Seeed Studio XIAO ESP32S3",
-        "Sense development board with the battery pack disconnected.",
+        "The compiled image auto-starts the recorder on boot (SD qualification,",
+        "salvage, camera initialisation and recording when an eligible card and",
+        "an OV5640 are present), but it offers no device OTA and has no",
+        "physical-device verification evidence: `hardware_verified` stays false",
+        "because physical hardware / Part B qualification is still paused.",
+        "Install it only on a Seeed Studio XIAO ESP32S3 Sense development board",
+        "with the battery pack disconnected.",
         "",
         "## Assets",
         "",

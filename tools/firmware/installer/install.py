@@ -246,7 +246,7 @@ def validate_manifest(data: Any) -> list[str]:
         "firmware_version": FIRMWARE_VERSION,
         "release_channel": RELEASE_CHANNEL,
         "hardware_verified": False,
-        "recording_available": False,
+        "recording_available": True,
         "device_ota_available": False,
         "flash_layout_file": "flash/flash-layout.json",
     }
@@ -1849,7 +1849,7 @@ class InstallerApp:
             f"vdog package: {manifest.get('product_slug')!r} build_id={manifest.get('build_id')} "
             f"source={source.get('sha_short') if isinstance(source, dict) else '?'} "
             f"channel={manifest.get('release_channel')} version={manifest.get('firmware_version')} "
-            f"(hardware_verified=false, recording_available=false, device_ota_available=false)"
+            f"(hardware_verified=false, recording_available=true, device_ota_available=false)"
         )
 
     # -- check ------------------------------------------------------------------

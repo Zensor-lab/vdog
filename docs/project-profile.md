@@ -8,19 +8,23 @@ The local `.agent/PROJECT.md` points here. Operating rules remain in
 
 - vdog: affordable open-source dog camera, local recording, owner-controlled
   footage, optional self-hosted processing; for owners, builders and self-hosters.
-- Current state: minimal pinned firmware and portable host tests exist with
+- Current state: pinned firmware and portable host tests exist with
   package 0.2 BUILD/HOST evidence; the 0.6 contracts are merged (`7839610`,
-  PR #3), the 1.1 firmware bootstrap is merged (`957b415`, PR #5) and 1.2
-  Part A (memory/recovery/straps core + board adapters, BUILD/HOST) is
-  merged (`afd6c53`, PR #6 from `opencode/1.2-board-bringup-mine`).
-  Camera/SD/network runtime, app/backend and hardware qualification remain
-  pending: live DEVICE verification is outstanding, Jada's E07 GPIO21
-  sign-off is pending and the microphone stays uninitialized (no audio in
-  scope).
+  PR #3), the 1.1 firmware bootstrap is merged (`957b415`, PR #5), 1.2
+  Part A is merged (`afd6c53`, PR #6), and Stages 1.3–1.13 are merged
+  (including Stage 1.13, PR #23 `5c95f9a`). The compiled image
+  auto-starts the recorder on boot (OV5640-only capture;
+  `recording_available=true`), but network runtime, app/backend and
+  hardware qualification remain pending: `hardware_verified` is `false`,
+  Part B / hardware soak is paused, live DEVICE verification is
+  outstanding, Jada's E07 GPIO21 sign-off is pending and the microphone
+  stays uninitialized (no audio in scope).
 - Stage 0.9 is **closed on `main`** (closure `5d314c8`, PR #8; installer &
-  release hardening `0fd2433`, PR #9, current `main` HEAD): PR/main firmware
-  workflows with the stable checks `firmware-build`, `firmware-host-tests` and
-  `firmware-package-tests`, an isolated `publish` job that created the
+  release hardening `0fd2433`, PR #9; superseded as `main` HEAD by
+  Stages 1.3–1.13): PR/main firmware workflows with the stable checks
+  `firmware-build`, `firmware-host-tests`, `firmware-package-tests`,
+  `firmware-embedded-build-only`, `inspect-tests` and
+  `contracts-validation`, an isolated `publish` job that created the
   immutable `firmware-main-<sha12>` tags and prototype pre-releases, the
   `tools/firmware/publish.py` state machine, the isolated-environment
   `install.sh`/`install.ps1` setup wrappers and the prebuilt

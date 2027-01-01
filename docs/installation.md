@@ -4,11 +4,16 @@ This guide builds and uploads the minimal vdog prototype to a **Seeed Studio
 XIAO ESP32S3 Sense** (8MB flash / 8MB octal PSRAM). It is not for other ESP32
 boards or the XIAO ESP32S3 Plus.
 
-The current firmware logs its version and links the camera driver, but does
-not initialize the camera, record to SD, or provide Wi-Fi/app features.
-The build passed on 2026-11-20; upload and runtime operation have not yet been
-verified in this guide. See the [toolchain matrix](toolchain.md) for dependency
-pins and earlier BUILD/HOST evidence.
+The current firmware logs its version and auto-starts its recorder on
+every boot: after the OTA check-in it calls `vdog_recorder_idf_start()`,
+which sets up the SD path, binds the supervisor and starts the recorder's
+writer and producer tasks. Recording then proceeds only through the
+supervisor's SD qualification, salvage and OV5640-only camera
+initialisation steps. It provides no Wi-Fi/app features. The build passed
+on 2026-11-20; upload and runtime operation have not yet been verified in
+this guide, `hardware_verified` is `false`, and physical hardware / Part B
+qualification is paused. See the [toolchain matrix](toolchain.md) for
+dependency pins and earlier BUILD/HOST evidence.
 
 ## Two ways to install
 
@@ -30,9 +35,9 @@ its external digest, `INSTALL.md`, `RELEASE_NOTES.md`,
 development artifacts (14-day retention), not releases.
 
 Everything below stays the documented **source-build** route for development.
-Both routes install the same four segments and neither provides device OTA or a
-recording feature; the firmware logs its version and links the camera driver,
-but does not initialize the camera, record to SD, or provide Wi-Fi/app features.
+Both routes install the same four segments and neither provides device OTA;
+both install the auto-starting recorder described above
+(`recording_available=true`, `hardware_verified=false`).
 
 ## 1. Prepare the computer and board
 

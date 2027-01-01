@@ -17,9 +17,12 @@
 # head commit - not on the synthetic merge ref, so the built source and the
 # artifact name always agree (CI-02). PR builds never create tags or releases.
 #
-# Branch protection/merge policy remains an OWNER decision: `main` is
-# currently unprotected and this file changes nothing there. The three stable
-# check names above are what to require.
+# Branch protection on `main` is active (verified via the GitHub API):
+# strict, requiring `firmware-build`, `firmware-host-tests`,
+# `firmware-package-tests` and `contracts-validation`, with
+# `enforce_admins=true`, force-pushes and deletions disabled. This file
+# changes nothing there; a PR is mergeable only when all required checks
+# pass on its head SHA.
 
 name: firmware-pr
 

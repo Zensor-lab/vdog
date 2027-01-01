@@ -342,7 +342,7 @@ def version_document(
         "firmware_version": FIRMWARE_VERSION,
         "release_channel": RELEASE_CHANNEL,
         "hardware_verified": False,
-        "recording_available": False,
+        "recording_available": True,
         "device_ota_available": False,
         "source_kind": source["kind"],
         "source_sha": source["sha"],

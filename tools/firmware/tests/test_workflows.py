@@ -515,11 +515,13 @@ def test_publish_needs_unchanged_by_stage_1_13() -> None:
 
 
 def test_workflow_source_records_ownership_boundaries() -> None:
-    """The OWNER branch-protection decision stays documented, not asserted."""
+    """Branch protection on `main` is recorded as active and API-verified."""
     for name in WORKFLOWS:
         text = _RAW[name]
         assert "Branch protection" in text
-        assert "OWNER" in text
+        assert "is active (verified via the GitHub API)" in text
+        assert "enforce_admins=true" in text
+        assert "currently unprotected" not in text
 
 
 # ---------------------------------------------------------------------------

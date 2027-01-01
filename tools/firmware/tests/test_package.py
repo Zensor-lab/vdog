@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import stat
 import zipfile
 from pathlib import Path
@@ -17,6 +18,7 @@ from tools.firmware.contract import ContractError
 from tools.firmware.package import (
     ZIP_DATE_TIME,
     package_root_name,
+    rewrite_bundle_markdown_links,
 )
 from tools.firmware.validate_package import validate_package_bytes
 
@@ -273,3 +275,60 @@ def test_packaging_survives_spaces_and_unicode_paths(tmp_path: Path) -> None:
     )
     assert validate_package_bytes(zip_path.read_bytes()) == []
     assert manifest["build_id"] == "local"
+
+
+def _broken_relative_md_links(payload: dict[str, bytes]) -> list[str]:
+    """Relative Markdown links in packaged INSTALL/RELEASE_NOTES that do
+    not resolve to a file inside the bundle."""
+    broken: list[str] = []
+    for name in ("INSTALL.md", "RELEASE_NOTES.md"):
+        for target in re.findall(r"\]\(([^)\s]+)\)", payload[name].decode("utf-8")):
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            path = target.split("#", 1)[0]
+            if path and path not in payload:
+                broken.append(f"{name} -> {target}")
+    return broken
+
+
+def test_packaged_real_docs_have_no_broken_relative_links(tmp_path: Path) -> None:
+    """Packaging the shipped docs must not ship links to missing files."""
+    sources = support.default_payload_sources(
+        install_md_path=support.REPO_ROOT / "docs/release-installation.md",
+        release_notes_md_path=support.REPO_ROOT / "docs/release-notes-template.md",
+        license_path=support.REPO_ROOT / "LICENSE",
+        third_party_notices_path=None,
+        install_sh_path=None,
+        install_ps1_path=None,
+        requirements_lock_path=None,
+    )
+    _zip, _sha, payload, _manifest = support.package_from_build_dir(
+        tmp_path, sources=sources
+    )
+    assert _broken_relative_md_links(payload) == []
+    install_text = payload["INSTALL.md"].decode("utf-8")
+    notes_text = payload["RELEASE_NOTES.md"].decode("utf-8")
+    assert "https://github.com/Zensor-lab/vdog/blob/main/docs/installation.md" \
+        in install_text
+    assert "(INSTALL.md)" in notes_text
+    assert "(release-installation.md)" not in notes_text
+
+
+def test_rewrite_bundle_markdown_links_maps_relative_docs() -> None:
+    install = rewrite_bundle_markdown_links(
+        b"[guide](installation.md) [policy](specs/firmware.md#6-power)\n",
+        dest="INSTALL.md", source_path=Path("docs/release-installation.md"),
+    ).decode("utf-8")
+    assert "https://github.com/Zensor-lab/vdog/blob/main/docs/installation.md" in install
+    assert "https://github.com/Zensor-lab/vdog/blob/main/docs/specs/firmware.md#6-power" in install
+    notes = rewrite_bundle_markdown_links(
+        b"[guide](release-installation.md) [web](https://example.com/x.md)\n",
+        dest="RELEASE_NOTES.md", source_path=Path("docs/release-notes-template.md"),
+    ).decode("utf-8")
+    assert "(INSTALL.md)" in notes
+    assert "(https://example.com/x.md)" in notes
+    canonical = rewrite_bundle_markdown_links(
+        b"[guide](https://github.com/Zensor-lab/vdog/blob/main/docs/release-installation.md)\n",
+        dest="RELEASE_NOTES.md", source_path=Path("docs/release-notes-template.md"),
+    ).decode("utf-8")
+    assert "(INSTALL.md)" in canonical

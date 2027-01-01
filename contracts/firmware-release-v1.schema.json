@@ -44,7 +44,7 @@
     "firmware_version": { "const": "0.2.0-proto" },
     "release_channel": { "const": "prototype" },
     "hardware_verified": { "const": false },
-    "recording_available": { "const": false },
+    "recording_available": { "const": true },
     "device_ota_available": { "const": false },
     "source": {
       "type": "object",
