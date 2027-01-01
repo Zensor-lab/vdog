@@ -15,14 +15,23 @@ typedef struct {
     int last_level;
     int levels[32];
     uint32_t level_count;
+    vdog_sd_led_t *pad; /* A-11: real ownership when wired */
 } fake_led_t;
 
 static int fake_led_begin(void *ctx, vdog_sd_led_effect_t effect,
                           uint32_t *out_token)
 {
     fake_led_t *f = (fake_led_t *)ctx;
-    (void)effect;
+    int rc;
     f->begin_calls += 1u;
+    if (f->pad != NULL) {
+        /* Query the real pad: SD ownership refuses the effect. */
+        rc = vdog_sd_led_begin_effect(f->pad, effect, out_token);
+        if (rc == VDOG_OK) {
+            f->last_token = *out_token;
+        }
+        return rc;
+    }
     if (f->begin_rc != 0) {
         return f->begin_rc;
     }
@@ -46,9 +55,12 @@ static int fake_led_write(void *ctx, uint32_t token, int level)
 static int fake_led_end(void *ctx, uint32_t token)
 {
     fake_led_t *f = (fake_led_t *)ctx;
-    (void)token;
+    int rc = VDOG_OK;
     f->end_calls += 1u;
-    return VDOG_OK;
+    if (f->pad != NULL) {
+        rc = vdog_sd_led_end_effect(f->pad, token);
+    }
+    return rc;
 }
 
 typedef struct {
@@ -180,7 +192,9 @@ void test_ind_h5_sd_owned_pad_suppresses_write(void)
     vdog_sd_led_init(&pad);
     TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_led_acquire_sd(&pad, &sd_token));
     make_ind(&ind, &led, &btn);
-    led.begin_rc = VDOG_ERR_SD_LED_REFUSE;
+    /* A-11: no hardcoded begin_rc - the fake queries &pad and
+     * the SD-owned pad refuses the effect itself. */
+    led.pad = &pad;
     TEST_ASSERT_EQUAL_INT(VDOG_ERR_SD_LED_REFUSE,
                           vdog_indication_update(&ind, &s));
     TEST_ASSERT_EQUAL_UINT32(0, led.writes);

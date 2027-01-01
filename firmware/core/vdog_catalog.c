@@ -303,7 +303,11 @@ static void cat_put_str(char *s, size_t cap, size_t *n, const char *lit)
     while (lit[k] != '\0' && *n + 1u < cap) {
         s[(*n)++] = lit[k++];
     }
-    s[*n] = '\0';
+    /* Never write at out[cap] (one past the last usable byte) once the
+     * capacity is exhausted, and never write at all when cap == 0. */
+    if (cap != 0u && *n < cap) {
+        s[*n] = '\0';
+    }
     if (lit[k] != '\0') {
         *n = cap; /* overflow marker: the caller rejects the whole line     */
     }
@@ -325,7 +329,9 @@ static void cat_put_u64(char *s, size_t cap, size_t *n, uint64_t v)
     while (t != 0u && *n + 1u < cap) {
         s[(*n)++] = tmp[--t];
     }
-    s[*n] = '\0';
+    if (cap != 0u && *n < cap) {
+        s[*n] = '\0';
+    }
     if (t != 0u) {
         *n = cap;
     }
@@ -3955,6 +3961,9 @@ int vdog_catalog_validate_active_file(vdog_sd_t *sd,
     }
     if (strcmp(out->clip_id, clip_dir_name) != 0) {
         AV_REFUSE(); /* IDENTITY: the record speaks for THIS directory        */
+    }
+    if (memcmp(out->clip_id, out->boot_id, VDOG_SEG_ID_HEX_CHARS) != 0) {
+        AV_REFUSE(); /* IDENTITY: the boot_id IS this clip_id's own prefix    */
     }
     {
         const int crc = cs_close(&st);

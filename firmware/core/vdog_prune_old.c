@@ -287,6 +287,14 @@ static int po_reason_enum(const char *spelling)
 {
     unsigned i;
 
+    /* "recovery" is not in the catalog's close-reason table (Stage 1.6 never
+     * journals a recovered clip), so the table walk below stops at 7 and
+     * never sees it. A salvaged clip's row is a healthy journal row, so the
+     * spelling maps to VDOG_SEG_CLOSE_RECOVERY here, exactly as
+     * sal_reason_enum() does in vdog_salvage.c. */
+    if (strcmp(spelling, "recovery") == 0) {
+        return (int)VDOG_SEG_CLOSE_RECOVERY;
+    }
     for (i = 0u;; ++i) {
         const char *n = vdog_catalog_close_reason_name(
             (vdog_seg_close_reason_t)i);
@@ -1983,6 +1991,14 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
         }
         return rc;
     }
+    if (w.err == (int)VDOG_PRUNE_OLD_WHY_CARD_FAULT) {
+        /* A card I/O fault during verification is not journal damage: the
+         * scratch is preserved (§4.9) for the settle / a fresh attempt and
+         * the card, not the row, is blamed. */
+        po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
+                VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        return VDOG_ERR_PRUNER_CARD;
+    }
     if (w.err != 0 ||
         (done != 0u && p->rot_scan_rows != p->rot_new_clip_rows) ||
         (done != 0u && p->rot_cur_res !=
@@ -2057,7 +2073,9 @@ static int po_verify(vdog_pruner_t *p, po_act_t *a, uint64_t *new_bytes)
         rc = po_stat_of(a, a->jp, &ex, &dir, &now);
         if (rc != VDOG_OK) {
             po_mark(p, a->out, VDOG_PRUNE_OLD_VERIFY_SCRATCH,
-                    VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                    (rc == VDOG_ERR_PRUNER_BUDGET)
+                        ? VDOG_PRUNE_OLD_WHY_BUDGET
+                        : VDOG_PRUNE_OLD_WHY_CARD_FAULT);
             return (rc == VDOG_ERR_PRUNER_BUDGET) ? rc : VDOG_ERR_PRUNER_CARD;
         }
         if (ex == 0u) {
@@ -2332,7 +2350,9 @@ int vdog_prune_old_run(vdog_pruner_t *p, vdog_prune_old_report_t *out)
             rc = po_stat_of(&a, a.jp, &ex, &dir, &p->rot_src_size);
             if (rc != VDOG_OK) {
                 po_mark(p, out, VDOG_PRUNE_OLD_BUILD,
-                        VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+                        (rc == VDOG_ERR_PRUNER_BUDGET)
+                            ? VDOG_PRUNE_OLD_WHY_BUDGET
+                            : VDOG_PRUNE_OLD_WHY_CARD_FAULT);
                 p->rot_phase = VDOG_PRUNE_OLD_IDLE; /* nothing was armed      */
                 return (rc == VDOG_ERR_PRUNER_BUDGET) ? rc
                                                       : VDOG_ERR_PRUNER_CARD;
@@ -2660,7 +2680,10 @@ int vdog_prune_old_settle(vdog_pruner_t *p, vdog_prune_old_report_t *out)
         rc = po_stat_of(&a, a.tp, &tx, &tdir, &tsz);
     }
     if (rc != VDOG_OK) {
-        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE, VDOG_PRUNE_OLD_WHY_CARD_FAULT);
+        po_mark(p, out, VDOG_PRUNE_OLD_SETTLE,
+                (rc == VDOG_ERR_PRUNER_BUDGET)
+                    ? VDOG_PRUNE_OLD_WHY_BUDGET
+                    : VDOG_PRUNE_OLD_WHY_CARD_FAULT);
         return (rc == VDOG_ERR_PRUNER_BUDGET) ? rc : VDOG_ERR_PRUNER_CARD;
     }
     if (po_path(p, PO_INTENT, ip, sizeof(ip)) != 0) {

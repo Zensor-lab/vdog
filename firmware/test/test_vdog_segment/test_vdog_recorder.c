@@ -242,7 +242,7 @@ void test_rec_c3_storage_error_release_once(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_from[FFS_OP_WRITE] = 2;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
                           vdog_capture_step(&R_CAP));
@@ -257,6 +257,73 @@ void test_rec_c3_storage_error_release_once(void)
         TEST_ASSERT_EQUAL_INT(rc, FR_ST.last_append_rc);
     }
     FFS_fail_from[FFS_OP_WRITE] = 0;
+}
+
+void test_rec_a01_first_frame_publish_failure_rebegins(void)
+{
+    /* A-01: one transient write failure makes the first-frame
+     * active.json publish fail and the segment abandon to IDLE.
+     * The pump must re-begin on a fresh ID (bounded, once) so the
+     * next frame records, instead of stalling IDLE forever. */
+    rec_up(0u);
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_WRITE] = 1u; /* first publish write only */
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        int rc = vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+        TEST_ASSERT_TRUE(rc < 0);
+        TEST_ASSERT_EQUAL_INT(VDOG_ERR_SEG_ACTIVE_PUBLISH, rc);
+        TEST_ASSERT_EQUAL_UINT8(0u, FR_ST.on_fault_calls);
+        TEST_ASSERT_TRUE(FR_ST.begin_calls >= 1);
+        TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_ACTIVE,
+                              vdog_segment_state(&R_W));
+    }
+    FFS_fail_at[FFS_OP_WRITE] = 0;
+    /* The fresh segment records the next frame. */
+    fr_feed_valid(2000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        vdog_segment_metrics_t m;
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_rec_pump(&R_REC, &R_CAP, &R_W, 2000u,
+                                            &did));
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_segment_metrics(&R_W, &m));
+        TEST_ASSERT_EQUAL_UINT64(1u, m.frames_retained);
+    }
+}
+
+void test_rec_a01_first_frame_publish_failure_faults_when_rebegin_refused(void)
+{
+    /* A-01 fallback: if the fresh-ID re-begin is itself refused,
+     * the pump surfaces a truthful fault instead of stalling. */
+    rec_up(0u);
+    ffs_rebase_scripts();
+    FFS_fail_at[FFS_OP_WRITE] = 1u;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
+    FR_ST.begin_allowed = 0;
+    fr_feed_valid(1000u);
+    TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
+                          vdog_capture_step(&R_CAP));
+    {
+        uint8_t did = 0u;
+        int rc = vdog_rec_pump(&R_REC, &R_CAP, &R_W, 1000u, &did);
+        TEST_ASSERT_EQUAL_UINT8(1u, did);
+        TEST_ASSERT_TRUE(rc < 0);
+        TEST_ASSERT_TRUE(FR_ST.begin_calls >= 1);
+        TEST_ASSERT_EQUAL_INT(VDOG_SEGMENT_IDLE,
+                              vdog_segment_state(&R_W));
+        TEST_ASSERT_TRUE(FR_ST.on_fault_calls >= 1);
+        TEST_ASSERT_EQUAL_INT(rc, FR_ST.last_fault);
+    }
+    FFS_fail_at[FFS_OP_WRITE] = 0;
 }
 
 void test_rec_c4_forged_release_refused(void)
@@ -848,7 +915,7 @@ void test_rec_j2_shutdown_writer_stalled(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_from[FFS_OP_WRITE] = 2;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     (void)vdog_capture_step(&R_CAP);
     {
@@ -1568,7 +1635,7 @@ void test_rec_w1_pending_release_outcome_deferred(void)
     rec_up(0u);
     ffs_rebase_scripts();
     FFS_fail_from[FFS_OP_WRITE] = 2;
-    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_IO;
+    FFS_fail_rc[FFS_OP_WRITE] = VDOG_SD_DRV_NO_MEM;
     fr_feed_valid(1000u);
     TEST_ASSERT_EQUAL_INT((int)VDOG_CAPTURE_ENQUEUED,
                           vdog_capture_step(&R_CAP));

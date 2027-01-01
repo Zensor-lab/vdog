@@ -229,6 +229,9 @@ static void po_token(const char *path, uint64_t pre_b, uint64_t pre_r,
 }
 
 static void po_pose_healthy(vdog_pruner_t *p);
+static void po_publish_recovered(uint32_t seq, uint64_t order);
+static void po_reseal_line(char *line);
+static void po_lease_rotator(uint32_t grant);
 static void po_token_of(const char *path, const char *old_path,
                         unsigned old_n, uint64_t old_base,
                         const char *new_path, unsigned new_n, int bad_crc);
@@ -1333,6 +1336,7 @@ void test_po_the_act_drops_every_dead_row_and_rewrites_the_journal(void)
         po_publish(i + 1u, 100ull + (uint64_t)i);
         memcpy(live[i], s_po_last_id, sizeof(live[i]));
     }
+
     /* Then MIN_DEAD_ROWS rows the card does NOT stand behind: real clips
      * published through the shipped door whose declared payload was then
      * taken away, which is the only shape a dead row has and what a pruned
@@ -1461,6 +1465,102 @@ void test_po_the_act_drops_every_dead_row_and_rewrites_the_journal(void)
     TEST_ASSERT_TRUE_MESSAGE(rep_big.bytes_reclaimed <
                                  rep_big.journal_bytes_before,
                             "bytes_reclaimed cannot exceed what the file held");
+    po_down(&s_po);
+}
+
+/* A-06: a healthy journal holding a salvaged (recovered) clip must
+ * compact. po_reason_enum() must map "recovery" so the recovered-pair
+ * check is reachable; a recovered row whose reason is edited to a
+ * non-recovery spelling still fails the rotation. */
+void test_po_compaction_keeps_a_recovered_clip(void)
+{
+    char before[65536];
+    char after[65536];
+    char rec_id[VDOG_SEG_ID_CHARS + 1u];
+    long nb, na;
+    unsigned calls, i;
+    int rc;
+
+    po_up(&s_po, 0u);
+    po_publish_recovered(1u, 100ull);
+    memcpy(rec_id, s_po_last_id, sizeof(rec_id));
+    for (i = 0u; i < VDOG_PRUNE_OLD_MIN_DEAD_ROWS; ++i) {
+        po_dead_clip(0x1000u + (uint32_t)i, 500ull + (uint64_t)i);
+    }
+    nb = po_bytes(PO_J, before, sizeof(before));
+    TEST_ASSERT_TRUE_MESSAGE(nb > 0, "the pose left no journal");
+    before[nb] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(before, "\"close_reason\":\"recovery\""),
+                                 "the pose's recovered row is missing");
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(before, "\"recovered\":true"),
+                                 "the pose's recovered flag is missing");
+    po_run_until_ok(&s_po, &s_po_run);
+    rc = po_ask(&s_po, &rep_big, &calls);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "compaction refused a healthy journal with a"
+                                  " recovered clip");
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    na = po_bytes(PO_J, after, sizeof(after));
+    TEST_ASSERT_TRUE(na > 0);
+    after[na] = '\0';
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(after, rec_id),
+                                 "the recovered clip's row was dropped");
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(after, "\"close_reason\":\"recovery\""),
+                                 "the recovered row was re-rendered wrongly");
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(after, "\"recovered\":true"),
+                                 "the recovered flag was lost");
+    po_down(&s_po);
+
+    /* Mismatch still fails: edit the recovered row to a non-recovery
+     * spelling (same length, re-sealed) so the row and its manifest
+     * disagree on the close reason. */
+    po_up(&s_po, 0u);
+    po_publish_recovered(1u, 100ull);
+    memcpy(rec_id, s_po_last_id, sizeof(rec_id));
+    for (i = 0u; i < VDOG_PRUNE_OLD_MIN_DEAD_ROWS; ++i) {
+        po_dead_clip(0x1000u + (uint32_t)i, 500ull + (uint64_t)i);
+    }
+    {
+        char text[65536];
+        char *hit;
+        long n = po_bytes(PO_J, text, sizeof(text));
+
+        TEST_ASSERT_TRUE(n > 0);
+        text[n] = '\0';
+        hit = strstr(text, "\"close_reason\":\"recovery\"");
+        TEST_ASSERT_NOT_NULL(hit);
+        memcpy(hit + strlen("\"close_reason\":\""), "duration", 8u);
+        /* Re-seal the whole line. */
+        {
+            char *line_start = hit;
+            char *line_end;
+
+            while (line_start > text && line_start[-1] != '\n') {
+                line_start--;
+            }
+            line_end = strchr(line_start, '\n');
+            TEST_ASSERT_NOT_NULL(line_end);
+            {
+                char one[VDOG_CATALOG_LINE_MAX + 2u];
+                size_t ll = (size_t)(line_end - line_start);
+
+                TEST_ASSERT_TRUE(ll < sizeof(one));
+                memcpy(one, line_start, ll);
+                one[ll] = '\0';
+                po_reseal_line(one);
+                memcpy(line_start, one, ll);
+            }
+        }
+        po_write(PO_J, text);
+    }
+    po_run_until_ok(&s_po, &s_po_run);
+    rc = po_ask(&s_po, &rep_big, &calls);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(VDOG_OK, rc,
+                                  "a recovered flag with a non-recovery"
+                                  " reason must not compact");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(VDOG_PRUNE_OLD_WHY_DAMAGED_JOURNAL,
+                                    (unsigned)rep_big.why,
+                                    "the mismatch is named as damage");
     po_down(&s_po);
 }
 
@@ -2867,6 +2967,86 @@ void test_po_the_credit_is_the_card_answer_and_nothing_else(void)
  * one that publishes, that a kept row is the renderer's own bytes, and that
  * a card rotated twelve times in a row is a card, not a pile of residue.
  */
+
+/* Publish one RECOVERED clip through the recovered door: a manifest and
+ * journal row carrying the recovery pair, exactly as salvage leaves
+ * them after a salvaged clip. */
+static void po_publish_recovered(uint32_t seq, uint64_t order)
+{
+    vdog_segment_final_t f;
+    vdog_recovered_publish_job_t rj;
+    vdog_publish_result_t res;
+    char act_text[512];
+    char dir[VDOG_SD_PATH_MAX + 32u];
+    char act[VDOG_SD_PATH_MAX + 32u];
+    vdog_active_info_t ai;
+    uint8_t ok = 0u;
+    unsigned i;
+    int n;
+
+    pub_final_baseline(&f);
+    f.capture_order = order;
+    for (i = 0u; i < 8u; ++i) {
+        const unsigned d = (unsigned)((seq / (1u << (4u * i))) % 16u);
+
+        f.clip_id[40u - i] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+    }
+    strcpy(f.clip_dir, PUB_CLIPS_PREFIX);
+    strcat(f.clip_dir, f.clip_id);
+    f.recovered = 1u;
+    f.close_reason = VDOG_SEG_CLOSE_RECOVERY;
+    pub_seed_handoff(&f, 0u);
+    n = snprintf(act_text, sizeof(act_text),
+                 "{\"v\":1,\"device_id\":\"%s\",\"boot_id\":\"%.32s\","
+                 "\"clip_id\":\"%s\",\"capture_order\":%llu,"
+                 "\"firmware_version\":\"0.1.0\","
+                 "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+                 "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+                 "\"jpeg_quality\":40},"
+                 "\"clock\":{\"source\":\"sntp\","
+                 "\"start_utc\":\"2026-03-04T11:02:03.250Z\","
+                 "\"uncertainty_ms\":120},\"start_boot_us\":1000000}\n",
+                 PUB_DEVICE_ID, f.clip_id, f.clip_id,
+                 (unsigned long long)order);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(act_text));
+    /* PUB_CLIPS_PREFIX already ends in '/': concatenate, never pub_path. */
+    (void)strcpy(dir, PUB_CLIPS_PREFIX);
+    (void)strcat(dir, f.clip_id);
+    pub_path(act, sizeof(act), dir, "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)act_text,
+                                            (uint32_t)n));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_catalog_validate_active_file(
+                               seg_sd(), &s_po_cat, f.clip_id, "active.json",
+                               &ai, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    memset(&rj, 0, sizeof(rj));
+    rj.final = &f;
+    rj.label_sd = seg_sd();
+    rj.label_path = act;
+    rj.fw_off = ai.fw_off;
+    rj.fw_len = ai.fw_len;
+    rj.hw_off = ai.hw_off;
+    rj.hw_len = ai.hw_len;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK,
+                                  vdog_publish_recovered_clip(seg_sd(),
+                                                              &s_po_cat, &rj,
+                                                              &res),
+                                  "the recovered publisher refused the pose");
+    TEST_ASSERT_EQUAL_UINT8(1u, res.completed);
+    memcpy(s_po_last_id, f.clip_id, VDOG_SEG_ID_CHARS + 1u);
+}
+
+/* Re-seal a journal line's CRC after an in-place edit (same length). */
+static void po_reseal_line(char *line)
+{
+    char *at = strstr(line, ",\"crc32\":\"");
+    char hex[VDOG_CRC32_HEX_CHARS + 1u];
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(at, "the line carries its own CRC");
+    vdog_crc32_to_hex(vdog_crc32_buf((const uint8_t *)line,
+                                     (size_t)(at - line)), hex);
+    (void)memcpy(at + 10u, hex, VDOG_CRC32_HEX_CHARS);
+}
 
 /* Publish through the shipped door with a close_reason of the case's choosing
  * (and the clock shape it wants): both witnesses - manifest and journal row -
@@ -4312,6 +4492,9 @@ void test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted(void)
             if (rc != VDOG_ERR_PRUNER_BUDGET) {
                 break;
             }
+
+
+
             if ((unsigned)s_po.rot_phase ==
                 (unsigned)VDOG_PRUNE_OLD_VERIFY_SCRATCH) {
                 break;
@@ -4462,6 +4645,157 @@ void test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted(void)
         po_no_handles_open("the refused verification kept a handle open");
         po_down(&s_po);
     }
+}
+
+/* A-12: a card I/O fault while verifying the scratch must answer
+ * VDOG_ERR_PRUNER_CARD with WHY_CARD_FAULT and preserve the scratch,
+ * not convert to STATE and discard it. */
+void test_po_verify_card_fault_preserves_scratch(void)
+{
+    char live_id[VDOG_SEG_ID_CHARS + 1u];
+    char before[49152];
+    unsigned budget0, calls;
+    long nb;
+    int rc;
+
+    po_up(&s_po, 0u);
+    po_trigger_pose(live_id);
+    po_run_until_ok(&s_po, &s_po_run);
+    nb = po_bytes(PO_J, before, sizeof(before));
+    TEST_ASSERT_TRUE_MESSAGE(nb > 0, "the pose left no journal");
+    before[nb] = '\0';
+
+    /* Park the act in VERIFY_SCRATCH, as the scratch-mismatch case does. */
+    budget0 = s_po.cfg.scan_lines_budget;
+    s_po.cfg.scan_lines_budget = 2u;
+    rc = VDOG_ERR_PRUNER_BUDGET;
+    for (calls = 0u; calls < 96u; ++calls) {
+        rc = vdog_pruner_compact(&s_po, &rep_big);
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+
+        if ((unsigned)s_po.rot_phase ==
+            (unsigned)VDOG_PRUNE_OLD_VERIFY_SCRATCH) {
+            break;
+        }
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "the pose never parked in verification");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_T),
+                                  "a built act left no scratch");
+    s_po.cfg.scan_lines_budget = budget0;
+    /* Fail the SECOND stat from here: the first is the resume branch's
+     * journal re-ask, the second is the first prove_clip stat in
+     * verification, which is a card fault. (The fake has no path gate
+     * for STAT, so the global ordinal is the ruler.) */
+    (void)live_id;
+    FFS_fail_at[FFS_OP_STAT] = (int)FFS_calls[FFS_OP_STAT] + 2;
+    FFS_fail_rc[FFS_OP_STAT] = VDOG_ERR_DRIVER;
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    FFS_fail_at[FFS_OP_STAT] = 0;
+    FFS_fail_rc[FFS_OP_STAT] = 0;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_CARD, rc,
+                                  "a verify card fault is not STATE");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)VDOG_PRUNE_OLD_WHY_CARD_FAULT,
+                                    (unsigned)rep_big.why,
+                                    "the verify fault is named as a card fault");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_T),
+                                  "a verify card fault must preserve scratch");
+    {
+        char now[49152];
+        long nn = po_bytes(PO_J, now, sizeof(now));
+
+        TEST_ASSERT_EQUAL_INT_MESSAGE((int)nb, (int)nn,
+                                      "a verify fault changed the journal");
+        now[nn] = '\0';
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, memcmp(before, now, (size_t)nn),
+                                      "a verify fault rewrote the journal");
+    }
+    /* The settle owns the preserved scratch: it must still be decidable. */
+    po_down(&s_po);
+}
+
+/* A-13 (verify S3): after a verify walk that completes, the S3 journal
+ * re-ask starved by the stat lease is a BUDGET park, not a card fault. */
+void test_po_verify_s3_stat_budget_is_not_a_card_fault(void)
+{
+    char live_id[VDOG_SEG_ID_CHARS + 1u];
+    unsigned budget0, calls, remaining;
+    uint32_t saved_stat;
+    int rc;
+
+    po_up(&s_po, 0u);
+    po_trigger_pose(live_id);
+    po_run_until_ok(&s_po, &s_po_run);
+    /* Park in VERIFY_SCRATCH with a two-line grant. */
+    budget0 = s_po.cfg.scan_lines_budget;
+    s_po.cfg.scan_lines_budget = 2u;
+    rc = VDOG_ERR_PRUNER_BUDGET;
+    for (calls = 0u; calls < 96u; ++calls) {
+        rc = vdog_pruner_compact(&s_po, &rep_big);
+        if (rc != VDOG_ERR_PRUNER_BUDGET) {
+            break;
+        }
+        if ((unsigned)s_po.rot_phase ==
+            (unsigned)VDOG_PRUNE_OLD_VERIFY_SCRATCH) {
+            break;
+        }
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "the pose never parked in verification");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_T),
+                                  "a built act left no scratch");
+    s_po.cfg.scan_lines_budget = budget0;
+    saved_stat = s_po.cfg.stat_budget;
+    /* The scratch holds three live rows. The verify scan has accepted
+     * rot_scan_rows of them; each remaining row costs one prove (6 stats)
+     * plus the resume re-ask (1) and the scratch-size stat (1). Give the
+     * lease exactly that, so the S3 re-ask is the starved face. */
+    remaining = 3u - (unsigned)s_po.rot_scan_rows;
+    po_lease_rotator(2u + 6u * remaining);
+    rc = vdog_pruner_compact(&s_po, &rep_big);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "a starved S3 re-ask is a park");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)VDOG_PRUNE_OLD_WHY_BUDGET,
+                                    (unsigned)rep_big.why,
+                                    "an S3 budget stat must not stamp"
+                                    " CARD_FAULT");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(
+        (unsigned)VDOG_PRUNE_OLD_VERIFY_SCRATCH,
+        (unsigned)rep_big.phase_last,
+        "the park stands at the verify phase");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, po_exists(PO_T),
+                                  "an S3 park preserves the scratch");
+    s_po.cfg.stat_budget = saved_stat;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, po_ask(&s_po, &rep_big, NULL));
+    TEST_ASSERT_EQUAL_UINT8(1u, rep_big.completed);
+    po_down(&s_po);
+}
+
+/* A-13 (settle): a stat lease that runs out on the settle's third
+ * po_stat_of() is a BUDGET park (WHY_BUDGET), not a card fault. */
+void test_po_settle_stat_budget_is_not_a_card_fault(void)
+{
+    uint32_t saved;
+    int rc;
+
+    po_up(&s_po, 0u);
+    saved = s_po.cfg.stat_budget;
+    po_lease_rotator(2u); /* two stats fund, the third starves */
+    rc = vdog_pruner_compact_settle(&s_po, &rep_big);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "a starved settle stat is a park");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)VDOG_PRUNE_OLD_WHY_BUDGET,
+                                    (unsigned)rep_big.why,
+                                    "a budget stat must not stamp CARD_FAULT");
+    s_po.cfg.stat_budget = saved;
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_pruner_compact_settle(&s_po, &rep_big));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)VDOG_PRUNE_OLD_WHY_NONE,
+                                    (unsigned)rep_big.why,
+                                    "a funded settle is quiet");
+    po_down(&s_po);
 }
 
 /* ============ Round 2, findings 1-3: the witnesses each one named ========

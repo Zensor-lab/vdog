@@ -2499,3 +2499,61 @@ void test_cat_seed_active_validates_utf8_strings(void)
 #undef PUT
 #undef RESEED_U8
 }
+
+/* A-03: the clip-line builder must never write at out[cap] (one past the
+ * last usable byte) once a capacity is exhausted, and must write nothing
+ * at all when cap == 0. The byte immediately past cap is a canary. */
+void test_cat_build_clip_line_never_writes_past_cap(void)
+{
+    vdog_segment_final_t f;
+    char full[VDOG_CATALOG_LINE_MAX + 2u];
+    char buf[VDOG_CATALOG_LINE_MAX + 8u];
+    size_t len;
+    size_t cap;
+
+    pub_final_simple(&f, 3u, 5u, 4242ull);
+    f.close_reason = VDOG_SEG_CLOSE_DURATION;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_clip_line(
+                               &f, 0u, f.payload_bytes + f.index_bytes, full,
+                               sizeof(full)));
+    len = strlen(full);
+
+    /* cap == 0: no write at all. */
+    {
+        char guard[1] = { (char)0x5A };
+
+        TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_clip_line(
+                               &f, 0u, f.payload_bytes + f.index_bytes, guard,
+                               0u));
+        TEST_ASSERT_EQUAL_INT(0x5A, (unsigned char)guard[0]);
+    }
+    /* Undersized caps: truncation is refused and the canary at out[cap]
+     * is untouched, for caps that exhaust at a string append and at a
+     * number append alike. */
+    for (cap = 1u; cap <= len; ++cap) {
+        memset(buf, 0xAA, sizeof(buf));
+        buf[cap] = (char)0x5A;
+        TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_clip_line(
+                               &f, 0u, f.payload_bytes + f.index_bytes, buf,
+                               cap));
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0x5A, (unsigned char)buf[cap],
+                                      "builder wrote past the supplied cap");
+    }
+    /* Exact fit (len bytes + NUL) succeeds and is byte-identical. */
+    memset(buf, 0xAA, sizeof(buf));
+    buf[len + 1u] = (char)0x5A;
+    TEST_ASSERT_EQUAL_INT(0, vdog_catalog_build_clip_line(
+                               &f, 0u, f.payload_bytes + f.index_bytes, buf,
+                               len + 1u));
+    TEST_ASSERT_EQUAL_STRING(full, buf);
+    TEST_ASSERT_EQUAL_INT(0x5A, (unsigned char)buf[len + 1u]);
+
+    /* The reserve builder shares the append helpers. */
+    {
+        char guard[1] = { (char)0x5A };
+
+        TEST_ASSERT_EQUAL_INT(-1, vdog_catalog_build_reserve_line(4242ull,
+                                                                  guard, 0u));
+        TEST_ASSERT_EQUAL_INT(0x5A, (unsigned char)guard[0]);
+    }
+}
