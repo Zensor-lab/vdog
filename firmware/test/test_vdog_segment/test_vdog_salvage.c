@@ -12,6 +12,7 @@
 
 #include "fake_fs.h"
 #include "vdog_catalog.h"
+#include "vdog_core.h"
 #include "vdog_finalizer.h"
 #include "vdog_hash.h"
 #include "vdog_salvage.h"
@@ -1016,6 +1017,72 @@ void test_sal_report_artifact_written(void)
     TEST_ASSERT_NULL(ffs_find(path));
 }
 
+/* A-07: report_write must refuse (not overflow) when the recovery dir is
+ * long enough that dir + "/" + "report.json" exceeds VDOG_SD_PATH_MAX, and
+ * must refuse an n_candidates past VDOG_SALVAGE_CANDIDATE_MAX before
+ * touching the card. */
+void test_sal_report_write_refuses_long_prefix_and_excess_candidates(void)
+{
+    vdog_catalog_t cat;
+    vdog_salvage_report_t rep;
+    char prefix[128];
+    char path[192];
+    char dir[160];
+    size_t i;
+    int rc;
+
+    /* (a) n_candidates > VDOG_SALVAGE_CANDIDATE_MAX: rejected at entry. */
+    pub_up_card(&cat);
+    memset(&rep, 0, sizeof(rep));
+    rep.n_candidates = VDOG_SALVAGE_CANDIDATE_MAX + 1u;
+    TEST_ASSERT_EQUAL_INT(VDOG_ERR_INVALID_ARG,
+                          vdog_salvage_report_write(seg_sd(), &cat, &rep));
+    (void)snprintf(path, sizeof(path), "%s%s/%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_DIR_REL, VDOG_SALVAGE_REPORT_NAME);
+    TEST_ASSERT_NULL(ffs_find(path));
+
+    /* (b) an 80-char catalog prefix: recovery dir is 88 chars, so the
+     * report path needs 101 bytes in a 96-byte buffer. */
+    strcpy(prefix, "/vdog/v1/");
+    for (i = 0u; i < 7u; ++i) {
+        strcat(prefix, "aaaaaaaa/");
+    }
+    strcat(prefix, "aaaaaaa/"); /* 9 + 63 + 8 = 80 chars */
+    TEST_ASSERT_EQUAL_UINT(80u, (unsigned)strlen(prefix));
+    /* Bring the card up normally (writer init only admits /vdog/v1/), seed
+     * the long prefix's ancestors, then repoint the SD recording gate and
+     * build the catalog by hand: report_write only derives paths from
+     * cat->prefix, so no catalog_init seed scan is needed. */
+    pub_up_card(&cat);
+    {
+        char acc[128];
+        size_t k;
+
+        strcpy(acc, "");
+        for (k = 1u; k <= strlen(prefix); ++k) {
+            if (prefix[k] == '/') {
+                memcpy(acc, prefix, k);
+                acc[k] = '\0';
+                TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(acc));
+            }
+        }
+    }
+    seg_sd()->cfg.record_prefix = prefix;
+    memset(&cat, 0, sizeof(cat));
+    cat.sd = seg_sd();
+    (void)strcpy(cat.prefix, prefix);
+    memset(&rep, 0, sizeof(rep));
+    rep.n_candidates = 0u;
+    rc = vdog_salvage_report_write(seg_sd(), &cat, &rep);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_BUFFER_TOO_SMALL, rc,
+                                  "long-prefix report path must refuse");
+    (void)snprintf(dir, sizeof(dir), "%s%s", prefix, VDOG_SALVAGE_DIR_REL);
+    (void)snprintf(path, sizeof(path), "%s/%s", dir,
+                   VDOG_SALVAGE_REPORT_NAME);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "no report file may appear on overflow");
+}
+
 /* ---------------------------------------------------------------------- */
 /* E — the shared grammar surface salvage leans on                         */
 
@@ -1309,6 +1376,89 @@ void test_sal_active_validator_spans_and_refusals(void)
                               "00000000000000000000000000000000-00000000",
                               "active.json", &ai, &ok));
     TEST_ASSERT_EQUAL_UINT8(0u, ok);
+}
+
+/* A-04: boot_id IS the clip_id's 32-hex prefix. A record whose boot_id is a
+ * different (well-formed) hex string must be refused (ok == 0), not
+ * accepted as a valid active claim. */
+void test_sal_active_validator_rejects_boot_id_prefix_mismatch(void)
+{
+    static const char *const ACT =
+        "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"boot_id\":\"85089ddcc3e5ff4f522714a32c45d7c9\","
+        "\"clip_id\":\"85089ddcc3e5ff4f522714a32c45d7c9-00000000\","
+        "\"capture_order\":47,\"firmware_version\":\"0.1.0\","
+        "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+        "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+        "\"jpeg_quality\":40},"
+        "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+        "\"uncertainty_ms\":null},\"start_boot_us\":3000000}\n";
+    vdog_catalog_t cat;
+    vdog_active_info_t ai;
+    uint8_t ok = 9u;
+    char dir[FFS_PATH_MAX + 48u];
+    char act[FFS_PATH_MAX + 48u];
+    static char bad[512];
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX,
+                   "85089ddcc3e5ff4f522714a32c45d7c9-00000000");
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    pub_path(act, sizeof(act), dir, "active.json");
+    /* One substitution only: the boot_id becomes a different valid hex
+     * string, so the prefix check is the only rule that can refuse. */
+    TEST_ASSERT_EQUAL_INT(0, sal_mutate(bad, sizeof(bad), ACT,
+                                        "\"boot_id\":\"85089ddcc3e5ff4f"
+                                        "522714a32c45d7c9\"",
+                                        "\"boot_id\":\"0123456789abcdef"
+                                        "0123456789abcdef\""));
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)bad,
+                                            (uint32_t)strlen(bad)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_validate_active_file(
+                              seg_sd(), &cat,
+                              "85089ddcc3e5ff4f522714a32c45d7c9-00000000",
+                              "active.json", &ai, &ok));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, ok,
+                                    "boot_id not matching the clip_id prefix"
+                                    " must refuse");
+}
+
+/* A-08: the same mismatched-boot_id active.json, as a salvage boot. The
+ * clip is quarantined under VDOG_SALVAGE_R_PROFILE and the boot succeeds:
+ * no STORAGE_FAULT, no needs_format. */
+void test_sal_boot_id_mismatch_quarantined_under_profile(void)
+{
+    static const char *const ACT =
+        "{\"v\":1,\"device_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"boot_id\":\"0123456789abcdef0123456789abcdef\","
+        "\"clip_id\":\"85089ddcc3e5ff4f522714a32c45d7c9-00000000\","
+        "\"capture_order\":47,\"firmware_version\":\"0.1.0\","
+        "\"hardware_revision\":\"xiao-esp32s3-sense-proto-a\","
+        "\"profile\":{\"width\":64,\"height\":64,\"nominal_fps\":15,"
+        "\"jpeg_quality\":40},"
+        "\"clock\":{\"source\":\"unknown\",\"start_utc\":null,"
+        "\"uncertainty_ms\":null},\"start_boot_us\":3000000}\n";
+    const char *cid = "85089ddcc3e5ff4f522714a32c45d7c9-00000000";
+    vdog_catalog_t cat;
+    char dir[FFS_PATH_MAX + 48u];
+    char act[FFS_PATH_MAX + 48u];
+
+    pub_up_card(&cat);
+    (void)snprintf(dir, sizeof(dir), "%s%s", PUB_CLIPS_PREFIX, cid);
+    TEST_ASSERT_EQUAL_INT(0, ffs_seed_dir(dir));
+    pub_path(act, sizeof(act), dir, "active.json");
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(act, (const uint8_t *)ACT,
+                                            (uint32_t)strlen(ACT)));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "boot must succeed after quarantine");
+    TEST_ASSERT_EQUAL_UINT8(0u, R.needs_format);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].has_active);
+    TEST_ASSERT_EQUAL_UINT8(0u, R.candidate[0].active_ok);
+    TEST_ASSERT_EQUAL_UINT8(1u, R.candidate[0].quarantined);
+    TEST_ASSERT_EQUAL_STRING(VDOG_SALVAGE_R_PROFILE, R.candidate[0].reason);
+    TEST_ASSERT_EQUAL_UINT32(1u, R.clips_quarantined);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2771,6 +2921,259 @@ void test_sal_stale_active_yields_to_verified_manifest(void)
     TEST_ASSERT_EQUAL_INT(1, sal_journal_has(cid));
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, FFS_final_truncate_violations,
                                    "final-named files are never truncated");
+}
+
+/* A-14(1): a duplicate-spelling quarantine must not lend the order from
+ * an invalid active.json. The active record below parses its
+ * capture_order (9999) before its out-of-range width refuses it, so the
+ * old ord pointed at that bogus value; the quarantine sidecar must now
+ * carry the manifest's order instead. */
+void test_sal_duplicate_spelling_quarantine_uses_manifest_order(void)
+{
+    char act[1024];
+    char bad[1024];
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    char q[VDOG_SD_PATH_MAX + 96u];
+    char side[2048];
+    uint8_t pay[1024];
+    vdog_manifest_facts_t fx;
+    uint8_t ok = 0u;
+    int n;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                          vdog_catalog_manifest_probe(seg_sd(), &cat, cid,
+                                                      &fx, &ok));
+    TEST_ASSERT_EQUAL_UINT8(1u, ok);
+    TEST_ASSERT_NOT_EQUAL(9999ull, fx.capture_order);
+    /* Duplicate spelling: a .part beside the (now wrong-sized) final. */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    n = ffs_read_back(path, pay, sizeof(pay));
+    TEST_ASSERT_TRUE(n > 10);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)n));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, 10u));
+    /* Invalid active.json (width 4096) carrying a bogus order. */
+    sal_active_json(act, sizeof(act), cid, 9999ull, 64u, 64u, 40ull);
+    TEST_ASSERT_EQUAL_INT(0, sal_mutate(bad, sizeof(bad), act,
+                                        "\"width\":64", "\"width\":4096"));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_ACTIVE_NAME);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, (const uint8_t *)bad,
+                                            (uint32_t)strlen(bad)));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].quarantined,
+                                    "duplicate spelling quarantines");
+    (void)snprintf(q, sizeof(q), "%s%s/%s%s", PUB_ROOT_PREFIX,
+                   VDOG_SALVAGE_QUAR_REL, cid, VDOG_SALVAGE_SIDECAR_SUFFIX);
+    n = ffs_read_back(q, (uint8_t *)side, sizeof(side) - 1u);
+    TEST_ASSERT_TRUE_MESSAGE(n > 0, "quarantine sidecar written");
+    side[n] = '\0';
+    {
+        char want[64];
+
+        (void)snprintf(want, sizeof(want), "\"capture_order\":%llu",
+                       (unsigned long long)fx.capture_order);
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(side, want),
+                                     "sidecar must hold the manifest order");
+        TEST_ASSERT_NULL_MESSAGE(strstr(side, "\"capture_order\":9999"),
+                                 "sidecar must not hold the bogus active order");
+    }
+}
+
+/* A-14(2): no active.json, valid manifest, matching .part leftovers: the
+ * deep-verified branch must retire the .part files, not leave them to
+ * re-trigger a full SHA-256 verification on every boot. */
+void test_sal_valid_manifest_without_active_clears_matching_parts(void)
+{
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    uint8_t pay[1024];
+    uint8_t idx[1024];
+    int n;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* Copy each final to its .part spelling at the declared size. */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    n = ffs_read_back(path, pay, sizeof(pay));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)n));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, idx, sizeof(idx));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idx, (uint32_t)n));
+
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, sal_mount(&cat));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "valid manifest without active preserved");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "matching payload .part must be retired");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "matching index .part must be retired");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+}
+
+/* R1-01 (A-14): a valid published clip with no active.json and only an
+ * index-only frames.jsonl.part residue must finish under repeated FIXED
+ * 972-byte grants. The deep verification costs ~949 bytes, so a grant
+ * that pays for verification leaves too little for sal_clear_parts()'s
+ * probes: if the verifier retired its checkpoint on success, every
+ * retry re-read the same 949 bytes and stalled on VDOG_ERR_SALVAGE_BUDGET
+ * with the .part still in place. Completion must be bounded, the mount
+ * allowed, and the residue gone. */
+void test_sal_r1_01_index_part_equal_grants_finish(void)
+{
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    uint8_t idx[1024];
+    vdog_salvage_cfg_t cfg;
+    unsigned i;
+    int n;
+    int rc;
+    vdog_catalog_t cat;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* Index-only residue: copy the final index to its .part spelling at
+     * the declared size, leaving no active.json and no payload .part. */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, idx, sizeof(idx));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idx, (uint32_t)n));
+
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    cfg.budget_bytes = 972ull;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    for (i = 0u; i < 32u && rc == VDOG_ERR_SALVAGE_BUDGET; ++i) {
+        memset(&R, 0, sizeof(R));
+        rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_OK, rc,
+                                  "equal 972-byte grants finish the "
+                                  "post-verification .part cleanup [R1-01]");
+    TEST_ASSERT_TRUE_MESSAGE(i < 32u,
+                             "completion is bounded under equal grants");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "mount allowed after cleanup [R1-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "valid manifest without active preserved");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "index .part residue retired [R1-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, sal_journal_has(cid),
+                                  "published clip keeps its journal row");
+}
+
+/* R2-01 (A-14): a non-budget error in the post-verification .part
+ * cleanup must retire the completed-verification checkpoint, exactly as
+ * VDOG_OK does. sal_clear_parts() is posed to fail its first payload
+ * .part removal with VDOG_SD_DRV_NO_MEM, which the sd core maps to
+ * VDOG_ERR_DRIVER (-82): terminal, not a budget pause. If the
+ * checkpoint survived, a stale vf_active would outlive a cleanup that
+ * never finished; the error must surface and the checkpoint must be
+ * retired, and a subsequent boot on the same session must converge
+ * cleanly from a fresh verification. */
+void test_sal_r2_01_clear_parts_error_retires_verification_checkpoint(void)
+{
+    char cid[64];
+    char path[VDOG_SD_PATH_MAX + 48u];
+    uint8_t pay[1024];
+    uint8_t idx[1024];
+    vdog_salvage_cfg_t cfg;
+    vdog_catalog_t cat;
+    int n;
+    int rc;
+
+    sal_publish_one(&cat, cid, sizeof(cid));
+    /* Copy each final to its .part spelling at the declared size, with
+     * no active.json: the deep-verified no-active branch verifies the
+     * .part spelling and then calls sal_clear_parts(). */
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    n = ffs_read_back(path, pay, sizeof(pay));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, pay, (uint32_t)n));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    n = ffs_read_back(path, idx, sizeof(idx));
+    TEST_ASSERT_TRUE(n > 0);
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, idx, (uint32_t)n));
+
+    vdog_salvage_init(&sal);
+    sal_cfg(&cfg);
+    ffs_path_arm(VDOG_PUB_PAYLOAD_PART, -1, NULL);
+#ifndef ESP_PLATFORM /* the per-path ruler is host-only [link-clean ESP] */
+    FFS_fail_at_path[FFS_OP_REMOVE] = 1;
+#endif
+    FFS_fail_rc[FFS_OP_REMOVE] = VDOG_SD_DRV_NO_MEM;
+    memset(&R, 0, sizeof(R));
+    rc = vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R);
+    FFS_fail_rc[FFS_OP_REMOVE] = 0;
+    ffs_path_arm(NULL, 0, NULL);
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_ERR_DRIVER, rc,
+        "non-budget .part cleanup error surfaces as VDOG_ERR_DRIVER "
+        "[R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(
+        0u, sal.vf_active,
+        "cleanup error retires the completed-verification checkpoint "
+        "[R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.vf_inframe,
+                                    "cleanup error retires vf_inframe "
+                                    "[R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, R.mount_allowed,
+                                    "cleanup error refuses the mount "
+                                    "[R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "refused payload .part remains [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+
+    /* Same session, no re-init: the retired checkpoint must not poison
+     * the next boot, which re-verifies and retires both .part files. */
+    memset(&R, 0, sizeof(R));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        VDOG_OK, vdog_salvage_boot(&sal, seg_sd(), &cat, &cfg, &R),
+        "subsequent boot converges after cleanup error [R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.mount_allowed,
+                                    "mount allowed on retry [R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, R.candidate[0].preserved,
+                                    "valid manifest without active "
+                                    "preserved on retry [R2-01]");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, sal.vf_active,
+                                    "checkpoint stays retired after "
+                                    "clean boot [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "payload .part retired on retry [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_PART);
+    TEST_ASSERT_NULL_MESSAGE(ffs_find(path),
+                             "index .part retired on retry [R2-01]");
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
+    sal_clip_file(path, sizeof(path), cid, VDOG_PUB_INDEX_NAME);
+    TEST_ASSERT_NOT_NULL(ffs_find(path));
 }
 
 /* [R1-7] the same shape with the final media corrupted by SAME-LENGTH

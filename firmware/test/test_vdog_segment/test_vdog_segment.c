@@ -605,6 +605,7 @@ void test_sd_dir_scan_total_latches_the_handle(void);
 void test_sd_dir_scan_bound_stops_midcall(void);
 void test_cat_seed_active_rejects_escaped_keys(void);
 void test_cat_seed_active_validates_utf8_strings(void);
+void test_cat_build_clip_line_never_writes_past_cap(void);
 void test_cat_page_ties_manifest_to_journal_row(void);
 void test_cat_append_repairs_line_missing_final_lf(void);
 void test_cat_blank_card_writer_reserves_durable_order(void);
@@ -683,10 +684,13 @@ void test_sal_mixed_spellings_quarantined(void);
 void test_sal_stale_active_cleaned_on_published_clip(void);
 void test_sal_watermark_never_reissues_quarantined_orders(void);
 void test_sal_report_artifact_written(void);
+void test_sal_report_write_refuses_long_prefix_and_excess_candidates(void);
 void test_sal_id_and_rel_paths(void);
 void test_sal_line_builders_pairing(void);
 void test_sal_journal_health_census(void);
 void test_sal_active_validator_spans_and_refusals(void);
+void test_sal_active_validator_rejects_boot_id_prefix_mismatch(void);
+void test_sal_boot_id_mismatch_quarantined_under_profile(void);
 void test_sal_probe_and_known(void);
 void test_sal_live_writer_refusals_are_kept(void);
 void test_sal_label_readmission_refuses_mutation(void);
@@ -834,6 +838,10 @@ void test_sal_wide_quality_claim_is_archived(void);
 void test_sal_manifest_wide_quality_is_archived(void);
 void test_sal_publish_keeps_wide_quality(void);
 void test_sal_stale_active_yields_to_verified_manifest(void);
+void test_sal_duplicate_spelling_quarantine_uses_manifest_order(void);
+void test_sal_valid_manifest_without_active_clears_matching_parts(void);
+void test_sal_r1_01_index_part_equal_grants_finish(void);
+void test_sal_r2_01_clear_parts_error_retires_verification_checkpoint(void);
 void test_sal_same_length_media_corruption_keeps_active(void);
 void test_sal_lone_final_file_without_records_is_archived(void);
 void test_sal_foreign_child_in_active_clip_is_archived(void);
@@ -854,6 +862,7 @@ void test_pru_a_stray_active_record_is_priced_too(void);
 void test_pru_a_rollback_is_priced_against_free_not_total(void);
 void test_pru_an_over_committed_book_is_named_not_clamped(void);
 void test_pru_a_grant_parks_and_the_resumed_pass_prices_once(void);
+void test_pru_price_active_budget_parks_before_phase_b(void);
 void test_pru_the_register_is_the_oldest_k_and_the_active_never(void);
 void test_pru_no_protection_walk_has_run_so_nothing_is_evictable(void);
 void test_pru_short_without_a_walk_never_claims_full(void);
@@ -879,6 +888,7 @@ void test_pru_a_delete_the_card_does_not_acknowledge_credits_nothing(void);
 void test_pru_after_a_deletion_the_pass_asks_the_journal_again(void);
 void test_pru_two_events_naming_one_clip_protect_it_once(void);
 void test_pru_a_record_that_is_not_a_record_protects_nothing(void);
+void test_pru_truncated_pin_record_is_refused(void);
 void test_pru_the_walk_parks_its_listing_and_keeps_its_place(void);
 void test_pru_a_claim_past_the_ceiling_leaves_no_record_behind(void);
 void test_pru_the_same_set_is_a_noop_and_another_set_conflicts(void);
@@ -1003,6 +1013,7 @@ void test_po_e10_card_state_boots_cold_through_the_pinned_order(void);
 void test_po_e11_card_state_boots_cold_through_the_pinned_order(void);
 
 void test_po_the_act_drops_every_dead_row_and_rewrites_the_journal(void);
+void test_po_compaction_keeps_a_recovered_clip(void);
 void test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation(
     void);
 void test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves(void);
@@ -1030,6 +1041,9 @@ void test_po_the_ruler_on_the_journal_name_counts_only_the_journal(void);
 void test_po_a_non_canonical_record_licenses_nothing(void);
 void test_po_a_thousand_clips_compact_down_and_leave_nothing_behind(void);
 void test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted(void);
+void test_po_verify_card_fault_preserves_scratch(void);
+void test_po_settle_stat_budget_is_not_a_card_fault(void);
+void test_po_verify_s3_stat_budget_is_not_a_card_fault(void);
 #endif /* !ESP_PLATFORM */
 void test_pru_cpp_smoke(void);
 
@@ -1065,6 +1079,7 @@ void test_pru_cpp_smoke(void);
     X(test_pru_a_rollback_is_priced_against_free_not_total) \
     X(test_pru_an_over_committed_book_is_named_not_clamped) \
     X(test_pru_a_grant_parks_and_the_resumed_pass_prices_once) \
+    X(test_pru_price_active_budget_parks_before_phase_b) \
     X(test_pru_the_register_is_the_oldest_k_and_the_active_never) \
     X(test_pru_no_protection_walk_has_run_so_nothing_is_evictable) \
     X(test_pru_short_without_a_walk_never_claims_full) \
@@ -1090,6 +1105,7 @@ void test_pru_cpp_smoke(void);
     X(test_pru_after_a_deletion_the_pass_asks_the_journal_again) \
     X(test_pru_two_events_naming_one_clip_protect_it_once) \
     X(test_pru_a_record_that_is_not_a_record_protects_nothing) \
+    X(test_pru_truncated_pin_record_is_refused) \
     X(test_pru_the_walk_parks_its_listing_and_keeps_its_place) \
     X(test_pru_a_claim_past_the_ceiling_leaves_no_record_behind) \
     X(test_pru_the_same_set_is_a_noop_and_another_set_conflicts) \
@@ -1176,6 +1192,7 @@ void test_pru_cpp_smoke(void);
     X(test_po_a_tail_row_at_the_emission_cap_parks_and_lands_next_call) \
     X(test_po_a_refused_intent_flush_or_close_renames_nothing) \
     X(test_po_the_act_drops_every_dead_row_and_rewrites_the_journal) \
+    X(test_po_compaction_keeps_a_recovered_clip) \
     X(test_po_a_row_the_card_vouches_for_nothing_refuses_the_whole_rotation) \
     X(test_po_reserve_rows_collapse_to_one_line_and_the_watermark_moves) \
     X(test_po_an_unterminated_final_line_is_a_pause_the_act_never_consumes) \
@@ -1201,6 +1218,9 @@ void test_pru_cpp_smoke(void);
     X(test_po_a_non_canonical_record_licenses_nothing) \
     X(test_po_a_thousand_clips_compact_down_and_leave_nothing_behind) \
     X(test_po_a_scratch_that_is_not_what_we_wrote_is_never_promoted) \
+    X(test_po_verify_card_fault_preserves_scratch) \
+    X(test_po_settle_stat_budget_is_not_a_card_fault) \
+    X(test_po_verify_s3_stat_budget_is_not_a_card_fault) \
     X(test_po_a_token_that_never_shrank_the_file_retires_nothing) \
     X(test_po_e1_card_state_boots_cold_through_the_pinned_order) \
     X(test_po_e2_card_state_boots_cold_through_the_pinned_order) \
@@ -2046,6 +2066,7 @@ void test_diag_cpp_smoke(void);
     X(test_sd_dir_scan_bound_stops_midcall)                                   \
     X(test_cat_seed_active_rejects_escaped_keys)                              \
     X(test_cat_seed_active_validates_utf8_strings)                            \
+    X(test_cat_build_clip_line_never_writes_past_cap)                         \
     X(test_cat_page_ties_manifest_to_journal_row)                             \
     X(test_cat_append_repairs_line_missing_final_lf)                          \
     X(test_cat_blank_card_writer_reserves_durable_order)                      \
@@ -2118,11 +2139,14 @@ void test_diag_cpp_smoke(void);
     X(test_sal_mixed_spellings_quarantined)                                                     \
     X(test_sal_stale_active_cleaned_on_published_clip)                                          \
     X(test_sal_watermark_never_reissues_quarantined_orders)                                     \
-    X(test_sal_report_artifact_written)                                                         \
+    X(test_sal_report_artifact_written) \
+    X(test_sal_report_write_refuses_long_prefix_and_excess_candidates)                                                         \
     X(test_sal_id_and_rel_paths)                                                                \
     X(test_sal_line_builders_pairing)                                                           \
     X(test_sal_journal_health_census)                                                           \
-    X(test_sal_active_validator_spans_and_refusals)                                             \
+    X(test_sal_active_validator_spans_and_refusals) \
+    X(test_sal_active_validator_rejects_boot_id_prefix_mismatch) \
+    X(test_sal_boot_id_mismatch_quarantined_under_profile)                                             \
     X(test_sal_probe_and_known)                                                                 \
     X(test_sal_live_writer_refusals_are_kept)                                                   \
     X(test_sal_label_readmission_refuses_mutation)                                              \
@@ -2269,7 +2293,11 @@ void test_diag_cpp_smoke(void);
     X(test_sal_wide_quality_claim_is_archived)                                                           \
     X(test_sal_manifest_wide_quality_is_archived)                                                           \
     X(test_sal_publish_keeps_wide_quality)                                                           \
-    X(test_sal_stale_active_yields_to_verified_manifest)                                                           \
+    X(test_sal_stale_active_yields_to_verified_manifest) \
+    X(test_sal_duplicate_spelling_quarantine_uses_manifest_order) \
+    X(test_sal_valid_manifest_without_active_clears_matching_parts)                                                           \
+    X(test_sal_r1_01_index_part_equal_grants_finish) \
+    X(test_sal_r2_01_clear_parts_error_retires_verification_checkpoint) \
     X(test_sal_same_length_media_corruption_keeps_active)                                                           \
     X(test_sal_lone_final_file_without_records_is_archived)                                                           \
     X(test_sal_foreign_child_in_active_clip_is_archived)                                                           \

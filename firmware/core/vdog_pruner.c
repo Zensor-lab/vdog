@@ -1240,6 +1240,12 @@ static int pru_pass(vdog_pruner_t *p, pru_budget_t *b, uint8_t *eof)
     if (rc != VDOG_OK) {
         p->accounting_valid = 0u;
         p->scan_complete = 0u;
+        if (rc == VDOG_ERR_PRUNER_BUDGET) {
+            /* The journal reached EOF but the active clip was not priced:
+             * this is a park, not a completed pass. Clear *eof so the
+             * caller parks instead of deriving/Phase B on unpriced books. */
+            *eof = 0u;
+        }
         return (rc == VDOG_ERR_PRUNER_BUDGET) ? VDOG_OK : rc;
     }
     if (active_present != 0u) {
@@ -2350,7 +2356,8 @@ static int pru_pin_parse(const char *buf, size_t len, char *event_id_out,
         return -1;
     }
     at += VDOG_PRUNER_EVENT_ID_CHARS;
-    if (memcmp(buf + at, MID, sizeof(MID) - 1u) != 0) {
+    if (at + (sizeof(MID) - 1u) > len ||
+        memcmp(buf + at, MID, sizeof(MID) - 1u) != 0) {
         return -1;
     }
     at += sizeof(MID) - 1u;
@@ -2372,7 +2379,8 @@ static int pru_pin_parse(const char *buf, size_t len, char *event_id_out,
     if (n == 0u || n > VDOG_PRUNER_MAX_CLIPS_PER_EVENT || n > ids_cap) {
         return -1;
     }
-    if (memcmp(buf + at, LST, sizeof(LST) - 1u) != 0) {
+    if (at + (sizeof(LST) - 1u) > len ||
+        memcmp(buf + at, LST, sizeof(LST) - 1u) != 0) {
         return -1;
     }
     at += sizeof(LST) - 1u;
@@ -2405,7 +2413,8 @@ static int pru_pin_parse(const char *buf, size_t len, char *event_id_out,
         }
         at++;
     }
-    if (memcmp(buf + at, END, sizeof(END) - 1u) != 0) {
+    if (at + (sizeof(END) - 1u) > len ||
+        memcmp(buf + at, END, sizeof(END) - 1u) != 0) {
         return -1;
     }
     crc_at = at;
@@ -4858,7 +4867,7 @@ int vdog_pruner_run(vdog_pruner_t *p, vdog_pruner_report_t *out)
             pru_leave(p);
             return rc;
         }
-        if (eof == 0u) {
+        if (eof == 0u || p->scan_complete == 0u) {
             p->state = VDOG_PRUNER_PRUNING;
             r.resumed = 1u; /* progress made; call again, delete nothing     */
             pru_fill_report(p, &r, out);

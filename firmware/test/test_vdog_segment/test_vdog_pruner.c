@@ -1094,6 +1094,7 @@ void test_pru_a_grant_parks_and_the_resumed_pass_prices_once(void)
         if (rc == VDOG_OK) {
             break;
         }
+
         TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
                                      "a parked pass reports progress");
         TEST_ASSERT_EQUAL_UINT8(0u, st.accounting_valid);
@@ -1111,6 +1112,59 @@ void test_pru_a_grant_parks_and_the_resumed_pass_prices_once(void)
     TEST_ASSERT_TRUE(st.scanned_lines >= 3u);
     /* a closed pass leaves no parked offset behind                     */
     ASSERT_U64(0ull, st.scan_offset);
+}
+
+/* A-10: when the stat budget runs out inside pru_price_active() (after
+ * the journal reached EOF), pru_pass() must park, not complete. The run
+ * must answer a clean BUDGET park (resumed, accounting still invalid)
+ * and must not enter Phase B against unpriced books. */
+void test_pru_price_active_budget_parks_before_phase_b(void)
+{
+    vdog_pruner_t *const p = pru_slot();
+    vdog_catalog_t cat;
+    vdog_pruner_report_t r;
+    vdog_pruner_cfg_t cfg;
+    char path[VDOG_SD_PATH_MAX + 1u];
+    int rc;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.protected_max_bytes = 64ull * 1024ull * 1024ull;
+    /* A live clip costs 6 proof stats in the walk and a dead row (payload
+     * taken away) costs 2 more; a budget of 10 (the init minimum) leaves
+     * the walk complete but, once the walk's driver calls are billed to
+     * the lease, starves the active clip's price. */
+    cfg.stat_budget = 10u;
+    pru_up_cfg(p, &cat, 8u, &cfg);
+    pru_publish(&cat, 0u, 71ull);
+    pru_publish(&cat, 1u, 72ull);
+    pru_clip_path(path, sizeof(path),
+                  "39dba04fcee20cb62d55bb235c3392ec-00000001",
+                  VDOG_CATALOG_PAYLOAD_NAME);
+    pru_remove(path); /* the second row is now dead */
+    pru_pose_volume(PRU_640MIB, PRU_640MIB / 2ull); /* headroom < need */
+    /* An active clip (never published) whose price needs three stats. */
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_set_active(
+                               p, "39dba04fcee20cb62d55bb235c3392ec-00000099",
+                               1ull));
+
+    memset(&r, 0, sizeof(r));
+    rc = vdog_pruner_run(p, &r);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_BUDGET, rc,
+                                  "a budget starved in the active price is a"
+                                  " park, not a verdict");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, r.resumed,
+                                    "a parked run says call again");
+    TEST_ASSERT_EQUAL_UINT8(0u, p->accounting_valid);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0u, p->scan_complete,
+                                    "no completed scan may be claimed");
+    TEST_ASSERT_EQUAL_UINT32(0u, r.clips_evicted);
+    TEST_ASSERT_NOT_EQUAL(VDOG_PRUNER_FULL, (int)r.state);
+    /* Phase B never ran: the published clip is still on the card. */
+    pru_clip_path(path, sizeof(path),
+                  "39dba04fcee20cb62d55bb235c3392ec-00000000",
+                  VDOG_CATALOG_PAYLOAD_NAME);
+    TEST_ASSERT_NOT_NULL_MESSAGE(ffs_find(path),
+                                 "Phase B deleted before the active price");
 }
 
 /* ==========================================================================
@@ -3210,6 +3264,78 @@ void test_pru_a_record_that_is_not_a_record_protects_nothing(void)
      * names, and that is what register_live == 0 refuses here. */
     TEST_ASSERT_TRUE_MESSAGE(st.protected_bytes <= PRU_CLIP_PRICE,
                              "at most the one record it managed to read");
+}
+
+/* A-09: a pin record truncated inside any of the MID/LST/END literals
+ * must be refused by the protection walk (VDOG_ERR_PRUNER_RANGE, walk
+ * incomplete), never read past its length from the uninitialised stack
+ * buffer. The full record is re-pinned between cuts. */
+void test_pru_truncated_pin_record_is_refused(void)
+{
+    vdog_pruner_t *const p = pru_slot();
+    vdog_catalog_t cat;
+    vdog_pruner_status_t st;
+    const char *one[1];
+    char a[VDOG_SEG_ID_CHARS + 1u];
+    char path[VDOG_SD_PATH_MAX + 1u];
+    uint8_t full[768];
+    uint32_t got = 0u;
+    uint64_t prot = 0ull;
+    size_t pre_len, mid_len, lst_len, end_len;
+    size_t cuts[4];
+    unsigned ci;
+
+    prune_up(p, &cat, NULL);
+    pru_publish(&cat, 0u, 71ull);
+    pru_clip_id(a, 0u);
+    one[0] = a;
+    pru_pose_headroom(PRU_640MIB, PRU_NEED_4KIB - 1ull);
+    pru_eval_ok(p, &st);
+    TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(p, PRU_EVENT_A, one, 1u,
+                                                   &prot));
+    pru_pin_path(path, sizeof(path), PRU_EVENT_A);
+    {
+        vdog_sd_handle_t h;
+        uint64_t size = 0ull;
+
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_sd_open_recording(seg_sd(), path, 0u, 0u,
+                                                     &h));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_size(seg_sd(), &h, &size));
+        TEST_ASSERT_TRUE(size < sizeof(full));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK,
+                              vdog_sd_read(seg_sd(), &h, full,
+                                           (uint32_t)size, &got));
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_sd_close(seg_sd(), &h));
+        TEST_ASSERT_EQUAL_UINT32((uint32_t)size, got);
+    }
+    /* Literal lengths, from the grammar: PRE is 19 bytes, the event id
+     * 36, MID 15, the count 1 digit, LST 13, one clip id quoted, END 11. */
+    pre_len = 19u;
+    mid_len = 15u;
+    lst_len = 13u;
+    end_len = 11u;
+    TEST_ASSERT_EQUAL_UINT((unsigned)(pre_len + 36u + mid_len + 1u + lst_len +
+                                      43u + end_len + 10u),
+                           (unsigned)got);
+    cuts[0] = pre_len + 36u + 1u;                 /* inside MID          */
+    cuts[1] = pre_len + 36u + mid_len + 1u + 1u;  /* inside LST          */
+    cuts[2] = pre_len + 36u + mid_len + 1u + lst_len + 43u + 1u; /* in END */
+    cuts[3] = got - 2u;                           /* inside the CRC tail */
+    for (ci = 0u; ci < 4u; ++ci) {
+        TEST_ASSERT_EQUAL_INT(0, pub_write_file(path, full, (uint32_t)cuts[ci]));
+        TEST_ASSERT_EQUAL_INT_MESSAGE(VDOG_ERR_PRUNER_RANGE,
+                                      vdog_pruner_eval(p, &st),
+                                      "a truncated pin record is not a record");
+        TEST_ASSERT_EQUAL_UINT8(0u, st.protection_walk_complete);
+        TEST_ASSERT_EQUAL_UINT8(0u, st.accounting_valid);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(0u, p->register_live,
+                                       "a refused walk builds no register");
+        /* Restore the full record for the next cut. */
+        TEST_ASSERT_EQUAL_INT(VDOG_OK, vdog_pruner_pin(p, PRU_EVENT_A, one,
+                                                       1u, &prot));
+    }
+    pru_eval_ok(p, &st);
 }
 
 /* ==========================================================================
